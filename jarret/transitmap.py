@@ -99,6 +99,116 @@ def _build_junction_points(ptA, dA, ptB, dB, radius, right, angle, maxAngle):
     return [ptA, ptB], True
 
 
+def _min_polyline_dot(pts):
+    """Return minimum dot product between consecutive unit segments of *pts*."""
+    segs = []
+    for p1, p2 in zip(pts[:-1], pts[1:]):
+        dx = float(p2[0] - p1[0])
+        dy = float(p2[1] - p1[1])
+        length = math.hypot(dx, dy)
+        if length > 1e-6:
+            segs.append((dx / length, dy / length))
+    min_dot = 1.0
+    for (ux1, uy1), (ux2, uy2) in zip(segs[:-1], segs[1:]):
+        min_dot = min(min_dot, ux1 * ux2 + uy1 * uy2)
+    return min_dot
+
+
+def _curves_strictly_cross(ls1, ls2, endpoint_tol=0.5):
+    """Return True if *ls1* and *ls2* cross or intersect away from shared endpoints."""
+    if ls1.crosses(ls2):
+        return True
+    inter = ls1.intersection(ls2)
+    if inter.is_empty:
+        return False
+    endpoints = (ls1.coords[0], ls1.coords[-1], ls2.coords[0], ls2.coords[-1])
+    if inter.geom_type == 'Point':
+        pts = ((inter.x, inter.y),)
+    elif inter.geom_type == 'MultiPoint':
+        pts = tuple((p.x, p.y) for p in inter.geoms)
+    elif inter.geom_type in ('LineString', 'MultiLineString'):
+        return True
+    else:
+        return False
+    for x, y in pts:
+        if all(math.hypot(x - ex, y - ey) > endpoint_tol for ex, ey in endpoints):
+            return True
+    return False
+
+
+def _slice_edge_geom(geom, trim_start, trim_end):
+    """Return *geom* trimmed by *trim_start* at its start and *trim_end* at its end."""
+    distances = [LineString([p, q]).length
+                 for p, q in zip(geom.coords[:-1], geom.coords[1:])]
+    distances = [0.0] + list(np.cumsum(distances))
+    x, y = zip(*geom.coords)
+    X = interp1d(distances, x)
+    Y = interp1d(distances, y)
+    starti = bisect_left(distances, trim_start)
+    startP = [float(X(trim_start)), float(Y(trim_start))]
+    d = geom.length - trim_end
+    endi = bisect_left(distances, d)
+    endP = [float(X(d)), float(Y(d))]
+    coords = [startP] + list(geom.coords)[starti:endi] + [endP]
+    return LineString(coords).simplify(1)
+
+
+def _oriented_offset_curve(centre_geom, offset):
+    """Offset *centre_geom* by *offset* and ensure coordinates run start-to-end."""
+    if abs(offset) < 1e-6:
+        return centre_geom
+    geom = centre_geom.offset_curve(offset)
+    if geom.is_empty or geom.geom_type != 'LineString':
+        return centre_geom
+    g0, g1 = geom.coords[0], geom.coords[-1]
+    c0, c1 = np.array(centre_geom.coords[0]), np.array(centre_geom.coords[-1])
+    if np.linalg.norm(c1 - c0) > 4 * abs(offset):
+        direct_dist = np.linalg.norm(np.array(g0) - c0) + np.linalg.norm(np.array(g1) - c1)
+        swapped_dist = np.linalg.norm(np.array(g1) - c0) + np.linalg.norm(np.array(g0) - c1)
+        keep_order = direct_dist <= swapped_dist
+    else:
+        keep_order = shapely.geos_version >= (3, 11, 0) or offset >= 0
+    if not keep_order:
+        return LineString(list(reversed(geom.coords)))
+    return geom
+
+
+def _fit_non_crossing_bezier(ptA, dA, ptB, dB, obstacles):
+    """Find a smooth C1 cubic Bézier from *(ptA, -dA)* to *(ptB, dB)* avoiding *obstacles*.
+
+    Returns ``(pts, ls)`` or ``None`` if no valid non-crossing curve exists.
+    """
+    chord = ptB - ptA
+    chord_len = float(np.linalg.norm(chord))
+    if chord_len < 1.0:
+        return None
+    tA = -dA
+    tB = dB
+    best = None
+    f0_vals = (0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85)
+    f1_vals = (0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75)
+    for f0 in f0_vals:
+        p1 = ptA + (f0 * chord_len) * tA
+        for f1 in f1_vals:
+            p2 = ptB - (f1 * chord_len) * tB
+            pts = _cubic_bezier_points(ptA, p1, p2, ptB, steps=14)
+            ls = LineString(pts)
+            if not ls.is_simple:
+                continue
+            if ls.length / chord_len > 1.55:
+                continue
+            if _min_polyline_dot(pts) < 0.0:
+                continue
+            if any(_curves_strictly_cross(ls, obs) for obs in obstacles):
+                continue
+            score = (f0 - 0.35) ** 2 + (f1 - 0.35) ** 2 + 0.5 * (ls.length / chord_len - 1.0)
+            if best is None or score < best[0]:
+                best = (score, pts, ls)
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
 class SimpleMap():
     def __init__(self, transitGraph, thickness=3, spacing=1, minRadius=10,
                  zoom=15, maxAngle=20.):
@@ -241,13 +351,20 @@ class SimpleMap():
                     currentEdge['width'] += self._getTotalThickness(edge, r)
         print('total crossings objective:', total_obj)
 
+    @staticmethod
+    def _isThickRoute(route):
+        route_str = str(route)
+        if route_str in {'7', '301', '302'}:
+            return True
+        return route_str.isdigit() and 200 <= int(route_str) < 300
+
     def _getTotalThickness(self, edge, route):
-        if route in ['200', '201', '202', '203', '204', '7']:
+        if self._isThickRoute(route):
             return (2 * self.thickness + self.spacing) * self.pixelSize
         return self.totalThickness
 
     def _getLineThickness(self, edge, route):
-        if route in ['200', '201', '202', '203', '204', '7']:
+        if self._isThickRoute(route):
             return self.thickness * 2
         return self.thickness
 
@@ -374,36 +491,100 @@ class SimpleMap():
             elif fixes == 0:
                 break
 
+    def _resolve_branch_clearances(self):
+        """Trim branch endpoints whose offset segment is crossed by a sibling junction."""
+        for _ in range(2):
+            seg_geoms = {}
+            node_points = {}
+            node_dirs = {}
+            for edge in self.graph.edges:
+                if self.graph.edges[edge]['junction']:
+                    continue
+                A, B = fullEdge(edge[0])
+                currentEdge = self.graph.edges[edge]
+                trimA = self.graph.nodes[A]['trim']
+                trimB = self.graph.nodes[B]['trim']
+                if trimA + trimB >= currentEdge['geom'].length - 1e-3:
+                    continue
+                trimmed = _slice_edge_geom(currentEdge['geom'], trimA, trimB)
+                centreGeom = trimmed.simplify(self.totalThickness / 2.)
+                _, node_dirs[A] = getDirection(centreGeom, True)
+                _, node_dirs[B] = getDirection(centreGeom, False)
+                node_points[A] = {}
+                node_points[B] = {}
+                for route in currentEdge['sequence']:
+                    geom = _oriented_offset_curve(centreGeom, currentEdge['offsets'][route])
+                    node_points[A][route] = geom.coords[0]
+                    node_points[B][route] = geom.coords[-1]
+                    seg_geoms[(fullEdge(A), route)] = geom
+
+            junc_curves = self._build_junction_curves(node_points, node_dirs)
+            by_node_route = {}
+            for (edge, route), info in junc_curves.items():
+                by_node_route.setdefault((info['A'], route), []).append((edge, info['B']))
+                by_node_route.setdefault((info['B'], route), []).append((edge, info['A']))
+
+            extra_trims = {}
+            for (_, route), inc in by_node_route.items():
+                if len(inc) < 2:
+                    continue
+                for (e1, o1), (e2, o2) in combinations(inc, 2):
+                    for (ej, _), (_, ok) in (((e1, o1), (e2, o2)), ((e2, o2), (e1, o1))):
+                        c_ls = junc_curves[(ej, route)]['ls']
+                        seg_key = (fullEdge(ok), route)
+                        if seg_key not in seg_geoms:
+                            continue
+                        s_ls = seg_geoms[seg_key]
+                        if not _curves_strictly_cross(c_ls, s_ls):
+                            continue
+                        inter = c_ls.intersection(s_ls)
+                        if inter.geom_type == 'Point':
+                            ipts = (inter,)
+                        elif inter.geom_type == 'MultiPoint':
+                            ipts = tuple(inter.geoms)
+                        elif inter.geom_type == 'LineString':
+                            ipts = (inter.interpolate(0.0), inter.interpolate(1.0, normalized=True))
+                        else:
+                            continue
+                        max_s = 0.0
+                        for p in ipts:
+                            proj = s_ls.project(p)
+                            dist_from_ok = proj if firstNode(ok) else (s_ls.length - proj)
+                            if dist_from_ok < s_ls.length * 0.5:
+                                max_s = max(max_s, dist_from_ok)
+                        if max_s > 0.0:
+                            need = max_s + max(self.minRadius * 1.5, 15.0)
+                            extra_trims[ok] = max(extra_trims.get(ok, 0.0), need)
+
+            if not extra_trims:
+                break
+            applied = False
+            for node, extra in extra_trims.items():
+                fe = fullEdge(node)
+                other = fe[1] if node == fe[0] else fe[0]
+                g_len = self.graph.edges[fe]['geom'].length
+                cur_trim = self.graph.nodes[node]['trim']
+                other_trim = self.graph.nodes[other]['trim']
+                if cur_trim + extra + other_trim < g_len - 5.0:
+                    self.graph.nodes[node]['trim'] = cur_trim + extra
+                    applied = True
+            if not applied:
+                break
+
     def _collapseEdges(self):
         self._run_trim_collapses()
         self._resolve_reversal_trims()
+        self._resolve_branch_clearances()
 
         for edge in self.graph.edges:
             if not self.graph.edges[edge]['junction']:
-                geom = self.graph.edges[edge]['geom']
-                starti, endi = 0, len(geom.coords)
-                distances = [LineString([p, q]).length
-                             for p, q in zip(geom.coords[:-1], geom.coords[1:])]
-                distances = [0] + list(np.cumsum(distances))
-                x, y = zip(*geom.coords)
-                X = interp1d(distances, x)
-                Y = interp1d(distances, y)
-                for A in edge:
-                    trim = self.graph.nodes[A]['trim']
-                    if firstNode(A):
-                        starti = bisect_left(distances, trim)
-                        startP = [float(X(trim)), float(Y(trim))]
-                    else:
-                        d = geom.length - trim
-                        endi = bisect_left(distances, d)
-                        endP = [float(X(d)), float(Y(d))]
-                coords = [startP] + list(geom.coords)[starti:endi] + [endP]
-                geom = LineString(coords).simplify(1)
+                A, B = fullEdge(edge[0])
+                geom = _slice_edge_geom(
+                    self.graph.edges[edge]['geom'],
+                    self.graph.nodes[A]['trim'],
+                    self.graph.nodes[B]['trim'],
+                )
                 self.graph.edges[edge]['geom'] = geom
-                # A, B = edge
-                # A, B = fullEdge(A)
-                # __, self.graph.node[A]['dir'] = getDirection(geom, True)
-                # __, self.graph.node[B]['dir'] = getDirection(geom, False)
 
 
     def _calcEdgeTrim(self, A, currentEdge):
@@ -462,52 +643,145 @@ class SimpleMap():
                     trimA = max(trimA, trim)
         return trimA
 
+    def _build_junction_curves(self, node_points, node_dirs):
+        """Build initial junction curves keyed by ``(edge, route)``."""
+        junc_curves = {}
+        for edge in self.graph.edges:
+            if not self.graph.edges[edge]['junction']:
+                continue
+            A, B = edge
+            if A not in node_points or B not in node_points:
+                continue
+            currentEdge = self.graph.edges[edge]
+            edgeA = self.graph.edges[fullEdge(A)]
+            edgeB = self.graph.edges[fullEdge(B)]
+            seqA = list(edgeA['sequence'])
+            seqB = list(edgeB['sequence'])
+            if firstNode(A) == firstNode(B):
+                seqB.reverse()
+            dA = node_dirs[A]
+            dB = node_dirs[B]
+            sinAB = _cross2d(dA, dB)
+            cosAB = np.dot(dA, dB)
+            angle = np.arctan2(abs(sinAB), cosAB)
+            right = sinAB > 0
+            if right and firstNode(A) or not right and not firstNode(A):
+                seqA.reverse()
+                seqB.reverse()
+            routesA = [r for r in seqA if r in currentEdge['routes']]
+            routesB = [r for r in seqB if r in currentEdge['routes']]
+            routes = [r for r in currentEdge['routes']
+                      if r in routesA and r in routesB]
+            if not routes:
+                continue
+            offsetA0 = edgeA['offsets'][routesA[0]]
+            offsetB0 = edgeB['offsets'][routesB[0]]
+            radii = {}
+            for r in routes:
+                offsetA = abs(offsetA0 - edgeA['offsets'][r])
+                offsetB = abs(offsetB0 - edgeB['offsets'][r])
+                radii[r] = self.minRadius + min(offsetA, offsetB)
+            for route in routes:
+                if route not in node_points[A] or route not in node_points[B]:
+                    continue
+                ptA = np.array(node_points[A][route])
+                ptB = np.array(node_points[B][route])
+                pts, used_fallback = _build_junction_points(
+                    ptA, dA, ptB, dB, radii[route], right, angle, self.maxAngle
+                )
+                if pts is None:
+                    continue
+                junc_curves[(edge, route)] = {
+                    'pts': pts,
+                    'ls': LineString(pts),
+                    'used_fallback': used_fallback,
+                    'A': A,
+                    'B': B,
+                    'ptA': ptA,
+                    'ptB': ptB,
+                    'dA': dA,
+                    'dB': dB,
+                    'edgeA': edgeA,
+                    'edgeB': edgeB,
+                    'n_routes': len(routes),
+                }
+        return junc_curves
+
+    def _resolve_branch_crossings(self, junc_curves, seg_geoms):
+        """Adjust colliding sibling branch junctions so same-route branches diverge smoothly."""
+        by_node_route = {}
+        by_junc = {}
+        for (edge, route), info in junc_curves.items():
+            by_node_route.setdefault((info['A'], route), []).append((edge, info['B']))
+            by_node_route.setdefault((info['B'], route), []).append((edge, info['A']))
+            by_junc.setdefault(edge, []).append(route)
+
+        for (_, route), inc in by_node_route.items():
+            if len(inc) < 2:
+                continue
+            for (e1, _), (e2, _) in combinations(inc, 2):
+                k1, k2 = (e1, route), (e2, route)
+                if not _curves_strictly_cross(junc_curves[k1]['ls'], junc_curves[k2]['ls']):
+                    continue
+                order = sorted(
+                    (k1, k2),
+                    key=lambda k: (junc_curves[k]['n_routes'], 0 if junc_curves[k]['used_fallback'] else 1),
+                )
+                for k_adj in order:
+                    info = junc_curves[k_adj]
+                    edge_adj = k_adj[0]
+                    obstacles = []
+                    for end_node in (info['A'], info['B']):
+                        own_seg = (fullEdge(end_node), route)
+                        if own_seg in seg_geoms:
+                            obstacles.append(seg_geoms[own_seg])
+                        for e_sib, o_sib in by_node_route.get((end_node, route), ()):
+                            if e_sib != edge_adj:
+                                obstacles.append(junc_curves[(e_sib, route)]['ls'])
+                            sib_seg = (fullEdge(o_sib), route)
+                            if sib_seg in seg_geoms:
+                                obstacles.append(seg_geoms[sib_seg])
+                    for r_other in by_junc.get(edge_adj, ()):
+                        if r_other != route:
+                            obstacles.append(junc_curves[(edge_adj, r_other)]['ls'])
+                    fitted = _fit_non_crossing_bezier(
+                        info['ptA'], info['dA'], info['ptB'], info['dB'], obstacles
+                    )
+                    if fitted is not None:
+                        info['pts'], info['ls'] = fitted
+                        info['used_fallback'] = True
+                        break
+
     def renderAsJson(self, filename):
         bb = get_stop_bounding_box(self.schedule)
         longitude = (bb[1] + bb[3]) / 2.
         zone = (int((longitude + 180)/6) % 60) + 1
         utm17 = pyproj.Proj(proj='utm', zone=zone, ellps='WGS84')
         features = []
+        seg_geoms = {}
+        node_points = {}
+        node_dirs = {}
 
         for edge in self.graph.edges:
             if not self.graph.edges[edge]['junction']:
-                A, B = edge
-                A, B = fullEdge(A)
+                A, B = fullEdge(edge[0])
                 currentEdge = self.graph.edges[edge]
-                #self.graph.edges[edge]['offsets'] = {}
                 self.graph.nodes[A]['points'] = {}
                 self.graph.nodes[B]['points'] = {}
+                node_points[A] = self.graph.nodes[A]['points']
+                node_points[B] = self.graph.nodes[B]['points']
                 centreGeom = currentEdge['geom'].simplify(self.totalThickness / 2.)
                 __, self.graph.nodes[A]['dir'] = getDirection(centreGeom, True)
                 __, self.graph.nodes[B]['dir'] = getDirection(centreGeom, False)
-                #offset = -self.graph.edges[edge]['width'] / 2.
+                node_dirs[A] = self.graph.nodes[A]['dir']
+                node_dirs[B] = self.graph.nodes[B]['dir']
                 for route in currentEdge['sequence']:
                     route_color = self.route_colors.get(route, '666666')
-                    #offset += self._getTotalThickness(edge, route) / 2.
                     offset = currentEdge['offsets'][route]
-                    if abs(offset) < 1e-6:
-                        offset = 0.0
-                        geom = centreGeom
-                    else:
-                        geom = centreGeom.offset_curve(offset)
-                        if geom.is_empty or geom.geom_type != 'LineString':
-                            # Very short/tight edges can collapse when offset.
-                            geom = centreGeom
-                    g0, g1 = geom.coords[0], geom.coords[-1]
-                    c0, c1 = np.array(centreGeom.coords[0]), np.array(centreGeom.coords[-1])
-                    if np.linalg.norm(c1 - c0) > 4 * abs(offset):
-                        direct_dist = np.linalg.norm(np.array(g0) - c0) + np.linalg.norm(np.array(g1) - c1)
-                        swapped_dist = np.linalg.norm(np.array(g1) - c0) + np.linalg.norm(np.array(g0) - c1)
-                        keep_order = direct_dist <= swapped_dist
-                    else:
-                        keep_order = shapely.geos_version >= (3, 11, 0) or offset >= 0
-                    if keep_order:
-                        self.graph.nodes[A]['points'][route] = g0
-                        self.graph.nodes[B]['points'][route] = g1
-                    else:
-                        self.graph.nodes[A]['points'][route] = g1
-                        self.graph.nodes[B]['points'][route] = g0
-                    #offset += self._getTotalThickness(edge, route) / 2.
+                    geom = _oriented_offset_curve(centreGeom, offset)
+                    self.graph.nodes[A]['points'][route] = geom.coords[0]
+                    self.graph.nodes[B]['points'][route] = geom.coords[-1]
+                    seg_geoms[(fullEdge(A), route)] = geom
                     coord_list = [list(utm17(*c, inverse=True))
                                   for c in geom.coords]
                     features.append({"type": "Feature",
@@ -522,102 +796,28 @@ class SimpleMap():
                                         "type": "LineString",
                                         "coordinates": coord_list
                                      }})
-        for edge in self.graph.edges:
-            if self.graph.edges[edge]['junction']:
-                A, B = edge
-                currentEdge = self.graph.edges[edge]
-                edgeA = self.graph.edges[fullEdge(A)]
-                edgeB = self.graph.edges[fullEdge(B)]
-                seqA = list(edgeA['sequence'])
-                seqB = list(edgeB['sequence'])
-                if firstNode(A) == firstNode(B):
-                    seqB.reverse()
-                # __, dA = getDirection(edgeA['geom'], firstNode(A))
-                # __, dB = getDirection(edgeB['geom'], firstNode(B))
-                dA = self.graph.nodes[A]['dir']
-                dB = self.graph.nodes[B]['dir']
-                # if self.maxAngle > currentEdge['angle']:
-                #
-                #
-                #     continue
-                sinAB = _cross2d(dA, dB)
-                cosAB = np.dot(dA, dB)
-                angle = np.arctan2(abs(sinAB), cosAB)
-                right = sinAB > 0
-                if right and firstNode(A) or not right and not firstNode(A):
-                    seqA.reverse()
-                    seqB.reverse()
-                routesA = [r for r in seqA if r in currentEdge['routes']]
-                routesB = [r for r in seqB if r in currentEdge['routes']]
-                routes = [r for r in currentEdge['routes']
-                          if r in routesA and r in routesB]
-                if not routes:
-                    continue
-                offsetA0 = edgeA['offsets'][routesA[0]]
-                offsetB0 = edgeB['offsets'][routesB[0]]
 
-                # lastRadius = self.minRadius - self._getTotalThickness(edge, routeIndexes[0][1]) / 2.
-                # delta = 0
-                radii = {}
-                for r in routes:
-                    offsetA = abs(offsetA0 - edgeA['offsets'][r])
-                    offsetB = abs(offsetB0 - edgeB['offsets'][r])
-                    radii[r] = self.minRadius + min(offsetA, offsetB)
-                # for i, r in sorted(routeIndexes):
-                #     thickness = self._getTotalThickness(edge, r)
-                #     if i != lastIndex:
-                #         lastRadius += delta
-                #         delta = 0
-                #     radii[r] = lastRadius + thickness / 2.
-                #     delta += thickness
-                #     lastIndex = i
-                for route in self.graph.edges[edge]['routes']:
-                    route_color = self.route_colors.get(route, '666666')
-                    if route not in edgeA['sequence'] or route not in edgeB['sequence']:
-                        continue
-                    ptA = np.array(self.graph.nodes[A]['points'][route])
-                    ptB = np.array(self.graph.nodes[B]['points'][route])
-                    # offsetA = edgeA['offsets'][route]
-                    # offsetB = edgeB['offsets'][route]
-                    # if firstNode(A):
-                    #     ptA = edgeA['geom'].interpolate(0, normalized=True)
-                    #     dirA = getDirection(edgeA['geom'], 0)
-                    # else:
-                    #     ptA = edgeA['geom'].interpolate(1, normalized=True)
-                    #     dirA = getDirection(edgeA['geom'], 1)
-                    # if firstNode(B):
-                    #     ptB = edgeB['geom'].interpolate(0, normalized=True)
-                    #     dirB = getDirection(edgeB['geom'], 0)
-                    # else:
-                    #     ptB = edgeB['geom'].interpolate(1, normalized=True)
-                    #     dirB = getDirection(edgeB['geom'], 1)
-                    # ptA = Point(ptA.x - dirA[1] * offsetA, ptA.y + dirA[0] * offsetA)
-                    # ptB = Point(ptB.x - dirB[1] * offsetB, ptB.y + dirB[0] * offsetB)
-                    radius = radii[route]
-                    pts, used_fallback = _build_junction_points(
-                        ptA, dA, ptB, dB, radius, right, angle, self.maxAngle
-                    )
-                    if pts is None:
-                        continue
-                    filler = 'bezier' if used_fallback else ''
-                    coord_list = [list(utm17(*pt, inverse=True))
-                                  for pt in pts if pt[0] < 1e29]
-                    thickness = min(self._getLineThickness(edgeA, route),
-                                    self._getLineThickness(edgeB, route))
-                    features.append({"type": "Feature",
-                                     "properties": {
-                                            'stroke-width': thickness,
-                                            'stroke': '#' + route_color,
-                                            'stroke-opacity': 1,
-                                            'angles': filler
-                                            # 'setback': min(setback, 1e30),
-                                            # 'radius': radii[route]
-                                        },
-                                     "geometry": {
-                                        "type": "LineString",
-                                        "coordinates": coord_list
-                                     }})
+        junc_curves = self._build_junction_curves(node_points, node_dirs)
+        self._resolve_branch_crossings(junc_curves, seg_geoms)
 
+        for (edge, route), info in junc_curves.items():
+            route_color = self.route_colors.get(route, '666666')
+            filler = 'bezier' if info['used_fallback'] else ''
+            coord_list = [list(utm17(*pt, inverse=True))
+                          for pt in info['pts'] if pt[0] < 1e29]
+            thickness = min(self._getLineThickness(info['edgeA'], route),
+                            self._getLineThickness(info['edgeB'], route))
+            features.append({"type": "Feature",
+                             "properties": {
+                                    'stroke-width': thickness,
+                                    'stroke': '#' + route_color,
+                                    'stroke-opacity': 1,
+                                    'angles': filler
+                                },
+                             "geometry": {
+                                "type": "LineString",
+                                "coordinates": coord_list
+                             }})
 
         data = {"type": "FeatureCollection",
                 "features": features}

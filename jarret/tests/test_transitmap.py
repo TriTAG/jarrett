@@ -242,3 +242,181 @@ def test_perpendicular_crossing_over_wide_parallel_corridor_does_not_loop(tmp_pa
         for lon, lat in f["geometry"]["coordinates"]
     )
     assert max_west_excursion < 30.0, f"Perpendicular route detoured {max_west_excursion:.1f}m west"
+
+
+def test_branch_convergence_straight_and_right_turn_does_not_self_cross(tmp_path):
+    """Route branching straight (shifted) and turning right at a T-junction must not cross itself."""
+    import json
+    from itertools import combinations
+
+    utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm17(-80.4981, 43.4529)
+
+    # Mirror King/Francis: stem from west carries 301, 91, 7; east branch adds 8 and 204
+    # (pushing 301 south), while 301 also branches south onto Francis St.
+    shapes_utm = {
+        "r301_straight": LineString([(ox - 250.0, oy), (ox + 250.0, oy)]),
+        "r301_south": LineString([(ox - 250.0, oy), (ox, oy), (ox, oy - 200.0)]),
+        "r91": LineString([(ox - 250.0, oy), (ox + 250.0, oy)]),
+        "r7": LineString([(ox - 250.0, oy), (ox + 250.0, oy)]),
+        "r204_e": LineString([(ox, oy + 180.0), (ox, oy), (ox + 250.0, oy)]),
+        "r8_e": LineString([(ox, oy + 180.0), (ox, oy), (ox + 250.0, oy)]),
+    }
+    terminals = [
+        Point(pt)
+        for ls in shapes_utm.values()
+        for pt in (ls.coords[0], ls.coords[-1])
+    ]
+    G = nt.getNetworkTopology(
+        list(shapes_utm.values()),
+        thickness=8.0,
+        minInnerPerimeter=150.0,
+        splitAtTeriminals=terminals,
+        turnThreshold=10.0,
+    )
+    paths = nt.getMatchedRoutes(shapes_utm, G, increment=50, scope=35)
+    paths = pruneSpuriousReversals(paths, G, shapes_utm)
+    G, paths = mergeColinearPassthroughs(G, paths)
+
+    lon_min, lat_min = utm17(ox - 300.0, oy - 300.0, inverse=True)
+    lon_max, lat_max = utm17(ox + 300.0, oy + 300.0, inverse=True)
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame(
+            [
+                {"route_id": "301", "route_color": "006BB7"},
+                {"route_id": "91", "route_color": "CC0000"},
+                {"route_id": "7", "route_color": "009933"},
+                {"route_id": "204", "route_color": "886600"},
+                {"route_id": "8", "route_color": "AA00AA"},
+            ]
+        ),
+        trips=pd.DataFrame(
+            [
+                {"route_id": "301", "trip_id": "t1", "shape_id": "r301_straight", "block_id": ""},
+                {"route_id": "301", "trip_id": "t2", "shape_id": "r301_south", "block_id": ""},
+                {"route_id": "91", "trip_id": "t3", "shape_id": "r91", "block_id": ""},
+                {"route_id": "7", "trip_id": "t4", "shape_id": "r7", "block_id": ""},
+                {"route_id": "204", "trip_id": "t5", "shape_id": "r204_e", "block_id": ""},
+                {"route_id": "8", "trip_id": "t6", "shape_id": "r8_e", "block_id": ""},
+            ]
+        ),
+        stops=pd.DataFrame(
+            [
+                {"stop_id": "s1", "stop_lat": lat_min, "stop_lon": lon_min},
+                {"stop_id": "s2", "stop_lat": lat_max, "stop_lon": lon_max},
+            ]
+        ),
+        stop_times=pd.DataFrame(),
+    )
+
+    out_file = tmp_path / "branch_301.geojson"
+    SimpleMap(TransitGraph(G, paths, schedule)).renderAsJson(str(out_file))
+    geojson = json.loads(out_file.read_text(encoding="utf-8"))
+    report = audit_geojson_data(geojson)
+    assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
+
+    r301_lines = [
+        LineString([utm17(lon, lat) for lon, lat in f["geometry"]["coordinates"]])
+        for f in geojson["features"]
+        if f["properties"].get("stroke", "").lower() == "#006bb7"
+    ]
+    assert len(r301_lines) >= 4
+    for l1, l2 in combinations(r301_lines, 2):
+        assert not l1.crosses(l2), "Route 301 branches crossed each other"
+
+
+def test_branch_convergence_straight_and_wide_turning_bundle_does_not_self_cross(tmp_path):
+    """Single-route straight branch meeting a wide multi-route turning bundle must not self-cross."""
+    import json
+    from itertools import combinations
+
+    utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm17(-80.4963, 43.4523)
+
+    # Mirror Central Station / King & Water: 5-route bundle turns north from west stem,
+    # while route 91 also continues straight east alone.
+    shapes_utm = {
+        "r91_north": LineString([(ox - 200.0, oy), (ox, oy), (ox, oy + 200.0)]),
+        "r91_east": LineString([(ox - 200.0, oy), (ox + 200.0, oy)]),
+        "r8": LineString([(ox - 200.0, oy), (ox, oy), (ox, oy + 200.0)]),
+        "r7": LineString([(ox - 200.0, oy), (ox, oy), (ox, oy + 200.0)]),
+        "r204": LineString([(ox - 200.0, oy), (ox, oy), (ox, oy + 200.0)]),
+        "r301": LineString([(ox - 200.0, oy), (ox, oy), (ox, oy + 200.0)]),
+    }
+    terminals = [
+        Point(pt)
+        for ls in shapes_utm.values()
+        for pt in (ls.coords[0], ls.coords[-1])
+    ]
+    G = nt.getNetworkTopology(
+        list(shapes_utm.values()),
+        thickness=8.0,
+        minInnerPerimeter=150.0,
+        splitAtTeriminals=terminals,
+        turnThreshold=10.0,
+    )
+    paths = nt.getMatchedRoutes(shapes_utm, G, increment=50, scope=35)
+    paths = pruneSpuriousReversals(paths, G, shapes_utm)
+    G, paths = mergeColinearPassthroughs(G, paths)
+
+    lon_min, lat_min = utm17(ox - 250.0, oy - 250.0, inverse=True)
+    lon_max, lat_max = utm17(ox + 250.0, oy + 250.0, inverse=True)
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame(
+            [
+                {"route_id": "91", "route_color": "CC0000"},
+                {"route_id": "8", "route_color": "AA00AA"},
+                {"route_id": "7", "route_color": "009933"},
+                {"route_id": "204", "route_color": "886600"},
+                {"route_id": "301", "route_color": "006BB7"},
+            ]
+        ),
+        trips=pd.DataFrame(
+            [
+                {"route_id": "91", "trip_id": "t1", "shape_id": "r91_north", "block_id": ""},
+                {"route_id": "91", "trip_id": "t2", "shape_id": "r91_east", "block_id": ""},
+                {"route_id": "8", "trip_id": "t3", "shape_id": "r8", "block_id": ""},
+                {"route_id": "7", "trip_id": "t4", "shape_id": "r7", "block_id": ""},
+                {"route_id": "204", "trip_id": "t5", "shape_id": "r204", "block_id": ""},
+                {"route_id": "301", "trip_id": "t6", "shape_id": "r301", "block_id": ""},
+            ]
+        ),
+        stops=pd.DataFrame(
+            [
+                {"stop_id": "s1", "stop_lat": lat_min, "stop_lon": lon_min},
+                {"stop_id": "s2", "stop_lat": lat_max, "stop_lon": lon_max},
+            ]
+        ),
+        stop_times=pd.DataFrame(),
+    )
+
+    out_file = tmp_path / "branch_91.geojson"
+    SimpleMap(TransitGraph(G, paths, schedule)).renderAsJson(str(out_file))
+    geojson = json.loads(out_file.read_text(encoding="utf-8"))
+    report = audit_geojson_data(geojson)
+    assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
+
+    r91_lines = [
+        LineString([utm17(lon, lat) for lon, lat in f["geometry"]["coordinates"]])
+        for f in geojson["features"]
+        if f["properties"].get("stroke", "").lower() == "#cc0000"
+    ]
+    assert len(r91_lines) >= 4
+    for l1, l2 in combinations(r91_lines, 2):
+        assert not l1.crosses(l2), "Route 91 branches crossed each other"
+
+
+def test_thick_route_thickness_includes_all_200_series_route_7_and_ion():
+    dummy = SimpleMap.__new__(SimpleMap)
+    dummy.thickness = 3
+    dummy.spacing = 1
+    dummy.pixelSize = 2.0
+    dummy.totalThickness = (dummy.thickness + dummy.spacing) * dummy.pixelSize
+
+    for route in ("7", "200", "201", "204", "205", "206", "299", "301", "302"):
+        assert dummy._getLineThickness(None, route) == 6
+        assert dummy._getTotalThickness(None, route) == (2 * 3 + 1) * 2.0
+
+    for route in ("6", "20", "29", "303", "91"):
+        assert dummy._getLineThickness(None, route) == 3
+        assert dummy._getTotalThickness(None, route) == dummy.totalThickness
