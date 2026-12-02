@@ -207,6 +207,7 @@ def getTopologyAndRoutes(
     minInnerPerimeter=150,
     turnThreshold=10.0,
     scope=35,
+    mergeGap=0.0,
 ):
     """Compute simplified road topology and map-match transit shapes onto it."""
     print("Calculating topology...")
@@ -217,6 +218,7 @@ def getTopologyAndRoutes(
         minInnerPerimeter=minInnerPerimeter,
         splitAtTeriminals=terminals,
         turnThreshold=turnThreshold,
+        mergeGap=mergeGap,
     )
     if debugFolder:
         os.makedirs(debugFolder, exist_ok=True)
@@ -369,6 +371,13 @@ def parse_args(argv=None):
         default=35.0,
         help="Candidate search radius (m) for map matching.",
     )
+    parser.add_argument(
+        "--merge-gap",
+        type=float,
+        default=24.0,
+        help="Merge side-by-side corridors separated by a narrow gap up to this "
+        "width (m) into one edge; 0 disables.",
+    )
     return parser.parse_args(argv)
 
 
@@ -403,6 +412,7 @@ def main(argv=None):
             minInnerPerimeter=args.min_inner_perimeter,
             turnThreshold=args.turn_threshold,
             scope=args.scope,
+            mergeGap=args.merge_gap,
         )
         with open(args.cache_file, "wb") as fp:
             pickle.dump((G, shapePaths), fp)

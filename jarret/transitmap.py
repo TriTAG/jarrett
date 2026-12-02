@@ -490,6 +490,9 @@ class SimpleMap():
                         geom = centreGeom
                     else:
                         geom = centreGeom.offset_curve(offset)
+                        if geom.is_empty or geom.geom_type != 'LineString':
+                            # Very short/tight edges can collapse when offset.
+                            geom = centreGeom
                     g0, g1 = geom.coords[0], geom.coords[-1]
                     c0, c1 = np.array(centreGeom.coords[0]), np.array(centreGeom.coords[-1])
                     if np.linalg.norm(c1 - c0) > 4 * abs(offset):
