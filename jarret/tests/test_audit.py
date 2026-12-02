@@ -61,3 +61,63 @@ def test_audit_detects_severe_and_zero_chord_anomalies(tmp_path):
     out.write_text(json.dumps(geojson), encoding="utf-8")
     file_report = audit_geojson_file(out)
     assert file_report["severe_count"] == 1
+
+
+def test_audit_detects_endpoint_reversal():
+    geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            # Route arriving eastbound at -80.4990, 43.4530
+            {
+                "type": "Feature",
+                "properties": {"route": "1"},
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-80.5000, 43.4530], [-80.4990, 43.4530]],
+                },
+            },
+            # Route continuing eastbound from -80.4988, 43.4530
+            {
+                "type": "Feature",
+                "properties": {"route": "1"},
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-80.4988, 43.4530], [-80.4980, 43.4530]],
+                },
+            },
+            # Clean forward connector: should NOT trigger endpoint_reversal
+            {
+                "type": "Feature",
+                "properties": {"angles": "x"},
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-80.4990, 43.4530], [-80.4988, 43.4530]],
+                },
+            },
+            # Route arriving eastbound at -80.4990, 43.4540
+            {
+                "type": "Feature",
+                "properties": {"route": "2"},
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-80.5000, 43.4540], [-80.4990, 43.4540]],
+                },
+            },
+            # Reversing straight 2-point connector doubling back westward onto route "2"
+            {
+                "type": "Feature",
+                "properties": {"angles": "x"},
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-80.4990, 43.4540], [-80.4994, 43.4541]],
+                },
+            },
+        ],
+    }
+
+    report = audit_geojson_data(geojson)
+    assert report["counts"]["endpoint_reversal"] == 1
+    assert report["severe_count"] == 1
+    assert len(report["anomalies"]) == 1
+    assert report["anomalies"][0]["index"] == 4
+    assert any(r.startswith("endpoint_reversal") for r in report["anomalies"][0]["reasons"])

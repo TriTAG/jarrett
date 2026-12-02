@@ -30,7 +30,7 @@ class FeatureAnomaly:
     def is_severe(self) -> bool:
         """Return True for twisted/crossing artifacts (excluding tiny zero-chord stubs)."""
         return any(
-            r.startswith(("self_intersect", "tortuous", "sharp_bend"))
+            r.startswith(("self_intersect", "tortuous", "sharp_bend", "endpoint_reversal"))
             for r in self.reasons
         )
 
@@ -53,11 +53,46 @@ def _min_segment_dot(pts: list[tuple[float, float]]) -> float:
     return min_dot
 
 
+def _endpoint_unit_dir(pts: list[tuple[float, float]], from_end: bool = False) -> tuple[float, float] | None:
+    """Return unit direction pointing inward from the start or end vertex of *pts*."""
+    seq = list(reversed(pts)) if from_end else pts
+    x0, y0 = seq[0]
+    for x1, y1 in seq[1:]:
+        dx, dy = x1 - x0, y1 - y0
+        length = math.hypot(dx, dy)
+        if length > 1e-6:
+            return (dx / length, dy / length)
+    return None
+
+
+def _max_endpoint_reversal_dot(
+    pts: list[tuple[float, float]],
+    route_endpoints: dict[tuple[float, float], list[tuple[float, float]]],
+) -> float:
+    """Return maximum dot between junction end tangents and connected route inward tangents.
+
+    A smooth junction extends *away* from its route segments (dot near -1.0);
+    a value > 0.3 indicates the junction doubles back over a route segment.
+    """
+    max_dot = -1.0
+    for idx, from_end in ((0, False), (-1, True)):
+        key = (round(pts[idx][0], 2), round(pts[idx][1], 2))
+        j_vec = _endpoint_unit_dir(pts, from_end=from_end)
+        if j_vec is None:
+            continue
+        for r_vec in route_endpoints.get(key, ()):
+            dot = j_vec[0] * r_vec[0] + j_vec[1] * r_vec[1]
+            if dot > max_dot:
+                max_dot = dot
+    return max_dot
+
+
 def audit_geojson_data(
     geojson: dict[str, Any],
     *,
     tortuosity_threshold: float = 1.6,
     sharp_dot_threshold: float = -0.5,
+    reversal_dot_threshold: float = 0.3,
     long_junction_m: float = 150.0,
     cluster_radius_m: float = 150.0,
 ) -> dict[str, Any]:
@@ -69,22 +104,39 @@ def audit_geojson_data(
     sample_lon = features[0]["geometry"]["coordinates"][0][0]
     utm = _utm_from_coords(sample_lon)
 
+    projected: list[list[tuple[float, float]] | None] = []
+    route_endpoints: dict[tuple[float, float], list[tuple[float, float]]] = {}
+    for feat in features:
+        coords = feat["geometry"]["coordinates"]
+        if any(math.isnan(c[0]) or math.isnan(c[1]) for c in coords):
+            projected.append(None)
+            continue
+        pts = [utm(c[0], c[1]) for c in coords]
+        projected.append(pts)
+        if "route" in feat.get("properties", {}) and len(pts) >= 2:
+            for idx, from_end in ((0, False), (-1, True)):
+                vec = _endpoint_unit_dir(pts, from_end=from_end)
+                if vec is not None:
+                    key = (round(pts[idx][0], 2), round(pts[idx][1], 2))
+                    route_endpoints.setdefault(key, []).append(vec)
+
     anomalies: list[FeatureAnomaly] = []
     counts: dict[str, int] = {
         "self_intersect": 0,
         "tortuous": 0,
         "sharp_bend": 0,
+        "endpoint_reversal": 0,
         "zero_chord_loop": 0,
         "long_junction": 0,
     }
 
-    for idx, feat in enumerate(features):
+    for idx, (feat, pts) in enumerate(zip(features, projected)):
         coords = feat["geometry"]["coordinates"]
         props = feat.get("properties", {})
         is_junc = "route" not in props
         route = props.get("route")
 
-        if any(math.isnan(c[0]) or math.isnan(c[1]) for c in coords):
+        if pts is None:
             anomalies.append(
                 FeatureAnomaly(
                     index=idx,
@@ -100,7 +152,6 @@ def audit_geojson_data(
             counts["nan_coords"] = counts.get("nan_coords", 0) + 1
             continue
 
-        pts = [utm(c[0], c[1]) for c in coords]
         ls = LineString(pts)
         path_m = float(ls.length)
         chord_m = math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
@@ -119,6 +170,11 @@ def audit_geojson_data(
         if is_junc and path_m > 5.0 and min_dot < sharp_dot_threshold:
             reasons.append(f"sharp_bend(dot={min_dot:.2f})")
             counts["sharp_bend"] += 1
+        if is_junc and chord_m >= 2.0 and len(pts) >= 2:
+            rev_dot = _max_endpoint_reversal_dot(pts, route_endpoints)
+            if rev_dot > reversal_dot_threshold:
+                reasons.append(f"endpoint_reversal(dot={rev_dot:.2f})")
+                counts["endpoint_reversal"] += 1
         if is_junc and path_m > long_junction_m:
             reasons.append(f"long_junction({path_m:.0f}m)")
             counts["long_junction"] += 1
