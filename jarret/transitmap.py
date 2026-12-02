@@ -5,17 +5,25 @@ import json
 import numpy as np
 from itertools import product, combinations, count
 from shapely.geometry import Point, LineString
-from util import firstNode, fullEdge, getDirection, intersection
 from bisect import bisect_left
 from scipy.interpolate import interp1d
 from pulp import LpProblem, LpVariable, lpSum, LpStatus, value as lpvalue
+from .gtfs import get_route_colors, get_stop_bounding_box
+from .util import firstNode, fullEdge, getDirection, intersection
+
+
+def _cross2d(a, b):
+    """Return 2D scalar cross product of vectors *a* and *b*."""
+    return float(a[0] * b[1] - a[1] * b[0])
+
 
 class SimpleMap():
     def __init__(self, transitGraph, thickness=3, spacing=1, minRadius=10,
                  zoom=15, maxAngle=20.):
         self.graph = transitGraph.graph.copy()
         self.schedule = transitGraph.schedule
-        bb = self.schedule.GetStopBoundingBox()
+        self.route_colors = get_route_colors(self.schedule)
+        bb = get_stop_bounding_box(self.schedule)
         latitude = (bb[0] + bb[2]) / 2.
         self.pixelSize = (156543.03392 * math.cos(latitude * math.pi / 180.) /
                           (2. ** zoom))
@@ -53,7 +61,7 @@ class SimpleMap():
             edge = fullEdge(edge[0])
             if not currentEdge['junction']:
                 routes = [r for r in sorted(currentEdge['routes'])
-                          if self.schedule.GetRoute(r).route_color != '']
+                          if self.route_colors.get(r, '') != '']
                 N = len(routes)
                 estr = 'edge_' + edgeString(edge) + '_{}'
                 s = {r: LpVariable(estr.format(r), 0, N-1, cat='Integer')
@@ -73,10 +81,10 @@ class SimpleMap():
             currentEdge = self.graph.edges[edge]
             if not currentEdge['junction']:
                 routes = [r for r in currentEdge['routes']
-                          if self.schedule.GetRoute(r).route_color != '']
+                          if self.route_colors.get(r, '') != '']
                 p_edge = pre_vars[edge]
                 for end in edge:
-                    currentNode = self.graph.node[end]
+                    currentNode = self.graph.nodes[end]
                     for other in currentNode['order']:
                         junction = self.graph.edges[end, other]
                         j_routes = [r for r in junction['routes'] if r in routes]
@@ -87,7 +95,7 @@ class SimpleMap():
                                 r1, r2 = r2, r1
                             if (r1, r2) not in p_edge or (r1, r2) not in p_other:
                                 continue
-                            c = LpVariable('c_{}'.format(c_ctr.next()), cat='Binary')
+                            c = LpVariable('c_{}'.format(next(c_ctr)), cat='Binary')
                             if firstNode(end) == firstNode(other):
                                 problem += p_edge[r1, r2] + p_other[r1, r2] - 1 <= c, ''
                                 problem += 1 - p_edge[r1, r2] - p_other[r1, r2] <= c, ''
@@ -109,26 +117,26 @@ class SimpleMap():
                                 reverse = not reverse
                             else:
                                 p = p_edge[r1, r2]
-                            c = LpVariable('c_{}'.format(c_ctr.next()), cat='Binary')
+                            c = LpVariable('c_{}'.format(next(c_ctr)), cat='Binary')
                             if reverse:
                                 problem += (1 - p == c), ''
                             else:
                                 problem += p == c, ''
                             crossings.append(c*0.5)
         problem.setObjective(lpSum(crossings))
-        #print problem
+        #print(problem)
         problem.writeLP('crossings.lp')
         problem.solve()
-        print lpvalue(problem.objective)
+        print(lpvalue(problem.objective))
 
         # for c in crossings:
-        #     print c.value()
+        #     print(c.value())
         for edge, s_vars in seq_vars.items():
             currentEdge = self.graph.edges[edge]
-            print edge
+            print(edge)
             for s, r in sorted([(s.value(), r) for (r, s) in s_vars.items()]):
                 currentEdge['sequence'].append(r)
-                print s, r
+                print(s, r)
                 currentEdge['width'] += self._getTotalThickness(edge, r)
 
     def _getTotalThickness(self, edge, route):
@@ -162,15 +170,15 @@ class SimpleMap():
                     totalTrim = 0
                     for A in edge:
                         trim = self._calcEdgeTrim(A, currentEdge)
-                        self.graph.node[A]['trim'] = trim
+                        self.graph.nodes[A]['trim'] = trim
                         totalTrim += trim
                     if totalTrim > currentEdge['geom'].length:
                         toKill.append(edge)
             skipped = []
             for edge in toKill:
                 A, B = edge
-                orderA = self.graph.node[A]['order']
-                orderB = self.graph.node[B]['order']
+                orderA = self.graph.nodes[A]['order']
+                orderB = self.graph.nodes[B]['order']
                 killingA = False
                 killingB = False
                 for O in orderA:
@@ -193,13 +201,13 @@ class SimpleMap():
                     if (endA, endB) not in self.graph.edges:
                         self.graph.add_edge(endA, endB, junction=True, routes=routes)
                 for endA in orderA:
-                    order = self.graph.node[endA]['order']
+                    order = self.graph.nodes[endA]['order']
                     i = order.index(A)
-                    self.graph.node[endA]['order'] = order[0:i] + orderB + order[i+1:]
+                    self.graph.nodes[endA]['order'] = order[0:i] + orderB + order[i+1:]
                 for endB in orderB:
-                    order = self.graph.node[endB]['order']
+                    order = self.graph.nodes[endB]['order']
                     i = order.index(B)
-                    self.graph.node[endB]['order'] = order[0:i] + orderA + order[i+1:]
+                    self.graph.nodes[endB]['order'] = order[0:i] + orderA + order[i+1:]
                 self.graph.remove_nodes_from(edge)
             for s in skipped:
                 toKill.remove(s)
@@ -215,15 +223,15 @@ class SimpleMap():
                 X = interp1d(distances, x)
                 Y = interp1d(distances, y)
                 for A in edge:
-                    trim = self.graph.node[A]['trim']
+                    trim = self.graph.nodes[A]['trim']
                     if firstNode(A):
                         starti = bisect_left(distances, trim)
-                        startP = [X(trim), Y(trim)]
+                        startP = [float(X(trim)), float(Y(trim))]
                     else:
                         d = geom.length - trim
                         endi = bisect_left(distances, d)
-                        endP = [X(d), Y(d)]
-                coords = [startP] + geom.coords[starti:endi] + [endP]
+                        endP = [float(X(d)), float(Y(d))]
+                coords = [startP] + list(geom.coords)[starti:endi] + [endP]
                 geom = LineString(coords).simplify(1)
                 self.graph.edges[edge]['geom'] = geom
                 # A, B = edge
@@ -243,8 +251,8 @@ class SimpleMap():
         # dA = np.diff(coordsA, axis=0)
         # dA /= np.linalg.norm(dA)
         # dA = np.squeeze(dA)
-        self.graph.node[A]['dir'] = dA
-        for other in self.graph.node[A]['order']:
+        self.graph.nodes[A]['dir'] = dA
+        for other in self.graph.nodes[A]['order']:
             if (A, other) in self.graph.edges:
                 for route in self.graph.edges[A, other]['routes']:
                     if route not in currentEdge['offsets']:
@@ -269,7 +277,7 @@ class SimpleMap():
                     # dO = np.squeeze(dO)
                     pO = (endO + offsetO * np.dot(dO, T))
                     cosAO = np.dot(dA, dO)
-                    sinAO = np.cross(dA, dO)
+                    sinAO = _cross2d(dA, dO)
                     tAO2 = abs(sinAO) / max(1 + cosAO, 1e-300)  # trig ids!
                     setback = self.minRadius / tAO2
                     adjustment = (offsetA * cosAO - offsetO) / sinAO
@@ -289,7 +297,7 @@ class SimpleMap():
         return trimA
 
     def renderAsJson(self, filename):
-        bb = self.schedule.GetStopBoundingBox()
+        bb = get_stop_bounding_box(self.schedule)
         longitude = (bb[1] + bb[3]) / 2.
         zone = (int((longitude + 180)/6) % 60) + 1
         utm17 = pyproj.Proj(proj='utm', zone=zone, ellps='WGS84')
@@ -301,26 +309,26 @@ class SimpleMap():
                 A, B = fullEdge(A)
                 currentEdge = self.graph.edges[edge]
                 #self.graph.edges[edge]['offsets'] = {}
-                self.graph.node[A]['points'] = {}
-                self.graph.node[B]['points'] = {}
+                self.graph.nodes[A]['points'] = {}
+                self.graph.nodes[B]['points'] = {}
                 centreGeom = currentEdge['geom'].simplify(self.totalThickness / 2.)
-                __, self.graph.node[A]['dir'] = getDirection(centreGeom, True)
-                __, self.graph.node[B]['dir'] = getDirection(centreGeom, False)
+                __, self.graph.nodes[A]['dir'] = getDirection(centreGeom, True)
+                __, self.graph.nodes[B]['dir'] = getDirection(centreGeom, False)
                 #offset = -self.graph.edges[edge]['width'] / 2.
                 for route in currentEdge['sequence']:
-                    route_color = self.schedule.GetRoute(route).route_color
+                    route_color = self.route_colors.get(route, '666666')
                     #offset += self._getTotalThickness(edge, route) / 2.
                     offset = currentEdge['offsets'][route]
                     geom = centreGeom.parallel_offset(offset, 'left')
                     #self.graph.edges[edge]['offsets'][route] = offset
                     if offset >= 0:
-                        self.graph.node[A]['points'][route] = geom.coords[0]
-                        self.graph.node[B]['points'][route] = geom.coords[-1]
+                        self.graph.nodes[A]['points'][route] = geom.coords[0]
+                        self.graph.nodes[B]['points'][route] = geom.coords[-1]
                     else:
-                        self.graph.node[A]['points'][route] = geom.coords[-1]
-                        self.graph.node[B]['points'][route] = geom.coords[0]
+                        self.graph.nodes[A]['points'][route] = geom.coords[-1]
+                        self.graph.nodes[B]['points'][route] = geom.coords[0]
                     #offset += self._getTotalThickness(edge, route) / 2.
-                    coord_list = [list(utm17(inverse=True, *c))
+                    coord_list = [list(utm17(*c, inverse=True))
                                   for c in geom.coords]
                     features.append({"type": "Feature",
                                      "properties": {
@@ -328,7 +336,7 @@ class SimpleMap():
                                             'stroke': '#' + route_color,
                                             'stroke-opacity': 1,
                                             'route': route,
-                                            'sides': str(self.graph.edges[edge]['sides'].items())
+                                            'sides': str(list(self.graph.edges[edge]['sides'].items()))
                                         },
                                      "geometry": {
                                         "type": "LineString",
@@ -346,13 +354,13 @@ class SimpleMap():
                     seqB.reverse()
                 # __, dA = getDirection(edgeA['geom'], firstNode(A))
                 # __, dB = getDirection(edgeB['geom'], firstNode(B))
-                dA = self.graph.node[A]['dir']
-                dB = self.graph.node[B]['dir']
+                dA = self.graph.nodes[A]['dir']
+                dB = self.graph.nodes[B]['dir']
                 # if self.maxAngle > currentEdge['angle']:
                 #
                 #
                 #     continue
-                sinAB = np.cross(dA, dB)
+                sinAB = _cross2d(dA, dB)
                 cosAB = np.dot(dA, dB)
                 angle = np.arctan2(abs(sinAB), cosAB)
                 right = sinAB > 0
@@ -384,11 +392,11 @@ class SimpleMap():
                 #     delta += thickness
                 #     lastIndex = i
                 for route in self.graph.edges[edge]['routes']:
-                    route_color = self.schedule.GetRoute(route).route_color
+                    route_color = self.route_colors.get(route, '666666')
                     if route not in edgeA['sequence'] or route not in edgeB['sequence']:
                         continue
-                    ptA = np.array(self.graph.node[A]['points'][route])
-                    ptB = np.array(self.graph.node[B]['points'][route])
+                    ptA = np.array(self.graph.nodes[A]['points'][route])
+                    ptB = np.array(self.graph.nodes[B]['points'][route])
                     # offsetA = edgeA['offsets'][route]
                     # offsetB = edgeB['offsets'][route]
                     # if firstNode(A):
@@ -416,8 +424,8 @@ class SimpleMap():
                         dAB /= np.linalg.norm(dAB)
                         dAR = np.array([dA[1], -dA[0]])
                         dBR = np.array([dB[1], -dB[0]])
-                        crossAAB = np.cross(dA, dAB)
-                        crossBAB = np.cross(dB, dAB)
+                        crossAAB = _cross2d(dA, dAB)
+                        crossBAB = _cross2d(dB, dAB)
                         dotAAB = np.dot(dA, dAB)
                         dotBAB = np.dot(dB, dAB)
                         offsetsA = [o
