@@ -262,9 +262,42 @@ class SimpleMap():
                     self.graph.edges[edge]['offsets'][route] = 0.0 if abs(offset) < 1e-9 else offset
                     offset += thickness / 2.
 
-    def _collapseEdges(self):
-        toKill = True
-        while toKill:
+    def _apply_edge_collapses(self, toKill):
+        """Collapse short edges in *toKill* that do not share endpoints in this pass."""
+        touched = set()
+        for edge in toKill:
+            A, B = edge
+            if A not in self.graph or B not in self.graph or A in touched or B in touched:
+                continue
+            orderA = list(self.graph.nodes[A]['order'])
+            orderB = list(self.graph.nodes[B]['order'])
+            if any(o in touched for o in orderA) or any(o in touched for o in orderB):
+                continue
+            for endA, endB in product(orderA, orderB):
+                if endA == endB:
+                    continue
+                routesA = self.graph.edges[A, endA]['routes']
+                routesB = self.graph.edges[B, endB]['routes']
+                routes = {r: list(set(routesA[r]).intersection(routesB[r]))
+                          for r in set(routesA).intersection(set(routesB))}
+                if (endA, endB) not in self.graph.edges:
+                    self.graph.add_edge(endA, endB, junction=True, routes=routes)
+            for endA in orderA:
+                order = self.graph.nodes[endA]['order']
+                i = order.index(A)
+                replacement = [n for n in orderB if n != endA and n not in order]
+                self.graph.nodes[endA]['order'] = order[0:i] + replacement + order[i+1:]
+            for endB in orderB:
+                order = self.graph.nodes[endB]['order']
+                i = order.index(B)
+                replacement = [n for n in orderA if n != endB and n not in order]
+                self.graph.nodes[endB]['order'] = order[0:i] + replacement + order[i+1:]
+            self.graph.remove_nodes_from(edge)
+            touched.update([A, B, *orderA, *orderB])
+
+    def _run_trim_collapses(self):
+        """Iteratively trim and collapse edges whose combined endpoint trims exceed length."""
+        while True:
             toKill = []
             for edge in self.graph.edges:
                 currentEdge = self.graph.edges[edge]
@@ -276,36 +309,62 @@ class SimpleMap():
                         totalTrim += trim
                     if totalTrim > currentEdge['geom'].length:
                         toKill.append(edge)
-            touched = set()
-            for edge in toKill:
+            if not toKill:
+                break
+            self._apply_edge_collapses(toKill)
+
+    def _resolve_reversal_trims(self):
+        """Synchronize trims on surviving junctions whose endpoints still double back."""
+        for _ in range(8):
+            to_kill = []
+            fixes = 0
+            for edge in list(self.graph.edges):
+                if edge not in self.graph.edges or not self.graph.edges[edge]['junction']:
+                    continue
+                if not self.graph.edges[edge]['routes']:
+                    continue
                 A, B = edge
-                if A in touched or B in touched:
+                eA, eB = fullEdge(A), fullEdge(B)
+                gA, gB = self.graph.edges[eA]['geom'], self.graph.edges[eB]['geom']
+                otherA = eA[1] if A == eA[0] else eA[0]
+                otherB = eB[1] if B == eB[0] else eB[0]
+                tA = self.graph.nodes[A]['trim']
+                tB = self.graph.nodes[B]['trim']
+                remA = gA.length - self.graph.nodes[otherA]['trim']
+                remB = gB.length - self.graph.nodes[otherB]['trim']
+                posA = tA if firstNode(A) else max(0.0, gA.length - tA)
+                posB = tB if firstNode(B) else max(0.0, gB.length - tB)
+                pA = np.array(gA.interpolate(min(max(0.0, posA), gA.length)).coords[0])
+                pB = np.array(gB.interpolate(min(max(0.0, posB), gB.length)).coords[0])
+                _, dA = getDirection(gA, firstNode(A))
+                _, dB = getDirection(gB, firstNode(B))
+                diff = pB - pA
+                dist = float(np.linalg.norm(diff))
+                if dist < 2.0:
                     continue
-                orderA = list(self.graph.nodes[A]['order'])
-                orderB = list(self.graph.nodes[B]['order'])
-                if any(o in touched for o in orderA) or any(o in touched for o in orderB):
-                    continue
-                for endA, endB in product(orderA, orderB):
-                    if endA == endB:
-                        continue
-                    routesA = self.graph.edges[A, endA]['routes']
-                    routesB = self.graph.edges[B, endB]['routes']
-                    routes = {r: list(set(routesA[r]).intersection(routesB[r]))
-                              for r in set(routesA).intersection(set(routesB))}
-                    if (endA, endB) not in self.graph.edges:
-                        self.graph.add_edge(endA, endB, junction=True, routes=routes)
-                for endA in orderA:
-                    order = self.graph.nodes[endA]['order']
-                    i = order.index(A)
-                    replacement = [n for n in orderB if n != endA and n not in order]
-                    self.graph.nodes[endA]['order'] = order[0:i] + replacement + order[i+1:]
-                for endB in orderB:
-                    order = self.graph.nodes[endB]['order']
-                    i = order.index(B)
-                    replacement = [n for n in orderA if n != endB and n not in order]
-                    self.graph.nodes[endB]['order'] = order[0:i] + replacement + order[i+1:]
-                self.graph.remove_nodes_from(edge)
-                touched.update([A, B, *orderA, *orderB])
+                projA = float(np.dot(diff, dA))
+                projB = float(np.dot(-diff, dB))
+                if projA / dist > 0.25:
+                    if tA + projA < remA - 5.0:
+                        self.graph.nodes[A]['trim'] = tA + projA
+                        fixes += 1
+                    elif eA not in to_kill:
+                        to_kill.append(eA)
+                if projB / dist > 0.25:
+                    if tB + projB < remB - 5.0:
+                        self.graph.nodes[B]['trim'] = tB + projB
+                        fixes += 1
+                    elif eB not in to_kill:
+                        to_kill.append(eB)
+            if to_kill:
+                self._apply_edge_collapses(to_kill)
+                self._run_trim_collapses()
+            elif fixes == 0:
+                break
+
+    def _collapseEdges(self):
+        self._run_trim_collapses()
+        self._resolve_reversal_trims()
 
         for edge in self.graph.edges:
             if not self.graph.edges[edge]['junction']:

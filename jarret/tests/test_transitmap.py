@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import networkx as nx
 import numpy as np
 from shapely.geometry import LineString
 
-from ..transitmap import _build_junction_points
+from ..transitmap import SimpleMap, _build_junction_points
 
 
 def test_zero_gap_junction_returns_none():
@@ -57,3 +58,27 @@ def test_shallow_s_bend_bezier_is_simple_and_monotonic():
     assert ls.is_simple
     xs = [p[0] for p in pts]
     assert xs == sorted(xs)
+
+
+def test_resolve_reversal_trims_synchronizes_parallel_unequal_trims():
+    # Two edges leaving node 1 at ~11 deg where edge 2 was trimmed deeper than edge 1.
+    e1 = (1, 2, 0)
+    e2 = (1, 3, 0)
+    a1, a2 = (1, e1), (2, e1)
+    b1, b2 = (1, e2), (3, e2)
+
+    g = nx.Graph()
+    g.add_node(a1, trim=20.0, order=[b1])
+    g.add_node(a2, trim=10.0, order=[])
+    g.add_node(b1, trim=65.0, order=[a1])
+    g.add_node(b2, trim=10.0, order=[])
+    g.add_edge(a1, a2, junction=False, geom=LineString([(0.0, 0.0), (150.0, 0.0)]))
+    g.add_edge(b1, b2, junction=False, geom=LineString([(0.0, 0.0), (150.0, 30.0)]))
+    g.add_edge(a1, b1, junction=True, routes={"6": [0]})
+
+    dummy = SimpleMap.__new__(SimpleMap)
+    dummy.graph = g
+    dummy._resolve_reversal_trims()
+
+    assert g.nodes[a1]["trim"] >= 60.0
+    assert abs(g.nodes[a1]["trim"] - g.nodes[b1]["trim"]) < 5.0
