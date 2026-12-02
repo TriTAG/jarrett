@@ -196,11 +196,13 @@ class SimpleMap():
                 for endA in orderA:
                     order = self.graph.nodes[endA]['order']
                     i = order.index(A)
-                    self.graph.nodes[endA]['order'] = order[0:i] + orderB + order[i+1:]
+                    replacement = [n for n in orderB if n != endA and n not in order]
+                    self.graph.nodes[endA]['order'] = order[0:i] + replacement + order[i+1:]
                 for endB in orderB:
                     order = self.graph.nodes[endB]['order']
                     i = order.index(B)
-                    self.graph.nodes[endB]['order'] = order[0:i] + orderA + order[i+1:]
+                    replacement = [n for n in orderA if n != endB and n not in order]
+                    self.graph.nodes[endB]['order'] = order[0:i] + replacement + order[i+1:]
                 self.graph.remove_nodes_from(edge)
                 touched.update([A, B, *orderA, *orderB])
 
