@@ -25,6 +25,7 @@ test = ["pytest"]
 
 [project.scripts]
 jarrett = "jarret.jarrett:main"
+jarrett-audit = "jarret.audit:main"
 
 [tool.setuptools]
 packages = ["jarret", "jarret.tests"]

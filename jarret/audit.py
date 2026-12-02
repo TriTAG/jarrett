@@ -1,0 +1,215 @@
+"""Automated anomaly detection for generated transit map GeoJSON output."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import pyproj
+from shapely.geometry import LineString
+
+
+@dataclass(frozen=True)
+class FeatureAnomaly:
+    """Single geometric anomaly detected in a rendered GeoJSON feature."""
+
+    index: int
+    is_junction: bool
+    route: str | None
+    chord_m: float
+    path_m: float
+    lon: float
+    lat: float
+    reasons: tuple[str, ...]
+
+    @property
+    def is_severe(self) -> bool:
+        """Return True for twisted/crossing artifacts (excluding tiny zero-chord stubs)."""
+        return any(
+            r.startswith(("self_intersect", "tortuous", "sharp_bend"))
+            for r in self.reasons
+        )
+
+
+def _utm_from_coords(lon: float) -> pyproj.Proj:
+    zone = (int((lon + 180.0) / 6.0) % 60) + 1
+    return pyproj.Proj(proj="utm", zone=zone, ellps="WGS84")
+
+
+def _min_segment_dot(pts: list[tuple[float, float]]) -> float:
+    segs = []
+    for (x1, y1), (x2, y2) in zip(pts[:-1], pts[1:]):
+        dx, dy = x2 - x1, y2 - y1
+        length = math.hypot(dx, dy)
+        if length > 1e-6:
+            segs.append((dx / length, dy / length))
+    min_dot = 1.0
+    for (ux1, uy1), (ux2, uy2) in zip(segs[:-1], segs[1:]):
+        min_dot = min(min_dot, ux1 * ux2 + uy1 * uy2)
+    return min_dot
+
+
+def audit_geojson_data(
+    geojson: dict[str, Any],
+    *,
+    tortuosity_threshold: float = 1.6,
+    sharp_dot_threshold: float = -0.5,
+    long_junction_m: float = 150.0,
+    cluster_radius_m: float = 150.0,
+) -> dict[str, Any]:
+    """Analyze rendered GeoJSON features and return anomaly counts and spatial clusters."""
+    features = geojson.get("features", [])
+    if not features:
+        return {"total_features": 0, "counts": {}, "anomalies": [], "clusters": []}
+
+    sample_lon = features[0]["geometry"]["coordinates"][0][0]
+    utm = _utm_from_coords(sample_lon)
+
+    anomalies: list[FeatureAnomaly] = []
+    counts: dict[str, int] = {
+        "self_intersect": 0,
+        "tortuous": 0,
+        "sharp_bend": 0,
+        "zero_chord_loop": 0,
+        "long_junction": 0,
+    }
+
+    for idx, feat in enumerate(features):
+        coords = feat["geometry"]["coordinates"]
+        props = feat.get("properties", {})
+        is_junc = "route" not in props
+        route = props.get("route")
+
+        if any(math.isnan(c[0]) or math.isnan(c[1]) for c in coords):
+            anomalies.append(
+                FeatureAnomaly(
+                    index=idx,
+                    is_junction=is_junc,
+                    route=route,
+                    chord_m=0.0,
+                    path_m=0.0,
+                    lon=0.0,
+                    lat=0.0,
+                    reasons=("nan_coords",),
+                )
+            )
+            counts["nan_coords"] = counts.get("nan_coords", 0) + 1
+            continue
+
+        pts = [utm(c[0], c[1]) for c in coords]
+        ls = LineString(pts)
+        path_m = float(ls.length)
+        chord_m = math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
+        min_dot = _min_segment_dot(pts)
+
+        reasons: list[str] = []
+        if not ls.is_simple and path_m > 5.0:
+            reasons.append("self_intersect")
+            counts["self_intersect"] += 1
+        if is_junc and path_m > 0.5 and chord_m < 2.0:
+            reasons.append("zero_chord_loop")
+            counts["zero_chord_loop"] += 1
+        if is_junc and chord_m >= 2.0 and path_m > 20.0 and (path_m / chord_m) > tortuosity_threshold:
+            reasons.append(f"tortuous({path_m / chord_m:.1f}x)")
+            counts["tortuous"] += 1
+        if is_junc and path_m > 5.0 and min_dot < sharp_dot_threshold:
+            reasons.append(f"sharp_bend(dot={min_dot:.2f})")
+            counts["sharp_bend"] += 1
+        if is_junc and path_m > long_junction_m:
+            reasons.append(f"long_junction({path_m:.0f}m)")
+            counts["long_junction"] += 1
+
+        if reasons:
+            anomalies.append(
+                FeatureAnomaly(
+                    index=idx,
+                    is_junction=is_junc,
+                    route=route,
+                    chord_m=round(chord_m, 1),
+                    path_m=round(path_m, 1),
+                    lon=float(coords[0][0]),
+                    lat=float(coords[0][1]),
+                    reasons=tuple(reasons),
+                )
+            )
+
+    # Cluster severe anomalies spatially so users can inspect hotspot intersections first.
+    clusters: list[dict[str, Any]] = []
+    for item in anomalies:
+        if not item.is_severe:
+            continue
+        ix, iy = utm(item.lon, item.lat)
+        placed = False
+        for cl in clusters:
+            cx, cy = cl["_xy"]
+            if math.hypot(ix - cx, iy - cy) <= cluster_radius_m:
+                cl["items"].append(item)
+                placed = True
+                break
+        if not placed:
+            clusters.append(
+                {
+                    "_xy": (ix, iy),
+                    "lon": round(item.lon, 5),
+                    "lat": round(item.lat, 5),
+                    "items": [item],
+                }
+            )
+
+    clusters.sort(key=lambda c: len(c["items"]), reverse=True)
+    formatted_clusters = [
+        {
+            "count": len(c["items"]),
+            "lon": c["lon"],
+            "lat": c["lat"],
+            "items": [asdict(it) for it in c["items"]],
+        }
+        for c in clusters
+    ]
+
+    return {
+        "total_features": len(features),
+        "counts": counts,
+        "severe_count": sum(1 for a in anomalies if a.is_severe),
+        "anomalies": [asdict(a) for a in anomalies],
+        "clusters": formatted_clusters,
+    }
+
+
+def audit_geojson_file(path: str | Path, **kwargs: Any) -> dict[str, Any]:
+    """Load a GeoJSON file from *path* and run :func:`audit_geojson_data`."""
+    with open(path, encoding="utf-8") as fp:
+        data = json.load(fp)
+    return audit_geojson_data(data, **kwargs)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """CLI entrypoint for auditing a rendered GeoJSON transit map."""
+    parser = argparse.ArgumentParser(
+        description="Detect twisted junctions, self-intersections, and loops in rendered GeoJSON."
+    )
+    parser.add_argument("geojson", help="Path to rendered GeoJSON file.")
+    parser.add_argument("--top", type=int, default=15, help="Max severe clusters to print.")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report.")
+    args = parser.parse_args(argv)
+
+    report = audit_geojson_file(args.geojson)
+    if args.as_json:
+        print(json.dumps(report, indent=2))
+        return
+
+    print(f"Features: {report['total_features']} | Severe twisted features: {report['severe_count']}")
+    print(f"Counts: {report['counts']}")
+    print(f"Severe hotspot clusters ({len(report['clusters'])} total, showing top {args.top}):")
+    for idx, cl in enumerate(report["clusters"][: args.top], start=1):
+        print(f"  {idx:2d}. count={cl['count']} @ ({cl['lat']:.5f}, {cl['lon']:.5f})")
+        for it in cl["items"][:3]:
+            print(f"      #{it['index']} chord={it['chord_m']}m path={it['path_m']}m {it['reasons']}")
+
+
+if __name__ == "__main__":
+    main()
