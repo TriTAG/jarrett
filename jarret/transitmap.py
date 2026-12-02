@@ -8,7 +8,8 @@ import shapely
 from shapely.geometry import Point, LineString
 from bisect import bisect_left
 from scipy.interpolate import interp1d
-from pulp import LpProblem, LpVariable, PULP_CBC_CMD, lpSum, LpStatus, value as lpvalue
+from pulp import LpProblem, LpVariable, PULP_CBC_CMD, LpStatus, lpSum, value as lpvalue
+import networkx as nx
 from .gtfs import get_route_colors, get_stop_bounding_box
 from .util import firstNode, fullEdge, getDirection, intersection
 
@@ -46,26 +47,51 @@ class SimpleMap():
         self._findOffsets()
         self._collapseEdges()
 
-    def _sortRoutes(self):
+    def _sortRoutes(self, timeLimit=30):
         def edgeString(edge):
             (a, (a, b, i)), (b, (a, b, i)) = edge
             return '{}_{}_{}'.format(a, b, i)
-        crossings = []
-        seq_vars = {}
-        pre_vars = {}
 
-        problem = LpProblem('route_crossings')
-        problem += 0, 'Minimize crossings'
+        edge_routes = {}
+        comp_graph = nx.Graph()
         for edge in self.graph.edges:
-
             currentEdge = self.graph.edges[edge]
-            edge = fullEdge(edge[0])
             if not currentEdge['junction']:
+                canon = fullEdge(edge[0])
                 routes = [r for r in sorted(currentEdge['routes'])
                           if self.route_colors.get(r, '') != '']
+                if len(routes) <= 1:
+                    for r in routes:
+                        currentEdge['sequence'].append(r)
+                        currentEdge['width'] += self._getTotalThickness(canon, r)
+                else:
+                    edge_routes[canon] = routes
+                    comp_graph.add_node(canon)
+
+        for edge, routes in edge_routes.items():
+            rset = set(routes)
+            for end in edge:
+                for other in self.graph.nodes[end]['order']:
+                    otherEdge = fullEdge(other)
+                    if otherEdge in edge_routes:
+                        j_routes = [r for r in self.graph.edges[end, other]['routes']
+                                    if r in rset and r in edge_routes[otherEdge]]
+                        if len(j_routes) >= 2:
+                            comp_graph.add_edge(edge, otherEdge)
+
+        total_obj = 0.0
+        for comp_idx, comp in enumerate(sorted(nx.connected_components(comp_graph), key=len, reverse=True)):
+            problem = LpProblem(f'route_crossings_{comp_idx}')
+            problem += 0, 'Minimize crossings'
+            crossings = []
+            seq_vars = {}
+            pre_vars = {}
+
+            for edge in comp:
+                routes = edge_routes[edge]
                 N = len(routes)
                 estr = 'edge_' + edgeString(edge) + '_{}'
-                s = {r: LpVariable(estr.format(r), 0, N-1, cat='Integer')
+                s = {r: LpVariable(estr.format(r), 0, N - 1, cat='Integer')
                      for r in routes}
                 seq_vars[edge] = s
                 estr += '_{}'
@@ -76,27 +102,25 @@ class SimpleMap():
                     problem += s[r1] + 1 <= s[r2] + N * (1 - pre), ''
                     problem += s[r2] + 1 <= s[r1] + N * pre, ''
 
-        c_ctr = count()
-        for edge in self.graph.edges:
-            edge = fullEdge(edge[0])
-            currentEdge = self.graph.edges[edge]
-            if not currentEdge['junction']:
-                routes = [r for r in currentEdge['routes']
-                          if self.route_colors.get(r, '') != '']
+            c_ctr = count()
+            for edge in comp:
+                routes = edge_routes[edge]
+                rset = set(routes)
                 p_edge = pre_vars[edge]
                 for end in edge:
                     currentNode = self.graph.nodes[end]
                     for other in currentNode['order']:
-                        junction = self.graph.edges[end, other]
-                        j_routes = [r for r in junction['routes'] if r in routes]
                         otherEdge = fullEdge(other)
+                        if otherEdge not in pre_vars:
+                            continue
                         p_other = pre_vars[otherEdge]
+                        j_routes = [r for r in self.graph.edges[end, other]['routes'] if r in rset]
                         for r1, r2 in combinations(j_routes, 2):
                             if r2 < r1:
                                 r1, r2 = r2, r1
                             if (r1, r2) not in p_edge or (r1, r2) not in p_other:
                                 continue
-                            c = LpVariable('c_{}'.format(next(c_ctr)), cat='Binary')
+                            c = LpVariable('c_{}'.format(next(c_ctr)), 0, 1, cat='Continuous')
                             if firstNode(end) == firstNode(other):
                                 problem += p_edge[r1, r2] + p_other[r1, r2] - 1 <= c, ''
                                 problem += 1 - p_edge[r1, r2] - p_other[r1, r2] <= c, ''
@@ -107,8 +131,8 @@ class SimpleMap():
                     for o1, o2 in combinations(currentNode['order'], 2):
                         j1 = self.graph.edges[end, o1]
                         j2 = self.graph.edges[end, o2]
-                        jr1 = [r for r in j1['routes'] if r in routes]
-                        jr2 = [r for r in j2['routes'] if r in routes]
+                        jr1 = [r for r in j1['routes'] if r in rset]
+                        jr2 = [r for r in j2['routes'] if r in rset]
                         for r1, r2 in product(jr1, jr2):
                             if r1 == r2:
                                 continue
@@ -118,27 +142,24 @@ class SimpleMap():
                                 reverse = not reverse
                             else:
                                 p = p_edge[r1, r2]
-                            c = LpVariable('c_{}'.format(next(c_ctr)), cat='Binary')
-                            if reverse:
-                                problem += (1 - p == c), ''
-                            else:
-                                problem += p == c, ''
-                            crossings.append(c*0.5)
-        problem.setObjective(lpSum(crossings))
-        #print(problem)
-        problem.writeLP('crossings.lp')
-        problem.solve(PULP_CBC_CMD(timeLimit=60))
-        print(lpvalue(problem.objective))
+                            crossings.append((1 - p) * 0.5 if reverse else p * 0.5)
 
-        # for c in crossings:
-        #     print(c.value())
-        for edge, s_vars in seq_vars.items():
-            currentEdge = self.graph.edges[edge]
-            print(edge)
-            for s, r in sorted([(0.0 if s.value() is None else s.value(), r) for (r, s) in s_vars.items()]):
-                currentEdge['sequence'].append(r)
-                print(s, r)
-                currentEdge['width'] += self._getTotalThickness(edge, r)
+            if crossings:
+                problem.setObjective(lpSum(crossings))
+                problem.solve(PULP_CBC_CMD(msg=False, timeLimit=timeLimit))
+                obj = lpvalue(problem.objective)
+                if obj is not None:
+                    total_obj += obj
+
+            for edge, s_vars in seq_vars.items():
+                currentEdge = self.graph.edges[edge]
+                ordered = sorted(
+                    [(0.0 if s.value() is None else s.value(), r) for (r, s) in s_vars.items()]
+                )
+                for _, r in ordered:
+                    currentEdge['sequence'].append(r)
+                    currentEdge['width'] += self._getTotalThickness(edge, r)
+        print('total crossings objective:', total_obj)
 
     def _getTotalThickness(self, edge, route):
         if route in ['200', '201', '202', '203', '204', '7']:
