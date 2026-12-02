@@ -8,7 +8,7 @@ import shapely
 from shapely.geometry import Point, LineString
 from bisect import bisect_left
 from scipy.interpolate import interp1d
-from pulp import LpProblem, LpVariable, lpSum, LpStatus, value as lpvalue
+from pulp import LpProblem, LpVariable, PULP_CBC_CMD, lpSum, LpStatus, value as lpvalue
 from .gtfs import get_route_colors, get_stop_bounding_box
 from .util import firstNode, fullEdge, getDirection, intersection
 
@@ -127,7 +127,7 @@ class SimpleMap():
         problem.setObjective(lpSum(crossings))
         #print(problem)
         problem.writeLP('crossings.lp')
-        problem.solve()
+        problem.solve(PULP_CBC_CMD(timeLimit=60))
         print(lpvalue(problem.objective))
 
         # for c in crossings:
@@ -135,7 +135,7 @@ class SimpleMap():
         for edge, s_vars in seq_vars.items():
             currentEdge = self.graph.edges[edge]
             print(edge)
-            for s, r in sorted([(s.value(), r) for (r, s) in s_vars.items()]):
+            for s, r in sorted([(0.0 if s.value() is None else s.value(), r) for (r, s) in s_vars.items()]):
                 currentEdge['sequence'].append(r)
                 print(s, r)
                 currentEdge['width'] += self._getTotalThickness(edge, r)
