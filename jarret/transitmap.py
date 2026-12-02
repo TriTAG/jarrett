@@ -273,15 +273,27 @@ class SimpleMap():
             orderB = list(self.graph.nodes[B]['order'])
             if any(o in touched for o in orderA) or any(o in touched for o in orderB):
                 continue
+            ab_routes = self.graph.edges[A, B]['routes']
             for endA, endB in product(orderA, orderB):
                 if endA == endB:
                     continue
                 routesA = self.graph.edges[A, endA]['routes']
                 routesB = self.graph.edges[B, endB]['routes']
-                routes = {r: list(set(routesA[r]).intersection(routesB[r]))
-                          for r in set(routesA).intersection(set(routesB))}
+                routes = {}
+                for r in set(routesA).intersection(routesB).intersection(ab_routes):
+                    tripsA = {t[0] for t in routesA[r]}
+                    tripsB = {t[0] for t in routesB[r]}
+                    common = tripsA.intersection(tripsB)
+                    if common:
+                        routes[r] = [(tid, 1) for tid in sorted(common)]
+                    elif not routesA[r] or not routesB[r]:
+                        routes[r] = []
                 if (endA, endB) not in self.graph.edges:
                     self.graph.add_edge(endA, endB, junction=True, routes=routes)
+                elif routes:
+                    existing = self.graph.edges[endA, endB]['routes']
+                    for r, tlist in routes.items():
+                        existing.setdefault(r, []).extend(tlist)
             for endA in orderA:
                 order = self.graph.nodes[endA]['order']
                 i = order.index(A)
@@ -435,18 +447,18 @@ class SimpleMap():
                     angle = np.arctan2(abs(sinAO), cosAO)
                     self.graph.edges[A, other]['angle'] = angle
                     if np.sin(self.maxAngle) > np.sin(angle):
-                    #if trim > 5 * self.minRadius:  # arbitrary
-                        d = np.linalg.norm(pA - pO)
-                        offsetA = max(currentEdge['offsets'].values()) - min(currentEdge['offsets'].values())
-                        offsetO = max(otherEdge['offsets'].values()) - min(otherEdge['offsets'].values())
-                        radius = self.minRadius + (offsetA + offsetO) / 2.
-                        trim = np.sqrt(radius ** 2. -
-                                       max(0, radius - d * .5) ** 2.) * 1.1
+                        lat_shift = abs(_cross2d(pO - pA, dA))
+                        along = float(np.dot(pO - pA, dA))
+                        radius = self.minRadius
+                        needed = np.sqrt(
+                            max(0.0, radius ** 2.0 - max(0.0, radius - lat_shift * 0.5) ** 2.0)
+                        ) * 1.1
+                        trim = max(0.0, needed + along * 0.5)
                     else:
                         tAO2 = abs(sinAO) / max(1 + cosAO, 1e-300)  # trig ids!
                         setback = self.minRadius / tAO2
-                        adjustment = (offsetA * cosAO - offsetO) / sinAO
-                        trim = setback + adjustment + self.minRadius
+                        adjustment = _cross2d(pO - pA, dO) / sinAO
+                        trim = max(0.0, setback + adjustment)
                     trimA = max(trimA, trim)
         return trimA
 

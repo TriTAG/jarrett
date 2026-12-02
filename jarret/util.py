@@ -32,20 +32,16 @@ def fullEdge(A):
 
 def getDirection(line, fromStart=True):
     """Unit vector in direction of line at start or end."""
-    if fromStart:
-        coordsA = np.array(line.coords[:2])
-    else:
-        coordsA = np.array(line.coords[-1:-3:-1])
-    dA = np.diff(coordsA, axis=0)
-    norm = np.linalg.norm(dA)
-    # if norm < 1e-12:
-    #     if fromStart:
-    #         return getDirection(LineString(line.coords[1:]), True)
-    #     else:
-    #         return getDirection(LineString(line.coords[:-1]), False)
-    dA /= norm
-    dA = np.squeeze(dA)
-    return coordsA[0], dA
+    coords = list(line.coords)
+    if not fromStart:
+        coords = list(reversed(coords))
+    p0 = np.array(coords[0], dtype=float)
+    for pt in coords[1:]:
+        diff = np.array(pt, dtype=float) - p0
+        norm = np.linalg.norm(diff)
+        if norm > 1e-12:
+            return p0, np.squeeze(diff / norm)
+    return p0, np.array([1.0, 0.0])
 
     # if distance == line.length:
     #     n1 = 1. - 1e-6

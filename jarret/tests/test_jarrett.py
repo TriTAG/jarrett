@@ -5,7 +5,7 @@ from __future__ import annotations
 import networkx as nx
 from shapely.geometry import LineString
 
-from ..jarrett import parse_args, pruneSpuriousReversals
+from ..jarrett import mergeColinearPassthroughs, parse_args, pruneSpuriousReversals
 
 
 def _build_test_graph() -> nx.MultiDiGraph:
@@ -47,3 +47,29 @@ def test_prune_spurious_reversals_keeps_real_turnaround():
 def test_parse_args_exclude_shapes():
     args = parse_args(["--exclude-shapes", "260006", "123"])
     assert args.exclude_shapes == ["260006", "123"]
+
+
+def test_merge_colinear_passthroughs_merges_gentle_stub_and_keeps_corners():
+    g = nx.MultiDiGraph()
+    pts = {
+        1: (0.0, 0.0),
+        2: (20.0, 2.0),     # gentle <15 deg pass-through with unused terminal spur
+        3: (100.0, 10.0),   # 90 deg street corner -> must remain a node
+        4: (100.0, 110.0),
+        -1: (20.0, 5.0),    # terminal node
+    }
+    for nid, (x, y) in pts.items():
+        g.add_node(nid, x=x, y=y, terminal=(nid < 0))
+    for u, v, term in [(1, 2, False), (2, 3, False), (3, 4, False), (2, -1, True)]:
+        ls = LineString([pts[u], pts[v]])
+        rev = LineString([pts[v], pts[u]])
+        g.add_edge(u, v, geom=ls, length=ls.length, terminal=term)
+        g.add_edge(v, u, geom=rev, length=rev.length, terminal=term)
+
+    paths = {"s1": [(1, 2, 0), (2, 3, 0), (3, 4, 0)]}
+    merged_g, merged_paths = mergeColinearPassthroughs(g, paths)
+
+    assert -1 not in merged_g
+    assert 2 not in merged_g
+    assert 3 in merged_g
+    assert merged_paths["s1"] == [(1, 3, 0), (3, 4, 0)]

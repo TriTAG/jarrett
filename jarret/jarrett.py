@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import pickle
 from pathlib import Path
 
 import network_topology as nt
+import networkx as nx
+import numpy as np
 import pyproj
 from shapely.geometry import LineString, Point
 
 from .graph import TransitGraph
 from .gtfs import DEFAULT_CACHE_DIR, DEFAULT_FEED_URLS, get_shape_points, load_feeds
 from .transitmap import SimpleMap
+from .util import getDirection
 
 _UTM17_CRS = pyproj.CRS.from_proj4("+proj=utm +zone=17 +ellps=WGS84")
 _WGS84_TO_UTM17 = pyproj.Transformer.from_crs("EPSG:4326", _UTM17_CRS, always_xy=True)
@@ -90,6 +94,110 @@ def pruneSpuriousReversals(paths, G, routeLines, maxDistToTurnaround=40.0, minTu
     return cleaned
 
 
+def mergeColinearPassthroughs(G, paths, maxTurnDeg=30.0, maxSpanDeg=45.0):
+    """Strip unused terminal stubs and merge gentle degree-2 pass-through nodes.
+
+    Nodes where any matched path starts, ends, branches, or reverses are kept
+    intact, as are street corners exceeding *maxTurnDeg* locally or *maxSpanDeg*
+    end-to-end across the merged edge.
+    """
+    G = G.copy()
+    term_edges = [
+        (u, v, k)
+        for u, v, k, d in G.edges(keys=True, data=True)
+        if d.get("terminal")
+    ]
+    G.remove_edges_from(term_edges)
+    G.remove_nodes_from(list(nx.isolates(G)))
+
+    cleaned_paths = {sid: list(p) for sid, p in paths.items()}
+    cos_turn = math.cos(math.radians(maxTurnDeg))
+    cos_span = math.cos(math.radians(maxSpanDeg))
+
+    changed = True
+    while changed:
+        changed = False
+        pinned = set()
+        used_nodes = set()
+        for p in cleaned_paths.values():
+            if not p:
+                continue
+            pinned.add(p[0][0])
+            pinned.add(p[-1][1])
+            for e in p:
+                used_nodes.add(e[0])
+                used_nodes.add(e[1])
+            for (u1, v1, _), (u2, v2, _) in zip(p[:-1], p[1:]):
+                if v1 != u2 or u1 == v2:
+                    pinned.add(v1)
+
+        for w in list(G.nodes()):
+            if w in pinned or w not in used_nodes:
+                continue
+            nbrs = set(G.successors(w)) | set(G.predecessors(w))
+            if len(nbrs) != 2 or w in nbrs:
+                continue
+            n1, n2 = tuple(nbrs)
+            if (
+                len(G[n1].get(w, {})) != 1
+                or len(G[w].get(n2, {})) != 1
+                or len(G[n2].get(w, {})) != 1
+                or len(G[w].get(n1, {})) != 1
+            ):
+                continue
+            if G.has_edge(n1, n2) or G.has_edge(n2, n1):
+                continue
+
+            g1 = G[n1][w][next(iter(G[n1][w]))]["geom"]
+            g2 = G[w][n2][next(iter(G[w][n2]))]["geom"]
+            _, d1_in = getDirection(g1, False)
+            _, d2_in = getDirection(g2, True)
+            if float(np.dot(-d1_in, d2_in)) < cos_turn:
+                continue
+            _, d1_start = getDirection(g1, True)
+            _, d2_end = getDirection(g2, False)
+            if float(np.dot(d1_start, -d2_end)) < cos_span:
+                continue
+
+            coords_12 = list(g1.coords) + list(g2.coords)[1:]
+            ls_12 = LineString(coords_12)
+            ls_21 = LineString(list(reversed(coords_12)))
+            G.add_edge(n1, n2, key=0, geom=ls_12, length=ls_12.length, terminal=False)
+            G.add_edge(n2, n1, key=0, geom=ls_21, length=ls_21.length, terminal=False)
+            G.remove_node(w)
+
+            for sid, p in cleaned_paths.items():
+                new_p = []
+                idx = 0
+                while idx < len(p):
+                    if (
+                        idx + 1 < len(p)
+                        and p[idx][0] == n1
+                        and p[idx][1] == w
+                        and p[idx + 1][0] == w
+                        and p[idx + 1][1] == n2
+                    ):
+                        new_p.append((n1, n2, 0))
+                        idx += 2
+                    elif (
+                        idx + 1 < len(p)
+                        and p[idx][0] == n2
+                        and p[idx][1] == w
+                        and p[idx + 1][0] == w
+                        and p[idx + 1][1] == n1
+                    ):
+                        new_p.append((n2, n1, 0))
+                        idx += 2
+                    else:
+                        new_p.append(p[idx])
+                        idx += 1
+                cleaned_paths[sid] = new_p
+            changed = True
+            break
+
+    return G, cleaned_paths
+
+
 def getTopologyAndRoutes(
     routeLines,
     terminals,
@@ -142,6 +250,7 @@ def getTopologyAndRoutes(
     print("Calculating paths...")
     paths = nt.getMatchedRoutes(selectedRoutes, G, increment=50, scope=scope)
     paths = pruneSpuriousReversals(paths, G, selectedRoutes)
+    G, paths = mergeColinearPassthroughs(G, paths)
 
     if debugFolder:
         with open(os.path.join(debugFolder, "paths.pickle"), "wb") as fp:
