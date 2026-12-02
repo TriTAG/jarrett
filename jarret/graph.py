@@ -1,9 +1,9 @@
 import networkx as nx
-import numpy as np
 import math
 from itertools import combinations, cycle
-from util import edgeKey, firstNode, fullEdge, getDirection
-from transitfeed import Trip
+import pandas as pd
+from .gtfs import get_trip_start_times
+from .util import edgeKey, firstNode, fullEdge, getDirection
 
 
 class TransitGraph():
@@ -13,11 +13,11 @@ class TransitGraph():
         """Construct graph from topology, matched routes, and schedule."""
         self.graph = nx.Graph()
         self.schedule = schedule
-        print 'build graph'
+        print('build graph')
         self._buildGraph(graph)
-        print 'map trips to graph'
+        print('map trips to graph')
         self._mapTripsToGraph(paths)
-        # print 'compute order'
+        # print('compute order')
         # self._computeOrder()
 
     def _buildGraph(self, graph):
@@ -37,7 +37,7 @@ class TransitGraph():
                     __, d = getDirection(geom, firstNode((u, (a, b, i))))
                     #print A, B, d
                     directions.append(math.atan2(d[1], d[0]))
-                    self.graph.node[(u, (a, b, i))]['order'] = []
+                    self.graph.nodes[(u, (a, b, i))]['order'] = []
             for A, B in combinations(connections, 2):
                 self.graph.add_edge((u, A), (u, B), junction=True, routes={})
 
@@ -52,67 +52,84 @@ class TransitGraph():
                 elif A == curA:
                     curA = None
                 else:
-                    self.graph.node[(u, curA)]['order'].append((u, A))
+                    self.graph.nodes[(u, curA)]['order'].append((u, A))
                 # Code review from Junia, 15 months:
                 # msvv      x      Qqgg      ygA
 
     def _mapTripsToGraph(self, paths):
         """Determine which routes run along which segments."""
-        for trip in self.schedule.GetTripList():
-            route = trip.route_id
+        if self.schedule.trips is None or self.schedule.trips.empty:
+            return
+        for trip in self.schedule.trips.itertuples(index=False):
+            shape_id = None if pd.isna(trip.shape_id) else str(trip.shape_id)
+            if not shape_id or shape_id not in paths:
+                continue
+            route = str(trip.route_id)
+            trip_id = str(trip.trip_id)
             lastNode = None
-            for (u, v, i) in paths[trip.shape_id]:
+            for (u, v, i) in paths[shape_id]:
                 a, b, i = edgeKey(u, v, i)
                 A, B = (a, (a, b, i)), (b, (a, b, i))
                 if route not in self.graph.edges[A, B]['routes']:
                     self.graph.edges[A, B]['routes'][route] = []
                 trips = self.graph.edges[A, B]['routes'][route]
                 if lastNode and lastNode[1] == (a, b, i):
-                    trips[-1] = (trip.trip_id, 0)
+                    trips[-1] = (trip_id, 0)
                 else:
                     if u == a:
-                        trips.append((trip.trip_id, 1))
+                        trips.append((trip_id, 1))
                     else:
-                        trips.append((trip.trip_id, -1))
+                        trips.append((trip_id, -1))
                     if lastNode:
                         c, C = lastNode
                         if route not in self.graph.edges[(c, C), (u, (a, b, i))]['routes']:
                             self.graph.edges[(c, C), (u, (a, b, i))]['routes'][route] = []
                         trips = self.graph.edges[(c, C), (u, (a, b, i))]['routes'][route]
                         if C < (a, b, i):
-                            trips.append((trip.trip_id, 1))
+                            trips.append((trip_id, 1))
                         else:
-                            trips.append((trip.trip_id, -1))
+                            trips.append((trip_id, -1))
                 lastNode = (v, (a, b, i))
         self._linkBlocks(paths)
 
     def _linkBlocks(self, paths):
+        if self.schedule.trips is None or self.schedule.trips.empty:
+            return
+        has_block = 'block_id' in self.schedule.trips.columns
+        if not has_block:
+            return
+        start_times = get_trip_start_times(self.schedule)
         blocks = {}
-        for trip in self.schedule.GetTripList():
-            bid = trip.block_id
-            if bid is None:
+        for trip in self.schedule.trips.itertuples(index=False):
+            if pd.isna(trip.block_id) or str(trip.block_id).strip() == '':
                 continue
-            if bid not in blocks:
-                blocks[bid] = []
-            blocks[bid].append(trip)
+            shape_id = None if pd.isna(trip.shape_id) else str(trip.shape_id)
+            if not shape_id or shape_id not in paths:
+                continue
+            bid = str(trip.block_id)
+            blocks.setdefault(bid, []).append(trip)
         for bid, trips in blocks.items():
-            trips = sorted(trips, key=Trip.GetStartTime)
+            trips = sorted(trips, key=lambda t: start_times.get(str(t.trip_id), 0.0))
             for t1, t2 in zip(trips[:-1], trips[1:]):
-                p1 = paths[t1.shape_id]
-                p2 = paths[t2.shape_id]
+                p1 = paths[str(t1.shape_id)]
+                p2 = paths[str(t2.shape_id)]
+                if not p1 or not p2:
+                    continue
                 u, v, i = p1[-1]
                 x, y, j = p2[0]
-                if (t1.route_id == t2.route_id and v == x and
+                r1 = str(t1.route_id)
+                r2 = str(t2.route_id)
+                if (r1 == r2 and v == x and
                    (u, v, i) != (x, y, j) and u != y):
                     A = edgeKey(u, v, i)
                     B = edgeKey(x, y, j)
-                    if t1.route_id not in self.graph.edges[(v, A), (x, B)]['routes']:
-                        self.graph.edges[(v, A), (x, B)]['routes'][t1.route_id] = []
-                    trips = self.graph.edges[(v, A), (x, B)]['routes'][t1.route_id]
+                    if r1 not in self.graph.edges[(v, A), (x, B)]['routes']:
+                        self.graph.edges[(v, A), (x, B)]['routes'][r1] = []
+                    jtrips = self.graph.edges[(v, A), (x, B)]['routes'][r1]
                     if A < B:
-                        trips.append((t1.trip_id, 1))
+                        jtrips.append((str(t1.trip_id), 1))
                     else:
-                        trips.append((t2.trip_id, -1))
+                        jtrips.append((str(t2.trip_id), -1))
 
 
 
@@ -177,7 +194,7 @@ class TransitGraph():
         tot = 0
         found1 = []
         found2 = []
-        for i, turn in enumerate(self.graph.node[node]['order']):
+        for i, turn in enumerate(self.graph.nodes[node]['order']):
             routes = self.graph.edges[node, turn]['routes']
             if route1 in routes:
                 found1.append(i)
