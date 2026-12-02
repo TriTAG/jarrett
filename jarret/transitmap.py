@@ -4,6 +4,7 @@ import pyproj
 import json
 import numpy as np
 from itertools import product, combinations, count
+import shapely
 from shapely.geometry import Point, LineString
 from bisect import bisect_left
 from scipy.interpolate import interp1d
@@ -314,14 +315,21 @@ class SimpleMap():
                         offset = 0.0
                         geom = centreGeom
                     else:
-                        geom = centreGeom.parallel_offset(offset, 'left')
-                    #self.graph.edges[edge]['offsets'][route] = offset
-                    if offset >= 0:
-                        self.graph.nodes[A]['points'][route] = geom.coords[0]
-                        self.graph.nodes[B]['points'][route] = geom.coords[-1]
+                        geom = centreGeom.offset_curve(offset)
+                    g0, g1 = geom.coords[0], geom.coords[-1]
+                    c0, c1 = np.array(centreGeom.coords[0]), np.array(centreGeom.coords[-1])
+                    if np.linalg.norm(c1 - c0) > 4 * abs(offset):
+                        direct_dist = np.linalg.norm(np.array(g0) - c0) + np.linalg.norm(np.array(g1) - c1)
+                        swapped_dist = np.linalg.norm(np.array(g1) - c0) + np.linalg.norm(np.array(g0) - c1)
+                        keep_order = direct_dist <= swapped_dist
                     else:
-                        self.graph.nodes[A]['points'][route] = geom.coords[-1]
-                        self.graph.nodes[B]['points'][route] = geom.coords[0]
+                        keep_order = shapely.geos_version >= (3, 11, 0) or offset >= 0
+                    if keep_order:
+                        self.graph.nodes[A]['points'][route] = g0
+                        self.graph.nodes[B]['points'][route] = g1
+                    else:
+                        self.graph.nodes[A]['points'][route] = g1
+                        self.graph.nodes[B]['points'][route] = g0
                     #offset += self._getTotalThickness(edge, route) / 2.
                     coord_list = [list(utm17(*c, inverse=True))
                                   for c in geom.coords]
