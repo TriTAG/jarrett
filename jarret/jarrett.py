@@ -61,6 +61,35 @@ def getScheduleAndShapes(
     return schedule, linestrings, terminals, roundabouts
 
 
+def pruneSpuriousReversals(paths, G, routeLines, maxDistToTurnaround=40.0, minTurnaroundLength=80.0):
+    """Strip spurious ``u -> v -> u`` backtracking bounces from matched paths.
+
+    Preserves legitimate out-and-back segments when the raw GTFS shape passes
+    within *maxDistToTurnaround* metres of node ``v`` and the segment is at least
+    *minTurnaroundLength* metres long.
+    """
+    cleaned = {}
+    for shape_id, path in paths.items():
+        seq = list(path)
+        ls = routeLines.get(shape_id)
+        changed = True
+        while changed and len(seq) >= 2:
+            changed = False
+            for i in range(len(seq) - 1):
+                u1, v1, _ = seq[i]
+                u2, v2, _ = seq[i + 1]
+                if u1 == v2 and v1 == u2:
+                    elen = G[u1][v1][seq[i][2]]["geom"].length
+                    vx, vy = G.nodes[v1]["x"], G.nodes[v1]["y"]
+                    d_to_v = ls.distance(Point(vx, vy)) if ls is not None else float("inf")
+                    if d_to_v >= maxDistToTurnaround or elen < minTurnaroundLength:
+                        del seq[i : i + 2]
+                        changed = True
+                        break
+        cleaned[shape_id] = seq
+    return cleaned
+
+
 def getTopologyAndRoutes(routeLines, terminals, supplementaryLines, debugFolder=None):
     """Compute simplified road topology and map-match transit shapes onto it."""
     print("Calculating topology...")
@@ -69,7 +98,7 @@ def getTopologyAndRoutes(routeLines, terminals, supplementaryLines, debugFolder=
         ls,
         minInnerPerimeter=300,
         splitAtTeriminals=terminals,
-        turnThreshold=20.0,
+        turnThreshold=10.0,
     )
     if debugFolder:
         os.makedirs(debugFolder, exist_ok=True)
@@ -101,7 +130,8 @@ def getTopologyAndRoutes(routeLines, terminals, supplementaryLines, debugFolder=
 
     selectedRoutes = routeLines
     print("Calculating paths...")
-    paths = nt.getMatchedRoutes(selectedRoutes, G, increment=50, scope=20)
+    paths = nt.getMatchedRoutes(selectedRoutes, G, increment=50, scope=35)
+    paths = pruneSpuriousReversals(paths, G, selectedRoutes)
 
     if debugFolder:
         with open(os.path.join(debugFolder, "paths.pickle"), "wb") as fp:
@@ -190,6 +220,12 @@ def parse_args(argv=None):
         default=None,
         help="Optional directory for writing intermediate debug GeoJSON/pickle files.",
     )
+    parser.add_argument(
+        "--exclude-shapes",
+        nargs="*",
+        default=[],
+        help="Optional GTFS shape_id values to exclude before building topology.",
+    )
     return parser.parse_args(argv)
 
 
@@ -202,6 +238,17 @@ def main(argv=None):
         cacheDir=args.gtfs_cache,
         refresh=args.refresh,
     )
+    if args.exclude_shapes:
+        excluded = set(args.exclude_shapes)
+        linestrings = {k: v for k, v in linestrings.items() if k not in excluded}
+        terminals = [
+            Point(p)
+            for p in {
+                coord
+                for ls in linestrings.values()
+                for coord in (ls.coords[0], ls.coords[-1])
+            }
+        ]
 
     if args.full_run or not os.path.exists(args.cache_file):
         G, shapePaths = getTopologyAndRoutes(
