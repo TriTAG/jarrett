@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GeoJSON Map Viewer</title>
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="app">
+    <aside id="sidebar" aria-label="Map controls">
+      <div class="sidebar-header">
+        <div>
+          <h1 id="file-title">GeoJSON Viewer</h1>
+          <p id="file-meta" class="muted">Loading…</p>
+        </div>
+        <button id="toggle-sidebar-btn" class="icon-btn" title="Collapse sidebar" aria-label="Collapse sidebar">
+          &laquo;
+        </button>
+      </div>
+
+      <div class="toolbar">
+        <button id="fit-btn" class="btn btn-primary" type="button">Fit Bounds</button>
+        <button id="reload-btn" class="btn" type="button">Reload</button>
+      </div>
+
+      <label class="checkbox-row compact">
+        <input id="auto-reload-checkbox" type="checkbox" />
+        <span>Auto-reload on file change</span>
+      </label>
+
+      <div id="local-override-banner" class="banner hidden">
+        <span>Viewing dropped file</span>
+        <button id="reset-server-file-btn" class="link-btn" type="button">Back to server file</button>
+      </div>
+
+      <section class="panel">
+        <h2>Display</h2>
+
+        <label class="field">
+          <span>Basemap</span>
+          <select id="basemap-select">
+            <option value="positron" selected>Light (CartoDB Positron)</option>
+            <option value="voyager">Voyager (CartoDB)</option>
+            <option value="dark">Dark (CartoDB Dark Matter)</option>
+            <option value="osm">OpenStreetMap</option>
+            <option value="none">None (Blank Canvas)</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>Color Mode</span>
+          <select id="color-mode-select">
+            <option value="route" selected>Distinct Color by Route</option>
+            <option value="original">Original GeoJSON Stroke</option>
+            <option value="width">Highlight by Stroke Width</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span class="range-label">
+            <span>Line Width Scale</span>
+            <strong id="width-scale-value">1.0×</strong>
+          </span>
+          <input id="width-scale-input" type="range" min="0.4" max="3.0" step="0.1" value="1.0" />
+        </label>
+
+        <label class="field">
+          <span class="range-label">
+            <span>Opacity</span>
+            <strong id="opacity-value">100%</strong>
+          </span>
+          <input id="opacity-input" type="range" min="0.2" max="1.0" step="0.05" value="1.0" />
+        </label>
+      </section>
+
+      <section class="panel routes-panel">
+        <div class="panel-header">
+          <h2>Routes <span id="route-summary" class="badge">0</span></h2>
+          <div class="inline-actions">
+            <button id="select-all-btn" class="link-btn" type="button">All</button>
+            <button id="select-none-btn" class="link-btn" type="button">None</button>
+          </div>
+        </div>
+
+        <input
+          id="route-search-input"
+          type="search"
+          placeholder="Filter routes (e.g. 7, 201, 302)…"
+          aria-label="Filter routes"
+        />
+
+        <label class="checkbox-row compact">
+          <input id="show-junctions-checkbox" type="checkbox" checked />
+          <span>Show junction / unlabelled features (<span id="junction-count">0</span>)</span>
+        </label>
+
+        <div id="route-list" class="route-list" role="list"></div>
+      </section>
+
+      <div class="sidebar-footer muted">
+        Tip: Click a feature to inspect properties, or drag &amp; drop any <code>.geojson</code> file onto the map.
+      </div>
+    </aside>
+
+    <button id="expand-sidebar-btn" class="floating-expand hidden" title="Show sidebar" aria-label="Show sidebar">
+      &raquo; Controls
+    </button>
+
+    <main id="map-container">
+      <div id="map"></div>
+
+      <div id="status-toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <section id="inspector" class="inspector hidden" aria-label="Feature inspector">
+        <div class="inspector-header">
+          <h3 id="inspector-title">Feature</h3>
+          <button id="close-inspector-btn" class="icon-btn" title="Close" aria-label="Close inspector">&times;</button>
+        </div>
+        <div id="inspector-body" class="inspector-body"></div>
+      </section>
+
+      <div id="drop-overlay" class="drop-overlay hidden">
+        <div class="drop-card">Drop GeoJSON file to view on map</div>
+      </div>
+    </main>
+  </div>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""
+  ></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

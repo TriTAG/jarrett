@@ -10,3 +10,6 @@ build/
 crossings.lp
 *.pickle
 .gtfs_cache/
+.env
+.env.*
+!.env.example
