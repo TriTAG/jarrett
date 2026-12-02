@@ -19,6 +19,86 @@ def _cross2d(a, b):
     return float(a[0] * b[1] - a[1] * b[0])
 
 
+def _cubic_bezier_points(p0, p1, p2, p3, steps=10):
+    """Sample a cubic Bézier curve from *p0* to *p3* with control points *p1*, *p2*."""
+    ts = np.linspace(0.0, 1.0, steps + 1)
+    pts = []
+    for t in ts:
+        u = 1.0 - t
+        pts.append(
+            (u ** 3) * p0
+            + 3.0 * (u ** 2) * t * p1
+            + 3.0 * u * (t ** 2) * p2
+            + (t ** 3) * p3
+        )
+    return pts
+
+
+def _build_junction_points(ptA, dA, ptB, dB, radius, right, angle, maxAngle):
+    """Build smooth, non-folding junction points connecting *ptA* to *ptB*.
+
+    Returns ``(pts, used_fallback)`` or ``(None, False)`` when endpoints coincide.
+    """
+    chord = ptB - ptA
+    chord_len = float(np.linalg.norm(chord))
+    if chord_len < 1e-3:
+        return None, False
+    if chord_len < 1.0:
+        return [ptA, ptB], False
+
+    sin_angle = abs(np.sin(angle))
+    tan_half = np.tan(angle / 2.0)
+    corner = None
+    if sin_angle >= np.sin(maxAngle) and abs(tan_half) > 1e-9 and abs(_cross2d(dA, dB)) > 1e-9:
+        corner = intersection(ptA, dA, ptB, dB)
+    if corner is not None and np.isfinite(corner).all():
+        setback = radius / tan_half
+        delta = abs(setback - radius) / radius
+        endA = corner + dA * setback
+        endB = corner + dB * setback
+        if (
+            delta <= 1.0
+            and np.dot(endA - ptA, -dA) >= -1e-3
+            and np.dot(ptB - endB, dB) >= -1e-3
+        ):
+            if right:
+                dAR = np.array([-dA[1], dA[0]])
+                dBR = np.array([dB[1], -dB[0]])
+                angleA = np.arctan2(-dAR[1], -dAR[0])
+                angleB = np.arctan2(-dBR[1], -dBR[0])
+                if angleB > angleA:
+                    angleB -= 2.0 * np.pi
+            else:
+                dAR = np.array([dA[1], -dA[0]])
+                dBR = np.array([-dB[1], dB[0]])
+                angleA = np.arctan2(-dAR[1], -dAR[0])
+                angleB = np.arctan2(-dBR[1], -dBR[0])
+                if angleB < angleA:
+                    angleB += 2.0 * np.pi
+            if abs(angleA - angleB) <= np.pi + 1e-3:
+                centre = endA + radius * dAR
+                steps = int(abs(angleA - angleB) * 4)
+                angles = np.linspace(angleA, angleB, steps + 2)
+                pts = [centre + [radius * np.cos(a), radius * np.sin(a)] for a in angles]
+                pts.insert(0, ptA)
+                pts.append(ptB)
+                return pts, False
+
+    # Fallback: C1 cubic Bézier using entry tangent tA = -dA and exit tangent tB = dB.
+    u_chord = chord / chord_len
+    tA = -dA
+    tB = dB
+    dotA = float(np.dot(tA, u_chord))
+    dotB = float(np.dot(tB, u_chord))
+    if dotA > 0.1 and dotB > 0.1:
+        handle = chord_len * 0.35
+        return _cubic_bezier_points(ptA, ptA + handle * tA, ptB - handle * tB, ptB), True
+    if dotA >= -0.2 and dotB >= -0.2 and np.dot(tA, tB) < 0.2:
+        handle = min(chord_len * 0.6, max(radius, 5.0))
+        return _cubic_bezier_points(ptA, ptA + handle * tA, ptB - handle * tB, ptB), True
+    return [ptA, ptB], True
+
+
 class SimpleMap():
     def __init__(self, transitGraph, thickness=3, spacing=1, minRadius=10,
                  zoom=15, maxAngle=20.):
@@ -440,131 +520,12 @@ class SimpleMap():
                     # ptA = Point(ptA.x - dirA[1] * offsetA, ptA.y + dirA[0] * offsetA)
                     # ptB = Point(ptB.x - dirB[1] * offsetB, ptB.y + dirB[0] * offsetB)
                     radius = radii[route]
-                    corner = intersection(ptA, dA, ptB, dB)
-                    setback = radius / np.tan(angle/2)
-                    delta = abs(setback-radius)/radius
-                    filler = ''
-                    if np.sin(self.maxAngle) > np.sin(angle) or delta > 1:
-                        # hack for now with straight line
-                        dAB = ptB - ptA
-                        dAB /= np.linalg.norm(dAB)
-                        dAR = np.array([dA[1], -dA[0]])
-                        dBR = np.array([dB[1], -dB[0]])
-                        crossAAB = _cross2d(dA, dAB)
-                        crossBAB = _cross2d(dB, dAB)
-                        dotAAB = np.dot(dA, dAB)
-                        dotBAB = np.dot(dB, dAB)
-                        offsetsA = [o
-                                    for (r, o) in edgeA['offsets'].items()
-                                    if r in routes]
-                        offsetsB = [o
-                                    for (r, o) in edgeB['offsets'].items()
-                                    if r in routes]
-                        if crossAAB < 0:  # left
-                            if firstNode(A):
-                                offsetA0 = min(offsetsA)
-                            else:
-                                offsetA0 = max(offsetsA)
-                        else:  # right
-                            if firstNode(A):
-                                offsetA0 = max(offsetsA)
-                            else:
-                                offsetA0 = min(offsetsA)
-                            dAR = -dAR
-                        if crossBAB > 0:  # left
-                            if firstNode(B):
-                                offsetB0 = min(offsetsB)
-                            else:
-                                offsetB0 = max(offsetsB)
-                        else:  # right
-                            if firstNode(B):
-                                offsetB0 = max(offsetsB)
-                            else:
-                                offsetB0 = min(offsetsB)
-                            dBR = - dBR
-
-                        radiusA = self.minRadius + abs(offsetA0 - edgeA['offsets'][route])
-                        radiusB = self.minRadius + abs(offsetB0 - edgeB['offsets'][route])
-                        centreA = ptA + dAR * radiusA
-                        angleA = np.arctan2(-dAR[1], -dAR[0])
-                        centreB = ptB + dBR * radiusB
-                        angleB = np.arctan2(-dBR[1], -dBR[0])
-
-                        l = np.linalg.norm(centreA - centreB)
-                        #if radius + radius <= l:
-                        __, dC = getDirection(LineString([centreA, centreB]))
-                        angleC = np.arctan2(dC[1], dC[0])
-                        if (crossAAB > 0 and crossBAB > 0) or (crossAAB < 0 and crossBAB < 0):
-                            thetaB = np.arccos((radiusA-radiusB)/l)
-                            thetaA = thetaB
-                        elif radiusA + radiusB <= l:
-                            thetaA = np.arccos((radiusA+radiusB)/l)
-                            thetaB = np.pi - thetaA
-                        else:
-                            thetaA = 0
-                            thetaB = np.pi
-                        if crossAAB > 0:  # left
-                            angleAC = angleC + thetaA
-                        else:
-                            angleAC = angleC - thetaA
-                        if crossBAB < 0:  # left
-                            angleBC = angleC - thetaB
-                        else:
-                            angleBC = angleC + thetaB
-                        while angleAC - angleA > np.pi:
-                            angleAC -= 2 * np.pi
-                        while angleA - angleAC > np.pi:
-                            angleAC += 2 * np.pi
-                        while angleBC - angleB > np.pi:
-                            angleBC -= 2 * np.pi
-                        while angleB - angleBC > np.pi:
-                            angleBC += 2 * np.pi
-                        pts = [centreA + radiusA * np.array([np.cos(a), np.sin(a)]) for a in np.linspace(angleA, angleAC, 5)]
-                        pts += [centreB + radiusB * np.array([np.cos(a), np.sin(a)]) for a in np.linspace(angleBC, angleB, 5)]
-                        pts.insert(0, ptA)
-                        pts.append(ptB)
-                        filler = str((angleA, angleAC, angleBC, angleB, crossAAB, crossBAB, dotAAB, dotBAB, angleC, thetaA, thetaB, radiusA, radiusB))
-                        # else:
-                        #     pts = [ptA, ptB]
-
-                        # coord_list = [list(utm17(*ptA, inverse=True)),
-                        #               list(utm17(*ptB, inverse=True))]
-                    else:
-                        # radius = radii[route]
-                        # corner = intersection(ptA, dA, ptB, dB)
-                        # setback = radius / np.tan(angle/2)
-                        endA = corner + dA * setback
-                        if right:
-                            # if firstNode(A):
-                            #     setback = radius / np.tan(currentEdge['angle']/2)
-                            # else:
-                            #     setback = radius * np.tan(currentEdge['angle']/2)
-                            # endA = corner + dA * setback
-                            dAR = np.array([-dA[1], dA[0]])
-                            dBR = np.array([dB[1], -dB[0]])
-                            angleA = np.arctan2(-dAR[1], -dAR[0])
-                            angleB = np.arctan2(-dBR[1], -dBR[0])
-                            if angleB > angleA:
-                                angleB -= 2. * np.pi
-                        else:
-                            # if firstNode(A):
-                            #     setback = radius * np.tan(currentEdge['angle']/2)
-                            # else:
-                            #     setback = radius / np.tan(currentEdge['angle']/2)
-                            # endA = corner + dA * setback
-                            dAR = np.array([dA[1], -dA[0]])
-                            dBR = np.array([-dB[1], dB[0]])
-                            angleA = np.arctan2(-dAR[1], -dAR[0])
-                            angleB = np.arctan2(-dBR[1], -dBR[0])
-                            if angleB < angleA:
-                                angleB += 2. * np.pi
-                        centre = endA + radius * dAR
-                        steps = int(abs(angleA - angleB)*4)  # for now, point at least every .25 radians
-                        angles = np.linspace(angleA, angleB, steps + 2)
-                        pts = [centre + [radius*np.cos(a), radius*np.sin(a)]
-                               for a in angles]
-                        pts.append(ptB)
-                        pts.insert(0, ptA)
+                    pts, used_fallback = _build_junction_points(
+                        ptA, dA, ptB, dB, radius, right, angle, self.maxAngle
+                    )
+                    if pts is None:
+                        continue
+                    filler = 'bezier' if used_fallback else ''
                     coord_list = [list(utm17(*pt, inverse=True))
                                   for pt in pts if pt[0] < 1e29]
                     thickness = min(self._getLineThickness(edgeA, route),
