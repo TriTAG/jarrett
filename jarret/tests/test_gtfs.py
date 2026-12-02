@@ -1,0 +1,124 @@
+"""Unit tests for GTFS loading and query helpers in jarret.gtfs."""
+
+from __future__ import annotations
+
+import gtfs_kit as gk
+import pandas as pd
+
+from ..gtfs import (
+    get_route_colors,
+    get_shape_points,
+    get_stop_bounding_box,
+    get_trip_start_times,
+    load_feeds,
+)
+
+
+def _make_sample_feed(
+    route_id: str = "1",
+    trip_id: str = "t1",
+    shape_id: str = "s1",
+    stop_id: str = "stop1",
+    service_id: str = "svc1",
+    route_color: str | None = "ff0000",
+    include_color_col: bool = True,
+) -> gk.Feed:
+    agency = pd.DataFrame([
+        {
+            "agency_id": "grt",
+            "agency_name": "GRT",
+            "agency_url": "https://www.grt.ca",
+            "agency_timezone": "America/Toronto",
+        }
+    ])
+    stops = pd.DataFrame([
+        {"stop_id": stop_id, "stop_name": "Stop A", "stop_lat": 43.45, "stop_lon": -80.49},
+        {"stop_id": f"{stop_id}_b", "stop_name": "Stop B", "stop_lat": 43.46, "stop_lon": -80.48},
+    ])
+    route_row = {
+        "route_id": route_id,
+        "agency_id": "grt",
+        "route_short_name": route_id,
+        "route_long_name": f"Route {route_id}",
+        "route_type": 3,
+    }
+    if include_color_col:
+        route_row["route_color"] = route_color
+    routes = pd.DataFrame([route_row])
+    trips = pd.DataFrame([
+        {
+            "route_id": route_id,
+            "service_id": service_id,
+            "trip_id": trip_id,
+            "shape_id": shape_id,
+        }
+    ])
+    stop_times = pd.DataFrame([
+        {
+            "trip_id": trip_id,
+            "arrival_time": "25:10:00",
+            "departure_time": "25:10:00",
+            "stop_id": f"{stop_id}_b",
+            "stop_sequence": 2,
+        },
+        {
+            "trip_id": trip_id,
+            "arrival_time": "08:30:00",
+            "departure_time": "08:30:00",
+            "stop_id": stop_id,
+            "stop_sequence": 1,
+        },
+    ])
+    shapes = pd.DataFrame([
+        {"shape_id": shape_id, "shape_pt_lat": 43.46, "shape_pt_lon": -80.48, "shape_pt_sequence": 2},
+        {"shape_id": shape_id, "shape_pt_lat": 43.45, "shape_pt_lon": -80.49, "shape_pt_sequence": 1},
+    ])
+    calendar_dates = pd.DataFrame([
+        {"service_id": service_id, "date": "20261201", "exception_type": 1}
+    ])
+    return gk.Feed(
+        dist_units="m",
+        agency=agency,
+        stops=stops,
+        routes=routes,
+        trips=trips,
+        stop_times=stop_times,
+        shapes=shapes,
+        calendar_dates=calendar_dates,
+    )
+
+
+def test_load_disjoint_feeds_preserves_ids(tmp_path):
+    f1 = _make_sample_feed(route_id="7", trip_id="t7", shape_id="s7", stop_id="st7", service_id="sv7", include_color_col=False)
+    f2 = _make_sample_feed(route_id="301", trip_id="t301", shape_id="s301", stop_id="st301", service_id="sv301", route_color="#006bb7")
+    p1 = tmp_path / "feed1.zip"
+    p2 = tmp_path / "feed2.zip"
+    f1.to_file(p1)
+    f2.to_file(p2)
+
+    combined = load_feeds([p1, p2], cache_dir=tmp_path / "cache")
+    assert set(combined.routes["route_id"]) == {"7", "301"}
+    colors = get_route_colors(combined)
+    assert colors["7"] == "666666"
+    assert colors["301"] == "006bb7"
+
+
+def test_load_overlapping_feeds_combines_safely(tmp_path):
+    f1 = _make_sample_feed(route_id="1", trip_id="t1", shape_id="s1", stop_id="st1", service_id="sv1")
+    f2 = _make_sample_feed(route_id="1", trip_id="t1", shape_id="s2", stop_id="st2", service_id="sv2")
+    p1 = tmp_path / "feed1.zip"
+    p2 = tmp_path / "feed2.zip"
+    f1.to_file(p1)
+    f2.to_file(p2)
+
+    combined = load_feeds([p1, p2], cache_dir=tmp_path / "cache")
+    assert len(combined.trips) >= 1
+
+
+def test_shape_points_and_bbox_and_trip_start_times():
+    feed = _make_sample_feed()
+    shapes = get_shape_points(feed)
+    assert shapes["s1"] == [(43.45, -80.49), (43.46, -80.48)]
+    assert get_stop_bounding_box(feed) == (43.45, -80.49, 43.46, -80.48)
+    starts = get_trip_start_times(feed)
+    assert starts["t1"] == 8 * 3600 + 30 * 60
