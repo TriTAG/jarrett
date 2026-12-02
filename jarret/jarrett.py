@@ -90,15 +90,25 @@ def pruneSpuriousReversals(paths, G, routeLines, maxDistToTurnaround=40.0, minTu
     return cleaned
 
 
-def getTopologyAndRoutes(routeLines, terminals, supplementaryLines, debugFolder=None):
+def getTopologyAndRoutes(
+    routeLines,
+    terminals,
+    supplementaryLines,
+    debugFolder=None,
+    thickness=8.0,
+    minInnerPerimeter=150,
+    turnThreshold=10.0,
+    scope=35,
+):
     """Compute simplified road topology and map-match transit shapes onto it."""
     print("Calculating topology...")
     ls = list(routeLines.values()) + supplementaryLines
     G = nt.getNetworkTopology(
         ls,
-        minInnerPerimeter=300,
+        thickness=thickness,
+        minInnerPerimeter=minInnerPerimeter,
         splitAtTeriminals=terminals,
-        turnThreshold=10.0,
+        turnThreshold=turnThreshold,
     )
     if debugFolder:
         os.makedirs(debugFolder, exist_ok=True)
@@ -130,7 +140,7 @@ def getTopologyAndRoutes(routeLines, terminals, supplementaryLines, debugFolder=
 
     selectedRoutes = routeLines
     print("Calculating paths...")
-    paths = nt.getMatchedRoutes(selectedRoutes, G, increment=50, scope=35)
+    paths = nt.getMatchedRoutes(selectedRoutes, G, increment=50, scope=scope)
     paths = pruneSpuriousReversals(paths, G, selectedRoutes)
 
     if debugFolder:
@@ -226,6 +236,30 @@ def parse_args(argv=None):
         default=[],
         help="Optional GTFS shape_id values to exclude before building topology.",
     )
+    parser.add_argument(
+        "--thickness",
+        type=float,
+        default=8.0,
+        help="Corridor buffer thickness (m) for network_topology.",
+    )
+    parser.add_argument(
+        "--min-inner-perimeter",
+        type=float,
+        default=150.0,
+        help="Minimum island perimeter (m) preserved by network_topology.",
+    )
+    parser.add_argument(
+        "--turn-threshold",
+        type=float,
+        default=10.0,
+        help="Minimum bend angle (degrees) preserved during simplification.",
+    )
+    parser.add_argument(
+        "--scope",
+        type=float,
+        default=35.0,
+        help="Candidate search radius (m) for map matching.",
+    )
     return parser.parse_args(argv)
 
 
@@ -252,7 +286,14 @@ def main(argv=None):
 
     if args.full_run or not os.path.exists(args.cache_file):
         G, shapePaths = getTopologyAndRoutes(
-            linestrings, terminals, roundabouts, args.debug_dir
+            linestrings,
+            terminals,
+            roundabouts,
+            args.debug_dir,
+            thickness=args.thickness,
+            minInnerPerimeter=args.min_inner_perimeter,
+            turnThreshold=args.turn_threshold,
+            scope=args.scope,
         )
         with open(args.cache_file, "wb") as fp:
             pickle.dump((G, shapePaths), fp)
