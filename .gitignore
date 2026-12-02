@@ -9,3 +9,4 @@ dist/
 build/
 crossings.lp
 *.pickle
+.gtfs_cache/

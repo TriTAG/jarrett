@@ -1,0 +1,142 @@
+"""GTFS feed loading and query helpers backed by gtfs-kit."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from typing import Sequence
+
+import gtfs_kit as gk
+import pandas as pd
+import requests
+
+DEFAULT_FEED_URLS: tuple[str, ...] = (
+    "https://webapps.regionofwaterloo.ca/api/grt-routes/api/staticfeeds/1",
+    "https://webapps.regionofwaterloo.ca/api/grt-routes/api/staticfeeds/2",
+)
+DEFAULT_CACHE_DIR = Path(".gtfs_cache")
+
+
+def download_feed(
+    url: str,
+    cache_dir: str | Path = DEFAULT_CACHE_DIR,
+    refresh: bool = False,
+    timeout: int = 60,
+) -> Path:
+    """Download a GTFS zip archive from *url* into *cache_dir* and return its path."""
+    cache_path = Path(cache_dir)
+    cache_path.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:12]
+    filename = f"gtfs_{digest}.zip"
+    target = cache_path / filename
+
+    if refresh or not target.exists():
+        response = requests.get(url, timeout=timeout)
+        response.raise_for_status()
+        target.write_bytes(response.content)
+    return target
+
+
+def _feeds_share_ids(feeds: Sequence[gk.Feed]) -> bool:
+    """Return True if any core GTFS identifier collides across *feeds*."""
+    id_tables = (
+        ("routes", "route_id"),
+        ("trips", "trip_id"),
+        ("shapes", "shape_id"),
+        ("stops", "stop_id"),
+        ("calendar", "service_id"),
+        ("calendar_dates", "service_id"),
+    )
+    for table_name, col in id_tables:
+        seen: set[str] = set()
+        for feed in feeds:
+            df = getattr(feed, table_name, None)
+            if df is None or col not in df.columns:
+                continue
+            ids = {str(val) for val in df[col].dropna().unique()}
+            if seen & ids:
+                return True
+            seen.update(ids)
+    return False
+
+
+def load_feeds(
+    sources: Sequence[str | Path] = DEFAULT_FEED_URLS,
+    dist_units: str = "m",
+    cache_dir: str | Path = DEFAULT_CACHE_DIR,
+    refresh: bool = False,
+) -> gk.Feed:
+    """Load one or more GTFS URLs or local paths into a single ``gtfs_kit.Feed``."""
+    if not sources:
+        raise ValueError("At least one GTFS feed source must be provided")
+
+    feeds: list[gk.Feed] = []
+    for source in sources:
+        source_str = str(source)
+        if source_str.startswith(("http://", "https://")):
+            path = download_feed(source_str, cache_dir=cache_dir, refresh=refresh)
+        else:
+            path = Path(source)
+        feeds.append(gk.read_feed(path, dist_units=dist_units))
+
+    if len(feeds) == 1:
+        return feeds[0]
+    if _feeds_share_ids(feeds):
+        return gk.combine_feeds(feeds)
+    return gk.concatenate_feeds(feeds)
+
+
+def get_shape_points(feed: gk.Feed) -> dict[str, list[tuple[float, float]]]:
+    """Return ``{shape_id: [(lat, lon), ...]}`` ordered by ``shape_pt_sequence``."""
+    if feed.shapes is None or feed.shapes.empty:
+        return {}
+    shapes_df = feed.shapes.sort_values(["shape_id", "shape_pt_sequence"])
+    result: dict[str, list[tuple[float, float]]] = {}
+    for shape_id, group in shapes_df.groupby("shape_id", sort=False):
+        lats = group["shape_pt_lat"].astype(float)
+        lons = group["shape_pt_lon"].astype(float)
+        result[str(shape_id)] = list(zip(lats, lons))
+    return result
+
+
+def get_stop_bounding_box(feed: gk.Feed) -> tuple[float, float, float, float]:
+    """Return ``(min_lat, min_lon, max_lat, max_lon)`` across all stops."""
+    if feed.stops is None or feed.stops.empty:
+        raise ValueError("GTFS feed has no stops")
+    lats = feed.stops["stop_lat"].astype(float)
+    lons = feed.stops["stop_lon"].astype(float)
+    return float(lats.min()), float(lons.min()), float(lats.max()), float(lons.max())
+
+
+def get_route_colors(
+    feed: gk.Feed,
+    default_color: str = "666666",
+) -> dict[str, str]:
+    """Return ``{route_id: hex_color}`` falling back to *default_color* when missing."""
+    if feed.routes is None or feed.routes.empty:
+        return {}
+    has_color = "route_color" in feed.routes.columns
+    colors: dict[str, str] = {}
+    for _, row in feed.routes.iterrows():
+        route_id = str(row["route_id"])
+        raw = row["route_color"] if has_color else None
+        if raw is None or pd.isna(raw) or str(raw).strip() == "":
+            colors[route_id] = default_color
+        else:
+            colors[route_id] = str(raw).strip().lstrip("#")
+    return colors
+
+
+def get_trip_start_times(feed: gk.Feed) -> dict[str, float]:
+    """Return ``{trip_id: start_seconds}`` using earliest stop time per trip."""
+    if feed.stop_times is None or feed.stop_times.empty:
+        return {}
+    st = feed.stop_times[["trip_id", "arrival_time", "departure_time"]].copy()
+    times = st["departure_time"].where(st["departure_time"].notna(), st["arrival_time"])
+    valid = times.notna()
+    if not valid.any():
+        return {}
+    st = st.loc[valid].copy()
+    st["seconds"] = gk.helpers.timestr_to_seconds(times.loc[valid])
+    grouped = st.groupby("trip_id", sort=False)["seconds"].min()
+    return {str(trip_id): float(sec) for trip_id, sec in grouped.items()}
