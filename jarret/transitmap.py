@@ -157,7 +157,7 @@ class SimpleMap():
                 for route in self.graph.edges[edge]['sequence']:
                     thickness = self._getTotalThickness(edge, route)
                     offset += thickness / 2.
-                    self.graph.edges[edge]['offsets'][route] = offset
+                    self.graph.edges[edge]['offsets'][route] = 0.0 if abs(offset) < 1e-9 else offset
                     offset += thickness / 2.
 
     def _collapseEdges(self):
@@ -174,26 +174,18 @@ class SimpleMap():
                         totalTrim += trim
                     if totalTrim > currentEdge['geom'].length:
                         toKill.append(edge)
-            skipped = []
+            touched = set()
             for edge in toKill:
                 A, B = edge
-                orderA = self.graph.nodes[A]['order']
-                orderB = self.graph.nodes[B]['order']
-                killingA = False
-                killingB = False
-                for O in orderA:
-                    otherEdge = fullEdge(O)
-                    if otherEdge in toKill:
-                        killingA = True
-                        break
-                for O in orderB:
-                    otherEdge = fullEdge(O)
-                    if otherEdge in toKill:
-                        killingB = True
-                        break
-                # if killingA and killingB:
-                #     skipped.append(edge)
+                if A in touched or B in touched:
+                    continue
+                orderA = list(self.graph.nodes[A]['order'])
+                orderB = list(self.graph.nodes[B]['order'])
+                if any(o in touched for o in orderA) or any(o in touched for o in orderB):
+                    continue
                 for endA, endB in product(orderA, orderB):
+                    if endA == endB:
+                        continue
                     routesA = self.graph.edges[A, endA]['routes']
                     routesB = self.graph.edges[B, endB]['routes']
                     routes = {r: list(set(routesA[r]).intersection(routesB[r]))
@@ -209,8 +201,7 @@ class SimpleMap():
                     i = order.index(B)
                     self.graph.nodes[endB]['order'] = order[0:i] + orderA + order[i+1:]
                 self.graph.remove_nodes_from(edge)
-            for s in skipped:
-                toKill.remove(s)
+                touched.update([A, B, *orderA, *orderB])
 
         for edge in self.graph.edges:
             if not self.graph.edges[edge]['junction']:
@@ -278,14 +269,9 @@ class SimpleMap():
                     pO = (endO + offsetO * np.dot(dO, T))
                     cosAO = np.dot(dA, dO)
                     sinAO = _cross2d(dA, dO)
-                    tAO2 = abs(sinAO) / max(1 + cosAO, 1e-300)  # trig ids!
-                    setback = self.minRadius / tAO2
-                    adjustment = (offsetA * cosAO - offsetO) / sinAO
-                    trim = setback + adjustment + self.minRadius
-
-                    #angle = np.arcsin(abs(sinAO))
-                    self.graph.edges[A, other]['angle'] = np.arctan2(abs(sinAO), cosAO)
-                    if np.sin(self.maxAngle) > np.sin(self.graph.edges[A, other]['angle']):
+                    angle = np.arctan2(abs(sinAO), cosAO)
+                    self.graph.edges[A, other]['angle'] = angle
+                    if np.sin(self.maxAngle) > np.sin(angle):
                     #if trim > 5 * self.minRadius:  # arbitrary
                         d = np.linalg.norm(pA - pO)
                         offsetA = max(currentEdge['offsets'].values()) - min(currentEdge['offsets'].values())
@@ -293,6 +279,11 @@ class SimpleMap():
                         radius = self.minRadius + (offsetA + offsetO) / 2.
                         trim = np.sqrt(radius ** 2. -
                                        max(0, radius - d * .5) ** 2.) * 1.1
+                    else:
+                        tAO2 = abs(sinAO) / max(1 + cosAO, 1e-300)  # trig ids!
+                        setback = self.minRadius / tAO2
+                        adjustment = (offsetA * cosAO - offsetO) / sinAO
+                        trim = setback + adjustment + self.minRadius
                     trimA = max(trimA, trim)
         return trimA
 
@@ -319,7 +310,11 @@ class SimpleMap():
                     route_color = self.route_colors.get(route, '666666')
                     #offset += self._getTotalThickness(edge, route) / 2.
                     offset = currentEdge['offsets'][route]
-                    geom = centreGeom.parallel_offset(offset, 'left')
+                    if abs(offset) < 1e-6:
+                        offset = 0.0
+                        geom = centreGeom
+                    else:
+                        geom = centreGeom.parallel_offset(offset, 'left')
                     #self.graph.edges[edge]['offsets'][route] = offset
                     if offset >= 0:
                         self.graph.nodes[A]['points'][route] = geom.coords[0]
