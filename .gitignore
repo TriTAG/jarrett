@@ -1,3 +1,11 @@
 debug/*
 
 *.pyc
+__pycache__/
+.venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+crossings.lp
+*.pickle
