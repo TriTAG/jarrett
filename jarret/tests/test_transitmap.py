@@ -420,3 +420,305 @@ def test_thick_route_thickness_includes_all_200_series_route_7_and_ion():
     for route in ("6", "20", "29", "303", "91"):
         assert dummy._getLineThickness(None, route) == 3
         assert dummy._getTotalThickness(None, route) == dummy.totalThickness
+
+
+def test_obtuse_bend_with_offset_shift_does_not_overtrim_one_leg():
+    """A gentle ~23 deg bend with a lateral offset shift must not push the corner far down one leg."""
+    e_sw = (1, 2, 0)
+    e_ne = (1, 3, 0)
+    n_sw1, n_sw2 = (1, e_sw), (2, e_sw)
+    n_ne1, n_ne2 = (1, e_ne), (3, e_ne)
+
+    g = nx.Graph()
+    g.add_node(n_sw1, order=[n_ne1])
+    g.add_node(n_sw2, order=[])
+    g.add_node(n_ne1, order=[n_sw1])
+    g.add_node(n_ne2, order=[])
+    g.add_edge(
+        n_sw1,
+        n_sw2,
+        junction=False,
+        geom=LineString([(0.0, 0.0), (-50.6, -86.3)]),
+        offsets={"20": -20.8},
+    )
+    g.add_edge(
+        n_ne1,
+        n_ne2,
+        junction=False,
+        geom=LineString([(0.0, 0.0), (80.4, 59.5)]),
+        offsets={"20": 0.0},
+    )
+    g.add_edge(n_sw1, n_ne1, junction=True, routes={"20": [("t1", 1)]})
+
+    dummy = SimpleMap.__new__(SimpleMap)
+    dummy.graph = g
+    dummy.minRadius = 10.0
+    dummy.maxAngle = np.deg2rad(20.0)
+
+    trim_sw = dummy._calcEdgeTrim(n_sw1, g.edges[n_sw1, n_sw2])
+    trim_ne = dummy._calcEdgeTrim(n_ne1, g.edges[n_ne1, n_ne2])
+    assert trim_sw < 20.0, f"SW leg over-trimmed to {trim_sw:.1f}m"
+    assert trim_ne > 0.0, "NE leg should share the transition trim"
+
+
+def test_obtuse_crossing_maintains_clearance_around_turning_corner(tmp_path):
+    """Route crossing an intersection on a slight bend must not cross or pinch an adjacent turning route."""
+    import json
+
+    utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm17(-80.4865, 43.4511)
+
+    # Mirror Frederick & Weber: Route 20 crosses Weber with a ~23 deg bend from Frederick NE to SW,
+    # while Routes 1 and 8 turn from Weber SE onto Frederick SW and Route 4 turns from Weber NW.
+    p_sw = (ox - 120.0 * 0.506, oy - 120.0 * 0.863)
+    p_ne = (ox + 180.0 * 0.804, oy + 180.0 * 0.595)
+    p_se = (ox + 180.0 * 0.851, oy - 180.0 * 0.526)
+    p_nw = (ox - 140.0 * 0.872, oy + 140.0 * 0.489)
+    p_mid = (ox, oy)
+
+    shapes_utm = {
+        "r20": LineString([p_ne, p_mid, p_sw]),
+        "r1": LineString([p_se, p_mid, p_sw]),
+        "r8": LineString([p_se, p_mid, p_sw]),
+        "r4": LineString([p_nw, p_mid, p_sw]),
+    }
+    terminals = [
+        Point(pt)
+        for ls in shapes_utm.values()
+        for pt in (ls.coords[0], ls.coords[-1])
+    ]
+    G = nt.getNetworkTopology(
+        list(shapes_utm.values()),
+        thickness=8.0,
+        minInnerPerimeter=150.0,
+        splitAtTeriminals=terminals,
+        turnThreshold=10.0,
+    )
+    paths = nt.getMatchedRoutes(shapes_utm, G, increment=50, scope=35)
+    paths = pruneSpuriousReversals(paths, G, shapes_utm)
+    G, paths = mergeColinearPassthroughs(G, paths)
+
+    lon_min, lat_min = utm17(ox - 250.0, oy - 250.0, inverse=True)
+    lon_max, lat_max = utm17(ox + 250.0, oy + 250.0, inverse=True)
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame(
+            [
+                {"route_id": "20", "route_color": "0077CC"},
+                {"route_id": "1", "route_color": "0033AA"},
+                {"route_id": "8", "route_color": "CC0077"},
+                {"route_id": "4", "route_color": "009933"},
+            ]
+        ),
+        trips=pd.DataFrame(
+            [
+                {"route_id": "20", "trip_id": "t20", "shape_id": "r20", "block_id": ""},
+                {"route_id": "1", "trip_id": "t1", "shape_id": "r1", "block_id": ""},
+                {"route_id": "8", "trip_id": "t8", "shape_id": "r8", "block_id": ""},
+                {"route_id": "4", "trip_id": "t4", "shape_id": "r4", "block_id": ""},
+            ]
+        ),
+        stops=pd.DataFrame(
+            [
+                {"stop_id": "s1", "stop_lat": lat_min, "stop_lon": lon_min},
+                {"stop_id": "s2", "stop_lat": lat_max, "stop_lon": lon_max},
+            ]
+        ),
+        stop_times=pd.DataFrame(),
+    )
+
+    out_file = tmp_path / "frederick_weber.geojson"
+    SimpleMap(TransitGraph(G, paths, schedule)).renderAsJson(str(out_file))
+    geojson = json.loads(out_file.read_text(encoding="utf-8"))
+    report = audit_geojson_data(geojson)
+    assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
+
+    r20_lines = [
+        LineString([utm17(lon, lat) for lon, lat in f["geometry"]["coordinates"]])
+        for f in geojson["features"]
+        if f["properties"].get("stroke", "").lower() == "#0077cc"
+    ]
+    r1_lines = [
+        LineString([utm17(lon, lat) for lon, lat in f["geometry"]["coordinates"]])
+        for f in geojson["features"]
+        if f["properties"].get("stroke", "").lower() == "#0033aa"
+    ]
+    assert r20_lines and r1_lines
+    min_dist = min(l20.distance(l1) for l20 in r20_lines for l1 in r1_lines)
+    assert min_dist >= 10.0, f"Route 20 came within {min_dist:.2f}m of Route 1 at corner"
+
+
+def test_pinched_middle_route_widens_smaller_turning_corner(tmp_path):
+    """A straight route squeezed between two opposite turning corners widens the smaller turn."""
+    import json
+
+    utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm17(-80.5455, 43.4740)
+
+    # Mirror Columbia & Hagey:
+    # - Route 9 turns from Hagey NNW onto Columbia ENE (1-route turn)
+    # - Route 91 goes straight from Hagey NNW to Hagey SSE
+    # - Routes 13, 201, 31 turn from Columbia WSW onto Hagey SSE (3-route turn)
+    p_mid = (ox, oy)
+    p_nnw = (ox - 250.0 * 0.448, oy + 250.0 * 0.894)
+    p_sse = (ox + 250.0 * 0.454, oy - 250.0 * 0.891)
+    p_ene = (ox + 250.0 * 0.902, oy + 250.0 * 0.432)
+    p_wsw = (ox - 250.0 * 0.895, oy - 250.0 * 0.446)
+
+    shapes_utm = {
+        "r9": LineString([p_nnw, p_mid, p_ene]),
+        "r91": LineString([p_nnw, p_mid, p_sse]),
+        "r13": LineString([p_wsw, p_mid, p_sse]),
+        "r201": LineString([p_wsw, p_mid, p_sse]),
+        "r31": LineString([p_wsw, p_mid, p_sse]),
+    }
+    terminals = [
+        Point(pt)
+        for ls in shapes_utm.values()
+        for pt in (ls.coords[0], ls.coords[-1])
+    ]
+    G = nt.getNetworkTopology(
+        list(shapes_utm.values()),
+        thickness=8.0,
+        minInnerPerimeter=150.0,
+        splitAtTeriminals=terminals,
+        turnThreshold=10.0,
+    )
+    paths = nt.getMatchedRoutes(shapes_utm, G, increment=50, scope=35)
+    paths = pruneSpuriousReversals(paths, G, shapes_utm)
+    G, paths = mergeColinearPassthroughs(G, paths)
+
+    lon_min, lat_min = utm17(ox - 300.0, oy - 300.0, inverse=True)
+    lon_max, lat_max = utm17(ox + 300.0, oy + 300.0, inverse=True)
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame(
+            [
+                {"route_id": "9", "route_color": "66AA00"},
+                {"route_id": "91", "route_color": "CC0033"},
+                {"route_id": "13", "route_color": "008888"},
+                {"route_id": "201", "route_color": "006633"},
+                {"route_id": "31", "route_color": "0044AA"},
+            ]
+        ),
+        trips=pd.DataFrame(
+            [
+                {"route_id": "9", "trip_id": "t9", "shape_id": "r9", "block_id": ""},
+                {"route_id": "91", "trip_id": "t91", "shape_id": "r91", "block_id": ""},
+                {"route_id": "13", "trip_id": "t13", "shape_id": "r13", "block_id": ""},
+                {"route_id": "201", "trip_id": "t201", "shape_id": "r201", "block_id": ""},
+                {"route_id": "31", "trip_id": "t31", "shape_id": "r31", "block_id": ""},
+            ]
+        ),
+        stops=pd.DataFrame(
+            [
+                {"stop_id": "s1", "stop_lat": lat_min, "stop_lon": lon_min},
+                {"stop_id": "s2", "stop_lat": lat_max, "stop_lon": lon_max},
+            ]
+        ),
+        stop_times=pd.DataFrame(),
+    )
+
+    out_file = tmp_path / "columbia_hagey.geojson"
+    SimpleMap(TransitGraph(G, paths, schedule)).renderAsJson(str(out_file))
+    geojson = json.loads(out_file.read_text(encoding="utf-8"))
+    report = audit_geojson_data(geojson)
+    assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
+
+    def route_lines(color):
+        return [
+            LineString([utm17(lon, lat) for lon, lat in f["geometry"]["coordinates"]])
+            for f in geojson["features"]
+            if f["properties"].get("stroke", "").lower() == color
+        ]
+
+    r9_lines = route_lines("#66aa00")
+    r91_lines = route_lines("#cc0033")
+    r13_lines = route_lines("#008888")
+    assert r9_lines and r91_lines and r13_lines
+    min_9_91 = min(a.distance(b) for a in r9_lines for b in r91_lines)
+    min_91_13 = min(a.distance(b) for a in r91_lines for b in r13_lines)
+    assert min_9_91 >= 10.0, f"Route 91 pinched against Route 9 ({min_9_91:.2f}m)"
+    assert min_91_13 >= 10.0, f"Route 91 pinched against Route 13 ({min_91_13:.2f}m)"
+
+
+def test_resolve_corner_overshoots_fixes_inner_route_when_simplification_sharpens_bend():
+    """Post-trim simplification sharpening a corner must not leave the innermost route overshooting."""
+    eA = (1, 2, 0)
+    eB = (0, 2, 0)
+    a1, a2 = (1, eA), (2, eA)
+    b0, b2 = (0, eB), (2, eB)
+
+    # Mirror Ring Rd northern corner (7102000020034):
+    # Edge A approaches node 2 with a short gentler final segment that simplification drops after trimming,
+    # sharpening the corner from ~131 deg to ~120 deg.
+    g = nx.Graph()
+    g.add_node(a1, order=[], trim=42.2)
+    g.add_node(a2, order=[b2], trim=19.4)
+    g.add_node(b2, order=[a2], trim=19.4)
+    g.add_node(b0, order=[], trim=33.5)
+
+    seq = ["91", "13", "201", "31", "30"]
+    offsets_A = {"91": -32.94, "13": -19.07, "201": 0.0, "31": 19.07, "30": 32.94}
+    offsets_B = {"30": -32.94, "31": -19.07, "201": 0.0, "13": 19.07, "91": 32.94}
+    g.add_edge(
+        a1,
+        a2,
+        junction=False,
+        geom=LineString(
+            [(537047.0, 4813511.1), (536994.8, 4813615.2), (536978.1, 4813635.7), (536932.7, 4813656.8)]
+        ),
+        sequence=seq,
+        offsets=offsets_A,
+    )
+    g.add_edge(
+        b0,
+        b2,
+        junction=False,
+        geom=LineString([(536725.8, 4813566.3), (536932.7, 4813656.8)]),
+        sequence=list(reversed(seq)),
+        offsets=offsets_B,
+    )
+    g.add_edge(a2, b2, junction=True, routes={r: [("t", 1)] for r in seq})
+
+    dummy = SimpleMap.__new__(SimpleMap)
+    dummy.graph = g
+    dummy.minRadius = 10.0
+    dummy.maxAngle = np.deg2rad(20.0)
+    dummy.totalThickness = 13.87
+
+    dummy._resolve_corner_overshoots()
+
+    # Both legs should be trimmed further so all 5 routes use concentric circular arcs (used_fallback=False).
+    assert g.nodes[a2]["trim"] > 20.0
+    assert g.nodes[b2]["trim"] > 20.0
+
+    from ..transitmap import _oriented_offset_curve, _slice_edge_geom
+    from ..util import getDirection
+
+    node_points, node_dirs = {}, {}
+    for edge in (eA, eB):
+        u, v = (edge[0], edge), (edge[1], edge)
+        ce = g.edges[u, v]
+        trimmed = _slice_edge_geom(ce["geom"], g.nodes[u]["trim"], g.nodes[v]["trim"])
+        centre = trimmed.simplify(dummy.totalThickness / 2.0)
+        _, node_dirs[u] = getDirection(centre, True)
+        _, node_dirs[v] = getDirection(centre, False)
+        node_points[u], node_points[v] = {}, {}
+        for r in ce["sequence"]:
+            off_ls = _oriented_offset_curve(centre, ce["offsets"][r])
+            node_points[u][r] = off_ls.coords[0]
+            node_points[v][r] = off_ls.coords[-1]
+
+    curves = dummy._build_junction_curves(node_points, node_dirs)
+    assert len(curves) == 5
+    by_route = {info["routeA"]: info for info in curves.values()}
+    # All 5 routes must curve smoothly forward (no 2-point backwards stub) with monotonic lengths.
+    for r in seq:
+        info = by_route[r]
+        assert len(info["pts"]) >= 5, f"Route {r} collapsed to straight stub"
+        assert info["ls"].is_simple
+        chord = info["ptB"] - info["ptA"]
+        u_chord = chord / np.linalg.norm(chord)
+        assert float(np.dot(-info["dA"], u_chord)) > 0.3, f"Route {r} reversed at start"
+        assert float(np.dot(info["dB"], u_chord)) > 0.3, f"Route {r} reversed at end"
+    lengths = [by_route[r]["ls"].length for r in reversed(seq)]
+    assert lengths == sorted(lengths), f"Expected monotonic lengths from inner to outer, got {lengths}"
