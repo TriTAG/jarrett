@@ -339,6 +339,9 @@ class SimpleMap():
                 p_edge = pre_vars[edge]
                 for end in edge:
                     currentNode = self.graph.nodes[end]
+                    # Prefer pushing unavoidable crossings (e.g. loop reversals)
+                    # to branching junctions (deg >= 3) rather than degree-2 bends.
+                    w_junc = 2.0 if len(currentNode['order']) == 1 else 1.0
                     for other in currentNode['order']:
                         otherEdge = fullEdge(other)
                         if otherEdge not in pre_vars:
@@ -378,7 +381,7 @@ class SimpleMap():
                             else:
                                 problem += pa - pb <= c, ''
                                 problem += pb - pa <= c, ''
-                            crossings.append(c)
+                            crossings.append(w_junc * c)
                     for o1, o2 in combinations(currentNode['order'], 2):
                         j1 = self.graph.edges[end, o1]
                         j2 = self.graph.edges[end, o2]

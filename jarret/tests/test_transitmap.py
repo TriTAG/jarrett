@@ -889,3 +889,57 @@ def test_link_head_to_tail_ends_closes_interlined_loop_and_survives_collapse():
     dummy.graph = tg.graph
     dummy._apply_edge_collapses([((2, e1), (3, e1))])
     assert "36" in dummy.graph.edges[(2, e0), (3, e2)]["routes"]
+
+
+def test_sort_routes_pushes_loop_crossings_to_branching_point():
+    """Unavoidable loop-reversal crossings are pushed to the deg-3 branch node, keeping deg-2 loop bends crossing-free."""
+    # Lollipop topology: stem 1 -- 2 (branch), loop 2 -- 3 -- 4 -- 2 with 3 routes going 1->2->3->4->2->1.
+    G = nx.MultiDiGraph()
+    coords = {1: (0.0, 0.0), 2: (0.0, 200.0), 3: (100.0, 300.0), 4: (-100.0, 300.0)}
+    for n, (x, y) in coords.items():
+        G.add_node(n, x=x, y=y)
+    for u, v in ((1, 2), (2, 3), (3, 4), (4, 2)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        ls_rev = LineString([coords[v], coords[u]])
+        G.add_edge(v, u, key=0, geom=ls_rev, length=ls_rev.length, terminal=False)
+
+    paths = {
+        "in_s": [(1, 2, 0), (2, 3, 0), (3, 4, 0)],
+        "out_s": [(4, 2, 0), (2, 1, 0)],
+    }
+    trips_rows = []
+    st_rows = []
+    for r in ("3", "22", "205"):
+        trips_rows.append({"route_id": r, "trip_id": f"{r}_in", "shape_id": "in_s", "block_id": f"b_{r}"})
+        trips_rows.append({"route_id": r, "trip_id": f"{r}_out", "shape_id": "out_s", "block_id": f"b_{r}"})
+        st_rows.append({"trip_id": f"{r}_in", "arrival_time": "08:00:00", "departure_time": "08:00:00"})
+        st_rows.append({"trip_id": f"{r}_out", "arrival_time": "08:15:00", "departure_time": "08:15:00"})
+    routes_df = pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in ("3", "22", "205")])
+    stops_df = pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.415, "stop_lon": -80.517}])
+    schedule = SimpleNamespace(
+        trips=pd.DataFrame(trips_rows),
+        stop_times=pd.DataFrame(st_rows),
+        routes=routes_df,
+        stops=stops_df,
+    )
+
+    tg = TransitGraph(G, paths, schedule)
+    m = SimpleMap(tg)
+
+    # At degree-2 loop bends 3 and 4, routes must preserve exact parallel order (0 inversions).
+    from jarret.util import fullEdge
+
+    for bend_node in (3, 4):
+        for edge in m.graph.edges:
+            if not m.graph.edges[edge]["junction"]:
+                continue
+            A, B = edge
+            if A[0] != bend_node:
+                continue
+            eA, eB = fullEdge(A), fullEdge(B)
+            seqA = m.graph.edges[eA]["sequence"]
+            seqB = m.graph.edges[eB]["sequence"]
+            in_seq = list(seqA) if A == eA[1] else list(reversed(seqA))
+            out_seq = list(seqB) if B == eB[0] else list(reversed(seqB))
+            assert in_seq == out_seq, f"Expected 0 crossings at deg-2 bend {bend_node}, got {in_seq} -> {out_seq}"
