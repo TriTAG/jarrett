@@ -374,7 +374,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--merge-gap",
         type=float,
-        default=24.0,
+        default=20.0,
         help="Merge side-by-side corridors separated by a narrow gap up to this "
         "width (m) into one edge; 0 disables.",
     )
