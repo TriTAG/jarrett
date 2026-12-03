@@ -441,13 +441,13 @@ class TransitGraph():
                    (u, v, i) != (x, y, j) and u != y):
                     A = edgeKey(u, v, i)
                     B = edgeKey(x, y, j)
-                    if r1 not in self.graph.edges[(v, A), (x, B)]['routes']:
-                        self.graph.edges[(v, A), (x, B)]['routes'][r1] = []
-                    jtrips = self.graph.edges[(v, A), (x, B)]['routes'][r1]
-                    if A < B:
-                        jtrips.append((str(t1.trip_id), 1))
-                    else:
-                        jtrips.append((str(t2.trip_id), -1))
+                    junc = self.graph.edges[(v, A), (x, B)]
+                    jtrips = junc['routes'].setdefault(r1, [])
+                    tid1, tid2 = str(t1.trip_id), str(t2.trip_id)
+                    direction = 1 if A < B else -1
+                    jtrips.append((tid1, direction))
+                    jtrips.append((tid2, direction))
+                    junc.setdefault('block_pairs', {}).setdefault(r1, set()).add((tid1, tid2))
 
 
 

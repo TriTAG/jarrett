@@ -764,3 +764,69 @@ def test_separate_parallel_corridors_pushes_smaller_path_away_from_wide_bundle()
     assert wide_geom.coords[0][0] == 0.0 and wide_geom.coords[-1][0] == 0.0
     mid_pt = small_geom.interpolate(0.5, normalized=True)
     assert mid_pt.distance(wide_geom) >= 40.0, f"Expected >= 40m separation, got {mid_pt.distance(wide_geom):.1f}m"
+
+
+def test_apply_edge_collapses_preserves_block_turnaround_across_chained_collapses():
+    """Same-route block turnaround survives collapsing short edges on both sides of the hub."""
+    # Chain: 1 --e0-- 2 --e1-- 3 (turnaround hub) --e2-- 4 --e3-- 5
+    # Plus an unrelated branch 2 --e_other-- 6 carrying a different trip of route "205".
+    G = nx.MultiDiGraph()
+    coords = {
+        1: (0.0, 0.0),
+        2: (100.0, 0.0),
+        3: (120.0, 0.0),
+        4: (140.0, 0.0),
+        5: (240.0, 0.0),
+        6: (100.0, 100.0),
+    }
+    for n, (x, y) in coords.items():
+        G.add_node(n, x=x, y=y)
+    for u, v in ((1, 2), (2, 3), (3, 4), (4, 5), (2, 6)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        ls_rev = LineString([coords[v], coords[u]])
+        G.add_edge(v, u, key=0, geom=ls_rev, length=ls_rev.length, terminal=False)
+
+    paths = {
+        "in_shape": [(1, 2, 0), (2, 3, 0)],
+        "out_shape": [(3, 4, 0), (4, 5, 0)],
+        "other_shape": [(6, 2, 0)],
+    }
+    trips_df = pd.DataFrame(
+        [
+            {"route_id": "205", "trip_id": "t_in", "shape_id": "in_shape", "block_id": "b1"},
+            {"route_id": "205", "trip_id": "t_out", "shape_id": "out_shape", "block_id": "b1"},
+            {"route_id": "205", "trip_id": "t_other", "shape_id": "other_shape", "block_id": "b2"},
+        ]
+    )
+    stop_times_df = pd.DataFrame(
+        [
+            {"trip_id": "t_in", "arrival_time": "08:00:00", "departure_time": "08:00:00"},
+            {"trip_id": "t_out", "arrival_time": "08:30:00", "departure_time": "08:30:00"},
+            {"trip_id": "t_other", "arrival_time": "09:00:00", "departure_time": "09:00:00"},
+        ]
+    )
+    schedule = SimpleNamespace(trips=trips_df, stop_times=stop_times_df, routes=pd.DataFrame())
+
+    tg = TransitGraph(G, paths, schedule)
+    e0, e1, e2, e3, e_other = (1, 2, 0), (2, 3, 0), (3, 4, 0), (4, 5, 0), (2, 6, 0)
+
+    # _linkBlocks should record both t_in and t_out plus the block_pairs entry at hub 3.
+    hub_junc = tg.graph.edges[(3, e1), (3, e2)]
+    hub_tids = {t[0] for t in hub_junc["routes"]["205"]}
+    assert hub_tids == {"t_in", "t_out"}
+    assert ("t_in", "t_out") in hub_junc["block_pairs"]["205"]
+
+    dummy = SimpleMap.__new__(SimpleMap)
+    dummy.graph = tg.graph
+
+    # Collapse e1 (inbound approach to hub): turnaround must survive on (2, e0) <-> (3, e2).
+    dummy._apply_edge_collapses([((2, e1), (3, e1))])
+    assert "205" in dummy.graph.edges[(2, e0), (3, e2)]["routes"]
+    # Unrelated branch e_other (t_other) must NOT be falsely linked to outbound e2.
+    assert "205" not in dummy.graph.edges[(2, e_other), (3, e2)]["routes"]
+
+    # Collapse e2 (outbound departure from hub): turnaround must STILL survive on (2, e0) <-> (4, e3).
+    dummy._apply_edge_collapses([((3, e2), (4, e2))])
+    assert "205" in dummy.graph.edges[(2, e0), (4, e3)]["routes"]
+    assert "205" not in dummy.graph.edges[(2, e_other), (4, e3)]["routes"]

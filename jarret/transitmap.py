@@ -661,29 +661,43 @@ class SimpleMap():
             for endA, endB in product(orderA, orderB):
                 if endA == endB:
                     continue
-                routesA = self.graph.edges[A, endA]['routes']
-                routesB = self.graph.edges[B, endB]['routes']
+                juncA = self.graph.edges[A, endA]
+                juncB = self.graph.edges[B, endB]
+                routesA = juncA['routes']
+                routesB = juncB['routes']
+                bpA = juncA.get('block_pairs', {})
+                bpB = juncB.get('block_pairs', {})
                 routes = {}
+                block_pairs = {}
                 for r in set(routesA).intersection(routesB).intersection(ab_routes):
                     tripsA = {t[0] for t in routesA[r]}
                     tripsB = {t[0] for t in routesB[r]}
                     common = tripsA.intersection(tripsB)
                     if common:
-                        routes[r] = [(tid, 1) for tid in sorted(common)]
+                        merged_trips = set(common)
+                        merged_bp = set()
+                        for t1, t2 in bpA.get(r, set()) | bpB.get(r, set()):
+                            if t1 in common or t2 in common:
+                                merged_trips.add(t1)
+                                merged_trips.add(t2)
+                                merged_bp.add((t1, t2))
+                        routes[r] = [(tid, 1) for tid in sorted(merged_trips)]
+                        if merged_bp:
+                            block_pairs[r] = merged_bp
                     elif not routesA[r] or not routesB[r]:
                         routes[r] = []
                 interlines = {}
                 pairsA = [
                     (r_end, r_ab)
                     for r_end, r_ab, _ in _junction_route_pairs(
-                        self.graph.edges[A, endA], endA, A
+                        juncA, endA, A
                     )
                     if r_ab in ab_routes
                 ]
                 pairsB = [
                     (r_ab, r_end)
                     for r_ab, r_end, _ in _junction_route_pairs(
-                        self.graph.edges[B, endB], B, endB
+                        juncB, B, endB
                     )
                     if r_ab in ab_routes
                 ]
@@ -697,12 +711,23 @@ class SimpleMap():
                             )
                             interlines[key] = interlines.get(key, 0) + 1
                 if (endA, endB) not in self.graph.edges:
-                    self.graph.add_edge(endA, endB, junction=True, routes=routes, interlines=interlines)
+                    self.graph.add_edge(
+                        endA,
+                        endB,
+                        junction=True,
+                        routes=routes,
+                        interlines=interlines,
+                        block_pairs=block_pairs,
+                    )
                 else:
                     if routes:
                         existing = self.graph.edges[endA, endB]['routes']
                         for r, tlist in routes.items():
                             existing.setdefault(r, []).extend(tlist)
+                    if block_pairs:
+                        existing_bp = self.graph.edges[endA, endB].setdefault('block_pairs', {})
+                        for r, bps in block_pairs.items():
+                            existing_bp.setdefault(r, set()).update(bps)
                     if interlines:
                         existing_il = self.graph.edges[endA, endB].setdefault('interlines', {})
                         for k, cnt in interlines.items():
