@@ -1,5 +1,7 @@
 # Agent Guidelines
 
+- Work in small atomic commits.
+
 ## Updating `e2e_test.geojson`
 
 After making changes that affect map generation, geometry, or styling:
