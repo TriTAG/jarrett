@@ -722,3 +722,45 @@ def test_resolve_corner_overshoots_fixes_inner_route_when_simplification_sharpen
         assert float(np.dot(info["dB"], u_chord)) > 0.3, f"Route {r} reversed at end"
     lengths = [by_route[r]["ls"].length for r in reversed(seq)]
     assert lengths == sorted(lengths), f"Expected monotonic lengths from inner to outer, got {lengths}"
+
+
+def test_separate_parallel_corridors_pushes_smaller_path_away_from_wide_bundle():
+    """A single-route parallel road crowded by a wide bundle is pushed out to ~1.75x spacing."""
+    e_wide = (1, 2, 0)
+    e_small = (3, 4, 0)
+    w1, w2 = (1, e_wide), (2, e_wide)
+    s1, s2 = (3, e_small), (4, e_small)
+
+    g = nx.Graph()
+    for n in (w1, w2, s1, s2):
+        g.add_node(n, order=[])
+    # Wide 3-route corridor (width=52m) along x=0, smaller 1-route corridor (width=13.87m)
+    # running parallel only 22m to the west (closer than half-widths + 0.75*totalThickness = 43.3m).
+    g.add_edge(
+        w1,
+        w2,
+        junction=False,
+        geom=LineString([(0.0, 0.0), (0.0, 300.0)]),
+        sequence=["202", "29", "12"],
+        width=52.0,
+    )
+    g.add_edge(
+        s1,
+        s2,
+        junction=False,
+        geom=LineString([(-22.0, 0.0), (-22.0, 300.0)]),
+        sequence=["30"],
+        width=13.87,
+    )
+
+    dummy = SimpleMap.__new__(SimpleMap)
+    dummy.graph = g
+    dummy.totalThickness = 13.87
+    dummy._separate_parallel_corridors()
+
+    wide_geom = g.edges[w1, w2]["geom"]
+    small_geom = g.edges[s1, s2]["geom"]
+    # Wide corridor stays anchored at x=0; smaller corridor bows west at its midpoint to >= 40m clearance.
+    assert wide_geom.coords[0][0] == 0.0 and wide_geom.coords[-1][0] == 0.0
+    mid_pt = small_geom.interpolate(0.5, normalized=True)
+    assert mid_pt.distance(wide_geom) >= 40.0, f"Expected >= 40m separation, got {mid_pt.distance(wide_geom):.1f}m"

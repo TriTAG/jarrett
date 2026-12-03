@@ -268,6 +268,7 @@ class SimpleMap():
         #     if route.route_color != '':
         #         self._placeRoute(route.route_id)
         self._findOffsets()
+        self._separate_parallel_corridors()
         self._collapseEdges()
 
     def _sortRoutes(self, timeLimit=30):
@@ -444,6 +445,195 @@ class SimpleMap():
                     offset += thickness / 2.
                     self.graph.edges[edge]['offsets'][route] = 0.0 if abs(offset) < 1e-9 else offset
                     offset += thickness / 2.
+
+    @staticmethod
+    def _densify_coords(coords, max_seg=25.0):
+        """Subdivide polyline segments longer than *max_seg* metres."""
+        out = [np.asarray(coords[0], dtype=float)]
+        for p0, p1 in zip(coords[:-1], coords[1:]):
+            a = np.asarray(p0, dtype=float)
+            b = np.asarray(p1, dtype=float)
+            seg_len = float(np.linalg.norm(b - a))
+            if seg_len > max_seg:
+                steps = int(math.ceil(seg_len / max_seg))
+                for k in range(1, steps + 1):
+                    out.append(a + (k / steps) * (b - a))
+            else:
+                out.append(b)
+        return out
+
+    @staticmethod
+    def _tangent_at_dist(geom, dist):
+        """Return unit tangent vector of *geom* at arc-length *dist*."""
+        eps = min(2.0, geom.length * 0.1)
+        d0 = max(0.0, dist - eps)
+        d1 = min(geom.length, dist + eps)
+        if d1 - d0 < 1e-6:
+            return np.array([1.0, 0.0])
+        p0 = np.array(geom.interpolate(d0).coords[0])
+        p1 = np.array(geom.interpolate(d1).coords[0])
+        v = p1 - p0
+        n = float(np.linalg.norm(v))
+        return v / n if n > 1e-9 else np.array([1.0, 0.0])
+
+    def _separate_parallel_corridors(self):
+        """Push smaller non-touching parallel corridors away from wider bundles to prevent crowding."""
+        non_junc = []
+        topo_node_edges = {}
+        for edge in self.graph.edges:
+            data = self.graph.edges[edge]
+            if data['junction'] or data.get('width', 0.0) <= 0.0:
+                continue
+            fe = fullEdge(edge[0])
+            if data['geom'].length < 1.0:
+                continue
+            non_junc.append(fe)
+            topo_node_edges.setdefault(fe[0][0], []).append(fe)
+            topo_node_edges.setdefault(fe[1][0], []).append(fe)
+
+        movable_nodes = {
+            u
+            for u, elist in topo_node_edges.items()
+            if len(elist) == 2 and all(self.graph.edges[fe]['geom'].length >= 60.0 for fe in elist)
+        }
+        topo_adj = {}
+        for fe in non_junc:
+            u, v = fe[0][0], fe[1][0]
+            topo_adj.setdefault(u, set()).add(v)
+            topo_adj.setdefault(v, set()).add(u)
+        bounds = {fe: self.graph.edges[fe]['geom'].bounds for fe in non_junc}
+        extra_gap = 0.75 * self.totalThickness
+
+        # Identify crowding wide edges for each smaller edge
+        crowders = {}
+        for e_small in non_junc:
+            d_small = self.graph.edges[e_small]
+            w_small = d_small['width']
+            g_small = d_small['geom']
+            if g_small.length < 60.0:
+                continue
+            bs = bounds[e_small]
+            nodes_s = {e_small[0][0], e_small[1][0]}
+            near_nodes_s = set(nodes_s)
+            for u in nodes_s:
+                near_nodes_s.update(topo_adj.get(u, ()))
+            for e_wide in non_junc:
+                if e_wide == e_small:
+                    continue
+                d_wide = self.graph.edges[e_wide]
+                w_wide = d_wide['width']
+                if w_wide <= w_small + 1e-6:
+                    continue
+                if not near_nodes_s.isdisjoint({e_wide[0][0], e_wide[1][0]}):
+                    continue
+                min_clear = 0.5 * (w_wide + w_small) + extra_gap
+                bw = bounds[e_wide]
+                if (
+                    bs[2] + min_clear < bw[0]
+                    or bw[2] + min_clear < bs[0]
+                    or bs[3] + min_clear < bw[1]
+                    or bw[3] + min_clear < bs[1]
+                ):
+                    continue
+                g_wide = d_wide['geom']
+                if g_small.distance(g_wide) >= min_clear or g_small.crosses(g_wide):
+                    continue
+                crowders.setdefault(e_small, []).append((e_wide, min_clear))
+
+        if not crowders:
+            return
+
+        node_pushes = {}
+        updated_pts = {}
+        for e_small, wide_list in crowders.items():
+            g_small = self.graph.edges[e_small]['geom']
+            pts = self._densify_coords(list(g_small.coords), max_seg=25.0)
+            n = len(pts)
+            cum_s = [0.0]
+            for a, b in zip(pts[:-1], pts[1:]):
+                cum_s.append(cum_s[-1] + float(np.linalg.norm(b - a)))
+            total_len = cum_s[-1]
+            start_fixed = e_small[0][0] not in movable_nodes
+            end_fixed = e_small[1][0] not in movable_nodes
+            new_pts = [p.copy() for p in pts]
+            displaced = [False] * n
+            for i, p in enumerate(pts):
+                if i == 0 and start_fixed:
+                    continue
+                if i == n - 1 and end_fixed:
+                    continue
+                taper = 1.0
+                if start_fixed:
+                    taper = min(taper, min(1.0, cum_s[i] / 35.0))
+                if end_fixed:
+                    taper = min(taper, min(1.0, (total_len - cum_s[i]) / 35.0))
+                if taper <= 1e-3:
+                    continue
+                if i == 0:
+                    t_s = pts[1] - pts[0]
+                elif i == n - 1:
+                    t_s = pts[-1] - pts[-2]
+                else:
+                    t_s = pts[i + 1] - pts[i - 1]
+                tn = float(np.linalg.norm(t_s))
+                t_s = t_s / tn if tn > 1e-9 else np.array([1.0, 0.0])
+
+                best_push = None
+                best_mag = 0.0
+                for e_wide, min_clear in wide_list:
+                    g_wide = self.graph.edges[e_wide]['geom']
+                    s_q = g_wide.project(Point(p))
+                    q = np.array(g_wide.interpolate(s_q).coords[0])
+                    vec = p - q
+                    dist = float(np.linalg.norm(vec))
+                    if dist >= min_clear or dist < 1e-3:
+                        continue
+                    t_w = self._tangent_at_dist(g_wide, s_q)
+                    if abs(float(np.dot(t_s, t_w))) < 0.5:
+                        continue
+                    need = min_clear - dist
+                    if need > best_mag:
+                        best_mag = need
+                        best_push = (vec / dist) * need
+                if best_push is not None:
+                    if i == 0:
+                        u = e_small[0][0]
+                        prev = node_pushes.get(u)
+                        if prev is None or best_mag > float(np.linalg.norm(prev)):
+                            node_pushes[u] = best_push
+                    elif i == n - 1:
+                        u = e_small[1][0]
+                        prev = node_pushes.get(u)
+                        if prev is None or best_mag > float(np.linalg.norm(prev)):
+                            node_pushes[u] = best_push
+                    else:
+                        new_pts[i] = p + best_push * taper
+                        displaced[i] = True
+
+            if any(displaced):
+                # Light smoothing on displaced interior vertices
+                smoothed = [p.copy() for p in new_pts]
+                for i in range(1, n - 1):
+                    if displaced[i]:
+                        smoothed[i] = 0.25 * new_pts[i - 1] + 0.5 * new_pts[i] + 0.25 * new_pts[i + 1]
+                updated_pts[e_small] = smoothed
+            elif e_small[0][0] in node_pushes or e_small[1][0] in node_pushes:
+                updated_pts[e_small] = new_pts
+
+        # Apply shared degree-2 node displacements to both incident edges
+        for u, push in node_pushes.items():
+            for fe in topo_node_edges[u]:
+                pts = updated_pts.get(fe)
+                if pts is None:
+                    pts = [np.asarray(c, dtype=float) for c in self.graph.edges[fe]['geom'].coords]
+                if fe[0][0] == u:
+                    pts[0] = pts[0] + push
+                if fe[1][0] == u:
+                    pts[-1] = pts[-1] + push
+                updated_pts[fe] = pts
+
+        for fe, pts in updated_pts.items():
+            self.graph.edges[fe]['geom'] = LineString([tuple(p) for p in pts])
 
     def _apply_edge_collapses(self, toKill):
         """Collapse short edges in *toKill* that do not share endpoints in this pass."""
