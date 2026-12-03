@@ -610,30 +610,41 @@ class SimpleMap():
                         new_pts[i] = p + best_push * taper
                         displaced[i] = True
 
-            if any(displaced):
-                # Light smoothing on displaced interior vertices
-                smoothed = [p.copy() for p in new_pts]
-                for i in range(1, n - 1):
-                    if displaced[i]:
-                        smoothed[i] = 0.25 * new_pts[i - 1] + 0.5 * new_pts[i] + 0.25 * new_pts[i + 1]
-                updated_pts[e_small] = smoothed
-            elif e_small[0][0] in node_pushes or e_small[1][0] in node_pushes:
-                updated_pts[e_small] = new_pts
+            if any(displaced) or e_small[0][0] in node_pushes or e_small[1][0] in node_pushes:
+                updated_pts[e_small] = (new_pts, displaced)
 
-        # Apply shared degree-2 node displacements to both incident edges
+        # Apply shared degree-2 node displacements to both incident edges first
         for u, push in node_pushes.items():
             for fe in topo_node_edges[u]:
-                pts = updated_pts.get(fe)
-                if pts is None:
-                    pts = [np.asarray(c, dtype=float) for c in self.graph.edges[fe]['geom'].coords]
+                entry = updated_pts.get(fe)
+                if entry is None:
+                    pts = self._densify_coords(list(self.graph.edges[fe]['geom'].coords), max_seg=25.0)
+                    disp = [False] * len(pts)
+                else:
+                    pts, disp = entry
                 if fe[0][0] == u:
                     pts[0] = pts[0] + push
+                    for k in range(1, min(3, len(pts) - 1)):
+                        disp[k] = True
                 if fe[1][0] == u:
                     pts[-1] = pts[-1] + push
-                updated_pts[fe] = pts
+                    for k in range(max(1, len(pts) - 3), len(pts) - 1):
+                        disp[k] = True
+                updated_pts[fe] = (pts, disp)
 
-        for fe, pts in updated_pts.items():
-            self.graph.edges[fe]['geom'] = LineString([tuple(p) for p in pts])
+        # Smooth displaced interior vertices (including transitions into moved degree-2 nodes)
+        for fe, (pts, disp) in updated_pts.items():
+            n = len(pts)
+            if n >= 3 and any(disp):
+                cur = [p.copy() for p in pts]
+                for _ in range(3):
+                    nxt = [p.copy() for p in cur]
+                    for i in range(1, n - 1):
+                        if disp[i]:
+                            nxt[i] = 0.25 * cur[i - 1] + 0.5 * cur[i] + 0.25 * cur[i + 1]
+                    cur = nxt
+                pts = cur
+            self.graph.edges[fe]['geom'] = LineString([tuple(p) for p in pts]).simplify(self.totalThickness / 2.)
 
     def _apply_edge_collapses(self, toKill):
         """Collapse short edges in *toKill* that do not share endpoints in this pass."""
