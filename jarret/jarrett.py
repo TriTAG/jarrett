@@ -198,6 +198,204 @@ def mergeColinearPassthroughs(G, paths, maxTurnDeg=30.0, maxSpanDeg=45.0):
     return G, cleaned_paths
 
 
+def collapseTerminalStations(
+    G,
+    paths,
+    schedule=None,
+    minRoutes=3,
+    clusterDist=180.0,
+    localRadius=100.0,
+    maxCyclePerimeter=400.0,
+    spurRadius=60.0,
+):
+    """Collapse two-sided multi-route terminal loops into a single central path.
+
+    Bus terminals built around two sides of a building (with two boundary
+    portals) often have routes looping around both sides and terminating at
+    separate bus-bay nodes, producing tangled overlapping paths. This detects
+    compact cyclic zones with at least *minRoutes* distinct terminating routes
+    and exactly two boundary portals, replaces the interior loop with a single
+    central hub node ``H`` connected to both portals, and rewrites all matched
+    paths through ``H``.
+    """
+    G = G.copy()
+    cleaned_paths = {sid: list(p) for sid, p in paths.items()}
+
+    shape_to_routes: dict[str, set[str]] = {}
+    if (
+        schedule is not None
+        and getattr(schedule, "trips", None) is not None
+        and not schedule.trips.empty
+    ):
+        trips = schedule.trips[["shape_id", "route_id"]].dropna().drop_duplicates()
+        for row in trips.itertuples(index=False):
+            shape_to_routes.setdefault(str(row.shape_id), set()).add(str(row.route_id))
+
+    # Build an undirected weighted simple graph from non-terminal road edges.
+    U = nx.Graph()
+    for u, v, _, d in G.edges(keys=True, data=True):
+        if d.get("terminal"):
+            continue
+        if u <= v:
+            length = d["geom"].length
+            if not U.has_edge(u, v) or length < U[u][v]["length"]:
+                U.add_edge(u, v, length=length)
+
+    term_routes_at_node: dict[int, set[str]] = {}
+    for sid, p in cleaned_paths.items():
+        if not p:
+            continue
+        routes = shape_to_routes.get(sid, {sid})
+        for node in (p[0][0], p[-1][1]):
+            if node in U:
+                term_routes_at_node.setdefault(node, set()).update(routes)
+
+    term_nodes = list(term_routes_at_node)
+    cluster_g = nx.Graph()
+    cluster_g.add_nodes_from(term_nodes)
+    for n in term_nodes:
+        dists = nx.single_source_dijkstra_path_length(
+            U, n, cutoff=clusterDist, weight="length"
+        )
+        for m in dists:
+            if m in term_routes_at_node and m > n:
+                cluster_g.add_edge(n, m)
+
+    next_id = max((n for n in G.nodes if isinstance(n, int)), default=0) + 1
+    collapsed_nodes: set[int] = set()
+
+    for comp in nx.connected_components(cluster_g):
+        comp_routes = set()
+        for n in comp:
+            comp_routes |= term_routes_at_node[n]
+        if len(comp_routes) < minRoutes:
+            continue
+
+        near: set[int] = set()
+        for n in comp:
+            if n in U:
+                dists = nx.single_source_dijkstra_path_length(
+                    U, n, cutoff=localRadius, weight="length"
+                )
+                near.update(dists)
+        sub = U.subgraph(near)
+        cycles = [
+            cyc
+            for cyc in nx.minimum_cycle_basis(sub)
+            if sum(U[a][b]["length"] for a, b in zip(cyc, cyc[1:] + [cyc[0]]))
+            <= maxCyclePerimeter
+            and (set(cyc) & comp)
+        ]
+        if not cycles:
+            continue
+
+        zone: set[int] = set()
+        for cyc in cycles:
+            zone.update(cyc)
+        for n in comp:
+            if n in zone or n not in sub:
+                continue
+            best_path = None
+            for z in zone:
+                if z not in sub:
+                    continue
+                try:
+                    sp = nx.shortest_path(sub, n, z, weight="length")
+                    sp_len = sum(U[a][b]["length"] for a, b in zip(sp[:-1], sp[1:]))
+                    if sp_len <= spurRadius and (
+                        best_path is None or sp_len < best_path[0]
+                    ):
+                        best_path = (sp_len, sp)
+                except nx.NetworkXNoPath:
+                    pass
+            if best_path is not None:
+                zone.update(best_path[1])
+
+        for zcomp in list(nx.connected_components(U.subgraph(zone))):
+            if zcomp & collapsed_nodes or not (zcomp <= set(G.nodes)):
+                continue
+            z_routes = set()
+            for n in zcomp:
+                z_routes |= term_routes_at_node.get(n, set())
+            if len(z_routes) < minRoutes:
+                continue
+
+            portals = sorted(
+                n for n in zcomp if any(nbr not in zcomp for nbr in U.neighbors(n))
+            )
+            # Only collapse two-sided terminal loops (2 portals) into a single
+            # straight spine p0 -- H -- p1; multi-portal (>2) hubs create
+            # high-degree star junctions with acute angles.
+            if len(portals) != 2:
+                continue
+            interior = zcomp - set(portals)
+            if not interior:
+                continue
+
+            p0, p1 = portals
+            hx = 0.5 * (G.nodes[p0]["x"] + G.nodes[p1]["x"])
+            hy = 0.5 * (G.nodes[p0]["y"] + G.nodes[p1]["y"])
+
+            hub = next_id
+            next_id += 1
+            collapsed_nodes.update(zcomp)
+
+            internal_edges = [
+                (u, v, k)
+                for u, v, k in G.edges(keys=True)
+                if u in zcomp and v in zcomp
+            ]
+            G.remove_edges_from(internal_edges)
+            G.remove_nodes_from(interior)
+            G.add_node(hub, x=hx, y=hy)
+
+            for portal in portals:
+                px, py = G.nodes[portal]["x"], G.nodes[portal]["y"]
+                ls_ph = LineString([(px, py), (hx, hy)])
+                ls_hp = LineString([(hx, hy), (px, py)])
+                G.add_edge(
+                    portal, hub, key=0, geom=ls_ph, length=ls_ph.length, terminal=False
+                )
+                G.add_edge(
+                    hub, portal, key=0, geom=ls_hp, length=ls_hp.length, terminal=False
+                )
+
+            for sid, path in cleaned_paths.items():
+                if not path:
+                    continue
+                if not any(u in zcomp or v in zcomp for u, v, _ in path):
+                    continue
+                new_p = []
+                idx = 0
+                m = len(path)
+                while idx < m:
+                    u, v, k = path[idx]
+                    if u in zcomp and v in zcomp:
+                        run_start = u
+                        j = idx
+                        while j < m and path[j][0] in zcomp and path[j][1] in zcomp:
+                            j += 1
+                        run_end = path[j - 1][1]
+                        starts_in = idx == 0
+                        ends_in = j == m
+                        if starts_in and ends_in:
+                            pass
+                        elif starts_in:
+                            new_p.append((hub, run_end, 0))
+                        elif ends_in:
+                            new_p.append((run_start, hub, 0))
+                        else:
+                            new_p.append((run_start, hub, 0))
+                            new_p.append((hub, run_end, 0))
+                        idx = j
+                    else:
+                        new_p.append((u, v, k))
+                        idx += 1
+                cleaned_paths[sid] = new_p
+
+    return G, cleaned_paths
+
+
 def getTopologyAndRoutes(
     routeLines,
     terminals,
@@ -420,6 +618,8 @@ def main(argv=None):
         with open(args.cache_file, "rb") as fp:
             G, shapePaths = pickle.load(fp)
 
+    G, shapePaths = collapseTerminalStations(G, shapePaths, schedule)
+    G, shapePaths = mergeColinearPassthroughs(G, shapePaths)
     TG = TransitGraph(G, shapePaths, schedule)
     M = SimpleMap(TG)
     M.renderAsJson(args.output)
