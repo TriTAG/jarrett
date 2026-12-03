@@ -830,3 +830,62 @@ def test_apply_edge_collapses_preserves_block_turnaround_across_chained_collapse
     dummy._apply_edge_collapses([((3, e2), (4, e2))])
     assert "205" in dummy.graph.edges[(2, e0), (4, e3)]["routes"]
     assert "205" not in dummy.graph.edges[(2, e_other), (4, e3)]["routes"]
+
+
+def test_link_head_to_tail_ends_closes_interlined_loop_and_survives_collapse():
+    """A route whose arriving and departing dangling ends meet at a hub closes cleanly even without same-route blocks."""
+    # Chain: 1 --e0-- 2 --e1-- 3 (hub) --e2-- 4
+    # Route "61" has same-route block b_61 at hub 3 (so 61 is not dangling).
+    # Route "36" is 100% interlined with 61 (b_a: 36_in -> 61_out; b_b: 61_in -> 36_out),
+    # leaving 36 with one arriving dangling end and one departing dangling end at hub 3.
+    G = nx.MultiDiGraph()
+    coords = {1: (0.0, 0.0), 2: (100.0, 0.0), 3: (120.0, 0.0), 4: (220.0, 0.0)}
+    for n, (x, y) in coords.items():
+        G.add_node(n, x=x, y=y)
+    for u, v in ((1, 2), (2, 3), (3, 4)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        ls_rev = LineString([coords[v], coords[u]])
+        G.add_edge(v, u, key=0, geom=ls_rev, length=ls_rev.length, terminal=False)
+
+    paths = {
+        "in_shape": [(1, 2, 0), (2, 3, 0)],
+        "out_shape": [(3, 4, 0)],
+    }
+    trips_df = pd.DataFrame(
+        [
+            {"route_id": "61", "trip_id": "t61_in", "shape_id": "in_shape", "block_id": "b_61"},
+            {"route_id": "61", "trip_id": "t61_out", "shape_id": "out_shape", "block_id": "b_61"},
+            {"route_id": "36", "trip_id": "t36_in", "shape_id": "in_shape", "block_id": "b_a"},
+            {"route_id": "61", "trip_id": "t61_out2", "shape_id": "out_shape", "block_id": "b_a"},
+            {"route_id": "61", "trip_id": "t61_in2", "shape_id": "in_shape", "block_id": "b_b"},
+            {"route_id": "36", "trip_id": "t36_out", "shape_id": "out_shape", "block_id": "b_b"},
+        ]
+    )
+    stop_times_df = pd.DataFrame(
+        [
+            {"trip_id": "t61_in", "arrival_time": "08:00:00", "departure_time": "08:00:00"},
+            {"trip_id": "t61_out", "arrival_time": "08:30:00", "departure_time": "08:30:00"},
+            {"trip_id": "t36_in", "arrival_time": "09:00:00", "departure_time": "09:00:00"},
+            {"trip_id": "t61_out2", "arrival_time": "09:30:00", "departure_time": "09:30:00"},
+            {"trip_id": "t61_in2", "arrival_time": "10:00:00", "departure_time": "10:00:00"},
+            {"trip_id": "t36_out", "arrival_time": "10:30:00", "departure_time": "10:30:00"},
+        ]
+    )
+    schedule = SimpleNamespace(trips=trips_df, stop_times=stop_times_df, routes=pd.DataFrame())
+
+    tg = TransitGraph(G, paths, schedule)
+    e0, e1, e2 = (1, 2, 0), (2, 3, 0), (3, 4, 0)
+
+    # Route 36 should be closed head-to-tail across hub 3.
+    hub_junc = tg.graph.edges[(3, e1), (3, e2)]
+    assert "36" in hub_junc["routes"]
+    assert ("t36_in", "t36_out") in hub_junc["block_pairs"]["36"]
+    assert not tg._is_dangling_end("36", (3, e1))
+    assert not tg._is_dangling_end("36", (3, e2))
+
+    # Collapsing short approach edge e1 must preserve route 36 on the merged junction.
+    dummy = SimpleMap.__new__(SimpleMap)
+    dummy.graph = tg.graph
+    dummy._apply_edge_collapses([((2, e1), (3, e1))])
+    assert "36" in dummy.graph.edges[(2, e0), (3, e2)]["routes"]
