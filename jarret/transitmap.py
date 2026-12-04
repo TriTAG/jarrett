@@ -333,6 +333,7 @@ class SimpleMap():
                     problem += s[r2] + 1 <= s[r1] + N * pre, ''
 
             c_ctr = count()
+            junc_ind = {}
             for edge in comp:
                 routes = edge_routes[edge]
                 rset = set(routes)
@@ -355,6 +356,17 @@ class SimpleMap():
                             )
                             if rA in rset and rB in other_rset
                         ]
+                        y = None
+                        if len(j_pairs) >= 2:
+                            jk = (end, other) if end <= other else (other, end)
+                            if jk not in junc_ind:
+                                y = LpVariable(f'y_{len(junc_ind)}', 0, 1, cat='Continuous')
+                                junc_ind[jk] = y
+                                # Small per-junction penalty concentrates unavoidable
+                                # loop crossings at one junction instead of scrambling
+                                # route order across multiple turns.
+                                crossings.append(0.25 * y)
+                            y = junc_ind[jk]
                         for (r1_a, r1_b), (r2_a, r2_b) in combinations(j_pairs, 2):
                             if r1_a == r2_a or r1_b == r2_b:
                                 continue
@@ -381,6 +393,8 @@ class SimpleMap():
                             else:
                                 problem += pa - pb <= c, ''
                                 problem += pb - pa <= c, ''
+                            if y is not None:
+                                problem += c <= y, ''
                             crossings.append(w_junc * c)
                     for o1, o2 in combinations(currentNode['order'], 2):
                         j1 = self.graph.edges[end, o1]

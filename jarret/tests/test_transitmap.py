@@ -943,3 +943,20 @@ def test_sort_routes_pushes_loop_crossings_to_branching_point():
             in_seq = list(seqA) if A == eA[1] else list(reversed(seqA))
             out_seq = list(seqB) if B == eB[0] else list(reversed(seqB))
             assert in_seq == out_seq, f"Expected 0 crossings at deg-2 bend {bend_node}, got {in_seq} -> {out_seq}"
+
+    # At branching node 2, all 3 unavoidable crossings must concentrate on ONE turn (0 on the other).
+    branch_crossing_juncs = 0
+    for edge in m.graph.edges:
+        if not m.graph.edges[edge]["junction"] or not m.graph.edges[edge]["routes"]:
+            continue
+        A, B = edge
+        if A[0] != 2:
+            continue
+        eA, eB = fullEdge(A), fullEdge(B)
+        seqA = m.graph.edges[eA]["sequence"]
+        seqB = m.graph.edges[eB]["sequence"]
+        in_seq = list(seqA) if A == eA[1] else list(reversed(seqA))
+        out_seq = list(seqB) if B == eB[0] else list(reversed(seqB))
+        if in_seq != out_seq:
+            branch_crossing_juncs += 1
+    assert branch_crossing_juncs == 1, f"Expected crossings on 1 branch turn, got {branch_crossing_juncs}"
