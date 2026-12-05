@@ -206,6 +206,130 @@ def _oriented_offset_curve(centre_geom, offset):
     return geom
 
 
+def _fit_fillet_off_sibling(str_pts, ptB, dB, radius):
+    """Build a *radius* circular fillet peeling off sibling curve *str_pts* onto ray *(ptB, dB)*.
+
+    *str_pts* must be oriented starting at the shared endpoint ``ptA``.
+    Returns ``(pts, ls)`` or ``None`` if no valid fillet fits.
+    """
+    if len(str_pts) < 2:
+        return None
+    str_arr = [np.asarray(p, dtype=float) for p in str_pts]
+    dB = np.asarray(dB, dtype=float)
+    ptB = np.asarray(ptB, dtype=float)
+
+    # Intersect line (ptB, dB) with polyline str_arr, tracking cumulative arc length.
+    cum = 0.0
+    hit = None
+    for i in range(len(str_arr) - 1):
+        p0, p1 = str_arr[i], str_arr[i + 1]
+        seg = p1 - p0
+        seg_len = float(np.linalg.norm(seg))
+        if seg_len < 1e-9:
+            continue
+        u_seg = seg / seg_len
+        denom = _cross2d(u_seg, dB)
+        if abs(denom) > 1e-6:
+            t_seg = _cross2d(ptB - p0, dB) / denom
+            if -1e-6 <= t_seg <= seg_len + 1e-6:
+                t_clamped = max(0.0, min(seg_len, t_seg))
+                c_pt = p0 + t_clamped * u_seg
+                dist_b = float(np.dot(ptB - c_pt, dB))
+                if dist_b > 1e-3:
+                    hit = (cum + t_clamped, c_pt, -u_seg, dist_b)
+                    break
+        cum += seg_len
+
+    if hit is None:
+        return None
+
+    s_hit, c_pt, d_str, dist_b = hit
+    sinAB = _cross2d(d_str, dB)
+    cosAB = float(np.dot(d_str, dB))
+    angle = float(np.arctan2(abs(sinAB), cosAB))
+    tan_half = float(np.tan(angle / 2.0))
+    if abs(sinAB) < 1e-6 or abs(tan_half) < 1e-6:
+        return None
+    setback = radius / tan_half
+    if s_hit < setback - 1e-3 or dist_b < setback - 1e-3:
+        return None
+
+    # Build prefix along str_arr up to s_end = s_hit - setback and capture exact local tangent.
+    s_end = max(0.0, s_hit - setback)
+    prefix = [str_arr[0]]
+    acc = 0.0
+    endA = str_arr[0]
+    u_end = -d_str
+    for i in range(len(str_arr) - 1):
+        p0, p1 = str_arr[i], str_arr[i + 1]
+        seg = p1 - p0
+        seg_len = float(np.linalg.norm(seg))
+        if seg_len < 1e-9:
+            continue
+        if acc + seg_len >= s_end - 1e-9:
+            frac = max(0.0, min(1.0, (s_end - acc) / seg_len))
+            endA = p0 + frac * seg
+            u_end = seg / seg_len
+            if np.linalg.norm(endA - prefix[-1]) > 1e-6:
+                prefix.append(endA)
+            break
+        prefix.append(p1)
+        acc += seg_len
+
+    # Intersect exact tangent at endA with ray (ptB, dB) so the arc starts at endA to machine precision.
+    denom2 = _cross2d(u_end, dB)
+    if abs(denom2) < 1e-6:
+        return None
+    d_a = _cross2d(ptB - endA, dB) / denom2
+    c_pt2 = endA + d_a * u_end
+    d_b = float(np.dot(ptB - c_pt2, dB))
+    if d_a <= 1e-3 or d_b <= 1e-3:
+        return None
+
+    d_str2 = -u_end
+    sinAB2 = _cross2d(d_str2, dB)
+    cosAB2 = float(np.dot(d_str2, dB))
+    angle2 = float(np.arctan2(abs(sinAB2), cosAB2))
+    tan_half2 = float(np.tan(angle2 / 2.0))
+    if abs(sinAB2) < 1e-6 or abs(tan_half2) < 1e-6:
+        return None
+    # Use r_eff so the arc begins exactly at endA without overshooting ptB.
+    setback2 = min(d_a, d_b)
+    if setback2 < d_a - 1e-3:
+        return None
+    r_eff = d_a * tan_half2
+
+    right = sinAB2 > 0
+    if right:
+        dAR = np.array([-d_str2[1], d_str2[0]])
+        dBR = np.array([dB[1], -dB[0]])
+        angleA = np.arctan2(-dAR[1], -dAR[0])
+        angleB = np.arctan2(-dBR[1], -dBR[0])
+        if angleB > angleA:
+            angleB -= 2.0 * np.pi
+    else:
+        dAR = np.array([d_str2[1], -d_str2[0]])
+        dBR = np.array([-dB[1], dB[0]])
+        angleA = np.arctan2(-dAR[1], -dAR[0])
+        angleB = np.arctan2(-dBR[1], -dBR[0])
+        if angleB < angleA:
+            angleB += 2.0 * np.pi
+    if abs(angleA - angleB) > np.pi + 1e-3:
+        return None
+
+    centre = endA + r_eff * dAR
+    steps = max(2, int(abs(angleA - angleB) * 4))
+    angles = np.linspace(angleA, angleB, steps + 2)
+    arc_pts = [centre + np.array([r_eff * np.cos(a), r_eff * np.sin(a)]) for a in angles]
+    arc_pts[0] = endA
+
+    pts = arc_pts + [ptB]
+    ls = LineString(pts)
+    if not ls.is_simple:
+        return None
+    return pts, ls
+
+
 def _fit_non_crossing_bezier(ptA, dA, ptB, dB, obstacles):
     """Find a smooth C1 cubic Bézier from *(ptA, -dA)* to *(ptB, dB)* avoiding *obstacles*.
 
@@ -1445,10 +1569,62 @@ class SimpleMap():
             by_node_route.setdefault((info['B'], info['routeB']), []).append((key, info['A'], info['routeA']))
             by_junc.setdefault(edge, []).append(key)
 
+        # Pass 1: peel circular-arc turns cleanly off curved straight-through siblings at minRadius.
+        filleted = set()
+        for (shared_node, _), inc in by_node_route.items():
+            if len(inc) < 2:
+                continue
+            for (k1, _, _), (k2, _, _) in combinations(inc, 2):
+                if not _curves_strictly_cross(junc_curves[k1]['ls'], junc_curves[k2]['ls']):
+                    continue
+                for k_adj, k_other_pair in ((k1, k2), (k2, k1)):
+                    info = junc_curves[k_adj]
+                    info_sib = junc_curves[k_other_pair]
+                    if info['used_fallback'] or not info_sib['used_fallback']:
+                        continue
+                    edge_adj = k_adj[0]
+                    str_pts = (
+                        info_sib['pts']
+                        if shared_node == info_sib['A']
+                        else list(reversed(info_sib['pts']))
+                    )
+                    if shared_node == info['A']:
+                        fillet = _fit_fillet_off_sibling(
+                            str_pts, info['ptB'], info['dB'], self.minRadius
+                        )
+                    elif shared_node == info['B']:
+                        fillet = _fit_fillet_off_sibling(
+                            str_pts, info['ptA'], info['dA'], self.minRadius
+                        )
+                        if fillet is not None:
+                            rev_pts = list(reversed(fillet[0]))
+                            fillet = (rev_pts, LineString(rev_pts))
+                    else:
+                        fillet = None
+                    if fillet is None:
+                        continue
+                    obstacles = [info_sib['ls']]
+                    for end_node, end_route in ((info['A'], info['routeA']), (info['B'], info['routeB'])):
+                        own_seg = (fullEdge(end_node), end_route)
+                        if own_seg in seg_geoms:
+                            obstacles.append(seg_geoms[own_seg])
+                    for k_other in by_junc.get(edge_adj, ()):
+                        if k_other != k_adj and not self._curves_topologically_cross(info, junc_curves[k_other]):
+                            obstacles.append(junc_curves[k_other]['ls'])
+                    fillet_tail = LineString(fillet[0][1:]) if len(fillet[0]) >= 3 else fillet[1]
+                    if not any(fillet_tail.crosses(obs) for obs in obstacles):
+                        info['pts'], info['ls'] = fillet
+                        info['used_fallback'] = False
+                        filleted.add(k_adj)
+                        break
+
+        # Pass 2: Bézier fallback for any remaining sibling-branch crossings.
         for (_, _), inc in by_node_route.items():
             if len(inc) < 2:
                 continue
             for (k1, _, _), (k2, _, _) in combinations(inc, 2):
+                if k1 in filleted or k2 in filleted:
+                    continue
                 if not _curves_strictly_cross(junc_curves[k1]['ls'], junc_curves[k2]['ls']):
                     continue
                 order = sorted(

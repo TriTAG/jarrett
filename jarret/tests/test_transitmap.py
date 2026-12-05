@@ -1130,6 +1130,31 @@ def test_resolve_branch_crossings_ignores_topologically_crossing_peers():
 
     dummy = SimpleMap.__new__(SimpleMap)
     dummy.graph = g
+    dummy.minRadius = 10.0
     dummy._resolve_branch_crossings(junc_curves, {})
 
     assert not _curves_strictly_cross(junc_curves[k_str]["ls"], junc_curves[k_turn]["ls"])
+    # Both turning branches should preserve a tight circular arc (used_fallback=False).
+    assert not junc_curves[k_turn]["used_fallback"]
+
+
+def test_fit_fillet_off_sibling_handles_two_sided_branch_at_min_radius():
+    """Both north and south branches peeling off a curved straight-through sibling get min-radius fillets."""
+    from jarret.transitmap import _curves_strictly_cross, _cubic_bezier_points, _fit_fillet_off_sibling
+
+    # Gently curved north-south straight-through sibling from (0, 0) to (10, 200).
+    pt_s = np.array([0.0, 0.0])
+    pt_n = np.array([10.0, 200.0])
+    str_pts = _cubic_bezier_points(pt_s, np.array([0.0, 70.0]), np.array([10.0, 130.0]), pt_n)
+    str_ls = LineString(str_pts)
+
+    # Eastbound branch approaching from (120, 100) along (-1, 0) (so dB = (1, 0)).
+    pt_e = np.array([120.0, 100.0])
+    dB = np.array([1.0, 0.0])
+
+    fillet_s = _fit_fillet_off_sibling(str_pts, pt_e, dB, radius=10.0)
+    fillet_n = _fit_fillet_off_sibling(list(reversed(str_pts)), pt_e, dB, radius=10.0)
+    assert fillet_s is not None and fillet_n is not None
+    assert not _curves_strictly_cross(fillet_s[1], str_ls)
+    assert not _curves_strictly_cross(fillet_n[1], str_ls)
+    assert not fillet_s[1].crosses(fillet_n[1])
