@@ -533,3 +533,60 @@ def test_collapse_roundabouts_consecutive_and_skips_uturn():
     )
     assert 1 in cg_cap and 2 in cg_cap
     assert cpaths_cap == paths
+
+
+def test_collapse_roundabouts_absorbs_approach_flares():
+    """Approach-flare Y-junctions sitting just outside the buffered roundabout
+    polygon (e.g. 5m past bufferRadius) are absorbed when they connect to >=2
+    interior nodes, collapsing a 4-way roundabout cleanly to one hub.
+    """
+    g = nx.MultiDiGraph()
+    coords = {
+        # External approaches
+        100: (-200.0, 0.0),   # west
+        101: (200.0, 0.0),    # east
+        102: (0.0, 200.0),    # north
+        103: (0.0, -200.0),   # south
+        # Interior ring nodes (inside r=20 + buffer=15 -> 35m)
+        1: (-25.0, 0.0),
+        2: (0.0, -25.0),
+        3: (22.0, 15.0),
+        # Approach-flare Y-junctions just outside r=35m (at 40m -> 5m outside filled)
+        4: (40.0, 0.0),       # east flare connecting to 2 and 3
+        5: (0.0, 40.0),       # north flare connecting to 1 and 3
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [
+        (100, 1), (1, 2), (2, 103),
+        (2, 4), (4, 101), (4, 3),
+        (3, 5), (5, 102), (5, 1),
+    ]:
+        ls = LineString([coords[u], coords[v]])
+        rev = LineString([coords[v], coords[u]])
+        g.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g.add_edge(v, u, key=0, geom=rev, length=rev.length, terminal=False)
+
+    paths = {
+        "ew": [(100, 1, 0), (1, 2, 0), (2, 4, 0), (4, 101, 0)],
+        "ns": [(102, 5, 0), (5, 1, 0), (1, 2, 0), (2, 103, 0)],
+        "ne": [(101, 4, 0), (4, 3, 0), (3, 5, 0), (5, 102, 0)],
+        "turn": [(100, 1, 0), (1, 2, 0), (2, 103, 0)],
+    }
+    rbs = _roundabout_ring(0.0, 0.0, r=20.0)
+
+    cg, cpaths = collapseRoundabouts(g, paths, rbs, bufferRadius=15.0, flareMargin=15.0)
+    for interior in (1, 2, 3, 4, 5):
+        assert interior not in cg
+    hubs = [n for n in cg.nodes if n not in {100, 101, 102, 103}]
+    assert len(hubs) == 1
+    h = hubs[0]
+    assert cpaths["ew"] == [(100, h, 0), (h, 101, 0)]
+    assert cpaths["ns"] == [(102, h, 0), (h, 103, 0)]
+    assert cpaths["ne"] == [(101, h, 0), (h, 102, 0)]
+    assert cpaths["turn"] == [(100, h, 0), (h, 103, 0)]
+
+    # With flareMargin=0, the conflict on flare nodes 4 & 5 skips the roundabout
+    cg0, cpaths0 = collapseRoundabouts(g, paths, rbs, bufferRadius=15.0, flareMargin=0.0)
+    assert 4 in cg0 and 5 in cg0
+    assert cpaths0 == paths

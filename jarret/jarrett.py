@@ -58,10 +58,22 @@ def getScheduleAndShapes(
         with open(roadsPath, encoding="utf-8") as fp:
             roads = json.load(fp)
         for road in roads["features"]:
-            if road["properties"].get("CartoClass") == "Roundabout":
-                lngs, lats = zip(*road["geometry"]["coordinates"])
-                xs, ys = _WGS84_TO_UTM17.transform(lngs, lats)
-                roundabouts.append(LineString(list(zip(xs, ys))))
+            props = road.get("properties") or {}
+            if props.get("LifeStatus") == "Retired":
+                continue
+            if props.get("Roundabout") == "Yes" or props.get("CartoClass") == "Roundabout":
+                geom = road.get("geometry")
+                if not geom or not geom.get("coordinates"):
+                    continue
+                coord_lists = (
+                    geom["coordinates"]
+                    if geom["type"] == "MultiLineString"
+                    else [geom["coordinates"]]
+                )
+                for coords in coord_lists:
+                    lngs, lats = zip(*coords)
+                    xs, ys = _WGS84_TO_UTM17.transform(lngs, lats)
+                    roundabouts.append(LineString(list(zip(xs, ys))))
 
     return schedule, linestrings, terminals, roundabouts
 
@@ -911,7 +923,9 @@ def collapseMultiPortalTerminals(
     return G, cleaned_paths
 
 
-def collapseRoundabouts(G, paths, roundabouts, bufferRadius=15.0, maxApproaches=4):
+def collapseRoundabouts(
+    G, paths, roundabouts, bufferRadius=15.0, maxApproaches=4, flareMargin=15.0
+):
     """Collapse roundabout Voronoi skeleton interiors into single hub intersections.
 
     The medial-axis skeleton of a buffered roundabout often contains multiple
@@ -921,6 +935,10 @@ def collapseRoundabouts(G, paths, roundabouts, bufferRadius=15.0, maxApproaches=
     roundabout boundary so it connects cleanly to the hub — eliminates short
     interior stubs and lets :func:`mergeColinearPassthroughs` straighten
     two-way through corridors across roundabouts.
+
+    Approach-flare Y-junctions that sit just outside the buffered roundabout
+    polygon (within *flareMargin* metres) and connect to at least two interior
+    nodes are absorbed into the roundabout interior before collapsing.
 
     Roundabouts with more than *maxApproaches* distinct transit approaches are
     skipped to avoid creating high-degree acute-angle star junctions.
@@ -969,6 +987,29 @@ def collapseRoundabouts(G, paths, roundabouts, bufferRadius=15.0, maxApproaches=
         used_in = in_all & used_nodes
         if not used_in or (used_in & term_nodes):
             continue
+
+        # Absorb nearby approach-flare Y-junctions that sit just outside the
+        # buffered roundabout footprint but connect to >=2 interior nodes.
+        while flareMargin > 0:
+            nbr_counts: dict[int, int] = {}
+            for p in used_in:
+                for nbr in set(G.successors(p)) | set(G.predecessors(p)):
+                    if nbr in in_all or nbr in term_nodes:
+                        continue
+                    if (min(p, nbr), max(p, nbr)) not in used_edges:
+                        continue
+                    nbr_counts[nbr] = nbr_counts.get(nbr, 0) + 1
+            absorbed = {
+                nbr
+                for nbr, cnt in nbr_counts.items()
+                if cnt >= 2
+                and filled.distance(Point(G.nodes[nbr]["x"], G.nodes[nbr]["y"]))
+                <= flareMargin
+            }
+            if not absorbed:
+                break
+            in_all |= absorbed
+            used_in |= absorbed
 
         approaches: dict[int, LineString] = {}
         conflict = False
