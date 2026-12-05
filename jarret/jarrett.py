@@ -13,7 +13,8 @@ import network_topology as nt
 import networkx as nx
 import numpy as np
 import pyproj
-from shapely.geometry import LineString, Point
+from shapely.geometry import LineString, Point, Polygon
+from shapely.ops import unary_union
 
 from .graph import TransitGraph
 from .gtfs import DEFAULT_CACHE_DIR, DEFAULT_FEED_URLS, get_shape_points, load_feeds
@@ -838,6 +839,154 @@ def collapseMultiPortalTerminals(
     return G, cleaned_paths
 
 
+def collapseRoundabouts(G, paths, roundabouts, bufferRadius=15.0, maxApproaches=4):
+    """Collapse roundabout Voronoi skeleton interiors into single hub intersections.
+
+    The medial-axis skeleton of a buffered roundabout often contains multiple
+    short angled edges and dead-end spurs inside the roundabout footprint.
+    Replacing every node inside each filled, buffered roundabout polygon with
+    a single centroid hub — and trimming each approaching edge at the
+    roundabout boundary so it connects cleanly to the hub — eliminates short
+    interior stubs and lets :func:`mergeColinearPassthroughs` straighten
+    two-way through corridors across roundabouts.
+
+    Roundabouts with more than *maxApproaches* distinct transit approaches are
+    skipped to avoid creating high-degree acute-angle star junctions.
+    """
+    if not roundabouts:
+        return G, paths
+
+    G = G.copy()
+    cleaned_paths = {sid: list(p) for sid, p in paths.items()}
+
+    rb_union = unary_union([ls.buffer(bufferRadius) for ls in roundabouts])
+    if rb_union.is_empty:
+        return G, cleaned_paths
+    if rb_union.geom_type == "Polygon":
+        rb_polys = [rb_union]
+    elif rb_union.geom_type == "MultiPolygon":
+        rb_polys = list(rb_union.geoms)
+    else:
+        rb_polys = [g for g in getattr(rb_union, "geoms", []) if g.geom_type == "Polygon"]
+
+    next_id = max((n for n in G.nodes if isinstance(n, int)), default=0) + 1
+
+    for poly in rb_polys:
+        filled = Polygon(poly.exterior)
+        in_all = {
+            n
+            for n, d in G.nodes(data=True)
+            if filled.contains(Point(d["x"], d["y"]))
+        }
+        if not in_all:
+            continue
+
+        used_nodes: set[int] = set()
+        used_edges: set[tuple[int, int]] = set()
+        term_nodes: set[int] = set()
+        for p in cleaned_paths.values():
+            if not p:
+                continue
+            term_nodes.add(p[0][0])
+            term_nodes.add(p[-1][1])
+            for u, v, _ in p:
+                used_nodes.add(u)
+                used_nodes.add(v)
+                used_edges.add((min(u, v), max(u, v)))
+
+        used_in = in_all & used_nodes
+        if not used_in or (used_in & term_nodes):
+            continue
+
+        approaches: dict[int, LineString] = {}
+        conflict = False
+        for p in used_in:
+            for nbr in set(G.successors(p)) | set(G.predecessors(p)):
+                if nbr in in_all:
+                    continue
+                if (min(p, nbr), max(p, nbr)) not in used_edges:
+                    continue
+                if nbr in approaches:
+                    conflict = True
+                    break
+                if G.has_edge(nbr, p):
+                    k0 = next(iter(G[nbr][p]))
+                    g = G[nbr][p][k0]["geom"]
+                else:
+                    k0 = next(iter(G[p][nbr]))
+                    g = LineString(list(reversed(G[p][nbr][k0]["geom"].coords)))
+                approaches[nbr] = g
+            if conflict:
+                break
+
+        if conflict or len(approaches) < 2 or len(approaches) > maxApproaches:
+            continue
+
+        # Skip roundabouts where any path makes a U-turn (exiting back out its entry approach).
+        has_uturn = False
+        for p in cleaned_paths.values():
+            i = 0
+            m = len(p)
+            while i < m:
+                if p[i][0] not in in_all and p[i][1] in in_all:
+                    entry = p[i][0]
+                    j = i + 1
+                    while j < m and p[j][1] in in_all:
+                        j += 1
+                    if j >= m or p[j][1] == entry:
+                        has_uturn = True
+                        break
+                    i = j + 1
+                else:
+                    i += 1
+            if has_uturn:
+                break
+        if has_uturn:
+            continue
+
+        cx, cy = float(filled.centroid.x), float(filled.centroid.y)
+        hub = next_id
+        next_id += 1
+        G.remove_nodes_from(in_all)
+        G.add_node(hub, x=cx, y=cy)
+
+        for out_nbr, g in approaches.items():
+            coords = list(g.coords)
+            outside = [coords[0]]
+            for pt in coords[1:]:
+                if filled.contains(Point(pt)):
+                    break
+                outside.append(pt)
+            new_coords = outside + [(cx, cy)]
+            ls_in = LineString(new_coords)
+            ls_out = LineString(list(reversed(new_coords)))
+            G.add_edge(out_nbr, hub, key=0, geom=ls_in, length=ls_in.length, terminal=False)
+            G.add_edge(hub, out_nbr, key=0, geom=ls_out, length=ls_out.length, terminal=False)
+
+        for sid, p in cleaned_paths.items():
+            if not p or not any(u in in_all or v in in_all for u, v, _ in p):
+                continue
+            new_p = []
+            i = 0
+            m = len(p)
+            while i < m:
+                if p[i][0] not in in_all and p[i][1] in in_all:
+                    entry = p[i][0]
+                    j = i + 1
+                    while j < m and p[j][1] in in_all:
+                        j += 1
+                    exit_node = p[j][1]
+                    new_p.append((entry, hub, 0))
+                    new_p.append((hub, exit_node, 0))
+                    i = j + 1
+                else:
+                    new_p.append(p[i])
+                    i += 1
+            cleaned_paths[sid] = new_p
+
+    return G, cleaned_paths
+
+
 def getTopologyAndRoutes(
     routeLines,
     terminals,
@@ -1062,6 +1211,7 @@ def main(argv=None):
 
     G, shapePaths = collapseTerminalStations(G, shapePaths, schedule)
     G, shapePaths = collapseMultiPortalTerminals(G, shapePaths, schedule)
+    G, shapePaths = collapseRoundabouts(G, shapePaths, roundabouts)
     G, shapePaths = mergeColinearPassthroughs(G, shapePaths)
     TG = TransitGraph(G, shapePaths, schedule)
     M = SimpleMap(TG)

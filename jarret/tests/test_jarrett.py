@@ -7,6 +7,7 @@ from shapely.geometry import LineString
 
 from ..jarrett import (
     collapseMultiPortalTerminals,
+    collapseRoundabouts,
     collapseTerminalStations,
     mergeColinearPassthroughs,
     parse_args,
@@ -292,3 +293,117 @@ def test_collapse_multi_portal_terminals_builds_mated_platform():
     # All routes terminate at midpoint M from opposite ends W and E.
     assert cpaths["w1"][-1] == (w_node, m_node, 0)
     assert cpaths["e1"][-1] == (e_node, m_node, 0)
+
+
+def _roundabout_ring(cx: float, cy: float, r: float = 20.0) -> list[LineString]:
+    import math
+
+    pts = [
+        (cx + r * math.cos(2 * math.pi * i / 16), cy + r * math.sin(2 * math.pi * i / 16))
+        for i in range(17)
+    ]
+    return [LineString(pts)]
+
+
+def test_collapse_roundabouts_three_way_and_through():
+    """Three-way roundabout collapses interior zigzags and spurs to one hub;
+    two-way through-roundabout subsequently merges into a single straight edge.
+    """
+    g = nx.MultiDiGraph()
+    coords = {
+        # External nodes
+        100: (-200.0, 0.0),   # west approach
+        101: (200.0, 0.0),    # east approach
+        102: (0.0, -200.0),   # south approach
+        # Interior roundabout skeleton nodes (inside r=20 + buffer=15 -> 35m)
+        1: (-25.0, 5.0),      # west perimeter kink
+        2: (-5.0, 12.0),      # zigzag interior
+        3: (5.0, -8.0),       # zigzag interior
+        4: (25.0, -4.0),      # east perimeter kink
+        5: (3.0, -24.0),      # south perimeter kink
+        6: (0.0, 26.0),       # unused north spur
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+
+    # Give west approach an intermediate outside vertex that should be preserved
+    west_ls = LineString([(-200.0, 0.0), (-80.0, 5.0), (-25.0, 5.0)])
+    g.add_edge(100, 1, key=0, geom=west_ls, length=west_ls.length, terminal=False)
+    g.add_edge(1, 100, key=0, geom=LineString(list(reversed(west_ls.coords))), length=west_ls.length, terminal=False)
+
+    for u, v in [(1, 2), (2, 3), (3, 4), (4, 101), (3, 5), (5, 102), (2, 6)]:
+        ls = LineString([coords[u], coords[v]])
+        rev = LineString([coords[v], coords[u]])
+        g.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g.add_edge(v, u, key=0, geom=rev, length=rev.length, terminal=False)
+
+    paths = {
+        "thru": [(100, 1, 0), (1, 2, 0), (2, 3, 0), (3, 4, 0), (4, 101, 0)],
+        "turn": [(100, 1, 0), (1, 2, 0), (2, 3, 0), (3, 5, 0), (5, 102, 0)],
+    }
+    rbs = _roundabout_ring(0.0, 0.0, r=20.0)
+
+    cg, cpaths = collapseRoundabouts(g, paths, rbs, bufferRadius=15.0)
+    for interior in (1, 2, 3, 4, 5, 6):
+        assert interior not in cg
+    hubs = [n for n in cg.nodes if n not in {100, 101, 102}]
+    assert len(hubs) == 1
+    h = hubs[0]
+    assert abs(cg.nodes[h]["x"]) < 1e-3
+    assert abs(cg.nodes[h]["y"]) < 1e-3
+    # Outside vertex (-80, 5) preserved on west approach; interior kink (-25, 5) dropped
+    west_coords = list(cg[100][h][0]["geom"].coords)
+    assert (-80.0, 5.0) in west_coords
+    assert (-25.0, 5.0) not in west_coords
+    assert cpaths["thru"] == [(100, h, 0), (h, 101, 0)]
+    assert cpaths["turn"] == [(100, h, 0), (h, 102, 0)]
+
+    # If only the through route exists, mergeColinearPassthroughs straightens it into 1 edge
+    cg2, cpaths2 = collapseRoundabouts(g, {"thru": paths["thru"]}, rbs, bufferRadius=15.0)
+    mg2, mpaths2 = mergeColinearPassthroughs(cg2, cpaths2)
+    assert mpaths2["thru"] == [(100, 101, 0)]
+
+
+def test_collapse_roundabouts_consecutive_and_skips_uturn():
+    """Consecutive roundabouts share an edge that re-attaches hub-to-hub,
+    while a roundabout with a U-turn is left untouched.
+    """
+    g = nx.MultiDiGraph()
+    coords = {
+        100: (-200.0, 0.0),
+        1: (-20.0, 5.0),    # RB1 west
+        2: (20.0, -5.0),    # RB1 east
+        3: (180.0, 5.0),    # RB2 west (center at x=200)
+        4: (220.0, -5.0),   # RB2 east
+        101: (400.0, 0.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(100, 1), (1, 2), (2, 3), (3, 4), (4, 101)]:
+        ls = LineString([coords[u], coords[v]])
+        rev = LineString([coords[v], coords[u]])
+        g.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g.add_edge(v, u, key=0, geom=rev, length=rev.length, terminal=False)
+
+    rbs = _roundabout_ring(0.0, 0.0, r=20.0) + _roundabout_ring(200.0, 0.0, r=20.0)
+    paths = {"s1": [(100, 1, 0), (1, 2, 0), (2, 3, 0), (3, 4, 0), (4, 101, 0)]}
+
+    cg, cpaths = collapseRoundabouts(g, paths, rbs, bufferRadius=15.0)
+    assert len(cpaths["s1"]) == 3
+    h1 = cpaths["s1"][0][1]
+    h2 = cpaths["s1"][1][1]
+    assert cpaths["s1"] == [(100, h1, 0), (h1, h2, 0), (h2, 101, 0)]
+    assert cg.has_edge(h1, h2, 0)
+
+    # U-turn at RB1: should skip RB1
+    uturn_paths = {"u": [(100, 1, 0), (1, 2, 0), (2, 1, 0), (1, 100, 0)]}
+    cg_u, cpaths_u = collapseRoundabouts(g, uturn_paths, _roundabout_ring(0.0, 0.0, r=20.0))
+    assert 1 in cg_u and 2 in cg_u
+    assert cpaths_u == uturn_paths
+
+    # Roundabout exceeding maxApproaches is skipped
+    cg_cap, cpaths_cap = collapseRoundabouts(
+        g, paths, _roundabout_ring(0.0, 0.0, r=20.0), maxApproaches=1
+    )
+    assert 1 in cg_cap and 2 in cg_cap
+    assert cpaths_cap == paths
