@@ -478,8 +478,10 @@ def collapseMultiPortalTerminals(
     minRoutes=10,
     minPortals=4,
     clusterDist=180.0,
-    localRadius=210.0,
+    euclidClusterDist=80.0,
+    localRadius=250.0,
     maxCyclePerimeter=900.0,
+    adjCyclePerimeter=400.0,
     spurRadius=60.0,
     platformHalfLength=100.0,
     closePortalDist=55.0,
@@ -548,6 +550,14 @@ def collapseMultiPortalTerminals(
         for m in dists:
             if m in term_routes_at_node and m > n:
                 cluster_g.add_edge(n, m)
+    if euclidClusterDist > 0:
+        for i in range(len(term_nodes)):
+            n = term_nodes[i]
+            xn, yn = G.nodes[n]["x"], G.nodes[n]["y"]
+            for j in range(i + 1, len(term_nodes)):
+                m = term_nodes[j]
+                if math.hypot(xn - G.nodes[m]["x"], yn - G.nodes[m]["y"]) <= euclidClusterDist:
+                    cluster_g.add_edge(n, m)
 
     def _add_bi_edge(u: int, v: int) -> None:
         p1 = (G.nodes[u]["x"], G.nodes[u]["y"])
@@ -575,12 +585,17 @@ def collapseMultiPortalTerminals(
                 )
                 near.update(dists)
         sub = U.subgraph(near)
+        all_cycles = [
+            (
+                cyc,
+                sum(U[a][b]["length"] for a, b in zip(cyc, cyc[1:] + [cyc[0]])),
+            )
+            for cyc in nx.minimum_cycle_basis(sub)
+        ]
         cycles = [
             cyc
-            for cyc in nx.minimum_cycle_basis(sub)
-            if sum(U[a][b]["length"] for a, b in zip(cyc, cyc[1:] + [cyc[0]]))
-            <= maxCyclePerimeter
-            and (set(cyc) & comp)
+            for cyc, perim in all_cycles
+            if perim <= maxCyclePerimeter and (set(cyc) & comp)
         ]
         if not cycles:
             continue
@@ -588,32 +603,47 @@ def collapseMultiPortalTerminals(
         zone: set[int] = set()
         for cyc in cycles:
             zone.update(cyc)
-        # Include any nearby terminal nodes and short dead-end spurs attached to the zone.
-        for n in list(near):
-            if n in zone or n not in sub:
-                continue
-            if n not in comp and U.degree(n) > 2:
-                continue
-            best_path = None
-            for z in zone:
-                if z not in sub:
+        # Absorb adjacent small perimeter loops sharing an edge/2+ nodes with the zone
+        # (e.g. driveway entrance triangles at mall corners).
+        changed_zone = True
+        while changed_zone:
+            changed_zone = False
+            for cyc, perim in all_cycles:
+                cset = set(cyc)
+                if perim <= adjCyclePerimeter and not (cset <= zone) and len(cset & zone) >= 2:
+                    zone.update(cset)
+                    changed_zone = True
+
+        # Include clustered terminal spurs (e.g. adjacent rail platforms connected back
+        # at a perimeter road) and short dead-end spurs attached to the zone.
+        for max_r, only_comp in ((clusterDist, True), (spurRadius, False)):
+            for n in list(near):
+                if n in zone or n not in sub:
                     continue
-                try:
-                    sp = nx.shortest_path(sub, n, z, weight="length")
-                    sp_len = sum(U[a][b]["length"] for a, b in zip(sp[:-1], sp[1:]))
-                    if sp_len <= spurRadius and (
-                        best_path is None or sp_len < best_path[0]
+                if only_comp and n not in comp:
+                    continue
+                if not only_comp and n not in comp and U.degree(n) > 2:
+                    continue
+                best_path = None
+                for z in zone:
+                    if z not in sub:
+                        continue
+                    try:
+                        sp = nx.shortest_path(sub, n, z, weight="length")
+                        sp_len = sum(U[a][b]["length"] for a, b in zip(sp[:-1], sp[1:]))
+                        if sp_len <= max_r and (
+                            best_path is None or sp_len < best_path[0]
+                        ):
+                            best_path = (sp_len, sp)
+                    except nx.NetworkXNoPath:
+                        pass
+                if best_path is not None:
+                    # Only absorb non-terminal nodes if they form a dead-end spur (no outside nbrs).
+                    if n in comp or all(
+                        nbr in zone or nbr in best_path[1] or U.degree(nbr) <= 2
+                        for nbr in U.neighbors(n)
                     ):
-                        best_path = (sp_len, sp)
-                except nx.NetworkXNoPath:
-                    pass
-            if best_path is not None:
-                # Only absorb non-terminal nodes if they form a dead-end spur (no outside nbrs).
-                if n in comp or all(
-                    nbr in zone or nbr in best_path[1] or U.degree(nbr) <= 2
-                    for nbr in U.neighbors(n)
-                ):
-                    zone.update(best_path[1])
+                        zone.update(best_path[1])
 
         for zcomp in list(nx.connected_components(U.subgraph(zone))):
             if zcomp & collapsed_nodes or not (zcomp <= set(G.nodes)):
@@ -718,13 +748,16 @@ def collapseMultiPortalTerminals(
             west_portals = []
             mid_portals = []
             for p in active_portals:
-                proj = (G.nodes[p]["x"] - m_x) * ux + (G.nodes[p]["y"] - m_y) * uy
-                if proj > mid_band:
-                    east_portals.append(p)
-                elif proj < -mid_band:
-                    west_portals.append(p)
-                else:
+                dx_p = G.nodes[p]["x"] - m_x
+                dy_p = G.nodes[p]["y"] - m_y
+                proj = dx_p * ux + dy_p * uy
+                perp = dx_p * nx_v + dy_p * ny_v
+                if abs(proj) <= mid_band or abs(perp) > abs(proj):
                     mid_portals.append(p)
+                elif proj > 0:
+                    east_portals.append(p)
+                else:
+                    west_portals.append(p)
             # Assign near-midline portals (e.g. due north/south of M) to balance route counts.
             for p in mid_portals:
                 e_cnt = sum(len(portal_routes[q]) for q in east_portals)

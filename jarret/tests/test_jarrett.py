@@ -295,6 +295,72 @@ def test_collapse_multi_portal_terminals_builds_mated_platform():
     assert cpaths["e1"][-1] == (e_node, m_node, 0)
 
 
+def test_collapse_multi_portal_terminals_clusters_nearby_rail_spur_and_adj_cycle():
+    """A rail spur terminal within Euclidean range merges into the bus hub,
+    an adjacent small driveway triangle is absorbed, and a side portal balances ends.
+    """
+    g = nx.MultiDiGraph()
+    coords = {
+        # External approaches
+        100: (0.0, -300.0),    # south
+        101: (-250.0, 250.0),  # nw rail
+        102: (0.0, 300.0),     # north
+        103: (300.0, 120.0),   # east (beyond driveway triangle)
+        # Boundary portals
+        1: (0.0, -100.0),      # south portal
+        2: (-90.0, 90.0),      # nw rail portal
+        3: (0.0, 110.0),       # north portal
+        4: (130.0, 110.0),     # east portal (apex of adjacent driveway triangle)
+        # Bus bay cycle interior
+        10: (10.0, 0.0),       # bus bay 1
+        11: (20.0, 60.0),      # bus bay 2 (shared with driveway triangle)
+        12: (60.0, 110.0),     # north-east corner (shared with driveway triangle)
+        # Rail spur interior (35m Euclidean from bus bay 10, >180m along graph)
+        20: (-25.0, 0.0),      # rail terminal platform
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    edges = [
+        (100, 1), (101, 2), (102, 3), (103, 4),
+        # Bus loop
+        (1, 2), (2, 3), (3, 12), (12, 11), (11, 10), (10, 1),
+        # Adjacent small driveway triangle (11 -- 12 -- 4 -- 11, perim ~240m)
+        (12, 4), (4, 11),
+        # Rail spur connecting back at portal 2 (length ~111m from 2, graph dist to 10 > 200m)
+        (2, 20),
+    ]
+    for u, v in edges:
+        ls = LineString([coords[u], coords[v]])
+        rev = LineString([coords[v], coords[u]])
+        g.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g.add_edge(v, u, key=0, geom=rev, length=rev.length, terminal=False)
+
+    paths = {
+        "s1": [(100, 1, 0), (1, 10, 0)],
+        "n1": [(102, 3, 0), (3, 12, 0), (12, 11, 0)],
+        "n2": [(102, 3, 0), (3, 12, 0), (12, 11, 0)],
+        "e1": [(103, 4, 0), (4, 11, 0)],
+        "rail": [(101, 2, 0), (2, 20, 0)],
+    }
+
+    cg, cpaths = collapseMultiPortalTerminals(
+        g, paths, minRoutes=5, minPortals=4, clusterDist=150.0, euclidClusterDist=80.0
+    )
+
+    # Rail spur (20) and driveway triangle corners (11, 12) are absorbed; portal 4 remains.
+    assert 20 not in cg and 10 not in cg and 11 not in cg and 12 not in cg
+    assert 4 in cg
+    added = sorted(n for n in cg.nodes if n not in coords)
+    assert len(added) == 3
+    w_node, m_node, e_node = added
+    assert cpaths["rail"][-1][1] == m_node
+    assert cpaths["s1"][-1][1] == m_node
+    assert cpaths["e1"][-1][1] == m_node
+    # East side-cone portal (4) balances onto the same end as south (1) against north/nw (2, 3).
+    assert cpaths["e1"][-1][0] == cpaths["s1"][-1][0]
+    assert cpaths["n1"][-1][0] != cpaths["s1"][-1][0]
+
+
 def _roundabout_ring(cx: float, cy: float, r: float = 20.0) -> list[LineString]:
     import math
 
