@@ -1210,8 +1210,12 @@ class SimpleMap():
                 offsetA0 = edgeA['offsets'][routesA[0]]
                 offsetB0 = edgeB['offsets'][routesB[0]]
                 base_r = self.minRadius + currentEdge.get('extra_radius', 0.0)
+                idxA = {r: i for i, r in enumerate(routesA)}
+                idxB = {r: i for i, r in enumerate(routesB)}
                 for rA, rB in raw_pairs:
-                    radius = base_r + min(abs(offsetA0 - edgeA['offsets'][rA]), abs(offsetB0 - edgeB['offsets'][rB]))
+                    radius = self._junction_curve_radius(
+                        edgeA, edgeB, offsetA0, offsetB0, idxA, idxB, raw_pairs, rA, rB, base_r
+                    )
                     setback = radius / tan_half
                     if abs(setback - radius) / radius > 1.0:
                         continue
@@ -1325,6 +1329,22 @@ class SimpleMap():
                     trimA = max(trimA, trim)
         return trimA
 
+    @staticmethod
+    def _junction_curve_radius(edgeA, edgeB, offsetA0, offsetB0, idxA, idxB, pair_list, rA, rB, base_r):
+        """Return corner radius for *(rA, rB)*, skipping nesting expansion when curves cross."""
+        ia, ib = idxA.get(rA), idxB.get(rB)
+        if ia is not None and ib is not None:
+            crosses = any(
+                (ia - idxA[oA]) * (ib - idxB[oB]) < 0
+                for oA, oB in pair_list
+                if oA in idxA and oB in idxB
+            )
+            if crosses:
+                return base_r
+        offsetA = abs(offsetA0 - edgeA['offsets'][rA])
+        offsetB = abs(offsetB0 - edgeB['offsets'][rB])
+        return base_r + min(offsetA, offsetB)
+
     def _build_junction_curves(self, node_points, node_dirs):
         """Build initial junction curves keyed by ``(edge, route_or_pair)``."""
         junc_curves = {}
@@ -1365,12 +1385,16 @@ class SimpleMap():
                 continue
             offsetA0 = edgeA['offsets'][routesA[0]]
             offsetB0 = edgeB['offsets'][routesB[0]]
+            base_r = self.minRadius + currentEdge.get('extra_radius', 0.0)
+            idxA = {r: i for i, r in enumerate(routesA)}
+            idxB = {r: i for i, r in enumerate(routesB)}
+            pair_list = [(rA, rB) for rA, rB, _ in raw_pairs]
             for rA, rB, is_il in raw_pairs:
                 if rA not in node_points[A] or rB not in node_points[B]:
                     continue
-                offsetA = abs(offsetA0 - edgeA['offsets'][rA])
-                offsetB = abs(offsetB0 - edgeB['offsets'][rB])
-                radius = self.minRadius + currentEdge.get('extra_radius', 0.0) + min(offsetA, offsetB)
+                radius = self._junction_curve_radius(
+                    edgeA, edgeB, offsetA0, offsetB0, idxA, idxB, pair_list, rA, rB, base_r
+                )
                 ptA = np.array(node_points[A][rA])
                 ptB = np.array(node_points[B][rB])
                 pts, used_fallback = _build_junction_points(

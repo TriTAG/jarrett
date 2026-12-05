@@ -960,3 +960,30 @@ def test_sort_routes_pushes_loop_crossings_to_branching_point():
         if in_seq != out_seq:
             branch_crossing_juncs += 1
     assert branch_crossing_juncs == 1, f"Expected crossings on 1 branch turn, got {branch_crossing_juncs}"
+
+
+def test_junction_curve_radius_skips_nesting_for_crossing_routes():
+    """Crossing routes on a reversing junction keep base_r; non-crossing routes keep nested radius."""
+    # Routes A, B, C, D reverse order across the junction; route E stays outside without crossing.
+    edgeA = {"offsets": {"A": 0.0, "B": 10.0, "C": 20.0, "D": 30.0, "E": 40.0}}
+    edgeB = {"offsets": {"D": 0.0, "C": 10.0, "B": 20.0, "A": 30.0, "E": 40.0}}
+    routesA = ["A", "B", "C", "D", "E"]
+    routesB = ["D", "C", "B", "A", "E"]
+    idxA = {r: i for i, r in enumerate(routesA)}
+    idxB = {r: i for i, r in enumerate(routesB)}
+    pairs = [(r, r) for r in routesA]
+    base_r = 10.0
+
+    for r in ("A", "B", "C", "D"):
+        rad = SimpleMap._junction_curve_radius(edgeA, edgeB, 0.0, 0.0, idxA, idxB, pairs, r, r, base_r)
+        assert rad == base_r, f"Crossing route {r} should keep base_r={base_r}, got {rad}"
+
+    # Non-crossing outer route E keeps nested radius base_r + 40.0.
+    rad_e = SimpleMap._junction_curve_radius(edgeA, edgeB, 0.0, 0.0, idxA, idxB, pairs, "E", "E", base_r)
+    assert rad_e == base_r + 40.0
+
+    # Normal parallel non-crossing turn keeps nested radii for all routes.
+    idxB_par = dict(idxA)
+    for r, off in edgeA["offsets"].items():
+        rad = SimpleMap._junction_curve_radius(edgeA, edgeA, 0.0, 0.0, idxA, idxB_par, pairs, r, r, base_r)
+        assert rad == base_r + off
