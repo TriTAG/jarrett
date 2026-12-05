@@ -1193,6 +1193,53 @@ def test_calc_edge_trim_scales_longitudinal_span_for_large_s_curve_jog():
     assert 6.0 + trimA + trimB >= 80.0, f"Expected >= 80m S-curve span, got {6.0 + trimA + trimB:.1f}m"
 
 
+def test_sort_routes_keeps_straight_through_arm_crossing_free_on_t_loop():
+    """On a P-shaped T-branch loop, unavoidable crossings land on the 90-deg turn, not the 180-deg straight arm."""
+    from jarret.util import fullEdge
+
+    # P-shaped loop: stem (1->2) goes straight north into (2->4), 90-deg turn goes east (2->3),
+    # top of loop connects 3->5->4.
+    G = nx.MultiDiGraph()
+    coords = {1: (0.0, 0.0), 2: (0.0, 200.0), 3: (150.0, 200.0), 5: (150.0, 350.0), 4: (0.0, 350.0)}
+    for n, (x, y) in coords.items():
+        G.add_node(n, x=x, y=y)
+    for u, v in ((1, 2), (2, 3), (3, 5), (5, 4), (4, 2)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        ls_rev = LineString([coords[v], coords[u]])
+        G.add_edge(v, u, key=0, geom=ls_rev, length=ls_rev.length, terminal=False)
+
+    paths = {
+        "in_s": [(1, 2, 0), (2, 3, 0), (3, 5, 0)],
+        "out_s": [(5, 4, 0), (4, 2, 0), (2, 1, 0)],
+    }
+    trips_rows, st_rows = [], []
+    for r in ("22", "205", "3", "35"):
+        trips_rows.append({"route_id": r, "trip_id": f"{r}_in", "shape_id": "in_s", "block_id": f"b_{r}"})
+        trips_rows.append({"route_id": r, "trip_id": f"{r}_out", "shape_id": "out_s", "block_id": f"b_{r}"})
+        st_rows.append({"trip_id": f"{r}_in", "arrival_time": "08:00:00", "departure_time": "08:00:00"})
+        st_rows.append({"trip_id": f"{r}_out", "arrival_time": "08:15:00", "departure_time": "08:15:00"})
+    routes_df = pd.DataFrame([{"route_id": r, "route_color": "cc3333"} for r in ("22", "205", "3", "35")])
+    stops_df = pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.415, "stop_lon": -80.517}])
+    schedule = SimpleNamespace(
+        trips=pd.DataFrame(trips_rows),
+        stop_times=pd.DataFrame(st_rows),
+        routes=routes_df,
+        stops=stops_df,
+    )
+
+    tg = TransitGraph(G, paths, schedule)
+    m = SimpleMap(tg)
+
+    # Straight-through arm (1-2 <-> 2-4) at node 2 must have 0 crossings!
+    e_stem = fullEdge((2, (1, 2, 0)))
+    e_straight = fullEdge((2, (2, 4, 0)))
+    seq_stem = m.graph.edges[e_stem]["sequence"]
+    seq_straight = m.graph.edges[e_straight]["sequence"]
+    # Both edges oriented upward (1->2 and 2->4), so sequences must match identically.
+    assert seq_stem == seq_straight, f"Expected 0 crossings on straight-through arm, got {seq_stem} vs {seq_straight}"
+
+
 def test_balance_t_stub_radii_widens_smaller_approach_turn():
     """At an asymmetric dead-end T-stub, the narrower approach turn gets extra_radius to balance both fans."""
     G = nx.MultiDiGraph()

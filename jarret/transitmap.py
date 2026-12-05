@@ -467,12 +467,19 @@ class SimpleMap():
                 for end in edge:
                     currentNode = self.graph.nodes[end]
                     # Prefer pushing unavoidable crossings (e.g. loop reversals)
-                    # to branching junctions (deg >= 3) rather than degree-2 bends.
-                    w_junc = 2.0 if len(currentNode['order']) == 1 else 1.0
+                    # to turning arms at branching junctions (deg >= 3) rather than
+                    # degree-2 bends or straight-through corridors.
+                    is_deg2 = len(currentNode['order']) == 1
+                    _, d_end = getDirection(self.graph.edges[edge]['geom'], firstNode(end))
                     for other in currentNode['order']:
                         otherEdge = fullEdge(other)
                         if otherEdge not in pre_vars:
                             continue
+                        if is_deg2:
+                            w_junc = 2.0
+                        else:
+                            _, d_oth = getDirection(self.graph.edges[otherEdge]['geom'], firstNode(other))
+                            w_junc = 1.5 if float(np.dot(d_end, d_oth)) < -0.85 else 1.0
                         p_other = pre_vars[otherEdge]
                         other_rset = set(edge_routes[otherEdge])
                         j_pairs = [
