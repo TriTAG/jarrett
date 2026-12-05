@@ -92,6 +92,7 @@ class TransitGraph():
                 lastNode = (v, (a, b, i))
         self._linkBlocks(paths)
         self._linkInterlines(paths)
+        self._linkRapidTransitExtensions()
         self._linkHeadToTailEnds()
 
     @staticmethod
@@ -410,6 +411,53 @@ class TransitGraph():
                 self._add_interline(prev_node, r1, end2, r2, count=cnt)
                 used.add((r1, end1))
                 used.add((r2, end2))
+
+    def _linkRapidTransitExtensions(self):
+        """Link rail routes with matching-brand rapid bus extensions meeting at the same node."""
+        routes_df = getattr(self.schedule, 'routes', None)
+        if routes_df is None or routes_df.empty:
+            return
+        if 'route_type' not in routes_df.columns or 'route_long_name' not in routes_df.columns:
+            return
+
+        rail_prefix: dict[str, str] = {}
+        bus_prefix: dict[str, str] = {}
+        for row in routes_df[['route_id', 'route_type', 'route_long_name']].dropna().itertuples(index=False):
+            rid = str(row.route_id)
+            name = str(row.route_long_name).strip()
+            if not name:
+                continue
+            prefix = name.split()[0].lower()
+            try:
+                rtype = int(row.route_type)
+            except (TypeError, ValueError):
+                continue
+            if rtype in (0, 1, 2):
+                rail_prefix[rid] = prefix
+            elif rtype == 3:
+                bus_prefix[rid] = prefix
+
+        if not rail_prefix:
+            return
+
+        dangling_by_node: dict[int, list[tuple[str, tuple]]] = {}
+        for edge in self.graph.edges:
+            if self.graph.edges[edge]['junction']:
+                continue
+            for end in edge:
+                for r in self.graph.edges[edge]['routes']:
+                    if (r in rail_prefix or r in bus_prefix) and self._is_dangling_end(r, end):
+                        dangling_by_node.setdefault(end[0], []).append((r, end))
+
+        for node_id, items in dangling_by_node.items():
+            rails = [(r, end) for r, end in items if r in rail_prefix]
+            buses = [(r, end) for r, end in items if r in bus_prefix]
+            for r_rail, end_rail in rails:
+                pref = rail_prefix[r_rail]
+                for r_bus, end_bus in buses:
+                    if bus_prefix[r_bus] == pref and end_rail[1] != end_bus[1]:
+                        if self._is_dangling_end(r_rail, end_rail) and self._is_dangling_end(r_bus, end_bus):
+                            self._add_interline(end_rail, r_rail, end_bus, r_bus, count=100)
 
     def _linkBlocks(self, paths):
         if self.schedule.trips is None or self.schedule.trips.empty:

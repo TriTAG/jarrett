@@ -282,3 +282,40 @@ def test_interline_gap_bridges_short_unserved_segment(tmp_path):
     geojson = json.loads(out_file.read_text(encoding="utf-8"))
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
+
+
+def test_rapid_transit_extension_links_rail_and_matching_brand_bus():
+    """A light rail route and matching-brand bus extension meeting at a hub node are linked."""
+    utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm17(-80.4415, 43.4225)
+    coords = {
+        1: (ox - 120.0, oy),
+        2: (ox, oy),
+        3: (ox + 120.0, oy),
+    }
+    g = _make_utm_graph(coords, [(1, 2), (2, 3)])
+    paths = {
+        "s301": [(1, 2, 0)],
+        "s302": [(3, 2, 0)],
+    }
+    schedule = _make_schedule(
+        utm17,
+        ox,
+        oy,
+        routes=[
+            {"route_id": "301", "route_color": "E11D48", "route_long_name": "ION light rail", "route_type": 0},
+            {"route_id": "302", "route_color": "16A34A", "route_long_name": "ION bus", "route_type": 3},
+        ],
+        trips=[
+            {"route_id": "301", "trip_id": "t301", "shape_id": "s301", "block_id": "b_rail"},
+            {"route_id": "302", "trip_id": "t302", "shape_id": "s302", "block_id": "b_bus"},
+        ],
+        stop_times=[
+            {"trip_id": "t301", "arrival_time": "08:00:00", "departure_time": "08:00:00"},
+            {"trip_id": "t302", "arrival_time": "08:00:00", "departure_time": "08:00:00"},
+        ],
+    )
+
+    tg = TransitGraph(g, paths, schedule)
+    junc = tg.graph.edges[(2, (1, 2, 0)), (2, (2, 3, 0))]
+    assert junc.get("interlines"), "Expected 301 <-> 302 rapid transit extension link at node 2"
