@@ -361,6 +361,66 @@ def test_collapse_multi_portal_terminals_clusters_nearby_rail_spur_and_adj_cycle
     assert cpaths["n1"][-1][0] != cpaths["s1"][-1][0]
 
 
+def test_collapse_multi_portal_terminals_three_portal_with_opposite_side_through():
+    """3-portal terminal with an opposite-side through-running route collapses cleanly."""
+    g = nx.MultiDiGraph()
+    coords = {
+        # External approaches
+        100: (-100.0, -300.0),  # south-west (Ainslie S)
+        101: (-100.0, 300.0),   # north-west (Ainslie N)
+        102: (300.0, 0.0),      # east (Wellington)
+        # 3 portals
+        1: (-80.0, -50.0),      # south-west portal
+        2: (-80.0, 50.0),       # north-west portal
+        3: (80.0, 0.0),         # east portal
+        # Interior bus bay loop
+        10: (-60.0, 0.0),
+        11: (0.0, 40.0),
+        12: (0.0, -40.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    edges = [
+        (100, 1), (101, 2), (102, 3),
+        (1, 2), (2, 11), (11, 3), (3, 12), (12, 1),
+        (1, 10), (10, 2),
+    ]
+    for u, v in edges:
+        ls = LineString([coords[u], coords[v]])
+        rev = LineString([coords[v], coords[u]])
+        g.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g.add_edge(v, u, key=0, geom=rev, length=rev.length, terminal=False)
+
+    paths = {
+        "nw1": [(101, 2, 0), (2, 10, 0)],
+        "sw1": [(100, 1, 0), (1, 12, 0)],
+        "sw2": [(100, 1, 0), (1, 12, 0)],
+        "e1": [(102, 3, 0), (3, 11, 0)],
+        "e2": [(102, 3, 0), (3, 11, 0)],
+        "thru": [(100, 1, 0), (1, 12, 0), (12, 3, 0), (3, 102, 0)],
+    }
+
+    cg, cpaths = collapseMultiPortalTerminals(
+        g, paths, minRoutes=5, minPortals=3, platformHalfLength=100.0
+    )
+
+    assert 10 not in cg and 11 not in cg and 12 not in cg
+    added = sorted(n for n in cg.nodes if n not in coords)
+    assert len(added) == 3
+    w_node, m_node, e_node = added
+    # Through-running route passes straight across W -- M -- E without U-turning.
+    assert cpaths["thru"] == [
+        (100, 1, 0),
+        (1, w_node, 0),
+        (w_node, m_node, 0),
+        (m_node, e_node, 0),
+        (e_node, 3, 0),
+        (3, 102, 0),
+    ]
+    assert cpaths["nw1"][-1] == (w_node, m_node, 0)
+    assert cpaths["e1"][-1] == (e_node, m_node, 0)
+
+
 def _roundabout_ring(cx: float, cy: float, r: float = 20.0) -> list[LineString]:
     import math
 

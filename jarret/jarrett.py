@@ -475,8 +475,8 @@ def collapseMultiPortalTerminals(
     G,
     paths,
     schedule=None,
-    minRoutes=10,
-    minPortals=4,
+    minRoutes=9,
+    minPortals=3,
     clusterDist=180.0,
     euclidClusterDist=80.0,
     localRadius=250.0,
@@ -585,13 +585,22 @@ def collapseMultiPortalTerminals(
                 )
                 near.update(dists)
         sub = U.subgraph(near)
-        all_cycles = [
-            (
-                cyc,
-                sum(U[a][b]["length"] for a, b in zip(cyc, cyc[1:] + [cyc[0]])),
+        all_cycles = []
+        for cyc in nx.minimum_cycle_basis(sub, weight="length"):
+            # Skip surrounding city blocks that span 2+ external 4-way street intersections
+            # (non-terminal nodes with 2+ arterial approaches outside the local neighborhood).
+            ext_intersections = [
+                n
+                for n in cyc
+                if n not in comp
+                and sum(1 for nbr in U.neighbors(n) if nbr not in sub) >= 2
+            ]
+            if len(ext_intersections) >= 2:
+                continue
+            perim = sum(
+                U[a][b]["length"] for a, b in zip(cyc, cyc[1:] + [cyc[0]])
             )
-            for cyc in nx.minimum_cycle_basis(sub)
-        ]
+            all_cycles.append((cyc, perim))
         cycles = [
             cyc
             for cyc, perim in all_cycles
@@ -663,8 +672,10 @@ def collapseMultiPortalTerminals(
             if not interior:
                 continue
 
-            # Require pure all-terminating hub (no through-running shapes).
-            has_through = False
+            # Collect portal routes and any through-running portal pairs.
+            # Through-running shapes are allowed only if every traversal enters
+            # and exits on opposite ends of the mated platform (checked below).
+            thru_pairs: list[tuple[int, int]] = []
             portal_routes: dict[int, set[str]] = {p: set() for p in portals}
             for sid, path in cleaned_paths.items():
                 if not path:
@@ -673,16 +684,29 @@ def collapseMultiPortalTerminals(
                 if not (set(nodes) & zcomp):
                     continue
                 if nodes[0] not in zcomp and nodes[-1] not in zcomp:
-                    has_through = True
-                    break
+                    idx_t = 0
+                    m_t = len(path)
+                    while idx_t < m_t:
+                        if path[idx_t][0] in zcomp and path[idx_t][1] in zcomp:
+                            s_p = path[idx_t][0]
+                            j_t = idx_t
+                            while (
+                                j_t < m_t
+                                and path[j_t][0] in zcomp
+                                and path[j_t][1] in zcomp
+                            ):
+                                j_t += 1
+                            e_p = path[j_t - 1][1]
+                            thru_pairs.append((s_p, e_p))
+                            idx_t = j_t
+                        else:
+                            idx_t += 1
                 rset = shape_to_routes.get(sid, {sid})
                 for u, v, _ in path:
                     if u in zcomp and v not in zcomp and u in portal_routes:
                         portal_routes[u].update(rset)
                     elif v in zcomp and u not in zcomp and v in portal_routes:
                         portal_routes[v].update(rset)
-            if has_through:
-                continue
 
             # Keep only portals actually used by matched routes.
             active_portals = [p for p in portals if portal_routes[p]]
@@ -734,16 +758,18 @@ def collapseMultiPortalTerminals(
                 for p in active_portals
             ]
             mid_along = 0.5 * (min(alongs) + max(alongs))
+            half_span = 0.5 * (max(alongs) - min(alongs))
+            half_len = min(platformHalfLength, max(40.0, 0.8 * half_span))
             major_perp = mx_v * nx_v + my_v * ny_v
             lat_shift = 0.25 * major_perp
             m_x = cx + mid_along * ux + lat_shift * nx_v
             m_y = cy + mid_along * uy + lat_shift * ny_v
-            w_x = m_x - platformHalfLength * ux
-            w_y = m_y - platformHalfLength * uy
-            e_x = m_x + platformHalfLength * ux
-            e_y = m_y + platformHalfLength * uy
+            w_x = m_x - half_len * ux
+            w_y = m_y - half_len * uy
+            e_x = m_x + half_len * ux
+            e_y = m_y + half_len * uy
 
-            mid_band = 0.25 * platformHalfLength
+            mid_band = 0.25 * half_len
             east_portals = []
             west_portals = []
             mid_portals = []
@@ -767,6 +793,19 @@ def collapseMultiPortalTerminals(
                 else:
                     west_portals.append(p)
             if not east_portals or not west_portals:
+                continue
+
+            # Reject hubs where any through-running shape enters and exits on the
+            # same end of the platform (which would create a U-turn at M).
+            east_set = set(east_portals)
+            west_set = set(west_portals)
+            if any(
+                not (
+                    (s_p in west_set and e_p in east_set)
+                    or (s_p in east_set and e_p in west_set)
+                )
+                for s_p, e_p in thru_pairs
+            ):
                 continue
 
             collapsed_nodes.update(zcomp)
