@@ -1228,11 +1228,11 @@ class SimpleMap():
                     endB = corner + dB * setback
                     overA = float(np.dot(endA - ptA, dA))
                     overB = float(np.dot(endB - ptB, dB))
-                    if cosAB < -0.5 and min(overA, overB) < -self.minRadius:
+                    if cosAB < -0.85 and min(overA, overB) < -self.minRadius:
                         continue
-                    if 0.5 < overA <= 25.0:
+                    if 0.5 < overA <= 50.0:
                         extra_trims[A] = max(extra_trims.get(A, 0.0), overA + 1.0)
-                    if 0.5 < overB <= 25.0:
+                    if 0.5 < overB <= 50.0:
                         extra_trims[B] = max(extra_trims.get(B, 0.0), overB + 1.0)
 
             if not extra_trims:
@@ -1314,7 +1314,7 @@ class SimpleMap():
                         setback = self.minRadius / tAO2
                         adjustment = _cross2d(pO - pA, dO) / sinAO
                         other_adjustment = _cross2d(pO - pA, dA) / sinAO
-                        if cosAO < -0.5 and (setback + adjustment < 0.0 or setback + other_adjustment < 0.0):
+                        if cosAO < -0.85 and (setback + adjustment < 0.0 or setback + other_adjustment < 0.0):
                             use_straight_trim = True
                     if use_straight_trim:
                         lat_shift = abs(_cross2d(pO - pA, dA))

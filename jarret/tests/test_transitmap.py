@@ -987,3 +987,44 @@ def test_junction_curve_radius_skips_nesting_for_crossing_routes():
     for r, off in edgeA["offsets"].items():
         rad = SimpleMap._junction_curve_radius(edgeA, edgeA, 0.0, 0.0, idxA, idxB_par, pairs, r, r, base_r)
         assert rad == base_r + off
+
+
+def test_calc_edge_trim_keeps_corner_trim_for_wide_121deg_turn():
+    """A 121-degree wide-bundle turn computes full corner trim instead of straight-through fallback."""
+    eA = (1, 2, 0)
+    eB = (2, 3, 0)
+    nA = (2, eA)
+    nB = (2, eB)
+    # 121-degree interior angle (59-degree turn): cos(121 deg) = -0.515 < -0.5.
+    theta = np.radians(59.0)
+    g = nx.Graph()
+    g.add_node((1, eA), order=[])
+    g.add_node(nA, order=[nB])
+    g.add_node(nB, order=[nA])
+    g.add_node((3, eB), order=[])
+    g.add_edge(
+        (1, eA),
+        nA,
+        junction=False,
+        geom=LineString([(0.0, 0.0), (0.0, 200.0)]),
+        offsets={"201": -50.0, "203": 50.0},
+    )
+    g.add_edge(
+        nB,
+        (3, eB),
+        junction=False,
+        geom=LineString([(0.0, 200.0), (200.0 * np.sin(theta), 200.0 + 200.0 * np.cos(theta))]),
+        offsets={"201": 50.0, "203": -50.0},
+    )
+    g.add_edge(nA, nB, junction=True, routes={"201": [("t1", 1)], "203": [("t2", 1)]})
+
+    dummy = SimpleMap.__new__(SimpleMap)
+    dummy.graph = g
+    dummy.minRadius = 10.0
+    dummy.maxAngle = np.radians(15.0)
+
+    trimA = dummy._calcEdgeTrim(nA, g.edges[(1, eA), nA])
+    trimB = dummy._calcEdgeTrim(nB, g.edges[nB, (3, eB)])
+    # Both outermost reversing routes require substantial corner trims (> 40 m), not ~10 m straight fallback.
+    assert trimA > 40.0, f"Expected full corner trim on A (>40m), got {trimA:.1f}m"
+    assert trimB > 40.0, f"Expected full corner trim on B (>40m), got {trimB:.1f}m"
