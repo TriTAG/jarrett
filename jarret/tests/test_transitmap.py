@@ -1191,3 +1191,53 @@ def test_calc_edge_trim_scales_longitudinal_span_for_large_s_curve_jog():
     trimB = dummy._calcEdgeTrim(nB, g.edges[nB, (4, eB)])
     # Total longitudinal span (6 + trimA + trimB) should be ~2.5 * lat_shift (>= 80 m) for a 34 m jog.
     assert 6.0 + trimA + trimB >= 80.0, f"Expected >= 80m S-curve span, got {6.0 + trimA + trimB:.1f}m"
+
+
+def test_balance_t_stub_radii_widens_smaller_approach_turn():
+    """At an asymmetric dead-end T-stub, the narrower approach turn gets extra_radius to balance both fans."""
+    G = nx.MultiDiGraph()
+    coords = {
+        1: (0.0, 250.0),    # north approach
+        2: (0.0, 0.0),      # T-junction
+        3: (0.0, -250.0),   # south approach
+        4: (160.0, 0.0),    # dead-end east stub
+    }
+    for n, (x, y) in coords.items():
+        G.add_node(n, x=x, y=y)
+    for u, v in ((1, 2), (2, 3), (2, 4)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        ls_rev = LineString([coords[v], coords[u]])
+        G.add_edge(v, u, key=0, geom=ls_rev, length=ls_rev.length, terminal=False)
+
+    # 6 north-only routes + 2 shared routes (north=8, south=2) -> big width asymmetry.
+    paths = {
+        "n_only": [(1, 2, 0), (2, 4, 0)],
+        "thru": [(1, 2, 0), (2, 4, 0), (4, 2, 0), (2, 3, 0)],
+    }
+    n_routes = ["11", "12", "13", "14", "15", "16"]
+    shared_routes = ["50", "51"]
+    trips_rows = []
+    for r in n_routes:
+        trips_rows.append({"route_id": r, "trip_id": f"{r}_t", "shape_id": "n_only"})
+    for r in shared_routes:
+        trips_rows.append({"route_id": r, "trip_id": f"{r}_t", "shape_id": "thru"})
+    routes_df = pd.DataFrame(
+        [{"route_id": r, "route_color": "336699"} for r in n_routes + shared_routes]
+    )
+    stops_df = pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.393, "stop_lon": -80.323}])
+    schedule = SimpleNamespace(
+        trips=pd.DataFrame(trips_rows),
+        stop_times=pd.DataFrame(),
+        routes=routes_df,
+        stops=stops_df,
+    )
+
+    tg = TransitGraph(G, paths, schedule)
+    m = SimpleMap(tg)
+
+    e_north, e_south, e_stub = (1, 2, 0), (2, 3, 0), (2, 4, 0)
+    south_junc = m.graph.edges[(2, e_south), (2, e_stub)]
+    north_junc = m.graph.edges[(2, e_north), (2, e_stub)]
+    assert south_junc.get("extra_radius", 0.0) >= 20.0
+    assert north_junc.get("extra_radius", 0.0) == 0.0

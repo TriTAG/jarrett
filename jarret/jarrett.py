@@ -208,7 +208,7 @@ def collapseTerminalStations(
     maxCyclePerimeter=400.0,
     spurRadius=60.0,
     minOffsetForT=25.0,
-    minStemLength=135.0,
+    minStemLength=160.0,
 ):
     """Collapse two-sided multi-route terminal loops into a central hub or T-stub.
 

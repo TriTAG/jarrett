@@ -1376,12 +1376,94 @@ class SimpleMap():
             if not applied:
                 break
 
+    def _balance_t_stub_radii(self):
+        """Widen the smaller-bundle turn at asymmetric dead-end T-stubs to balance both fans."""
+        for edge in self.graph.edges:
+            if self.graph.edges[edge]['junction']:
+                continue
+            fe = fullEdge(edge[0])
+            hub_end = None
+            j_end = None
+            for end in fe:
+                if len(self.graph.nodes[end]['order']) == 0:
+                    hub_end = end
+                    j_end = fe[1] if end == fe[0] else fe[0]
+                    break
+            if hub_end is None or j_end is None:
+                continue
+
+            nbrs = self.graph.nodes[j_end]['order']
+            if len(nbrs) != 2:
+                continue
+            leg1, leg2 = nbrs
+            if (leg1, j_end) not in self.graph.edges or (leg2, j_end) not in self.graph.edges:
+                continue
+
+            fe_stub = fullEdge(j_end)
+            fe1 = fullEdge(leg1)
+            fe2 = fullEdge(leg2)
+            _, d_j = getDirection(self.graph.edges[fe_stub]['geom'], firstNode(j_end))
+            _, d1 = getDirection(self.graph.edges[fe1]['geom'], firstNode(leg1))
+            _, d2 = getDirection(self.graph.edges[fe2]['geom'], firstNode(leg2))
+            if float(np.dot(d1, d2)) > -0.7:
+                continue
+            if abs(float(np.dot(d1, d_j))) > 0.5 or abs(float(np.dot(d2, d_j))) > 0.5:
+                continue
+
+            r1 = {rA for rA, _, _ in _junction_route_pairs(self.graph.edges[leg1, j_end], leg1, j_end)}
+            r2 = {rA for rA, _, _ in _junction_route_pairs(self.graph.edges[leg2, j_end], leg2, j_end)}
+            shared = r1 & r2
+            if len(shared) < 2:
+                continue
+
+            w1 = self.graph.edges[fe1].get('width', 0.0)
+            w2 = self.graph.edges[fe2].get('width', 0.0)
+            width_diff = abs(w1 - w2)
+            if width_diff < self.totalThickness:
+                continue
+
+            small_leg = leg1 if w1 < w2 else leg2
+            junc_edge = (small_leg, j_end) if (small_leg, j_end) in self.graph.edges else (j_end, small_leg)
+            cur_extra_r = self.graph.edges[junc_edge].get('extra_radius', 0.0)
+            target_extra_r = min(50.0, max(cur_extra_r, 0.7 * width_diff))
+            if target_extra_r <= cur_extra_r + 1.0:
+                continue
+
+            d_s = d1 if small_leg == leg1 else d2
+            angle = float(np.arctan2(abs(_cross2d(d_s, d_j)), np.dot(d_s, d_j)))
+            tan_half = math.tan(angle / 2.0)
+            if tan_half <= 1e-6:
+                continue
+
+            # Cap extra_radius so neither the approach leg nor the stub is over-trimmed
+            for w, opp in ((small_leg, j_end), (j_end, small_leg)):
+                fe_w = fullEdge(w)
+                other_end = fe_w[1] if w == fe_w[0] else fe_w[0]
+                g_len = self.graph.edges[fe_w]['geom'].length
+                max_trim = g_len - self.graph.nodes[other_end]['trim'] - max(20.0, g_len * 0.15)
+                req = self._required_corner_trim(w, opp, junc_edge, self.minRadius + target_extra_r)
+                if req > max_trim:
+                    excess = req - max_trim
+                    target_extra_r = min(
+                        target_extra_r,
+                        max(cur_extra_r, target_extra_r - excess * tan_half),
+                    )
+
+            if target_extra_r <= cur_extra_r + 1.0:
+                continue
+            req_s = self._required_corner_trim(small_leg, j_end, junc_edge, self.minRadius + target_extra_r)
+            req_j = self._required_corner_trim(j_end, small_leg, junc_edge, self.minRadius + target_extra_r)
+            self.graph.edges[junc_edge]['extra_radius'] = target_extra_r
+            self.graph.nodes[small_leg]['trim'] = max(self.graph.nodes[small_leg]['trim'], req_s)
+            self.graph.nodes[j_end]['trim'] = max(self.graph.nodes[j_end]['trim'], req_j)
+
     def _collapseEdges(self):
         self._run_trim_collapses()
         self._resolve_reversal_trims()
         self._resolve_corner_overshoots()
         self._resolve_branch_clearances()
         self._resolve_pinched_corners()
+        self._balance_t_stub_radii()
 
         for edge in self.graph.edges:
             if not self.graph.edges[edge]['junction']:
