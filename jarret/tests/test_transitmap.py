@@ -1028,3 +1028,108 @@ def test_calc_edge_trim_keeps_corner_trim_for_wide_121deg_turn():
     # Both outermost reversing routes require substantial corner trims (> 40 m), not ~10 m straight fallback.
     assert trimA > 40.0, f"Expected full corner trim on A (>40m), got {trimA:.1f}m"
     assert trimB > 40.0, f"Expected full corner trim on B (>40m), got {trimB:.1f}m"
+
+
+def test_resolve_branch_crossings_ignores_topologically_crossing_peers():
+    """A turning branch on a reversing junction avoids self-crossing even while crossing peer routes."""
+    from jarret.transitmap import _curves_strictly_cross, _cubic_bezier_points
+
+    e_stem = (1, 2, 0)
+    e_straight = (2, 3, 0)
+    e_turn = (2, 4, 0)
+    n_stem = (2, e_stem)
+    n_straight = (2, e_straight)
+    n_turn = (2, e_turn)
+
+    edge_stem = {"sequence": ["A", "B"], "offsets": {"A": -15.0, "B": 15.0}}
+    edge_straight = {"sequence": ["A", "B"], "offsets": {"A": -15.0, "B": 15.0}}
+    # Reversed order on turn edge: A and B topologically cross on (n_stem, n_turn).
+    edge_turn = {"sequence": ["B", "A"], "offsets": {"B": -15.0, "A": 15.0}}
+
+    g = nx.Graph()
+    for n in ((1, e_stem), n_stem, n_straight, (3, e_straight), n_turn, (4, e_turn)):
+        g.add_node(n, order=[])
+    g.add_edge((1, e_stem), n_stem, junction=False, **edge_stem)
+    g.add_edge(n_straight, (3, e_straight), junction=False, **edge_straight)
+    g.add_edge(n_turn, (4, e_turn), junction=False, **edge_turn)
+
+    ptA_b = np.array([15.0, 0.0])
+    dA = np.array([0.0, -1.0])  # entering upward along +y
+    # Straight-through curve leans slightly right to (35, 160).
+    ptB_str = np.array([35.0, 160.0])
+    dB_str = np.array([0.1, 0.995])
+    pts_str = _cubic_bezier_points(ptA_b, ptA_b + np.array([0.0, 56.0]), ptB_str - 56.0 * dB_str, ptB_str)
+
+    # Turning curve goes straight up along x=15 to y=120 then right to (120, 130) -> crosses pts_str!
+    ptB_turn = np.array([120.0, 130.0])
+    dB_turn = np.array([1.0, 0.0])
+    pts_turn = [ptA_b, np.array([15.0, 120.0]), np.array([25.0, 130.0]), ptB_turn]
+
+    # Peer route A on the same reversing turn junction crosses B's turning curve.
+    ptA_a = np.array([-15.0, 0.0])
+    ptB_a = np.array([120.0, 100.0])
+    pts_peer = [ptA_a, np.array([-15.0, 90.0]), np.array([-5.0, 100.0]), ptB_a]
+
+    k_str = ((n_stem, n_straight), "B")
+    k_turn = ((n_stem, n_turn), "B")
+    k_peer = ((n_stem, n_turn), "A")
+    junc_curves = {
+        k_str: {
+            "pts": pts_str,
+            "ls": LineString(pts_str),
+            "used_fallback": True,
+            "A": n_stem,
+            "B": n_straight,
+            "routeA": "B",
+            "routeB": "B",
+            "is_interline": False,
+            "ptA": ptA_b,
+            "ptB": ptB_str,
+            "dA": dA,
+            "dB": dB_str,
+            "edgeA": edge_stem,
+            "edgeB": edge_straight,
+            "n_routes": 2,
+        },
+        k_turn: {
+            "pts": pts_turn,
+            "ls": LineString(pts_turn),
+            "used_fallback": False,
+            "A": n_stem,
+            "B": n_turn,
+            "routeA": "B",
+            "routeB": "B",
+            "is_interline": False,
+            "ptA": ptA_b,
+            "ptB": ptB_turn,
+            "dA": dA,
+            "dB": dB_turn,
+            "edgeA": edge_stem,
+            "edgeB": edge_turn,
+            "n_routes": 2,
+        },
+        k_peer: {
+            "pts": pts_peer,
+            "ls": LineString(pts_peer),
+            "used_fallback": False,
+            "A": n_stem,
+            "B": n_turn,
+            "routeA": "A",
+            "routeB": "A",
+            "is_interline": False,
+            "ptA": ptA_a,
+            "ptB": ptB_a,
+            "dA": dA,
+            "dB": dB_turn,
+            "edgeA": edge_stem,
+            "edgeB": edge_turn,
+            "n_routes": 2,
+        },
+    }
+    assert _curves_strictly_cross(junc_curves[k_str]["ls"], junc_curves[k_turn]["ls"])
+
+    dummy = SimpleMap.__new__(SimpleMap)
+    dummy.graph = g
+    dummy._resolve_branch_crossings(junc_curves, {})
+
+    assert not _curves_strictly_cross(junc_curves[k_str]["ls"], junc_curves[k_turn]["ls"])

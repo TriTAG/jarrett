@@ -218,8 +218,8 @@ def _fit_non_crossing_bezier(ptA, dA, ptB, dB, obstacles):
     tA = -dA
     tB = dB
     best = None
-    f0_vals = (0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85)
-    f1_vals = (0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75)
+    f0_vals = (0.05, 0.10, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85)
+    f1_vals = (0.05, 0.10, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85)
     for f0 in f0_vals:
         p1 = ptA + (f0 * chord_len) * tA
         for f1 in f1_vals:
@@ -1422,6 +1422,19 @@ class SimpleMap():
                 }
         return junc_curves
 
+    @staticmethod
+    def _curves_topologically_cross(info1, info2):
+        """Return True if two curves on the same junction edge reverse relative route order."""
+        seqA = list(info1['edgeA']['sequence'])
+        seqB = list(info1['edgeB']['sequence'])
+        if firstNode(info1['A']) == firstNode(info1['B']):
+            seqB.reverse()
+        r1a, r1b = info1['routeA'], info1['routeB']
+        r2a, r2b = info2['routeA'], info2['routeB']
+        if r1a not in seqA or r2a not in seqA or r1b not in seqB or r2b not in seqB:
+            return False
+        return (seqA.index(r1a) - seqA.index(r2a)) * (seqB.index(r1b) - seqB.index(r2b)) < 0
+
     def _resolve_branch_crossings(self, junc_curves, seg_geoms):
         """Adjust colliding sibling branch junctions so same-route branches diverge smoothly."""
         by_node_route = {}
@@ -1457,7 +1470,7 @@ class SimpleMap():
                             if sib_seg in seg_geoms:
                                 obstacles.append(seg_geoms[sib_seg])
                     for k_other in by_junc.get(edge_adj, ()):
-                        if k_other != k_adj:
+                        if k_other != k_adj and not self._curves_topologically_cross(info, junc_curves[k_other]):
                             obstacles.append(junc_curves[k_other]['ls'])
                     fitted = _fit_non_crossing_bezier(
                         info['ptA'], info['dA'], info['ptB'], info['dB'], obstacles
