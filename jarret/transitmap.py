@@ -1857,12 +1857,14 @@ class SimpleMap():
             colorB = self.route_colors.get(rB, '666666')
             thickA = self._getLineThickness(info['edgeA'], rA)
             thickB = self._getLineThickness(info['edgeB'], rB)
-            if not info['is_interline'] or (colorA == colorB and thickA == thickB):
+            if not info['is_interline'] or rA == rB:
                 coord_list = [list(utm17(*pt, inverse=True)) for pt in valid_pts]
                 props = {
                     'stroke-width': min(thickA, thickB),
                     'stroke': '#' + colorA,
                     'stroke-opacity': 1,
+                    'route': rA,
+                    'junction': True,
                     'angles': filler,
                 }
                 if info['is_interline']:
@@ -1875,7 +1877,10 @@ class SimpleMap():
                                  }})
             else:
                 ptsA, ptsB = _split_polyline_midpoint(valid_pts)
-                for half_pts, col, thick in ((ptsA, colorA, thickA), (ptsB, colorB, thickB)):
+                for half_pts, col, thick, route in (
+                    (ptsA, colorA, thickA, rA),
+                    (ptsB, colorB, thickB, rB),
+                ):
                     if len(half_pts) < 2:
                         continue
                     coord_list = [list(utm17(*pt, inverse=True)) for pt in half_pts]
@@ -1884,6 +1889,8 @@ class SimpleMap():
                                             'stroke-width': thick,
                                             'stroke': '#' + col,
                                             'stroke-opacity': 1,
+                                            'route': route,
+                                            'junction': True,
                                             'angles': filler,
                                             'interline': f'{rA}<->{rB}',
                                         },

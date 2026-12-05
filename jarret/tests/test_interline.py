@@ -221,6 +221,9 @@ def test_interline_same_node_meet_renders_split_colored_junction(tmp_path):
     assert len(il_feats) == 2
     strokes = {f["properties"]["stroke"].upper() for f in il_feats}
     assert strokes == {"#FF0000", "#0000FF"}
+    routes = {f["properties"]["route"] for f in il_feats}
+    assert routes == {"13", "19"}
+    assert all(f["properties"].get("junction") is True for f in il_feats)
     # The two half-curves meet at the midpoint.
     assert il_feats[0]["geometry"]["coordinates"][-1] == il_feats[1]["geometry"]["coordinates"][0]
     report = audit_geojson_data(geojson)

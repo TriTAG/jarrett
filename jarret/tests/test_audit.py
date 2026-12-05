@@ -121,3 +121,34 @@ def test_audit_detects_endpoint_reversal():
     assert len(report["anomalies"]) == 1
     assert report["anomalies"][0]["index"] == 4
     assert any(r.startswith("endpoint_reversal") for r in report["anomalies"][0]["reasons"])
+
+
+def test_audit_handles_junction_features_with_route_metadata():
+    geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"route": "2", "sides": "[]"},
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-80.5000, 43.4540], [-80.4990, 43.4540]],
+                },
+            },
+            # Junction curve carrying route + junction=True that doubles back over route "2"
+            {
+                "type": "Feature",
+                "properties": {"route": "2", "junction": True, "angles": ""},
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-80.4990, 43.4540], [-80.4994, 43.4541]],
+                },
+            },
+        ],
+    }
+
+    report = audit_geojson_data(geojson)
+    assert report["counts"]["endpoint_reversal"] == 1
+    assert report["severe_count"] == 1
+    assert report["anomalies"][0]["is_junction"] is True
+    assert report["anomalies"][0]["route"] == "2"

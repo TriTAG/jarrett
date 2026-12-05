@@ -65,6 +65,15 @@ def _endpoint_unit_dir(pts: list[tuple[float, float]], from_end: bool = False) -
     return None
 
 
+def _is_junction_feature(props: dict[str, Any]) -> bool:
+    """Return True if *props* describes a junction/corner curve rather than a route segment."""
+    if "junction" in props:
+        return bool(props["junction"])
+    if "angles" in props:
+        return True
+    return "route" not in props
+
+
 def _max_endpoint_reversal_dot(
     pts: list[tuple[float, float]],
     route_endpoints: dict[tuple[float, float], list[tuple[float, float]]],
@@ -113,7 +122,8 @@ def audit_geojson_data(
             continue
         pts = [utm(c[0], c[1]) for c in coords]
         projected.append(pts)
-        if "route" in feat.get("properties", {}) and len(pts) >= 2:
+        props = feat.get("properties", {})
+        if not _is_junction_feature(props) and "route" in props and len(pts) >= 2:
             for idx, from_end in ((0, False), (-1, True)):
                 vec = _endpoint_unit_dir(pts, from_end=from_end)
                 if vec is not None:
@@ -133,7 +143,7 @@ def audit_geojson_data(
     for idx, (feat, pts) in enumerate(zip(features, projected)):
         coords = feat["geometry"]["coordinates"]
         props = feat.get("properties", {})
-        is_junc = "route" not in props
+        is_junc = _is_junction_feature(props)
         route = props.get("route")
 
         if pts is None:

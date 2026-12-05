@@ -1241,3 +1241,49 @@ def test_balance_t_stub_radii_widens_smaller_approach_turn():
     north_junc = m.graph.edges[(2, e_north), (2, e_stub)]
     assert south_junc.get("extra_radius", 0.0) >= 20.0
     assert north_junc.get("extra_radius", 0.0) == 0.0
+
+
+def test_rendered_junction_curves_include_route_and_junction_metadata(tmp_path):
+    """Rendered curves and corners include route metadata, junction=True, and route stroke color."""
+    import json
+
+    utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm17(-80.52, 43.46)
+    coords = {
+        1: (ox - 150.0, oy),
+        2: (ox, oy),
+        3: (ox, oy + 150.0),
+    }
+    G = nx.MultiDiGraph()
+    for nid, (x, y) in coords.items():
+        G.add_node(nid, x=x, y=y)
+    for u, v in ((1, 2), (2, 3)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        G.add_edge(v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False)
+
+    paths = {"s7": [(1, 2, 0), (2, 3, 0)]}
+    lon_min, lat_min = utm17(ox - 200.0, oy - 200.0, inverse=True)
+    lon_max, lat_max = utm17(ox + 200.0, oy + 200.0, inverse=True)
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": "7", "route_color": "009933"}]),
+        trips=pd.DataFrame([{"route_id": "7", "trip_id": "t7", "shape_id": "s7", "block_id": ""}]),
+        stops=pd.DataFrame(
+            [
+                {"stop_id": "s1", "stop_lat": lat_min, "stop_lon": lon_min},
+                {"stop_id": "s2", "stop_lat": lat_max, "stop_lon": lon_max},
+            ]
+        ),
+        stop_times=pd.DataFrame(),
+    )
+
+    out_file = tmp_path / "corner_meta.geojson"
+    SimpleMap(TransitGraph(G, paths, schedule)).renderAsJson(str(out_file))
+    geojson = json.loads(out_file.read_text(encoding="utf-8"))
+
+    junc_feats = [f for f in geojson["features"] if f["properties"].get("junction") is True]
+    seg_feats = [f for f in geojson["features"] if not f["properties"].get("junction")]
+    assert len(seg_feats) == 2
+    assert len(junc_feats) == 1
+    assert junc_feats[0]["properties"]["route"] == "7"
+    assert junc_feats[0]["properties"]["stroke"].lower() == "#009933"
