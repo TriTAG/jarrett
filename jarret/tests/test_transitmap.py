@@ -1158,3 +1158,9 @@ def test_fit_fillet_off_sibling_handles_two_sided_branch_at_min_radius():
     assert not _curves_strictly_cross(fillet_s[1], str_ls)
     assert not _curves_strictly_cross(fillet_n[1], str_ls)
     assert not fillet_s[1].crosses(fillet_n[1])
+
+    # Tight clearance (dist_b = 4m < minRadius setback): still fits a smaller non-crossing circular fillet.
+    pt_tight = np.array([9.0, 100.0])
+    fillet_tight = _fit_fillet_off_sibling(str_pts, pt_tight, dB, radius=10.0)
+    assert fillet_tight is not None
+    assert not LineString(fillet_tight[0][1:]).crosses(str_ls)

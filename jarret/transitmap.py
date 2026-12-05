@@ -251,11 +251,12 @@ def _fit_fillet_off_sibling(str_pts, ptB, dB, radius):
     if abs(sinAB) < 1e-6 or abs(tan_half) < 1e-6:
         return None
     setback = radius / tan_half
-    if s_hit < setback - 1e-3 or dist_b < setback - 1e-3:
+    eff_setback = min(setback, s_hit, dist_b)
+    if eff_setback < 1.0:
         return None
 
-    # Build prefix along str_arr up to s_end = s_hit - setback and capture exact local tangent.
-    s_end = max(0.0, s_hit - setback)
+    # Build prefix along str_arr up to s_end = s_hit - eff_setback and capture exact local tangent.
+    s_end = max(0.0, s_hit - eff_setback)
     prefix = [str_arr[0]]
     acc = 0.0
     endA = str_arr[0]
@@ -293,11 +294,12 @@ def _fit_fillet_off_sibling(str_pts, ptB, dB, radius):
     tan_half2 = float(np.tan(angle2 / 2.0))
     if abs(sinAB2) < 1e-6 or abs(tan_half2) < 1e-6:
         return None
-    # Use r_eff so the arc begins exactly at endA without overshooting ptB.
+    # Use r_eff so the arc fits inside both d_a and d_b without overshooting ptB.
     setback2 = min(d_a, d_b)
-    if setback2 < d_a - 1e-3:
+    if setback2 < 1.0:
         return None
-    r_eff = d_a * tan_half2
+    r_eff = setback2 * tan_half2
+    arc_start = endA if abs(setback2 - d_a) < 1e-3 else (c_pt2 + d_str2 * setback2)
 
     right = sinAB2 > 0
     if right:
@@ -317,13 +319,13 @@ def _fit_fillet_off_sibling(str_pts, ptB, dB, radius):
     if abs(angleA - angleB) > np.pi + 1e-3:
         return None
 
-    centre = endA + r_eff * dAR
+    centre = arc_start + r_eff * dAR
     steps = max(2, int(abs(angleA - angleB) * 4))
     angles = np.linspace(angleA, angleB, steps + 2)
     arc_pts = [centre + np.array([r_eff * np.cos(a), r_eff * np.sin(a)]) for a in angles]
-    arc_pts[0] = endA
+    arc_pts[0] = arc_start
 
-    pts = arc_pts + [ptB]
+    pts = ([endA] + arc_pts if arc_start is not endA else arc_pts) + [ptB]
     ls = LineString(pts)
     if not ls.is_simple:
         return None
