@@ -1449,6 +1449,9 @@ class SimpleMap():
                         needed = np.sqrt(
                             max(0.0, radius ** 2.0 - max(0.0, radius - lat_shift * 0.5) ** 2.0)
                         ) * 1.1
+                        center_lat = abs(_cross2d(endO - endA, dA))
+                        s_curve_need = min(center_lat * 1.25, currentEdge['geom'].length * 0.3)
+                        needed = max(needed, s_curve_need)
                         trim = max(0.0, needed + along * 0.5)
                     else:
                         trim = max(0.0, setback + adjustment)

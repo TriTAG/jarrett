@@ -1164,3 +1164,30 @@ def test_fit_fillet_off_sibling_handles_two_sided_branch_at_min_radius():
     fillet_tight = _fit_fillet_off_sibling(str_pts, pt_tight, dB, radius=10.0)
     assert fillet_tight is not None
     assert not LineString(fillet_tight[0][1:]).crosses(str_ls)
+
+
+def test_calc_edge_trim_scales_longitudinal_span_for_large_s_curve_jog():
+    """Large lateral S-curve jogs trim proportionally to lat_shift so parallel lines stay separated."""
+    eA = (1, 2, 0)
+    eB = (3, 4, 0)
+    nA = (2, eA)
+    nB = (3, eB)
+    g = nx.Graph()
+    g.add_node((1, eA), order=[])
+    g.add_node(nA, order=[nB])
+    g.add_node(nB, order=[nA])
+    g.add_node((4, eB), order=[])
+    # Parallel horizontal corridors separated by 34 m laterally and 6 m longitudinally.
+    g.add_edge((1, eA), nA, junction=False, geom=LineString([(0.0, 34.0), (200.0, 34.0)]), offsets={"201": 0.0})
+    g.add_edge(nB, (4, eB), junction=False, geom=LineString([(206.0, 0.0), (406.0, 0.0)]), offsets={"201": 0.0})
+    g.add_edge(nA, nB, junction=True, routes={"201": [("t1", 1)]})
+
+    dummy = SimpleMap.__new__(SimpleMap)
+    dummy.graph = g
+    dummy.minRadius = 10.0
+    dummy.maxAngle = np.radians(15.0)
+
+    trimA = dummy._calcEdgeTrim(nA, g.edges[(1, eA), nA])
+    trimB = dummy._calcEdgeTrim(nB, g.edges[nB, (4, eB)])
+    # Total longitudinal span (6 + trimA + trimB) should be ~2.5 * lat_shift (>= 80 m) for a 34 m jog.
+    assert 6.0 + trimA + trimB >= 80.0, f"Expected >= 80m S-curve span, got {6.0 + trimA + trimB:.1f}m"
