@@ -6,6 +6,7 @@ import networkx as nx
 from shapely.geometry import LineString
 
 from ..jarrett import (
+    collapseMultiPortalTerminals,
     collapseTerminalStations,
     mergeColinearPassthroughs,
     parse_args,
@@ -237,3 +238,57 @@ def test_collapse_terminal_stations_creates_t_stub_for_off_street_loop():
         (junc, 2, 0),
         (2, 20, 0),
     ]
+
+
+def test_collapse_multi_portal_terminals_builds_mated_platform():
+    """All-terminating 4-portal hub collapses into a W--M--E parallel platform."""
+    g = nx.MultiDiGraph()
+    coords = {
+        # External approaches
+        100: (-300.0, 0.0),    # west
+        101: (0.0, 300.0),     # north
+        102: (-100.0, -300.0), # south
+        103: (300.0, 0.0),     # east
+        # 4 boundary portals on a perimeter loop
+        1: (-90.0, 0.0),
+        2: (-10.0, 80.0),
+        3: (-60.0, -80.0),
+        4: (100.0, -15.0),
+        # Interior terminal bays (north and south loops)
+        10: (-25.0, 10.0),
+        11: (25.0, 10.0),
+        12: (0.0, -30.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    edges = [
+        (100, 1), (101, 2), (102, 3), (103, 4),
+        (1, 2), (2, 4), (4, 12), (12, 3), (3, 1),
+        (1, 10), (10, 11), (11, 4), (10, 12),
+    ]
+    for u, v in edges:
+        ls = LineString([coords[u], coords[v]])
+        rev = LineString([coords[v], coords[u]])
+        g.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g.add_edge(v, u, key=0, geom=rev, length=rev.length, terminal=False)
+
+    paths = {
+        "w1": [(100, 1, 0), (1, 10, 0)],
+        "n1": [(101, 2, 0), (2, 1, 0), (1, 10, 0)],
+        "s1": [(102, 3, 0), (3, 12, 0)],
+        "e1": [(103, 4, 0), (4, 11, 0)],
+        "e2": [(103, 4, 0), (4, 11, 0)],
+    }
+
+    cg, cpaths = collapseMultiPortalTerminals(
+        g, paths, minRoutes=4, minPortals=4, localRadius=250.0, maxCyclePerimeter=900.0
+    )
+
+    assert 10 not in cg and 11 not in cg and 12 not in cg
+    added = sorted(n for n in cg.nodes if n not in coords)
+    assert len(added) == 3
+    w_node, m_node, e_node = added
+    assert cg.has_edge(w_node, m_node) and cg.has_edge(m_node, e_node)
+    # All routes terminate at midpoint M from opposite ends W and E.
+    assert cpaths["w1"][-1] == (w_node, m_node, 0)
+    assert cpaths["e1"][-1] == (e_node, m_node, 0)

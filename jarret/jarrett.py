@@ -470,6 +470,374 @@ def collapseTerminalStations(
     return G, cleaned_paths
 
 
+def collapseMultiPortalTerminals(
+    G,
+    paths,
+    schedule=None,
+    minRoutes=10,
+    minPortals=4,
+    clusterDist=180.0,
+    localRadius=210.0,
+    maxCyclePerimeter=900.0,
+    spurRadius=60.0,
+    platformHalfLength=100.0,
+    closePortalDist=55.0,
+):
+    """Collapse multi-portal all-terminating transit hubs into a mated parallel platform.
+
+    Large multi-portal bus/rail interchanges (e.g. Fairway Station) often have
+    buses looping around mall perimeter roads to reach separate bays, creating
+    dense crossing webs. When a compact multi-cycle terminal complex has at
+    least *minRoutes* terminating routes, at least *minPortals* boundary portals,
+    and zero through-running shapes, this replaces the interior with a three-node
+    parallel platform ``W -- M -- E`` aligned with the rail/major corridor axis.
+    Routes from opposite sides of the hub meet head-to-head at midpoint ``M``.
+    """
+    G = G.copy()
+    cleaned_paths = {sid: list(p) for sid, p in paths.items()}
+
+    shape_to_routes: dict[str, set[str]] = {}
+    rail_routes: set[str] = set()
+    if (
+        schedule is not None
+        and getattr(schedule, "trips", None) is not None
+        and not schedule.trips.empty
+    ):
+        trips = schedule.trips[["shape_id", "route_id"]].dropna().drop_duplicates()
+        for row in trips.itertuples(index=False):
+            shape_to_routes.setdefault(str(row.shape_id), set()).add(str(row.route_id))
+    if (
+        schedule is not None
+        and getattr(schedule, "routes", None) is not None
+        and not schedule.routes.empty
+        and "route_type" in schedule.routes.columns
+    ):
+        for row in schedule.routes[["route_id", "route_type"]].dropna().itertuples(index=False):
+            try:
+                if int(row.route_type) in (0, 1, 2):
+                    rail_routes.add(str(row.route_id))
+            except (TypeError, ValueError):
+                pass
+
+    U = nx.Graph()
+    for u, v, _, d in G.edges(keys=True, data=True):
+        if d.get("terminal"):
+            continue
+        if u <= v:
+            length = d["geom"].length
+            if not U.has_edge(u, v) or length < U[u][v]["length"]:
+                U.add_edge(u, v, length=length)
+
+    term_routes_at_node: dict[int, set[str]] = {}
+    for sid, p in cleaned_paths.items():
+        if not p:
+            continue
+        routes = shape_to_routes.get(sid, {sid})
+        for node in (p[0][0], p[-1][1]):
+            if node in U:
+                term_routes_at_node.setdefault(node, set()).update(routes)
+
+    term_nodes = list(term_routes_at_node)
+    cluster_g = nx.Graph()
+    cluster_g.add_nodes_from(term_nodes)
+    for n in term_nodes:
+        dists = nx.single_source_dijkstra_path_length(
+            U, n, cutoff=clusterDist, weight="length"
+        )
+        for m in dists:
+            if m in term_routes_at_node and m > n:
+                cluster_g.add_edge(n, m)
+
+    def _add_bi_edge(u: int, v: int) -> None:
+        p1 = (G.nodes[u]["x"], G.nodes[u]["y"])
+        p2 = (G.nodes[v]["x"], G.nodes[v]["y"])
+        ls1 = LineString([p1, p2])
+        ls2 = LineString([p2, p1])
+        G.add_edge(u, v, key=0, geom=ls1, length=ls1.length, terminal=False)
+        G.add_edge(v, u, key=0, geom=ls2, length=ls2.length, terminal=False)
+
+    next_id = max((n for n in G.nodes if isinstance(n, int)), default=0) + 1
+    collapsed_nodes: set[int] = set()
+
+    for comp in nx.connected_components(cluster_g):
+        comp_routes = set()
+        for n in comp:
+            comp_routes |= term_routes_at_node[n]
+        if len(comp_routes) < minRoutes:
+            continue
+
+        near: set[int] = set()
+        for n in comp:
+            if n in U:
+                dists = nx.single_source_dijkstra_path_length(
+                    U, n, cutoff=localRadius, weight="length"
+                )
+                near.update(dists)
+        sub = U.subgraph(near)
+        cycles = [
+            cyc
+            for cyc in nx.minimum_cycle_basis(sub)
+            if sum(U[a][b]["length"] for a, b in zip(cyc, cyc[1:] + [cyc[0]]))
+            <= maxCyclePerimeter
+            and (set(cyc) & comp)
+        ]
+        if not cycles:
+            continue
+
+        zone: set[int] = set()
+        for cyc in cycles:
+            zone.update(cyc)
+        # Include any nearby terminal nodes and short dead-end spurs attached to the zone.
+        for n in list(near):
+            if n in zone or n not in sub:
+                continue
+            if n not in comp and U.degree(n) > 2:
+                continue
+            best_path = None
+            for z in zone:
+                if z not in sub:
+                    continue
+                try:
+                    sp = nx.shortest_path(sub, n, z, weight="length")
+                    sp_len = sum(U[a][b]["length"] for a, b in zip(sp[:-1], sp[1:]))
+                    if sp_len <= spurRadius and (
+                        best_path is None or sp_len < best_path[0]
+                    ):
+                        best_path = (sp_len, sp)
+                except nx.NetworkXNoPath:
+                    pass
+            if best_path is not None:
+                # Only absorb non-terminal nodes if they form a dead-end spur (no outside nbrs).
+                if n in comp or all(
+                    nbr in zone or nbr in best_path[1] or U.degree(nbr) <= 2
+                    for nbr in U.neighbors(n)
+                ):
+                    zone.update(best_path[1])
+
+        for zcomp in list(nx.connected_components(U.subgraph(zone))):
+            if zcomp & collapsed_nodes or not (zcomp <= set(G.nodes)):
+                continue
+            z_routes = set()
+            for n in zcomp:
+                z_routes |= term_routes_at_node.get(n, set())
+            if len(z_routes) < minRoutes:
+                continue
+
+            portals = sorted(
+                n for n in zcomp if any(nbr not in zcomp for nbr in U.neighbors(n))
+            )
+            if len(portals) < minPortals:
+                continue
+            interior = zcomp - set(portals)
+            if not interior:
+                continue
+
+            # Require pure all-terminating hub (no through-running shapes).
+            has_through = False
+            portal_routes: dict[int, set[str]] = {p: set() for p in portals}
+            for sid, path in cleaned_paths.items():
+                if not path:
+                    continue
+                nodes = [path[0][0]] + [e[1] for e in path]
+                if not (set(nodes) & zcomp):
+                    continue
+                if nodes[0] not in zcomp and nodes[-1] not in zcomp:
+                    has_through = True
+                    break
+                rset = shape_to_routes.get(sid, {sid})
+                for u, v, _ in path:
+                    if u in zcomp and v not in zcomp and u in portal_routes:
+                        portal_routes[u].update(rset)
+                    elif v in zcomp and u not in zcomp and v in portal_routes:
+                        portal_routes[v].update(rset)
+            if has_through:
+                continue
+
+            # Keep only portals actually used by matched routes.
+            active_portals = [p for p in portals if portal_routes[p]]
+            if len(active_portals) < minPortals:
+                continue
+
+            z_terms = [n for n in zcomp if n in term_routes_at_node]
+            cx = sum(G.nodes[n]["x"] for n in z_terms) / len(z_terms)
+            cy = sum(G.nodes[n]["y"] for n in z_terms) / len(z_terms)
+
+            p_major = max(
+                active_portals,
+                key=lambda p: (
+                    len(portal_routes[p]),
+                    math.hypot(G.nodes[p]["x"] - cx, G.nodes[p]["y"] - cy),
+                ),
+            )
+            mx_v = G.nodes[p_major]["x"] - cx
+            my_v = G.nodes[p_major]["y"] - cy
+            m_len = math.hypot(mx_v, my_v)
+            if m_len < 1e-6:
+                continue
+
+            # Determine platform axis: prefer incoming rail corridor tangent if present.
+            ux, uy = mx_v / m_len, my_v / m_len
+            rail_portals = [p for p in active_portals if portal_routes[p] & rail_routes]
+            if rail_portals:
+                p_rail = rail_portals[0]
+                ext_nbrs = [nb for nb in U.neighbors(p_rail) if nb not in zcomp]
+                if ext_nbrs:
+                    ext = ext_nbrs[0]
+                    ek = next(iter(G[ext][p_rail])) if G.has_edge(ext, p_rail) else None
+                    if ek is not None:
+                        geom = G[ext][p_rail][ek]["geom"]
+                        p_back = geom.interpolate(max(0.0, geom.length - 200.0))
+                        p_end = geom.interpolate(geom.length)
+                        dx_r, dy_r = p_end.x - p_back.x, p_end.y - p_back.y
+                        r_len = math.hypot(dx_r, dy_r)
+                        if r_len > 1e-6:
+                            ux, uy = dx_r / r_len, dy_r / r_len
+                            if ux * mx_v + uy * my_v < 0:
+                                ux, uy = -ux, -uy
+
+            nx_v, ny_v = -uy, ux
+            # Center M longitudinally between the extreme portals along (ux, uy),
+            # and shift slightly toward p_major's lateral side (inline fit).
+            alongs = [
+                (G.nodes[p]["x"] - cx) * ux + (G.nodes[p]["y"] - cy) * uy
+                for p in active_portals
+            ]
+            mid_along = 0.5 * (min(alongs) + max(alongs))
+            major_perp = mx_v * nx_v + my_v * ny_v
+            lat_shift = 0.25 * major_perp
+            m_x = cx + mid_along * ux + lat_shift * nx_v
+            m_y = cy + mid_along * uy + lat_shift * ny_v
+            w_x = m_x - platformHalfLength * ux
+            w_y = m_y - platformHalfLength * uy
+            e_x = m_x + platformHalfLength * ux
+            e_y = m_y + platformHalfLength * uy
+
+            mid_band = 0.25 * platformHalfLength
+            east_portals = []
+            west_portals = []
+            mid_portals = []
+            for p in active_portals:
+                proj = (G.nodes[p]["x"] - m_x) * ux + (G.nodes[p]["y"] - m_y) * uy
+                if proj > mid_band:
+                    east_portals.append(p)
+                elif proj < -mid_band:
+                    west_portals.append(p)
+                else:
+                    mid_portals.append(p)
+            # Assign near-midline portals (e.g. due north/south of M) to balance route counts.
+            for p in mid_portals:
+                e_cnt = sum(len(portal_routes[q]) for q in east_portals)
+                w_cnt = sum(len(portal_routes[q]) for q in west_portals)
+                if e_cnt < w_cnt:
+                    east_portals.append(p)
+                else:
+                    west_portals.append(p)
+            if not east_portals or not west_portals:
+                continue
+
+            collapsed_nodes.update(zcomp)
+            internal_edges = [
+                (u, v, k)
+                for u, v, k in G.edges(keys=True)
+                if u in zcomp and v in zcomp
+            ]
+            G.remove_edges_from(internal_edges)
+            G.remove_nodes_from(interior)
+
+            w_node, m_node, e_node = next_id, next_id + 1, next_id + 2
+            next_id += 3
+            G.add_node(w_node, x=w_x, y=w_y)
+            G.add_node(m_node, x=m_x, y=m_y)
+            G.add_node(e_node, x=e_x, y=e_y)
+            _add_bi_edge(w_node, m_node)
+            _add_bi_edge(m_node, e_node)
+
+            portal_route: dict[int, list[tuple[int, int, int]]] = {}
+            for side_portals, end_node in ((west_portals, w_node), (east_portals, e_node)):
+                # Chain closely-spaced same-side portals (e.g. adjacent bus & rail entries)
+                # through the rail/closer portal to avoid acute star angles at end_node.
+                direct = list(side_portals)
+                chained: dict[int, int] = {}
+                for p in list(direct):
+                    if p in chained or p in rail_portals:
+                        continue
+                    best_host = None
+                    best_d = closePortalDist
+                    for q in direct:
+                        if q == p or q in chained:
+                            continue
+                        d_pq = math.hypot(
+                            G.nodes[p]["x"] - G.nodes[q]["x"],
+                            G.nodes[p]["y"] - G.nodes[q]["y"],
+                        )
+                        if d_pq < best_d:
+                            # Prefer chaining onto a rail portal or a portal closer to end_node.
+                            d_p_end = math.hypot(
+                                G.nodes[p]["x"] - G.nodes[end_node]["x"],
+                                G.nodes[p]["y"] - G.nodes[end_node]["y"],
+                            )
+                            d_q_end = math.hypot(
+                                G.nodes[q]["x"] - G.nodes[end_node]["x"],
+                                G.nodes[q]["y"] - G.nodes[end_node]["y"],
+                            )
+                            if q in rail_portals or d_q_end < d_p_end:
+                                best_d = d_pq
+                                best_host = q
+                    if best_host is not None:
+                        chained[p] = best_host
+
+                for p in side_portals:
+                    if p in chained:
+                        host = chained[p]
+                        _add_bi_edge(p, host)
+                        portal_route[p] = [
+                            (p, host, 0),
+                            (host, end_node, 0),
+                            (end_node, m_node, 0),
+                        ]
+                    else:
+                        _add_bi_edge(p, end_node)
+                        portal_route[p] = [(p, end_node, 0), (end_node, m_node, 0)]
+
+            for sid, path in cleaned_paths.items():
+                if not path or not any(u in zcomp or v in zcomp for u, v, _ in path):
+                    continue
+                new_p = []
+                idx = 0
+                m = len(path)
+                while idx < m:
+                    u, v, k = path[idx]
+                    if u in zcomp and v in zcomp:
+                        run_start = u
+                        j = idx
+                        while j < m and path[j][0] in zcomp and path[j][1] in zcomp:
+                            j += 1
+                        run_end = path[j - 1][1]
+                        starts_in = idx == 0
+                        ends_in = j == m
+                        if starts_in and not ends_in and run_end in portal_route:
+                            new_p.extend(
+                                (b, a, k0)
+                                for a, b, k0 in reversed(portal_route[run_end])
+                            )
+                        elif ends_in and not starts_in and run_start in portal_route:
+                            new_p.extend(portal_route[run_start])
+                        elif not starts_in and not ends_in:
+                            if run_start in portal_route and run_end in portal_route:
+                                new_p.extend(portal_route[run_start])
+                                new_p.extend(
+                                    (b, a, k0)
+                                    for a, b, k0 in reversed(portal_route[run_end])
+                                )
+                        idx = j
+                    else:
+                        new_p.append((u, v, k))
+                        idx += 1
+                cleaned_paths[sid] = new_p
+
+    return G, cleaned_paths
+
+
 def getTopologyAndRoutes(
     routeLines,
     terminals,
@@ -693,6 +1061,7 @@ def main(argv=None):
             G, shapePaths = pickle.load(fp)
 
     G, shapePaths = collapseTerminalStations(G, shapePaths, schedule)
+    G, shapePaths = collapseMultiPortalTerminals(G, shapePaths, schedule)
     G, shapePaths = mergeColinearPassthroughs(G, shapePaths)
     TG = TransitGraph(G, shapePaths, schedule)
     M = SimpleMap(TG)
