@@ -58,7 +58,7 @@ Supply the key using any of these methods (checked in priority order):
 
 - **Smooth Canvas Rendering**: Uses Leaflet's HTML5 Canvas renderer for responsive pan/zoom on large GeoJSON files.
 - **Basemap Switcher**: Switch between CartoDB Positron (Light), Voyager, Dark Matter, OpenStreetMap, or a blank canvas.
-- **Color Modes**: View distinct deterministic colors per `route`, the GeoJSON's original `stroke` colors, or color-coded `stroke-width` frequency tiers.
+- **Color Modes**: View distinct deterministic colors per `route`, the GeoJSON's original `stroke` colors, or color-coded `stroke-width` frequency tiers, plus a debug toggle to highlight curves & corners in their legacy distinct colors.
 - **Route Filtering**: Search routes, toggle individual routes or junction/unlabelled segments, or click `only` to isolate a single route.
 - **Feature Inspector**: Click any line/point to highlight it and inspect all properties and vertex count.
 - **Live Reload & Drag-and-Drop**: Reload the GeoJSON file on demand, enable 2-second auto-reload polling on file modification, or drag and drop any local `.geojson` file onto the map.

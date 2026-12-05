@@ -63,6 +63,7 @@ class GeoJSONViewerServerTests(unittest.TestCase):
             body = resp.read().decode("utf-8")
             self.assertIn("leaflet.js", body)
             self.assertIn("/static/app.js", body)
+            self.assertIn("legacy-junction-colors-checkbox", body)
 
         with urlopen(f"{base_url}/static/app.js") as resp:
             self.assertEqual(resp.status, 200)

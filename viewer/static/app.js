@@ -70,6 +70,7 @@
     resetServerFileBtn: document.getElementById("reset-server-file-btn"),
     basemapSelect: document.getElementById("basemap-select"),
     colorModeSelect: document.getElementById("color-mode-select"),
+    legacyJunctionColorsCheckbox: document.getElementById("legacy-junction-colors-checkbox"),
     widthScaleInput: document.getElementById("width-scale-input"),
     widthScaleValue: document.getElementById("width-scale-value"),
     opacityInput: document.getElementById("opacity-input"),
@@ -117,7 +118,9 @@
     routeColorMap: new Map(),
     enabledRoutes: new Set(),
     junctionCount: 0,
+    hasLabeledJunctions: false,
     showJunctions: true,
+    legacyJunctionColors: Boolean(els.legacyJunctionColorsCheckbox?.checked),
     colorMode: els.colorModeSelect.value,
     widthScale: parseFloat(els.widthScaleInput.value),
     opacityScale: parseFloat(els.opacityInput.value),
@@ -193,20 +196,39 @@
     return String(props.route);
   }
 
+  function isJunctionFeature(feature) {
+    const props = (feature && feature.properties) || {};
+    if (typeof props.junction === "boolean") {
+      return props.junction;
+    }
+    if ("angles" in props) {
+      return true;
+    }
+    return getRouteId(feature) === null;
+  }
+
   function getOriginalColor(props) {
     return props.stroke || props["stroke-color"] || props.fill || "#2563eb";
+  }
+
+  function getLegacyJunctionColor(props) {
+    const orig = getOriginalColor(props);
+    return orig && orig.toLowerCase() !== "#666666" ? orig : "#94a3b8";
   }
 
   function getFeatureColor(feature) {
     const props = (feature && feature.properties) || {};
     const routeId = getRouteId(feature);
 
+    if (state.legacyJunctionColors && isJunctionFeature(feature)) {
+      return getLegacyJunctionColor(props);
+    }
+
     if (state.colorMode === "route") {
       if (routeId !== null && state.routeColorMap.has(routeId)) {
         return state.routeColorMap.get(routeId);
       }
-      const orig = getOriginalColor(props);
-      return orig && orig.toLowerCase() !== "#666666" ? orig : "#94a3b8";
+      return getLegacyJunctionColor(props);
     }
 
     if (state.colorMode === "width") {
@@ -290,7 +312,12 @@
 
     const props = feature.properties || {};
     const routeId = getRouteId(feature);
-    els.inspectorTitle.textContent = routeId !== null ? `Route ${routeId}` : (feature.geometry?.type || "Feature");
+    const isJunction = isJunctionFeature(feature);
+    if (routeId !== null) {
+      els.inspectorTitle.textContent = isJunction ? `Route ${routeId} (Curve)` : `Route ${routeId}`;
+    } else {
+      els.inspectorTitle.textContent = feature.geometry?.type || "Feature";
+    }
 
     const rows = [];
     rows.push(["Geometry", feature.geometry?.type || "Unknown"]);
@@ -331,12 +358,18 @@
     const features = Array.isArray(geojson?.features) ? geojson.features : [];
     const counts = new Map();
     let junctionCount = 0;
+    let hasLabeledJunctions = false;
 
     for (const feature of features) {
       const routeId = getRouteId(feature);
-      if (routeId === null) {
+      const isJunction = isJunctionFeature(feature);
+      if (isJunction) {
         junctionCount += 1;
-      } else {
+        if (routeId !== null) {
+          hasLabeledJunctions = true;
+        }
+      }
+      if (routeId !== null) {
         counts.set(routeId, (counts.get(routeId) || 0) + 1);
       }
     }
@@ -350,6 +383,7 @@
     });
 
     state.junctionCount = junctionCount;
+    state.hasLabeledJunctions = hasLabeledJunctions;
     state.enabledRoutes = new Set(sortedIds);
     els.junctionCount.textContent = String(junctionCount);
     els.routeSummary.textContent = String(sortedIds.length);
@@ -404,8 +438,10 @@
       soloBtn.textContent = "only";
       soloBtn.addEventListener("click", () => {
         state.enabledRoutes = new Set([route.id]);
-        state.showJunctions = false;
-        els.showJunctionsCheckbox.checked = false;
+        if (!state.hasLabeledJunctions) {
+          state.showJunctions = false;
+          els.showJunctionsCheckbox.checked = false;
+        }
         renderRouteList();
         renderGeoJSONLayer(true);
       });
@@ -435,6 +471,8 @@
     }
 
     const filteredFeatures = (state.rawData.features || []).filter((feature) => {
+      const isJunction = isJunctionFeature(feature);
+      if (isJunction && !state.showJunctions) return false;
       const routeId = getRouteId(feature);
       if (routeId === null) return state.showJunctions;
       return state.enabledRoutes.has(routeId);
@@ -567,6 +605,13 @@
     state.colorMode = els.colorModeSelect.value;
     if (state.geojsonLayer) state.geojsonLayer.setStyle(styleFeature);
   });
+
+  if (els.legacyJunctionColorsCheckbox) {
+    els.legacyJunctionColorsCheckbox.addEventListener("change", () => {
+      state.legacyJunctionColors = els.legacyJunctionColorsCheckbox.checked;
+      if (state.geojsonLayer) state.geojsonLayer.setStyle(styleFeature);
+    });
+  }
 
   els.widthScaleInput.addEventListener("input", () => {
     state.widthScale = parseFloat(els.widthScaleInput.value);
