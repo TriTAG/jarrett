@@ -182,3 +182,58 @@ def test_collapse_terminal_stations_skips_few_routes_and_multi_portal():
     cg3, cpaths3 = collapseTerminalStations(g3, many_paths, minRoutes=3)
     assert set(cg3.nodes) == set(g3.nodes)
     assert cpaths3 == many_paths
+
+
+def test_collapse_terminal_stations_creates_t_stub_for_off_street_loop():
+    """Off-street terminal loop (bays offset east of p0--p1) collapses to a T-stub."""
+    g = nx.MultiDiGraph()
+    coords = {
+        10: (0.0, 150.0),   # north approach
+        1: (0.0, 50.0),     # north portal on main street
+        3: (45.0, 20.0),    # east bay 1 (45m off main street)
+        4: (45.0, -20.0),   # east bay 2 (45m off main street)
+        2: (0.0, -50.0),    # south portal on main street
+        20: (0.0, -150.0),  # south approach
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(10, 1), (1, 3), (3, 4), (4, 2), (1, 2), (2, 20)]:
+        ls = LineString([coords[u], coords[v]])
+        rev = LineString([coords[v], coords[u]])
+        g.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g.add_edge(v, u, key=0, geom=rev, length=rev.length, terminal=False)
+
+    paths = {
+        "rA_in": [(10, 1, 0), (1, 3, 0)],
+        "rA_out": [(3, 4, 0), (4, 2, 0), (2, 1, 0), (1, 10, 0)],
+        "rB_in": [(20, 2, 0), (2, 4, 0)],
+        "rB_out": [(4, 2, 0), (2, 20, 0)],
+        "rC_thru": [(10, 1, 0), (1, 3, 0), (3, 4, 0), (4, 2, 0), (2, 20, 0)],
+    }
+
+    cg, cpaths = collapseTerminalStations(
+        g, paths, minRoutes=3, minOffsetForT=25.0, minStemLength=100.0
+    )
+
+    assert 3 not in cg and 4 not in cg
+    added = sorted(n for n in cg.nodes if n not in {10, 1, 2, 20})
+    assert len(added) == 2
+    junc, hub = added
+    # Junction J sits on the main street spine (x=0), hub H sits 100m east
+    assert abs(cg.nodes[junc]["x"] - 0.0) < 1e-6
+    assert abs(cg.nodes[junc]["y"] - 0.0) < 1e-6
+    assert abs(cg.nodes[hub]["x"] - 100.0) < 1e-6
+    assert abs(cg.nodes[hub]["y"] - 0.0) < 1e-6
+
+    assert cpaths["rA_in"] == [(10, 1, 0), (1, junc, 0), (junc, hub, 0)]
+    assert cpaths["rA_out"] == [(hub, junc, 0), (junc, 1, 0), (1, 10, 0)]
+    assert cpaths["rB_in"] == [(20, 2, 0), (2, junc, 0), (junc, hub, 0)]
+    assert cpaths["rB_out"] == [(hub, junc, 0), (junc, 2, 0), (2, 20, 0)]
+    assert cpaths["rC_thru"] == [
+        (10, 1, 0),
+        (1, junc, 0),
+        (junc, hub, 0),
+        (hub, junc, 0),
+        (junc, 2, 0),
+        (2, 20, 0),
+    ]

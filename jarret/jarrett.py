@@ -204,19 +204,28 @@ def collapseTerminalStations(
     schedule=None,
     minRoutes=3,
     clusterDist=180.0,
-    localRadius=100.0,
+    localRadius=110.0,
     maxCyclePerimeter=400.0,
     spurRadius=60.0,
+    minOffsetForT=25.0,
+    minStemLength=135.0,
 ):
-    """Collapse two-sided multi-route terminal loops into a single central path.
+    """Collapse two-sided multi-route terminal loops into a central hub or T-stub.
 
     Bus terminals built around two sides of a building (with two boundary
     portals) often have routes looping around both sides and terminating at
     separate bus-bay nodes, producing tangled overlapping paths. This detects
     compact cyclic zones with at least *minRoutes* distinct terminating routes
-    and exactly two boundary portals, replaces the interior loop with a single
-    central hub node ``H`` connected to both portals, and rewrites all matched
-    paths through ``H``.
+    and exactly two boundary portals.
+
+    - When the terminal bays sit inline with the two portals (perpendicular
+      offset < *minOffsetForT*), the interior loop is replaced by a single
+      central hub node ``H`` connected to both portals (``p0 -- H -- p1``).
+    - When the terminal bays are offset off the street spine (perpendicular
+      offset >= *minOffsetForT*), the interior loop is replaced by a T-junction
+      node ``J`` on ``p0 -- p1`` with a perpendicular station stub ``J -- H``
+      of length at least *minStemLength*, and all routes serving the zone are
+      routed into ``H``.
     """
     G = G.copy()
     cleaned_paths = {sid: list(p) for sid, p in paths.items()}
@@ -333,13 +342,23 @@ def collapseTerminalStations(
                 continue
 
             p0, p1 = portals
-            hx = 0.5 * (G.nodes[p0]["x"] + G.nodes[p1]["x"])
-            hy = 0.5 * (G.nodes[p0]["y"] + G.nodes[p1]["y"])
+            x0, y0 = G.nodes[p0]["x"], G.nodes[p0]["y"]
+            x1, y1 = G.nodes[p1]["x"], G.nodes[p1]["y"]
+            dx, dy = x1 - x0, y1 - y0
+            spine_len = math.hypot(dx, dy)
 
-            hub = next_id
-            next_id += 1
+            use_t = False
+            if spine_len > 1e-6 and minOffsetForT is not None:
+                ux, uy = dx / spine_len, dy / spine_len
+                nx_v, ny_v = -uy, ux
+                z_terms = [n for n in zcomp if n in term_routes_at_node]
+                cx = sum(G.nodes[n]["x"] for n in z_terms) / len(z_terms)
+                cy = sum(G.nodes[n]["y"] for n in z_terms) / len(z_terms)
+                along = (cx - x0) * ux + (cy - y0) * uy
+                perp = (cx - x0) * nx_v + (cy - y0) * ny_v
+                use_t = abs(perp) >= minOffsetForT
+
             collapsed_nodes.update(zcomp)
-
             internal_edges = [
                 (u, v, k)
                 for u, v, k in G.edges(keys=True)
@@ -347,17 +366,58 @@ def collapseTerminalStations(
             ]
             G.remove_edges_from(internal_edges)
             G.remove_nodes_from(interior)
-            G.add_node(hub, x=hx, y=hy)
 
-            for portal in portals:
-                px, py = G.nodes[portal]["x"], G.nodes[portal]["y"]
-                ls_ph = LineString([(px, py), (hx, hy)])
-                ls_hp = LineString([(hx, hy), (px, py)])
+            if not use_t:
+                hx = 0.5 * (x0 + x1)
+                hy = 0.5 * (y0 + y1)
+                hub = next_id
+                next_id += 1
+                junc = hub
+                G.add_node(hub, x=hx, y=hy)
+
+                for portal in portals:
+                    px, py = G.nodes[portal]["x"], G.nodes[portal]["y"]
+                    ls_ph = LineString([(px, py), (hx, hy)])
+                    ls_hp = LineString([(hx, hy), (px, py)])
+                    G.add_edge(
+                        portal, hub, key=0, geom=ls_ph, length=ls_ph.length, terminal=False
+                    )
+                    G.add_edge(
+                        hub, portal, key=0, geom=ls_hp, length=ls_hp.length, terminal=False
+                    )
+            else:
+                t_clamped = max(0.25 * spine_len, min(0.75 * spine_len, along))
+                jx = x0 + t_clamped * ux
+                jy = y0 + t_clamped * uy
+                stem_len = max(abs(perp), minStemLength)
+                sign = 1.0 if perp >= 0 else -1.0
+                hx = jx + sign * stem_len * nx_v
+                hy = jy + sign * stem_len * ny_v
+
+                junc = next_id
+                hub = next_id + 1
+                next_id += 2
+                G.add_node(junc, x=jx, y=jy)
+                G.add_node(hub, x=hx, y=hy)
+
+                for portal in portals:
+                    px, py = G.nodes[portal]["x"], G.nodes[portal]["y"]
+                    ls_pj = LineString([(px, py), (jx, jy)])
+                    ls_jp = LineString([(jx, jy), (px, py)])
+                    G.add_edge(
+                        portal, junc, key=0, geom=ls_pj, length=ls_pj.length, terminal=False
+                    )
+                    G.add_edge(
+                        junc, portal, key=0, geom=ls_jp, length=ls_jp.length, terminal=False
+                    )
+
+                ls_jh = LineString([(jx, jy), (hx, hy)])
+                ls_hj = LineString([(hx, hy), (jx, jy)])
                 G.add_edge(
-                    portal, hub, key=0, geom=ls_ph, length=ls_ph.length, terminal=False
+                    junc, hub, key=0, geom=ls_jh, length=ls_jh.length, terminal=False
                 )
                 G.add_edge(
-                    hub, portal, key=0, geom=ls_hp, length=ls_hp.length, terminal=False
+                    hub, junc, key=0, geom=ls_hj, length=ls_hj.length, terminal=False
                 )
 
             for sid, path in cleaned_paths.items():
@@ -381,12 +441,26 @@ def collapseTerminalStations(
                         if starts_in and ends_in:
                             pass
                         elif starts_in:
-                            new_p.append((hub, run_end, 0))
+                            if use_t:
+                                new_p.append((hub, junc, 0))
+                                new_p.append((junc, run_end, 0))
+                            else:
+                                new_p.append((hub, run_end, 0))
                         elif ends_in:
-                            new_p.append((run_start, hub, 0))
+                            if use_t:
+                                new_p.append((run_start, junc, 0))
+                                new_p.append((junc, hub, 0))
+                            else:
+                                new_p.append((run_start, hub, 0))
                         else:
-                            new_p.append((run_start, hub, 0))
-                            new_p.append((hub, run_end, 0))
+                            if use_t:
+                                new_p.append((run_start, junc, 0))
+                                new_p.append((junc, hub, 0))
+                                new_p.append((hub, junc, 0))
+                                new_p.append((junc, run_end, 0))
+                            else:
+                                new_p.append((run_start, hub, 0))
+                                new_p.append((hub, run_end, 0))
                         idx = j
                     else:
                         new_p.append((u, v, k))
