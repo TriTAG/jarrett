@@ -1316,6 +1316,15 @@ class SimpleMap():
                             self.graph.nodes[A]['trim'] = max(0.0, length - trimB - min_keep)
                             continue
                         toKill.append(edge)
+                    elif length - (trimA + trimB) < 5.0:
+                        ordA = self.graph.nodes[A].get('order', ())
+                        ordB = self.graph.nodes[B].get('order', ())
+                        if ordA and ordB and (len(ordA) == 1 or len(ordB) == 1):
+                            ab_routes = set(currentEdge['routes'])
+                            contA = self._continuing_routes_at_node(A, ab_routes)
+                            contB = self._continuing_routes_at_node(B, ab_routes)
+                            if ab_routes <= contA and ab_routes <= contB:
+                                toKill.append(edge)
             if not toKill:
                 break
             self._apply_edge_collapses(toKill)
