@@ -3243,29 +3243,53 @@ class SimpleMap():
                         )
                         all_arm_routes.update(self.graph.edges[fe_nb]["sequence"])
                     p_center = np.mean(arm_pts, axis=0)
-                    center_pt = Point(p_center)
 
-                    route_min_dists = {}
+                    # Collect incident rendered geometries (arm segments + junction curves)
+                    # and center the circle on their actual pairwise route-crossing points.
+                    inc_lines = []
                     for fe_arm in arm_edges:
                         for r in self.graph.edges[fe_arm]["sequence"]:
                             g = seg_geoms.get((fe_arm, r))
                             if g is not None:
-                                d = g.distance(center_pt)
-                                if r not in route_min_dists or d < route_min_dists[r]:
-                                    route_min_dists[r] = d
+                                inc_lines.append((r, g))
                     if junc_curves:
                         for info in junc_curves.values():
                             if info["A"] in junc_nodes or info["B"] in junc_nodes:
-                                d = info["ls"].distance(center_pt)
-                                for r in (info["routeA"], info["routeB"]):
-                                    if r in all_arm_routes:
-                                        if r not in route_min_dists or d < route_min_dists[r]:
-                                            route_min_dists[r] = d
+                                inc_lines.append((info["routeA"], info["ls"]))
+                                if info["routeB"] != info["routeA"]:
+                                    inc_lines.append((info["routeB"], info["ls"]))
 
-                    max_r_dist = max(route_min_dists.values(), default=0.0)
+                    cross_pts = []
+                    for i_c in range(len(inc_lines)):
+                        r1, ls1 = inc_lines[i_c]
+                        for j_c in range(i_c + 1, len(inc_lines)):
+                            r2, ls2 = inc_lines[j_c]
+                            if r1 == r2 or not ls1.crosses(ls2):
+                                continue
+                            inter = ls1.intersection(ls2)
+                            if inter.geom_type == "Point":
+                                cross_pts.append(np.array([inter.x, inter.y], dtype=float))
+                            elif inter.geom_type == "MultiPoint":
+                                for pt_i in inter.geoms:
+                                    cross_pts.append(np.array([pt_i.x, pt_i.y], dtype=float))
+                    if cross_pts:
+                        p_center = np.mean(cross_pts, axis=0)
+
+                    center_pt = Point(p_center)
+                    route_min_dists = {}
+                    for r, ls in inc_lines:
+                        if r in all_arm_routes:
+                            d = ls.distance(center_pt)
+                            if r not in route_min_dists or d < route_min_dists[r]:
+                                route_min_dists[r] = d
+
+                    local_dists = [d for d in route_min_dists.values() if d <= 55.0]
+                    max_r_dist = max(local_dists or list(route_min_dists.values()), default=0.0)
                     circle_radius = max(base_cap_radius, max_r_dist + 0.5 * base_cap_radius)
                     poly = center_pt.buffer(circle_radius, quad_segs=32)
-                    connected_routes = sorted(all_arm_routes | sroutes)
+                    connected_routes = sorted(
+                        {r for r, ls in inc_lines if ls.intersects(poly)} | sroutes
+                    )
                 else:
                     p_center = np.array(centre_geom.interpolate(proj_s).coords[0], dtype=float)
                     circle_radius = max(base_cap_radius, 0.5 * ed["width"] + 0.5 * base_cap_radius)
