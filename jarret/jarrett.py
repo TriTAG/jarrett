@@ -107,6 +107,135 @@ def pruneSpuriousReversals(paths, G, routeLines, maxDistToTurnaround=40.0, minTu
     return cleaned
 
 
+def unpinchParallelCorridorBridges(G, paths, maxBridgeLength=30.0, minParallelDot=0.85):
+    """Unpinch short spurious bridge edges fusing two parallel divided-highway carriageways.
+
+    When two degree-3 nodes ``u`` and ``v`` are joined by a short bridge edge and every
+    matched path traversing ``u`` or ``v`` splits cleanly into two non-crossing, nearly
+    parallel through-pairs ``(a1, b1)`` and ``(a2, b2)`` (with no cross-traffic or
+    turns between ``a1/a2`` or ``b1/b2``), remove the pinch bridge and connect ``a1<->b1``
+    and ``a2<->b2`` directly.
+    """
+    G = G.copy()
+    cleaned_paths = {sid: list(p) for sid, p in paths.items()}
+
+    candidates = []
+    seen = set()
+    for u, v, k, ed in G.edges(keys=True, data=True):
+        if u >= v or (u, v) in seen:
+            continue
+        seen.add((u, v))
+        if ed["geom"].length > maxBridgeLength:
+            continue
+        if G.out_degree(u) != 3 or G.out_degree(v) != 3:
+            continue
+        if len(G[u]) != 3 or len(G[v]) != 3:
+            continue
+        candidates.append((u, v))
+
+    for u, v in candidates:
+        if u not in G or v not in G:
+            continue
+        if G.out_degree(u) != 3 or G.out_degree(v) != 3 or not G.has_edge(u, v):
+            continue
+        u_other = [n for n in G[u] if n != v]
+        v_other = [n for n in G[v] if n != u]
+        if len(u_other) != 2 or len(v_other) != 2 or set(u_other) & set(v_other):
+            continue
+
+        pairs = set()
+        valid = True
+        for path in cleaned_paths.values():
+            if not path:
+                continue
+            if path[0][0] in (u, v) or path[-1][1] in (u, v):
+                valid = False
+                break
+            for idx, (a, b, _) in enumerate(path):
+                if (a, b) == (u, v):
+                    if idx == 0 or idx == len(path) - 1:
+                        valid = False
+                        break
+                    prev_u, next_v = path[idx - 1][0], path[idx + 1][1]
+                    if prev_u not in u_other or next_v not in v_other:
+                        valid = False
+                        break
+                    pairs.add((prev_u, next_v))
+                elif (a, b) == (v, u):
+                    if idx == 0 or idx == len(path) - 1:
+                        valid = False
+                        break
+                    prev_v, next_u = path[idx - 1][0], path[idx + 1][1]
+                    if next_u not in u_other or prev_v not in v_other:
+                        valid = False
+                        break
+                    pairs.add((next_u, prev_v))
+                elif b == u and (idx + 1 >= len(path) or path[idx + 1][1] != v):
+                    valid = False
+                    break
+                elif b == v and (idx + 1 >= len(path) or path[idx + 1][1] != u):
+                    valid = False
+                    break
+            if not valid:
+                break
+
+        if not valid or len(pairs) != 2:
+            continue
+        (a1, b1), (a2, b2) = sorted(pairs)
+        if a1 == a2 or b1 == b2:
+            continue
+        if G.has_edge(a1, b1) or G.has_edge(a2, b2):
+            continue
+
+        p_a1 = np.array([G.nodes[a1]["x"], G.nodes[a1]["y"]], dtype=float)
+        p_b1 = np.array([G.nodes[b1]["x"], G.nodes[b1]["y"]], dtype=float)
+        p_a2 = np.array([G.nodes[a2]["x"], G.nodes[a2]["y"]], dtype=float)
+        p_b2 = np.array([G.nodes[b2]["x"], G.nodes[b2]["y"]], dtype=float)
+        v1 = p_b1 - p_a1
+        v2 = p_b2 - p_a2
+        n1, n2 = float(np.linalg.norm(v1)), float(np.linalg.norm(v2))
+        if n1 < 1e-3 or n2 < 1e-3:
+            continue
+        if abs(float(np.dot(v1 / n1, v2 / n2))) < minParallelDot:
+            continue
+
+        ls1 = LineString([tuple(p_a1), tuple(p_b1)])
+        ls2 = LineString([tuple(p_a2), tuple(p_b2)])
+        if ls1.intersects(ls2):
+            continue
+
+        for src, dst, ls in ((a1, b1, ls1), (a2, b2, ls2)):
+            G.add_edge(src, dst, key=0, geom=ls, length=ls.length, terminal=False)
+            ls_rev = LineString(list(reversed(ls.coords)))
+            G.add_edge(dst, src, key=0, geom=ls_rev, length=ls_rev.length, terminal=False)
+
+        replace_fwd = {(a1, u, v, b1): (a1, b1, 0), (a2, u, v, b2): (a2, b2, 0)}
+        replace_rev = {(b1, v, u, a1): (b1, a1, 0), (b2, v, u, a2): (b2, a2, 0)}
+        for sid, path in cleaned_paths.items():
+            new_path = []
+            i = 0
+            n = len(path)
+            while i < n:
+                if i + 2 < n:
+                    quad = (path[i][0], path[i][1], path[i + 1][1], path[i + 2][1])
+                    if path[i + 1][0] == path[i][1] and path[i + 2][0] == path[i + 1][1]:
+                        if quad in replace_fwd:
+                            new_path.append(replace_fwd[quad])
+                            i += 3
+                            continue
+                        if quad in replace_rev:
+                            new_path.append(replace_rev[quad])
+                            i += 3
+                            continue
+                new_path.append(path[i])
+                i += 1
+            cleaned_paths[sid] = new_path
+
+        G.remove_nodes_from([u, v])
+
+    return G, cleaned_paths
+
+
 def mergeColinearPassthroughs(G, paths, maxTurnDeg=30.0, maxSpanDeg=45.0):
     """Strip unused terminal stubs and merge gentle degree-2 pass-through nodes.
 
@@ -1325,6 +1454,7 @@ def main(argv=None):
     G, shapePaths = collapseTerminalStations(G, shapePaths, schedule)
     G, shapePaths = collapseMultiPortalTerminals(G, shapePaths, schedule)
     G, shapePaths = collapseRoundabouts(G, shapePaths, roundabouts)
+    G, shapePaths = unpinchParallelCorridorBridges(G, shapePaths)
     G, shapePaths = mergeColinearPassthroughs(G, shapePaths)
     TG = TransitGraph(G, shapePaths, schedule)
     M = SimpleMap(TG)

@@ -12,6 +12,7 @@ from ..jarrett import (
     mergeColinearPassthroughs,
     parse_args,
     pruneSpuriousReversals,
+    unpinchParallelCorridorBridges,
 )
 
 
@@ -80,6 +81,44 @@ def test_merge_colinear_passthroughs_merges_gentle_stub_and_keeps_corners():
     assert 2 not in merged_g
     assert 3 in merged_g
     assert merged_paths["s1"] == [(1, 3, 0), (3, 4, 0)]
+
+
+def test_unpinch_parallel_corridor_bridges_smooths_divided_highway_pinch():
+    """A short bridge pinching two parallel one-way highway carriageways is removed cleanly."""
+    g = nx.MultiDiGraph()
+    coords = {
+        1: (-200.0, 15.0),  # north carriageway west
+        2: (-15.0, 15.0),   # north pre-pinch
+        3: (-4.0, 0.0),     # pinch node u
+        4: (4.0, 0.0),      # pinch node v (8m bridge)
+        5: (15.0, 15.0),    # north post-pinch
+        6: (200.0, 15.0),   # north carriageway east
+        7: (-200.0, -15.0), # south carriageway west
+        8: (-15.0, -15.0),  # south pre-pinch
+        9: (15.0, -15.0),   # south post-pinch
+        10: (200.0, -15.0), # south carriageway east
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (7, 8), (8, 3), (4, 9), (9, 10)]:
+        ls = LineString([coords[u], coords[v]])
+        g.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g.add_edge(v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False)
+
+    paths = {
+        "wb": [(6, 5, 0), (5, 4, 0), (4, 3, 0), (3, 2, 0), (2, 1, 0)],
+        "eb": [(7, 8, 0), (8, 3, 0), (3, 4, 0), (4, 9, 0), (9, 10, 0)],
+    }
+
+    unpinched_g, unpinched_paths = unpinchParallelCorridorBridges(g, paths)
+    assert 3 not in unpinched_g and 4 not in unpinched_g
+    assert unpinched_paths["wb"] == [(6, 5, 0), (5, 2, 0), (2, 1, 0)]
+    assert unpinched_paths["eb"] == [(7, 8, 0), (8, 9, 0), (9, 10, 0)]
+
+    # Followed by mergeColinearPassthroughs, both carriageways collapse to straight edges.
+    merged_g, merged_paths = mergeColinearPassthroughs(unpinched_g, unpinched_paths)
+    assert merged_paths["wb"] == [(6, 1, 0)]
+    assert merged_paths["eb"] == [(7, 10, 0)]
 
 
 def _build_two_sided_terminal():
