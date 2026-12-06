@@ -498,8 +498,8 @@ class TransitGraph():
                     jtrips.append((tid2, direction))
                     junc.setdefault('block_pairs', {}).setdefault(r1, set()).add((tid1, tid2))
 
-    def _linkHeadToTailEnds(self):
-        """Close same-route loops where one arriving and one departing dangling end meet at a node."""
+    def _linkHeadToTailEnds(self, max_gap=80.0):
+        """Close same-route loops where one arriving and one departing dangling end meet or sit across a short gap."""
         by_route_node = {}
         for edge in self.graph.edges:
             if self.graph.edges[edge]['junction']:
@@ -535,6 +535,109 @@ class TransitGraph():
                 jtrips.append((t1, direction))
                 jtrips.append((t2, direction))
                 bp.add((t1, t2))
+
+        if max_gap <= 0:
+            return
+
+        # Bridge remaining same-route arriving/departing dangling ends separated by a
+        # short unused topology path (e.g. adjacent arrival/departure bays at a terminal).
+        rem_arr: dict[str, list[tuple[tuple, list[str]]]] = {}
+        rem_dep: dict[str, list[tuple[tuple, list[str]]]] = {}
+        for (r, _), (arr_ends, dep_ends) in by_route_node.items():
+            for end_a, arr_tids in arr_ends:
+                if self._is_dangling_end(r, end_a):
+                    rem_arr.setdefault(r, []).append((end_a, arr_tids))
+            for end_d, dep_tids in dep_ends:
+                if self._is_dangling_end(r, end_d):
+                    rem_dep.setdefault(r, []).append((end_d, dep_tids))
+
+        cand_routes = sorted(set(rem_arr) & set(rem_dep))
+        if not cand_routes:
+            return
+
+        topo_g = nx.MultiGraph()
+        for edge in self.graph.edges:
+            if self.graph.edges[edge]['junction']:
+                continue
+            A, B = fullEdge(edge[0])
+            u, ek = A
+            v, _ = B
+            topo_g.add_edge(u, v, key=ek[2], ek=ek, length=self.graph.edges[A, B]['geom'].length)
+
+        for r in cand_routes:
+            candidates = []
+            for end_arr, arr_tids in rem_arr[r]:
+                ua = end_arr[0]
+                if ua not in topo_g:
+                    continue
+                for end_dep, dep_tids in rem_dep[r]:
+                    ud = end_dep[0]
+                    if ua == ud or ud not in topo_g:
+                        continue
+                    try:
+                        sp = nx.shortest_path(topo_g, ua, ud, weight='length')
+                        sp_len = nx.shortest_path_length(topo_g, ua, ud, weight='length')
+                    except nx.NetworkXNoPath:
+                        continue
+                    if sp_len > max_gap:
+                        continue
+                    sp_eks = []
+                    for a, b in zip(sp[:-1], sp[1:]):
+                        best_k = min(topo_g[a][b], key=lambda k: topo_g[a][b][k]['length'])
+                        sp_eks.append(topo_g[a][b][best_k]['ek'])
+                    if end_arr[1] == sp_eks[0] or end_dep[1] == sp_eks[-1]:
+                        continue
+                    if any(
+                        r in self.graph.edges[fullEdge((a, ek))]['routes']
+                        for a, ek in zip(sp[:-1], sp_eks)
+                    ):
+                        continue
+                    candidates.append((sp_len, end_arr, arr_tids, end_dep, dep_tids, sp, sp_eks))
+
+            candidates.sort(key=lambda item: item[0])
+            used = set()
+            for _, end_arr, arr_tids, end_dep, dep_tids, sp, sp_eks in candidates:
+                if end_arr in used or end_dep in used:
+                    continue
+                if not (self._is_dangling_end(r, end_arr) and self._is_dangling_end(r, end_dep)):
+                    continue
+                if any(
+                    r in self.graph.edges[fullEdge((a, ek))]['routes']
+                    for a, ek in zip(sp[:-1], sp_eks)
+                ):
+                    continue
+
+                n = max(len(arr_tids), len(dep_tids))
+                prev_node = end_arr
+                for (a, b), ek in zip(zip(sp[:-1], sp[1:]), sp_eks):
+                    fe = fullEdge((a, ek))
+                    direction = 1 if a == ek[0] else -1
+                    etrips = self.graph.edges[fe]['routes'].setdefault(r, [])
+                    for idx in range(n):
+                        etrips.append((arr_tids[idx % len(arr_tids)], direction))
+                    cur_in = (a, ek)
+                    if (prev_node, cur_in) in self.graph.edges:
+                        jdir = 1 if prev_node[1] < ek else -1
+                        jtrips = self.graph.edges[prev_node, cur_in]['routes'].setdefault(r, [])
+                        for idx in range(n):
+                            jtrips.append((arr_tids[idx % len(arr_tids)], jdir))
+                    prev_node = (b, ek)
+
+                if (prev_node, end_dep) in self.graph.edges:
+                    junc = self.graph.edges[prev_node, end_dep]
+                    if junc.get('junction'):
+                        jdir = 1 if prev_node[1] < end_dep[1] else -1
+                        jtrips = junc['routes'].setdefault(r, [])
+                        bp = junc.setdefault('block_pairs', {}).setdefault(r, set())
+                        for idx in range(n):
+                            t1 = arr_tids[idx % len(arr_tids)]
+                            t2 = dep_tids[idx % len(dep_tids)]
+                            jtrips.append((t1, jdir))
+                            jtrips.append((t2, jdir))
+                            bp.add((t1, t2))
+
+                used.add(end_arr)
+                used.add(end_dep)
 
 
 

@@ -322,3 +322,55 @@ def test_rapid_transit_extension_links_rail_and_matching_brand_bus():
     tg = TransitGraph(g, paths, schedule)
     junc = tg.graph.edges[(2, (1, 2, 0)), (2, (2, 3, 0))]
     assert junc.get("interlines"), "Expected 301 <-> 302 rapid transit extension link at node 2"
+
+
+def test_head_to_tail_bridges_short_same_route_gap(tmp_path):
+    """Same-route arriving and departing dangling ends separated by a short bay offset are bridged."""
+    utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm17(-80.4634, 43.4234)
+    coords = {
+        1: (ox - 160.0, oy),
+        2: (ox - 10.0, oy),
+        3: (ox + 10.0, oy),
+        4: (ox + 160.0, oy),
+    }
+    g = _make_utm_graph(coords, [(1, 2), (2, 3), (3, 4)])
+    paths = {
+        "r6": [(1, 2, 0), (2, 3, 0), (3, 4, 0)],
+        "r22_in": [(1, 2, 0)],
+        "r22_out": [(3, 4, 0)],
+    }
+    schedule = _make_schedule(
+        utm17,
+        ox,
+        oy,
+        routes=[
+            {"route_id": "6", "route_color": "009900"},
+            {"route_id": "22", "route_color": "CC6600"},
+        ],
+        trips=[
+            {"route_id": "6", "trip_id": "t6", "shape_id": "r6", "block_id": "b6"},
+            {"route_id": "22", "trip_id": "t22_in", "shape_id": "r22_in", "block_id": "b22"},
+            {"route_id": "22", "trip_id": "t22_out", "shape_id": "r22_out", "block_id": "b22"},
+        ],
+        stop_times=[
+            {"trip_id": "t6", "arrival_time": "08:00:00", "departure_time": "08:00:00"},
+            {"trip_id": "t22_in", "arrival_time": "08:00:00", "departure_time": "08:00:00"},
+            {"trip_id": "t22_out", "arrival_time": "08:25:00", "departure_time": "08:25:00"},
+        ],
+    )
+
+    tg = TransitGraph(g, paths, schedule)
+    gap_edge = ((2, (2, 3, 0)), (3, (2, 3, 0)))
+    assert "22" in tg.graph.edges[gap_edge]["routes"]
+    assert not tg._is_dangling_end("22", (2, (1, 2, 0)))
+    assert not tg._is_dangling_end("22", (3, (3, 4, 0)))
+
+    junc_out = tg.graph.edges[(3, (2, 3, 0)), (3, (3, 4, 0))]
+    assert ("t22_in", "t22_out") in junc_out.get("block_pairs", {}).get("22", set())
+
+    out_file = tmp_path / "same_route_gap.geojson"
+    SimpleMap(tg).renderAsJson(str(out_file))
+    geojson = json.loads(out_file.read_text(encoding="utf-8"))
+    report = audit_geojson_data(geojson)
+    assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
