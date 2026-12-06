@@ -1656,6 +1656,13 @@ def parse_args(argv=None):
         help="Station names rendered as circular interchange hubs encompassing "
         "their intersection (default: 'Central Station').",
     )
+    parser.add_argument(
+        "--along-route-stations",
+        nargs="*",
+        default=["University Of Waterloo Station"],
+        help="Station names rendered as pills along the station route across "
+        "perpendicular connecting bus routes (default: 'University Of Waterloo Station').",
+    )
     return parser.parse_args(argv)
 
 
@@ -1712,6 +1719,7 @@ def main(argv=None):
         TG,
         stationRoutes=args.station_routes,
         circularStations=args.circular_stations,
+        alongRouteStations=args.along_route_stations,
     )
     M.renderAsJson(args.output)
 

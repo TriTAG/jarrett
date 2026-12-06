@@ -448,10 +448,84 @@ def test_same_name_gtfs_bus_stops_bridge_separated_bus_corridor(tmp_path):
     assert (maxx - minx) > (maxy - miny)
 
 
+def test_along_route_station_crosses_perpendicular_buses_and_adjusts_terminals(tmp_path):
+    # Route 301 runs N-S along x = 540000.
+    # Perpendicular E-W bus corridors cross 301 at y = 4810000 (route 201, through)
+    # and y = 4809970 (route 30, crosses 301 then overshoots 100m east to a dead end).
+    # Route 9 runs E-W at y = 4810030 from x = 540150 to x = 540060 (stops 60m short of 301).
+    G = nx.MultiDiGraph()
+    for u, v, p1, p2 in (
+        (1, 2, (540000.0, 4809850.0), (540000.0, 4810150.0)),
+        (3, 4, (539850.0, 4810000.0), (540150.0, 4810000.0)),
+        (5, 6, (539600.0, 4809970.0), (540005.0, 4809970.0)),
+        (6, 7, (540005.0, 4809970.0), (540110.0, 4809970.0)),
+        (8, 9, (540150.0, 4810030.0), (540060.0, 4810030.0)),
+    ):
+        G.add_edge(u, v, key=0, geom=LineString([p1, p2]))
+        G.add_edge(v, u, key=0, geom=LineString([p2, p1]))
+
+    paths = {
+        "s_301": [(1, 2, 0)],
+        "s_201": [(3, 4, 0)],
+        "s_30": [(5, 6, 0), (6, 7, 0)],
+        "s_9": [(8, 9, 0)],
+    }
+
+    lat_uw, lon_uw = _to_wgs84(540000.0, 4810000.0)
+    feed = _make_feed(
+        stops_rows=[
+            {"stop_id": "s_uw_lrt", "stop_name": "University Of Waterloo Station - Northbound", "stop_lat": lat_uw, "stop_lon": lon_uw},
+            {"stop_id": "s_uw_bus", "stop_name": "University Of Waterloo Station", "stop_lat": lat_uw, "stop_lon": lon_uw},
+        ],
+        route_ids=["301", "201", "30", "9"],
+        trip_stops={"301": ["s_uw_lrt"], "201": ["s_uw_bus"], "30": ["s_uw_bus"], "9": ["s_uw_bus"]},
+        shapes_by_route={
+            "301": [(540000.0, 4809850.0), (540000.0, 4810150.0)],
+            "201": [(539850.0, 4810000.0), (540150.0, 4810000.0)],
+            "30": [(539850.0, 4809970.0), (540110.0, 4809970.0)],
+            "9": [(540150.0, 4810030.0), (540060.0, 4810030.0)],
+        },
+    )
+
+    tg = TransitGraph(G, paths, feed)
+    m = SimpleMap(tg, stationRoutes=["301"], alongRouteStations=["University Of Waterloo Station"])
+    out = tmp_path / "uw.geojson"
+    m.renderAsJson(str(out))
+    data = json.loads(out.read_text(encoding="utf-8"))
+
+    stations = [f for f in data["features"] if f["properties"].get("station")]
+    assert len(stations) == 1
+    st = stations[0]
+    assert set(st["properties"]["routes"]) == {"201", "30", "301", "9"}
+    ring_utm = [_UTM17(lon_c, lat_c) for lon_c, lat_c in st["geometry"]["coordinates"][0]]
+    poly = Polygon(ring_utm)
+    minx, miny, maxx, maxy = poly.bounds
+    # Pill runs N-S along 301 across all 3 perpendicular bus corridors
+    assert (maxy - miny) > (maxx - minx)
+
+    # Route 9 should have been extended westward into the pill
+    r9_lines = [
+        LineString([_UTM17(lon_c, lat_c) for lon_c, lat_c in f["geometry"]["coordinates"]])
+        for f in data["features"]
+        if f["geometry"]["type"] == "LineString" and f["properties"].get("route") == "9"
+    ]
+    assert any(ls.intersects(poly) for ls in r9_lines)
+
+    # Route 30's east dead-end overshoot (reaching x = 540110) should be trimmed back
+    r30_max_x = max(
+        _UTM17(lon_c, lat_c)[0]
+        for f in data["features"]
+        if f["geometry"]["type"] == "LineString" and f["properties"].get("route") == "30"
+        for lon_c, lat_c in f["geometry"]["coordinates"]
+    )
+    assert r30_max_x < 540025.0
+
+
 def test_parse_args_station_routes_default_and_override():
     args_default = parse_args([])
     assert args_default.station_routes == ["301", "302"]
     assert args_default.circular_stations == ["Central Station"]
+    assert args_default.along_route_stations == ["University Of Waterloo Station"]
 
     args_custom = parse_args(["--station-routes", "7", "201", "--circular-stations", "Fairway Station"])
     assert args_custom.station_routes == ["7", "201"]
