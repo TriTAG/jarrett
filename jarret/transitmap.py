@@ -3276,8 +3276,7 @@ class SimpleMap():
                             if r not in route_min_dists or d < route_min_dists[r]:
                                 route_min_dists[r] = d
 
-                    local_dists = [d for d in route_min_dists.values() if d <= 55.0]
-                    max_r_dist = max(local_dists or list(route_min_dists.values()), default=0.0)
+                    max_r_dist = max(route_min_dists.values(), default=0.0)
                     circle_radius = max(base_cap_radius, max_r_dist + 0.5 * base_cap_radius)
                     poly = center_pt.buffer(circle_radius, quad_segs=32)
                     connected_routes = sorted(
