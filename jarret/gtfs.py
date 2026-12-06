@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from pathlib import Path
 from typing import Sequence
 
@@ -210,4 +211,125 @@ def get_route_stops(
                 "routes": sorted(stop_routes[sid]),
             }
         )
+    return results
+
+
+def _approx_dist_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Approximate planar distance in meters between two WGS84 points."""
+    mean_lat = math.radians(0.5 * (lat1 + lat2))
+    dy = (lat2 - lat1) * 111_320.0
+    dx = (lon2 - lon1) * 111_320.0 * math.cos(mean_lat)
+    return math.hypot(dx, dy)
+
+
+def get_parent_stations(
+    feed: gk.Feed,
+    station_queries: Sequence[str],
+    max_child_dist: float = 250.0,
+) -> list[dict[str, object]]:
+    """Return GTFS parent stations (``location_type == 1``) matching *station_queries*.
+
+    Each query matches either ``stop_name`` or ``stop_id`` (case-insensitive).
+    Child stops farther than *max_child_dist* meters from the parent station
+    are ignored when nearby child stops exist, preventing distant mis-tagged
+    stops from skewing the station's route list.
+    """
+    wanted = {str(q).strip().lower() for q in station_queries if str(q).strip()}
+    if not wanted:
+        return []
+    if (
+        getattr(feed, "stops", None) is None
+        or feed.stops.empty
+        or "location_type" not in feed.stops.columns
+    ):
+        return []
+
+    stops_df = feed.stops.copy()
+    stops_df["stop_id"] = stops_df["stop_id"].astype(str)
+    has_name = "stop_name" in stops_df.columns
+    has_parent = "parent_station" in stops_df.columns
+
+    # Map every stop_id -> set of serving route_ids
+    stop_routes: dict[str, set[str]] = {}
+    if (
+        getattr(feed, "trips", None) is not None
+        and not feed.trips.empty
+        and getattr(feed, "stop_times", None) is not None
+        and not feed.stop_times.empty
+    ):
+        trips_df = feed.trips[["trip_id", "route_id"]].dropna().copy()
+        trip_to_route = dict(
+            zip(trips_df["trip_id"].astype(str), trips_df["route_id"].astype(str))
+        )
+        st_df = feed.stop_times[["trip_id", "stop_id"]].dropna()
+        for row in st_df.itertuples(index=False):
+            r = trip_to_route.get(str(row.trip_id))
+            if r is not None:
+                stop_routes.setdefault(str(row.stop_id), set()).add(r)
+
+    # Index child stops by parent_station
+    children_by_parent: dict[str, list[tuple[str, float, float, set[str]]]] = {}
+    if has_parent:
+        for _, row in stops_df.iterrows():
+            raw_parent = row["parent_station"]
+            if raw_parent is None or pd.isna(raw_parent) or str(raw_parent).strip() == "":
+                continue
+            lat, lon = row["stop_lat"], row["stop_lon"]
+            if pd.isna(lat) or pd.isna(lon):
+                continue
+            sid = str(row["stop_id"])
+            routes = stop_routes.get(sid, set())
+            if not routes:
+                continue
+            children_by_parent.setdefault(str(raw_parent).strip(), []).append(
+                (sid, float(lat), float(lon), routes)
+            )
+
+    results: list[dict[str, object]] = []
+    for _, row in stops_df.iterrows():
+        lt = row["location_type"]
+        if pd.isna(lt):
+            continue
+        try:
+            if int(lt) != 1:
+                continue
+        except (TypeError, ValueError):
+            continue
+
+        sid = str(row["stop_id"]).strip()
+        raw_name = row["stop_name"] if has_name else None
+        name = (
+            sid
+            if raw_name is None or pd.isna(raw_name) or str(raw_name).strip() == ""
+            else str(raw_name).strip()
+        )
+        if sid.lower() not in wanted and name.lower() not in wanted:
+            continue
+
+        lat, lon = row["stop_lat"], row["stop_lon"]
+        if pd.isna(lat) or pd.isna(lon):
+            continue
+        plat, plon = float(lat), float(lon)
+
+        children = children_by_parent.get(sid, [])
+        nearby = [
+            c for c in children if _approx_dist_m(plat, plon, c[1], c[2]) <= max_child_dist
+        ]
+        selected = nearby if nearby else children
+        routes = sorted({r for _, _, _, rts in selected for r in rts})
+        if not routes:
+            continue
+        child_ids = sorted({c_id for c_id, _, _, _ in selected})
+
+        results.append(
+            {
+                "stop_id": sid,
+                "stop_name": name,
+                "stop_lat": plat,
+                "stop_lon": plon,
+                "child_stop_ids": child_ids,
+                "routes": routes,
+            }
+        )
+    results.sort(key=lambda s: (str(s["stop_name"]).lower(), str(s["stop_id"])))
     return results

@@ -11,6 +11,7 @@ import pyproj
 from shapely.geometry import LineString, Polygon
 
 from ..graph import TransitGraph
+from ..gtfs import get_parent_stations
 from ..jarrett import parse_args
 from ..transitmap import SimpleMap, _group_station_stops, _normalize_station_name
 
@@ -565,16 +566,103 @@ def test_dangling_route_overshoot_past_station_is_clipped_into_pill(tmp_path):
     assert r26_max_y <= poly.bounds[3] + 1.0
 
 
+def test_extra_parent_station_renders_pill_and_ignores_distant_child(tmp_path):
+    G = nx.MultiDiGraph()
+    G.add_edge(1, 2, key=0, geom=LineString([(540000.0, 4810000.0), (540400.0, 4810000.0)]))
+    G.add_edge(2, 1, key=0, geom=LineString([(540400.0, 4810000.0), (540000.0, 4810000.0)]))
+    paths = {"s_20": [(1, 2, 0)], "s_202": [(1, 2, 0)]}
+
+    lat_p, lon_p = _to_wgs84(540200.0, 4810000.0)
+    lat_c1, lon_c1 = _to_wgs84(540205.0, 4810005.0)
+    lat_far, lon_far = _to_wgs84(541000.0, 4810000.0)
+    stops_rows = [
+        {
+            "stop_id": "place_TBW",
+            "stop_name": "The Boardwalk Station",
+            "stop_lat": lat_p,
+            "stop_lon": lon_p,
+            "location_type": 1,
+            "parent_station": "",
+        },
+        {
+            "stop_id": "4001",
+            "stop_name": "The Boardwalk Station",
+            "stop_lat": lat_c1,
+            "stop_lon": lon_c1,
+            "location_type": 0,
+            "parent_station": "place_TBW",
+        },
+        {
+            "stop_id": "9999",
+            "stop_name": "Distant Mis-tagged Stop",
+            "stop_lat": lat_far,
+            "stop_lon": lon_far,
+            "location_type": 0,
+            "parent_station": "place_TBW",
+        },
+    ]
+    feed = _make_feed(
+        stops_rows=stops_rows,
+        route_ids=["20", "202", "99"],
+        trip_stops={"20": ["4001"], "202": ["4001"], "99": ["9999"]},
+        shapes_by_route={
+            "20": [(540000.0, 4810000.0), (540400.0, 4810000.0)],
+            "202": [(540000.0, 4810000.0), (540400.0, 4810000.0)],
+            "99": [(540900.0, 4810000.0), (541100.0, 4810000.0)],
+        },
+    )
+
+    pstations = get_parent_stations(feed, ["The Boardwalk Station"])
+    assert len(pstations) == 1
+    assert pstations[0]["stop_id"] == "place_TBW"
+    assert pstations[0]["child_stop_ids"] == ["4001"]
+    assert pstations[0]["routes"] == ["20", "202"]
+
+    # Also matches by parent stop_id
+    assert len(get_parent_stations(feed, ["place_TBW"])) == 1
+
+    tg = TransitGraph(G, paths, feed)
+    m = SimpleMap(tg, extraStations=["The Boardwalk Station"])
+    out = tmp_path / "extra.geojson"
+    m.renderAsJson(str(out))
+    data = json.loads(out.read_text(encoding="utf-8"))
+    stations = [f for f in data["features"] if f["properties"].get("station")]
+    assert len(stations) == 1
+    assert stations[0]["properties"]["name"] == "The Boardwalk Station"
+    assert stations[0]["properties"]["routes"] == ["20", "202"]
+
+    # Deduplication when also covered by stationRoutes
+    m_dup = SimpleMap(tg, stationRoutes=["20"], extraStations=["The Boardwalk Station"])
+    out_dup = tmp_path / "extra_dup.geojson"
+    m_dup.renderAsJson(str(out_dup))
+    data_dup = json.loads(out_dup.read_text(encoding="utf-8"))
+    stations_dup = [f for f in data_dup["features"] if f["properties"].get("station")]
+    assert len(stations_dup) == 1
+
+
 def test_parse_args_station_routes_default_and_override():
     args_default = parse_args([])
     assert args_default.station_routes == ["301", "302"]
-    assert args_default.circular_stations == ["Central Station"]
+    assert args_default.extra_stations == [
+        "The Boardwalk Station",
+        "Conestoga College Doon",
+        "Sunrise Centre",
+        "Stanley Park",
+        "King/University",
+    ]
+    assert args_default.circular_stations == ["Central Station", "King/University"]
     assert args_default.along_route_stations == ["University Of Waterloo Station"]
 
-    args_custom = parse_args(["--station-routes", "7", "201", "--circular-stations", "Fairway Station"])
+    args_custom = parse_args([
+        "--station-routes", "7", "201",
+        "--extra-stations", "place_TBW",
+        "--circular-stations", "Fairway Station",
+    ])
     assert args_custom.station_routes == ["7", "201"]
+    assert args_custom.extra_stations == ["place_TBW"]
     assert args_custom.circular_stations == ["Fairway Station"]
 
-    args_empty = parse_args(["--station-routes", "--circular-stations"])
+    args_empty = parse_args(["--station-routes", "--extra-stations", "--circular-stations"])
     assert args_empty.station_routes == []
+    assert args_empty.extra_stations == []
     assert args_empty.circular_stations == []

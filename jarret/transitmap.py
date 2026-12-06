@@ -12,7 +12,12 @@ from bisect import bisect_left
 from scipy.interpolate import interp1d
 from pulp import LpProblem, LpVariable, PULP_CBC_CMD, LpStatus, lpSum, value as lpvalue
 import networkx as nx
-from .gtfs import get_route_colors, get_route_stops, get_stop_bounding_box
+from .gtfs import (
+    get_parent_stations,
+    get_route_colors,
+    get_route_stops,
+    get_stop_bounding_box,
+)
 from .util import firstNode, fullEdge, getDirection, intersection
 
 _STATION_DIR_RE = re.compile(
@@ -441,10 +446,15 @@ def _fit_non_crossing_bezier(ptA, dA, ptB, dB, obstacles):
 class SimpleMap():
     def __init__(self, transitGraph, thickness=3, spacing=1, minRadius=10,
                  zoom=15, maxAngle=20., stationRoutes=None, circularStations=None,
-                 alongRouteStations=None):
+                 alongRouteStations=None, extraStations=None):
         self.graph = transitGraph.graph.copy()
         self.schedule = transitGraph.schedule
         self.stationRoutes = tuple(str(r) for r in stationRoutes) if stationRoutes else ()
+        self.extraStations = (
+            tuple(str(s).strip() for s in extraStations if str(s).strip())
+            if extraStations
+            else ()
+        )
         self.circularStations = (
             {str(name).strip().lower() for name in circularStations}
             if circularStations
@@ -2907,15 +2917,45 @@ class SimpleMap():
                         segs[pos_i] = (idx, new_pts, clipped)
                         break
 
+    def _get_stations(self, utm17):
+        """Return grouped stations from ``self.stationRoutes`` plus ``self.extraStations``."""
+        stations = []
+        if self.stationRoutes:
+            raw_stops = get_route_stops(self.schedule, self.stationRoutes)
+            stations.extend(_group_station_stops(raw_stops, utm17))
+        if self.extraStations:
+            existing_keys = {_canonical_station_key(st["name"]) for st in stations}
+            for pst in get_parent_stations(self.schedule, self.extraStations):
+                x, y = utm17(pst["stop_lon"], pst["stop_lat"])
+                key = _canonical_station_key(pst["stop_name"])
+                if key in existing_keys:
+                    continue
+                if any(
+                    math.hypot(float(x) - st["x"], float(y) - st["y"]) <= 150.0
+                    for st in stations
+                ):
+                    continue
+                stations.append(
+                    {
+                        "name": pst["stop_name"],
+                        "stop_ids": pst["child_stop_ids"],
+                        "station_routes": pst["routes"],
+                        "x": float(x),
+                        "y": float(y),
+                    }
+                )
+                existing_keys.add(key)
+        stations.sort(key=lambda s: (s["name"].lower(), s["stop_ids"][0] if s["stop_ids"] else ""))
+        return stations
+
     def _build_station_features(
         self, utm17, edge_centres, seg_geoms, junc_curves=None, route_features=None,
         max_snap_dist=500.0,
     ):
-        """Build GeoJSON Polygon pill/circle features for stops along ``self.stationRoutes``."""
-        if not self.stationRoutes:
+        """Build GeoJSON Polygon pill/circle features for configured stations."""
+        if not self.stationRoutes and not self.extraStations:
             return []
-        raw_stops = get_route_stops(self.schedule, self.stationRoutes)
-        stations = _group_station_stops(raw_stops, utm17)
+        stations = self._get_stations(utm17)
         if not stations:
             return []
 

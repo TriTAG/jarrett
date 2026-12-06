@@ -1650,11 +1650,25 @@ def parse_args(argv=None):
         "(default: 301 302; pass --station-routes with no values to disable).",
     )
     parser.add_argument(
+        "--extra-stations",
+        nargs="*",
+        default=[
+            "The Boardwalk Station",
+            "Conestoga College Doon",
+            "Sunrise Centre",
+            "Stanley Park",
+            "King/University",
+        ],
+        help="Additional GTFS parent station names or IDs rendered as station markers "
+        "(default: The Boardwalk Station, Conestoga College Doon, Sunrise Centre, "
+        "Stanley Park, King/University; pass --extra-stations with no values to disable).",
+    )
+    parser.add_argument(
         "--circular-stations",
         nargs="*",
-        default=["Central Station"],
+        default=["Central Station", "King/University"],
         help="Station names rendered as circular interchange hubs encompassing "
-        "their intersection (default: 'Central Station').",
+        "their intersection (default: 'Central Station', 'King/University').",
     )
     parser.add_argument(
         "--along-route-stations",
@@ -1720,6 +1734,7 @@ def main(argv=None):
         stationRoutes=args.station_routes,
         circularStations=args.circular_stations,
         alongRouteStations=args.along_route_stations,
+        extraStations=args.extra_stations,
     )
     M.renderAsJson(args.output)
 
