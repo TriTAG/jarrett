@@ -640,6 +640,87 @@ def test_extra_parent_station_renders_pill_and_ignores_distant_child(tmp_path):
     assert len(stations_dup) == 1
 
 
+def test_terminal_arrival_edge_preserved_so_terminating_route_reaches_pill(tmp_path):
+    # Geometry mimicking Sunrise Centre:
+    # Approach edge (1 -> 2) turns sharply onto short arrival edge (2 -> 3, 42m) carrying
+    # continuing routes (3, 22, 35, 205) plus route 33 which terminates at hub node 3,
+    # while the continuing routes proceed along collinear edge (3 -> 4, 42m) to node 4.
+    G = nx.MultiDiGraph()
+    edges = [
+        (1, 2, LineString([(540000.0, 4809900.0), (540000.0, 4810000.0)])),
+        (2, 3, LineString([(540000.0, 4810000.0), (540045.0, 4810000.0)])),
+        (3, 4, LineString([(540045.0, 4810000.0), (540090.0, 4810000.0)])),
+        (4, 5, LineString([(540090.0, 4810000.0), (540090.0, 4809900.0)])),
+    ]
+    for u, v, geom in edges:
+        G.add_edge(u, v, key=0, geom=geom)
+        G.add_edge(v, u, key=0, geom=LineString(list(reversed(geom.coords))))
+
+    cont_routes = ["3", "22", "35", "205"]
+    paths = {f"s_{r}": [(1, 2, 0), (2, 3, 0), (3, 4, 0), (4, 5, 0)] for r in cont_routes}
+    paths["s_33"] = [(1, 2, 0), (2, 3, 0)]
+
+    lat_p, lon_p = _to_wgs84(540045.0, 4810000.0)
+    stops_rows = [
+        {
+            "stop_id": "place_SRC",
+            "stop_name": "Sunrise Centre",
+            "stop_lat": lat_p,
+            "stop_lon": lon_p,
+            "location_type": 1,
+            "parent_station": "",
+        },
+        {
+            "stop_id": "1672",
+            "stop_name": "Sunrise Centre Station",
+            "stop_lat": lat_p,
+            "stop_lon": lon_p,
+            "location_type": 0,
+            "parent_station": "place_SRC",
+        },
+    ]
+    all_routes = cont_routes + ["33"]
+    feed = _make_feed(
+        stops_rows=stops_rows,
+        route_ids=all_routes,
+        trip_stops={r: ["1672"] for r in all_routes},
+        shapes_by_route={
+            **{
+                r: [
+                    (540000.0, 4809900.0),
+                    (540000.0, 4810000.0),
+                    (540045.0, 4810000.0),
+                    (540090.0, 4810000.0),
+                    (540090.0, 4809900.0),
+                ]
+                for r in cont_routes
+            },
+            "33": [
+                (540000.0, 4809900.0),
+                (540000.0, 4810000.0),
+                (540045.0, 4810000.0),
+            ],
+        },
+    )
+
+    tg = TransitGraph(G, paths, feed)
+    m = SimpleMap(tg, extraStations=["Sunrise Centre"])
+    out = tmp_path / "sunrise.geojson"
+    m.renderAsJson(str(out))
+    data = json.loads(out.read_text(encoding="utf-8"))
+
+    stations = [f for f in data["features"] if f["properties"].get("station")]
+    assert len(stations) == 1
+    poly = Polygon([_UTM17(lon_c, lat_c) for lon_c, lat_c in stations[0]["geometry"]["coordinates"][0]])
+    r33_lines = [
+        LineString([_UTM17(lon_c, lat_c) for lon_c, lat_c in f["geometry"]["coordinates"]])
+        for f in data["features"]
+        if f["geometry"]["type"] == "LineString" and f["properties"].get("route") == "33"
+    ]
+    assert r33_lines
+    assert min(ls.distance(poly) for ls in r33_lines) == 0.0
+
+
 def test_parse_args_station_routes_default_and_override():
     args_default = parse_args([])
     assert args_default.station_routes == ["301", "302"]

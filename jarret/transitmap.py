@@ -1293,12 +1293,28 @@ class SimpleMap():
             for edge in self.graph.edges:
                 currentEdge = self.graph.edges[edge]
                 if not currentEdge['junction']:
-                    totalTrim = 0
-                    for A in edge:
-                        trim = self._calcEdgeTrim(A, currentEdge)
-                        self.graph.nodes[A]['trim'] = trim
-                        totalTrim += trim
-                    if totalTrim > currentEdge['geom'].length:
+                    A, B = edge
+                    trimA = self._calcEdgeTrim(A, currentEdge)
+                    trimB = self._calcEdgeTrim(B, currentEdge)
+                    self.graph.nodes[A]['trim'] = trimA
+                    self.graph.nodes[B]['trim'] = trimB
+                    length = currentEdge['geom'].length
+                    if trimA + trimB > length:
+                        ab_routes = set(currentEdge['routes'])
+                        contA = self._continuing_routes_at_node(A, ab_routes)
+                        contB = self._continuing_routes_at_node(B, ab_routes)
+                        termA = ab_routes - contA
+                        termB = ab_routes - contB
+                        min_keep = min(2.0, 0.1 * length)
+                        # Preserve a short terminal arrival segment when a route enters
+                        # from one end and terminates at the other, so collapsing the
+                        # edge does not drop that route before the terminal hub.
+                        if termB and (termB & contA) and not termA and trimA + min_keep < length:
+                            self.graph.nodes[B]['trim'] = max(0.0, length - trimA - min_keep)
+                            continue
+                        if termA and (termA & contB) and not termB and trimB + min_keep < length:
+                            self.graph.nodes[A]['trim'] = max(0.0, length - trimB - min_keep)
+                            continue
                         toKill.append(edge)
             if not toKill:
                 break
