@@ -107,15 +107,20 @@ def audit_geojson_data(
 ) -> dict[str, Any]:
     """Analyze rendered GeoJSON features and return anomaly counts and spatial clusters."""
     features = geojson.get("features", [])
-    if not features:
-        return {"total_features": 0, "counts": {}, "anomalies": [], "clusters": []}
+    line_features = [
+        (idx, feat)
+        for idx, feat in enumerate(features)
+        if (feat.get("geometry") or {}).get("type") == "LineString"
+    ]
+    if not line_features:
+        return {"total_features": len(features), "counts": {}, "anomalies": [], "clusters": []}
 
-    sample_lon = features[0]["geometry"]["coordinates"][0][0]
+    sample_lon = line_features[0][1]["geometry"]["coordinates"][0][0]
     utm = _utm_from_coords(sample_lon)
 
     projected: list[list[tuple[float, float]] | None] = []
     route_endpoints: dict[tuple[float, float], list[tuple[float, float]]] = {}
-    for feat in features:
+    for _, feat in line_features:
         coords = feat["geometry"]["coordinates"]
         if any(math.isnan(c[0]) or math.isnan(c[1]) for c in coords):
             projected.append(None)
@@ -140,7 +145,7 @@ def audit_geojson_data(
         "long_junction": 0,
     }
 
-    for idx, (feat, pts) in enumerate(zip(features, projected)):
+    for (idx, feat), pts in zip(line_features, projected):
         coords = feat["geometry"]["coordinates"]
         props = feat.get("properties", {})
         is_junc = _is_junction_feature(props)

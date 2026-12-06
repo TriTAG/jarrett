@@ -1,5 +1,6 @@
 """Blah blah."""
 import math
+import re
 import pyproj
 import json
 import numpy as np
@@ -10,8 +11,69 @@ from bisect import bisect_left
 from scipy.interpolate import interp1d
 from pulp import LpProblem, LpVariable, PULP_CBC_CMD, LpStatus, lpSum, value as lpvalue
 import networkx as nx
-from .gtfs import get_route_colors, get_stop_bounding_box
+from .gtfs import get_route_colors, get_route_stops, get_stop_bounding_box
 from .util import firstNode, fullEdge, getDirection, intersection
+
+_STATION_DIR_RE = re.compile(
+    r"\s*[-–]\s*(?:northbound|southbound|eastbound|westbound|inbound|outbound)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_station_name(name):
+    """Strip trailing directional qualifiers (e.g. ' - Northbound') from a stop name."""
+    cleaned = _STATION_DIR_RE.sub("", str(name).strip()).strip()
+    return cleaned or str(name).strip()
+
+
+def _group_station_stops(raw_stops, utm_proj, max_cluster_dist=250.0):
+    """Group directional/platform GTFS stops into distinct physical stations."""
+    if not raw_stops:
+        return []
+
+    projected = []
+    for stop in raw_stops:
+        x, y = utm_proj(stop["stop_lon"], stop["stop_lat"])
+        projected.append(
+            {
+                **stop,
+                "x": float(x),
+                "y": float(y),
+                "norm_name": _normalize_station_name(stop["stop_name"]),
+            }
+        )
+
+    g = nx.Graph()
+    g.add_nodes_from(range(len(projected)))
+    for i in range(len(projected)):
+        si = projected[i]
+        for j in range(i + 1, len(projected)):
+            sj = projected[j]
+            same_parent = (
+                si["parent_station"] is not None
+                and si["parent_station"] == sj["parent_station"]
+            )
+            same_name = si["norm_name"].lower() == sj["norm_name"].lower()
+            if same_parent or (
+                same_name
+                and math.hypot(si["x"] - sj["x"], si["y"] - sj["y"]) <= max_cluster_dist
+            ):
+                g.add_edge(i, j)
+
+    stations = []
+    for comp in nx.connected_components(g):
+        members = sorted((projected[idx] for idx in comp), key=lambda s: s["stop_id"])
+        stations.append(
+            {
+                "name": members[0]["norm_name"],
+                "stop_ids": [m["stop_id"] for m in members],
+                "station_routes": sorted({r for m in members for r in m["routes"]}),
+                "x": float(np.mean([m["x"] for m in members])),
+                "y": float(np.mean([m["y"] for m in members])),
+            }
+        )
+    stations.sort(key=lambda s: (s["name"].lower(), s["stop_ids"][0]))
+    return stations
 
 
 def _cross2d(a, b):
@@ -370,9 +432,10 @@ def _fit_non_crossing_bezier(ptA, dA, ptB, dB, obstacles):
 
 class SimpleMap():
     def __init__(self, transitGraph, thickness=3, spacing=1, minRadius=10,
-                 zoom=15, maxAngle=20.):
+                 zoom=15, maxAngle=20., stationRoutes=None):
         self.graph = transitGraph.graph.copy()
         self.schedule = transitGraph.schedule
+        self.stationRoutes = tuple(str(r) for r in stationRoutes) if stationRoutes else ()
         self.route_colors = get_route_colors(self.schedule)
         bb = get_stop_bounding_box(self.schedule)
         latitude = (bb[0] + bb[2]) / 2.
@@ -1960,6 +2023,163 @@ class SimpleMap():
             if not moved:
                 break
 
+    @staticmethod
+    def _transect_signed_distance(transect, geom, p0, n):
+        """Return signed normal distance where *transect* intersects *geom*, or None."""
+        if not transect.intersects(geom):
+            return None
+        inter = transect.intersection(geom)
+        if inter.is_empty:
+            return None
+        if inter.geom_type == 'Point':
+            pts = (np.array([inter.x, inter.y]),)
+        elif inter.geom_type == 'MultiPoint':
+            pts = tuple(np.array([p.x, p.y]) for p in inter.geoms)
+        else:
+            return None
+        best_pt = min(pts, key=lambda q: abs(float(np.dot(q - p0, n))))
+        return float(np.dot(best_pt - p0, n)), best_pt
+
+    def _build_station_features(self, utm17, edge_centres, seg_geoms, max_snap_dist=500.0):
+        """Build GeoJSON Polygon pill features for stops along ``self.stationRoutes``."""
+        if not self.stationRoutes:
+            return []
+        raw_stops = get_route_stops(self.schedule, self.stationRoutes)
+        stations = _group_station_stops(raw_stops, utm17)
+        if not stations:
+            return []
+
+        station_features = []
+        max_adjacent_gap = 1.5 * self.totalThickness
+
+        for station in stations:
+            cpt = Point(station["x"], station["y"])
+            sroutes = set(station["station_routes"])
+
+            best = None
+            for fe, cgeom in edge_centres.items():
+                ed = self.graph.edges[fe]
+                matching = sroutes & set(ed["sequence"])
+                if not matching:
+                    continue
+                for r in matching:
+                    g = seg_geoms.get((fe, r))
+                    if g is None:
+                        continue
+                    dist = g.distance(cpt)
+                    if best is None or dist < best[0]:
+                        best = (dist, fe, cgeom)
+            if best is None or best[0] > max_snap_dist:
+                continue
+
+            _, fe_anchor, centre_geom = best
+            ed = self.graph.edges[fe_anchor]
+            seq = ed["sequence"]
+            if not seq:
+                continue
+
+            max_thick_anchor = max(self._getLineThickness(fe_anchor, r) for r in seq)
+            margin = min(
+                (max_thick_anchor / 2.0 + self.spacing) * self.pixelSize,
+                centre_geom.length / 2.0,
+            )
+            s = max(margin, min(centre_geom.length - margin, centre_geom.project(cpt)))
+            p0 = np.array(centre_geom.interpolate(s).coords[0], dtype=float)
+            t = self._tangent_at_dist(centre_geom, s)
+            n = np.array([-t[1], t[0]], dtype=float)
+
+            search_radius = max(120.0, ed["width"] + 6.0 * self.totalThickness)
+            transect = LineString([p0 - search_radius * n, p0 + search_radius * n])
+
+            connected = []
+            for r in seq:
+                thick_px = self._getLineThickness(fe_anchor, r)
+                hw = 0.5 * thick_px * self.pixelSize
+                expected_d = float(ed["offsets"][r])
+                g = seg_geoms.get((fe_anchor, r))
+                hit = self._transect_signed_distance(transect, g, p0, n) if g is not None else None
+                if hit is not None and abs(hit[0] - expected_d) <= 2.0 * self.totalThickness:
+                    signed_d = hit[0]
+                else:
+                    signed_d = expected_d
+                connected.append((signed_d, hw, thick_px, r))
+
+            candidates = []
+            for (fe2, r2), g2 in seg_geoms.items():
+                if fe2 == fe_anchor:
+                    continue
+                hit = self._transect_signed_distance(transect, g2, p0, n)
+                if hit is None:
+                    continue
+                signed_d, ipt = hit
+                s2 = g2.project(Point(ipt))
+                t2 = self._tangent_at_dist(g2, s2)
+                if abs(float(np.dot(t, t2))) < 0.7:
+                    continue
+                thick2 = self._getLineThickness(fe2, r2)
+                hw2 = 0.5 * thick2 * self.pixelSize
+                candidates.append((signed_d, hw2, thick2, r2))
+
+            env_min = min(d - hw for d, hw, _, _ in connected)
+            env_max = max(d + hw for d, hw, _, _ in connected)
+            changed = True
+            while changed and candidates:
+                changed = False
+                remaining = []
+                for cand in candidates:
+                    d, hw, _, _ = cand
+                    if d + hw >= env_min and d - hw <= env_max:
+                        gap = 0.0
+                    elif d < env_min:
+                        gap = env_min - (d + hw)
+                    else:
+                        gap = (d - hw) - env_max
+                    if gap <= max_adjacent_gap:
+                        connected.append(cand)
+                        env_min = min(env_min, d - hw)
+                        env_max = max(env_max, d + hw)
+                        changed = True
+                    else:
+                        remaining.append(cand)
+                candidates = remaining
+
+            max_thick = max(item[2] for item in connected)
+            cap_radius = (max_thick / 2.0 + self.spacing) * self.pixelSize
+            d_min = min(item[0] for item in connected)
+            d_max = max(item[0] for item in connected)
+            p_start = p0 + d_min * n
+            p_end = p0 + d_max * n
+
+            if d_max - d_min < 1e-3:
+                poly = Point(p_start).buffer(cap_radius, quad_segs=16)
+            else:
+                poly = LineString([p_start, p_end]).buffer(cap_radius, cap_style=1, quad_segs=16)
+
+            ring_coords = [list(utm17(*c, inverse=True)) for c in poly.exterior.coords]
+            connected_routes = sorted({item[3] for item in connected} | sroutes)
+            station_features.append(
+                {
+                    "type": "Feature",
+                    "properties": {
+                        "station": True,
+                        "name": station["name"],
+                        "stop_ids": station["stop_ids"],
+                        "station_routes": station["station_routes"],
+                        "routes": connected_routes,
+                        "stroke": "#1e293b",
+                        "stroke-width": 2,
+                        "stroke-opacity": 1,
+                        "fill": "#ffffff",
+                        "fill-opacity": 1,
+                    },
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [ring_coords],
+                    },
+                }
+            )
+        return station_features
+
     def renderAsJson(self, filename):
         bb = get_stop_bounding_box(self.schedule)
         longitude = (bb[1] + bb[3]) / 2.
@@ -1967,6 +2187,7 @@ class SimpleMap():
         utm17 = pyproj.Proj(proj='utm', zone=zone, ellps='WGS84')
         features = []
         seg_geoms = {}
+        edge_centres = {}
         node_points = {}
         node_dirs = {}
 
@@ -1979,6 +2200,7 @@ class SimpleMap():
                 node_points[A] = self.graph.nodes[A]['points']
                 node_points[B] = self.graph.nodes[B]['points']
                 centreGeom = currentEdge['geom'].simplify(self.totalThickness / 2.)
+                edge_centres[fullEdge(A)] = centreGeom
                 __, self.graph.nodes[A]['dir'] = getDirection(centreGeom, True)
                 __, self.graph.nodes[B]['dir'] = getDirection(centreGeom, False)
                 node_dirs[A] = self.graph.nodes[A]['dir']
@@ -2059,6 +2281,8 @@ class SimpleMap():
                                         "type": "LineString",
                                         "coordinates": coord_list
                                      }})
+
+        features.extend(self._build_station_features(utm17, edge_centres, seg_geoms))
 
         data = {"type": "FeatureCollection",
                 "features": features}

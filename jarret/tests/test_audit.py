@@ -152,3 +152,38 @@ def test_audit_handles_junction_features_with_route_metadata():
     assert report["severe_count"] == 1
     assert report["anomalies"][0]["is_junction"] is True
     assert report["anomalies"][0]["route"] == "2"
+
+
+def test_audit_ignores_station_polygon_features():
+    geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"route": "301", "sides": "[]"},
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-80.5000, 43.4500], [-80.4990, 43.4500]],
+                },
+            },
+            {
+                "type": "Feature",
+                "properties": {"station": True, "name": "Central Station", "routes": ["301", "7"]},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [-80.4996, 43.4499],
+                        [-80.4994, 43.4499],
+                        [-80.4994, 43.4501],
+                        [-80.4996, 43.4501],
+                        [-80.4996, 43.4499],
+                    ]],
+                },
+            },
+        ],
+    }
+
+    report = audit_geojson_data(geojson)
+    assert report["total_features"] == 2
+    assert report["severe_count"] == 0
+    assert report["anomalies"] == []

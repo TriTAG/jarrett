@@ -1,0 +1,216 @@
+"""Unit tests for configurable station rendering in SimpleMap and CLI."""
+
+from __future__ import annotations
+
+import json
+
+import gtfs_kit as gk
+import networkx as nx
+import pandas as pd
+import pyproj
+from shapely.geometry import LineString, Polygon
+
+from ..graph import TransitGraph
+from ..jarrett import parse_args
+from ..transitmap import SimpleMap, _group_station_stops, _normalize_station_name
+
+_UTM17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+
+
+def _to_wgs84(x: float, y: float) -> tuple[float, float]:
+    lon, lat = _UTM17(x, y, inverse=True)
+    return float(lat), float(lon)
+
+
+def _make_feed(stops_rows, route_ids, trip_stops, shapes_by_route):
+    agency = pd.DataFrame([
+        {
+            "agency_id": "grt",
+            "agency_name": "GRT",
+            "agency_url": "https://www.grt.ca",
+            "agency_timezone": "America/Toronto",
+        }
+    ])
+    stops = pd.DataFrame(stops_rows)
+    routes = pd.DataFrame([
+        {
+            "route_id": rid,
+            "agency_id": "grt",
+            "route_short_name": rid,
+            "route_long_name": f"Route {rid}",
+            "route_type": 0 if rid == "301" else 3,
+            "route_color": "006bb7" if rid == "301" else "666666",
+        }
+        for rid in route_ids
+    ])
+    trips = pd.DataFrame([
+        {
+            "route_id": rid,
+            "service_id": "svc",
+            "trip_id": f"t_{rid}",
+            "shape_id": f"s_{rid}",
+        }
+        for rid in route_ids
+    ])
+    st_rows = []
+    for rid, sids in trip_stops.items():
+        for seq, sid in enumerate(sids, start=1):
+            st_rows.append(
+                {
+                    "trip_id": f"t_{rid}",
+                    "arrival_time": f"08:{seq:02d}:00",
+                    "departure_time": f"08:{seq:02d}:00",
+                    "stop_id": sid,
+                    "stop_sequence": seq,
+                }
+            )
+    stop_times = pd.DataFrame(st_rows)
+    shape_rows = []
+    for rid, pts in shapes_by_route.items():
+        for seq, (x, y) in enumerate(pts, start=1):
+            lat, lon = _to_wgs84(x, y)
+            shape_rows.append(
+                {
+                    "shape_id": f"s_{rid}",
+                    "shape_pt_lat": lat,
+                    "shape_pt_lon": lon,
+                    "shape_pt_sequence": seq,
+                }
+            )
+    shapes = pd.DataFrame(shape_rows)
+    calendar_dates = pd.DataFrame([{"service_id": "svc", "date": "20261201", "exception_type": 1}])
+    return gk.Feed(
+        dist_units="m",
+        agency=agency,
+        stops=stops,
+        routes=routes,
+        trips=trips,
+        stop_times=stop_times,
+        shapes=shapes,
+        calendar_dates=calendar_dates,
+    )
+
+
+def test_normalize_and_group_station_stops():
+    assert _normalize_station_name("Allen Station - Northbound") == "Allen Station"
+    assert _normalize_station_name("Allen Station - Southbound") == "Allen Station"
+    assert _normalize_station_name("Fairway Station") == "Fairway Station"
+
+    lat1, lon1 = _to_wgs84(540000.0, 4810000.0)
+    lat2, lon2 = _to_wgs84(540010.0, 4810005.0)
+    lat3, lon3 = _to_wgs84(541000.0, 4810000.0)
+    raw = [
+        {"stop_id": "6007", "stop_name": "Allen Station - Southbound", "stop_lat": lat1, "stop_lon": lon1, "parent_station": None, "routes": ["301"]},
+        {"stop_id": "6117", "stop_name": "Allen Station - Northbound", "stop_lat": lat2, "stop_lon": lon2, "parent_station": None, "routes": ["301"]},
+        {"stop_id": "9999", "stop_name": "Allen Station - Northbound", "stop_lat": lat3, "stop_lon": lon3, "parent_station": None, "routes": ["301"]},
+    ]
+    grouped = _group_station_stops(raw, _UTM17, max_cluster_dist=250.0)
+    assert len(grouped) == 2
+    assert grouped[0]["stop_ids"] == ["6007", "6117"]
+    assert grouped[1]["stop_ids"] == ["9999"]
+
+
+def test_station_pill_spans_shared_corridor_and_adjacent_parallel_routes(tmp_path):
+    # Corridor A: x in [540000, 540500], y = 4810000 carries 301 and 7
+    # Corridor B (parallel, 25m north): y = 4810025 carries route 22
+    # Corridor C (far parallel, 100m south): y = 4809900 carries route 99 (should NOT be bridged)
+    G = nx.MultiDiGraph()
+    G.add_edge(1, 2, key=0, geom=LineString([(540000.0, 4810000.0), (540500.0, 4810000.0)]))
+    G.add_edge(2, 1, key=0, geom=LineString([(540500.0, 4810000.0), (540000.0, 4810000.0)]))
+    G.add_edge(3, 4, key=0, geom=LineString([(540000.0, 4810025.0), (540500.0, 4810025.0)]))
+    G.add_edge(4, 3, key=0, geom=LineString([(540500.0, 4810025.0), (540000.0, 4810025.0)]))
+    G.add_edge(5, 6, key=0, geom=LineString([(540000.0, 4809900.0), (540500.0, 4809900.0)]))
+    G.add_edge(6, 5, key=0, geom=LineString([(540500.0, 4809900.0), (540000.0, 4809900.0)]))
+
+    paths = {
+        "s_301": [(1, 2, 0)],
+        "s_7": [(1, 2, 0)],
+        "s_22": [(3, 4, 0)],
+        "s_99": [(5, 6, 0)],
+    }
+
+    lat_nb, lon_nb = _to_wgs84(540250.0, 4810002.0)
+    lat_sb, lon_sb = _to_wgs84(540255.0, 4809998.0)
+    stops_rows = [
+        {"stop_id": "s_nb", "stop_name": "Central Station - Northbound", "stop_lat": lat_nb, "stop_lon": lon_nb},
+        {"stop_id": "s_sb", "stop_name": "Central Station - Southbound", "stop_lat": lat_sb, "stop_lon": lon_sb},
+    ]
+    feed = _make_feed(
+        stops_rows=stops_rows,
+        route_ids=["301", "7", "22", "99"],
+        trip_stops={"301": ["s_nb", "s_sb"], "7": ["s_nb"], "22": ["s_nb"], "99": ["s_nb"]},
+        shapes_by_route={
+            "301": [(540000.0, 4810000.0), (540500.0, 4810000.0)],
+            "7": [(540000.0, 4810000.0), (540500.0, 4810000.0)],
+            "22": [(540000.0, 4810025.0), (540500.0, 4810025.0)],
+            "99": [(540000.0, 4809900.0), (540500.0, 4809900.0)],
+        },
+    )
+
+    tg = TransitGraph(G, paths, feed)
+    # Disabled by default
+    m_off = SimpleMap(tg)
+    out_off = tmp_path / "off.geojson"
+    m_off.renderAsJson(str(out_off))
+    data_off = json.loads(out_off.read_text(encoding="utf-8"))
+    assert [f for f in data_off["features"] if f["properties"].get("station")] == []
+
+    # Enabled for route 301
+    m_on = SimpleMap(tg, stationRoutes=["301"])
+    out_on = tmp_path / "on.geojson"
+    m_on.renderAsJson(str(out_on))
+    data_on = json.loads(out_on.read_text(encoding="utf-8"))
+    stations = [f for f in data_on["features"] if f["properties"].get("station")]
+    assert len(stations) == 1
+    st = stations[0]
+    assert st["geometry"]["type"] == "Polygon"
+    assert st["properties"]["name"] == "Central Station"
+    assert st["properties"]["station_routes"] == ["301"]
+    assert st["properties"]["routes"] == ["22", "301", "7"]
+    assert "99" not in st["properties"]["routes"]
+    assert st["properties"]["fill"] == "#ffffff"
+
+    # Pill should be elongated perpendicular (y-span > x-span) across the east-west lines
+    ring_utm = [_UTM17(lon, lat) for lon, lat in st["geometry"]["coordinates"][0]]
+    poly = Polygon(ring_utm)
+    assert poly.is_valid
+    minx, miny, maxx, maxy = poly.bounds
+    assert (maxy - miny) > (maxx - minx)
+
+
+def test_single_route_station_renders_circular_marker(tmp_path):
+    G = nx.MultiDiGraph()
+    G.add_edge(1, 2, key=0, geom=LineString([(540000.0, 4810000.0), (540400.0, 4810000.0)]))
+    G.add_edge(2, 1, key=0, geom=LineString([(540400.0, 4810000.0), (540000.0, 4810000.0)]))
+    paths = {"s_301": [(1, 2, 0)]}
+
+    lat, lon = _to_wgs84(540200.0, 4810000.0)
+    feed = _make_feed(
+        stops_rows=[{"stop_id": "s1", "stop_name": "Laurier Station", "stop_lat": lat, "stop_lon": lon}],
+        route_ids=["301"],
+        trip_stops={"301": ["s1"]},
+        shapes_by_route={"301": [(540000.0, 4810000.0), (540400.0, 4810000.0)]},
+    )
+
+    tg = TransitGraph(G, paths, feed)
+    m = SimpleMap(tg, stationRoutes=["301"])
+    out = tmp_path / "single.geojson"
+    m.renderAsJson(str(out))
+    data = json.loads(out.read_text(encoding="utf-8"))
+    stations = [f for f in data["features"] if f["properties"].get("station")]
+    assert len(stations) == 1
+    ring_utm = [_UTM17(lon_c, lat_c) for lon_c, lat_c in stations[0]["geometry"]["coordinates"][0]]
+    minx, miny, maxx, maxy = Polygon(ring_utm).bounds
+    # Single-line station should be circular (x-span ~= y-span)
+    assert abs((maxx - minx) - (maxy - miny)) < 1.0
+
+
+def test_parse_args_station_routes_default_and_override():
+    args_default = parse_args([])
+    assert args_default.station_routes == ["301", "302"]
+
+    args_custom = parse_args(["--station-routes", "7", "201"])
+    assert args_custom.station_routes == ["7", "201"]
+
+    args_empty = parse_args(["--station-routes"])
+    assert args_empty.station_routes == []

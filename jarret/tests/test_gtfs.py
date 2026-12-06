@@ -7,6 +7,7 @@ import pandas as pd
 
 from ..gtfs import (
     get_route_colors,
+    get_route_stops,
     get_shape_points,
     get_stop_bounding_box,
     get_trip_start_times,
@@ -122,3 +123,12 @@ def test_shape_points_and_bbox_and_trip_start_times():
     assert get_stop_bounding_box(feed) == (43.45, -80.49, 43.46, -80.48)
     starts = get_trip_start_times(feed)
     assert starts["t1"] == 8 * 3600 + 30 * 60
+
+
+def test_get_route_stops_filters_by_route_ids():
+    feed = _make_sample_feed(route_id="301", trip_id="t301", stop_id="st1")
+    stops = get_route_stops(feed, ["301"])
+    assert {s["stop_id"] for s in stops} == {"st1", "st1_b"}
+    assert all(s["routes"] == ["301"] for s in stops)
+    assert get_route_stops(feed, ["999"]) == []
+    assert get_route_stops(feed, []) == []

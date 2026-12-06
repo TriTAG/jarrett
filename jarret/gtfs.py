@@ -140,3 +140,73 @@ def get_trip_start_times(feed: gk.Feed) -> dict[str, float]:
     st["seconds"] = gk.helpers.timestr_to_seconds(times.loc[valid])
     grouped = st.groupby("trip_id", sort=False)["seconds"].min()
     return {str(trip_id): float(sec) for trip_id, sec in grouped.items()}
+
+
+def get_route_stops(
+    feed: gk.Feed,
+    route_ids: Sequence[str],
+) -> list[dict[str, object]]:
+    """Return unique stops served by *route_ids* with coordinates and serving routes."""
+    wanted = {str(r) for r in route_ids}
+    if not wanted:
+        return []
+    if (
+        getattr(feed, "trips", None) is None
+        or feed.trips.empty
+        or getattr(feed, "stop_times", None) is None
+        or feed.stop_times.empty
+        or getattr(feed, "stops", None) is None
+        or feed.stops.empty
+    ):
+        return []
+
+    trips_df = feed.trips[["trip_id", "route_id"]].dropna().copy()
+    trips_df["route_id"] = trips_df["route_id"].astype(str)
+    trips_df = trips_df[trips_df["route_id"].isin(wanted)]
+    if trips_df.empty:
+        return []
+
+    trips_df["trip_id"] = trips_df["trip_id"].astype(str)
+    trip_to_route = dict(zip(trips_df["trip_id"], trips_df["route_id"]))
+
+    st_df = feed.stop_times[["trip_id", "stop_id"]].dropna().copy()
+    st_df["trip_id"] = st_df["trip_id"].astype(str)
+    st_df = st_df[st_df["trip_id"].isin(trip_to_route)]
+    if st_df.empty:
+        return []
+
+    stop_routes: dict[str, set[str]] = {}
+    for row in st_df.itertuples(index=False):
+        sid = str(row.stop_id)
+        stop_routes.setdefault(sid, set()).add(trip_to_route[row.trip_id])
+
+    has_parent = "parent_station" in feed.stops.columns
+    has_name = "stop_name" in feed.stops.columns
+    results: list[dict[str, object]] = []
+    for _, row in feed.stops.iterrows():
+        sid = str(row["stop_id"])
+        if sid not in stop_routes:
+            continue
+        lat = row["stop_lat"]
+        lon = row["stop_lon"]
+        if pd.isna(lat) or pd.isna(lon):
+            continue
+        raw_name = row["stop_name"] if has_name else None
+        name = sid if raw_name is None or pd.isna(raw_name) or str(raw_name).strip() == "" else str(raw_name).strip()
+        raw_parent = row["parent_station"] if has_parent else None
+        parent = (
+            None
+            if raw_parent is None or pd.isna(raw_parent) or str(raw_parent).strip() == ""
+            else str(raw_parent).strip()
+        )
+        results.append(
+            {
+                "stop_id": sid,
+                "stop_name": name,
+                "stop_lat": float(lat),
+                "stop_lon": float(lon),
+                "parent_station": parent,
+                "routes": sorted(stop_routes[sid]),
+            }
+        )
+    return results

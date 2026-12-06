@@ -1642,6 +1642,13 @@ def parse_args(argv=None):
         help="Merge side-by-side corridors separated by a narrow gap up to this "
         "width (m) into one edge; 0 disables.",
     )
+    parser.add_argument(
+        "--station-routes",
+        nargs="*",
+        default=["301", "302"],
+        help="GTFS route_id values whose stops are rendered as station markers "
+        "(default: 301 302; pass --station-routes with no values to disable).",
+    )
     return parser.parse_args(argv)
 
 
@@ -1694,7 +1701,7 @@ def main(argv=None):
     G, shapePaths = unpinchParallelCorridorBridges(G, shapePaths)
     G, shapePaths = mergeColinearPassthroughs(G, shapePaths)
     TG = TransitGraph(G, shapePaths, schedule)
-    M = SimpleMap(TG)
+    M = SimpleMap(TG, stationRoutes=args.station_routes)
     M.renderAsJson(args.output)
 
 
