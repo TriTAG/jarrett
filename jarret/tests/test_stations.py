@@ -245,6 +245,68 @@ def test_dead_end_terminal_station_snaps_to_stub_tip(tmp_path):
     assert abs(cx - 540070.0) < 2.0
 
 
+def test_head_to_head_terminal_hub_bridges_both_opposing_bundles(tmp_path):
+    # Mated platform W (1) -- M (2) -- E (3):
+    # Routes 301, 6, 7 arrive from W and terminate at M;
+    # Routes 302, 1, 8 arrive from E and terminate at M;
+    # Route 14 passes straight through W -> M -> E.
+    # Station stop sits near W, yet the pill must center at M and cover ALL routes
+    # from both opposing bundles.
+    G = nx.MultiDiGraph()
+    G.add_edge(1, 2, key=0, geom=LineString([(540000.0, 4810000.0), (540060.0, 4810000.0)]))
+    G.add_edge(2, 1, key=0, geom=LineString([(540060.0, 4810000.0), (540000.0, 4810000.0)]))
+    G.add_edge(2, 3, key=0, geom=LineString([(540060.0, 4810000.0), (540120.0, 4810000.0)]))
+    G.add_edge(3, 2, key=0, geom=LineString([(540120.0, 4810000.0), (540060.0, 4810000.0)]))
+
+    paths = {
+        "s_301": [(1, 2, 0)],
+        "s_6": [(1, 2, 0)],
+        "s_7": [(1, 2, 0)],
+        "s_302": [(3, 2, 0)],
+        "s_1": [(3, 2, 0)],
+        "s_8": [(3, 2, 0)],
+        "s_14": [(1, 2, 0), (2, 3, 0)],
+    }
+
+    lat, lon = _to_wgs84(540010.0, 4810000.0)
+    feed = _make_feed(
+        stops_rows=[{"stop_id": "s_hub", "stop_name": "Fairway Station", "stop_lat": lat, "stop_lon": lon}],
+        route_ids=["301", "6", "7", "302", "1", "8", "14"],
+        trip_stops={
+            "301": ["s_hub"],
+            "6": ["s_hub"],
+            "7": ["s_hub"],
+            "302": ["s_hub"],
+            "1": ["s_hub"],
+            "8": ["s_hub"],
+            "14": ["s_hub"],
+        },
+        shapes_by_route={
+            "301": [(540000.0, 4810000.0), (540060.0, 4810000.0)],
+            "6": [(540000.0, 4810000.0), (540060.0, 4810000.0)],
+            "7": [(540000.0, 4810000.0), (540060.0, 4810000.0)],
+            "302": [(540120.0, 4810000.0), (540060.0, 4810000.0)],
+            "1": [(540120.0, 4810000.0), (540060.0, 4810000.0)],
+            "8": [(540120.0, 4810000.0), (540060.0, 4810000.0)],
+            "14": [(540000.0, 4810000.0), (540060.0, 4810000.0), (540120.0, 4810000.0)],
+        },
+    )
+
+    tg = TransitGraph(G, paths, feed)
+    m = SimpleMap(tg, stationRoutes=["301", "302"])
+    out = tmp_path / "hub.geojson"
+    m.renderAsJson(str(out))
+    data = json.loads(out.read_text(encoding="utf-8"))
+    stations = [f for f in data["features"] if f["properties"].get("station")]
+    assert len(stations) == 1
+    st = stations[0]
+    assert set(st["properties"]["routes"]) == {"1", "14", "301", "302", "6", "7", "8"}
+    ring_utm = [_UTM17(lon_c, lat_c) for lon_c, lat_c in st["geometry"]["coordinates"][0]]
+    cx, _ = Polygon(ring_utm).centroid.coords[0]
+    # Pill centroid x should sit at the central hub M (x = 540060.0), not at x = 540010.0
+    assert abs(cx - 540060.0) < 2.0
+
+
 def test_parse_args_station_routes_default_and_override():
     args_default = parse_args([])
     assert args_default.station_routes == ["301", "302"]

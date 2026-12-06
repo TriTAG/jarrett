@@ -2040,19 +2040,63 @@ class SimpleMap():
         best_pt = min(pts, key=lambda q: abs(float(np.dot(q - p0, n))))
         return float(np.dot(best_pt - p0, n)), best_pt
 
-    def _is_dead_end_node(self, node, routes):
-        """Return True if none of *routes* continue through any junction incident to *node*."""
+    def _continuing_routes_at_node(self, node, routes):
+        """Return subset of *routes* that continue through any junction incident to *node*."""
         rset = set(routes)
+        cont = set()
         for nbr in self.graph.nodes[node].get("order", ()):
             if (node, nbr) not in self.graph.edges:
                 continue
             junc = self.graph.edges[node, nbr]
-            if rset & set(junc.get("routes", ())):
-                return False
+            cont.update(rset & set(junc.get("routes", ())))
             for (n1, r1), (n2, r2) in junc.get("interlines", {}):
-                if (n1 == node and r1 in rset) or (n2 == node and r2 in rset):
-                    return False
-        return True
+                if n1 == node and r1 in rset:
+                    cont.add(r1)
+                elif n2 == node and r2 in rset:
+                    cont.add(r2)
+        return cont
+
+    def _is_dead_end_node(self, node, routes):
+        """Return True if none of *routes* continue through any junction incident to *node*."""
+        return len(self._continuing_routes_at_node(node, routes)) == 0
+
+    def _find_head_to_head_hub(
+        self, fe_anchor, centre_geom, proj_s, sroutes, edge_centres, max_dist=150.0, max_gap=40.0
+    ):
+        """Return ``(node, nb, fe_opp)`` if *fe_anchor* meets an opposing bundle at a terminal hub."""
+        seq_a = self.graph.edges[fe_anchor]["sequence"]
+        best = None
+        for idx, node in enumerate(fe_anchor):
+            dist_to_end = proj_s if idx == 0 else (centre_geom.length - proj_s)
+            if dist_to_end > max_dist:
+                continue
+            nbrs = self.graph.nodes[node].get("order", ())
+            if len(nbrs) != 1:
+                continue
+            nb = nbrs[0]
+            fe_opp = fullEdge(nb)
+            if fe_opp == fe_anchor or fe_opp not in edge_centres:
+                continue
+            seq_b = self.graph.edges[fe_opp]["sequence"]
+            if not seq_b:
+                continue
+            term_a = set(seq_a) - self._continuing_routes_at_node(node, seq_a)
+            term_b = set(seq_b) - self._continuing_routes_at_node(nb, seq_b)
+            if not ((term_a & sroutes) or (term_b & sroutes) or (term_a and term_b)):
+                continue
+
+            cg_opp = edge_centres[fe_opp]
+            p_a = np.array(centre_geom.coords[0 if idx == 0 else -1], dtype=float)
+            p_b = np.array(cg_opp.coords[0 if nb == fe_opp[0] else -1], dtype=float)
+            if float(np.linalg.norm(p_b - p_a)) > max_gap:
+                continue
+            t_a = self._tangent_at_dist(centre_geom, 0.0 if idx == 0 else centre_geom.length)
+            t_b = self._tangent_at_dist(cg_opp, 0.0 if nb == fe_opp[0] else cg_opp.length)
+            if abs(float(np.dot(t_a, t_b))) < 0.85:
+                continue
+            if best is None or dist_to_end < best[0]:
+                best = (dist_to_end, node, nb, fe_opp)
+        return None if best is None else best[1:]
 
     def _build_station_features(self, utm17, edge_centres, seg_geoms, max_snap_dist=500.0):
         """Build GeoJSON Polygon pill features for stops along ``self.stationRoutes``."""
@@ -2101,35 +2145,72 @@ class SimpleMap():
             dead_a = self._is_dead_end_node(fe_anchor[0], seq)
             dead_b = self._is_dead_end_node(fe_anchor[1], seq)
             dead_snap_max = 150.0
-            if dead_a and not dead_b and proj_s <= dead_snap_max:
-                s = 0.0
-            elif dead_b and not dead_a and (centre_geom.length - proj_s) <= dead_snap_max:
-                s = centre_geom.length
-            else:
-                s = max(margin, min(centre_geom.length - margin, proj_s))
-            p0 = np.array(centre_geom.interpolate(s).coords[0], dtype=float)
-            t = self._tangent_at_dist(centre_geom, s)
-            n = np.array([-t[1], t[0]], dtype=float)
-
-            search_radius = max(120.0, ed["width"] + 6.0 * self.totalThickness)
-            transect = LineString([p0 - search_radius * n, p0 + search_radius * n])
+            hub = self._find_head_to_head_hub(
+                fe_anchor, centre_geom, proj_s, sroutes, edge_centres, max_dist=dead_snap_max
+            )
 
             connected = []
-            for r in seq:
-                thick_px = self._getLineThickness(fe_anchor, r)
-                hw = 0.5 * thick_px * self.pixelSize
-                expected_d = float(ed["offsets"][r])
-                g = seg_geoms.get((fe_anchor, r))
-                hit = self._transect_signed_distance(transect, g, p0, n) if g is not None else None
-                if hit is not None and abs(hit[0] - expected_d) <= 2.0 * self.totalThickness:
-                    signed_d = hit[0]
+            anchor_edges = {fe_anchor}
+            if hub is not None:
+                hub_node, opp_node, fe_opp = hub
+                anchor_edges.add(fe_opp)
+                cg_opp = edge_centres[fe_opp]
+                p_a = np.array(
+                    centre_geom.coords[0 if hub_node == fe_anchor[0] else -1], dtype=float
+                )
+                p_b = np.array(
+                    cg_opp.coords[0 if opp_node == fe_opp[0] else -1], dtype=float
+                )
+                p0 = 0.5 * (p_a + p_b)
+                t = self._tangent_at_dist(
+                    centre_geom, 0.0 if hub_node == fe_anchor[0] else centre_geom.length
+                )
+                n = np.array([-t[1], t[0]], dtype=float)
+                for fe_cur, node_cur in ((fe_anchor, hub_node), (fe_opp, opp_node)):
+                    is_start = node_cur == fe_cur[0]
+                    for r in self.graph.edges[fe_cur]["sequence"]:
+                        g = seg_geoms.get((fe_cur, r))
+                        if g is None:
+                            continue
+                        pt = np.array(g.coords[0 if is_start else -1], dtype=float)
+                        signed_d = float(np.dot(pt - p0, n))
+                        thick_px = self._getLineThickness(fe_cur, r)
+                        hw = 0.5 * thick_px * self.pixelSize
+                        connected.append((signed_d, hw, thick_px, r))
+                search_radius = max(
+                    120.0,
+                    max(ed["width"], self.graph.edges[fe_opp]["width"]) + 6.0 * self.totalThickness,
+                )
+                transect = LineString([p0 - search_radius * n, p0 + search_radius * n])
+            else:
+                if dead_a and not dead_b and proj_s <= dead_snap_max:
+                    s = 0.0
+                elif dead_b and not dead_a and (centre_geom.length - proj_s) <= dead_snap_max:
+                    s = centre_geom.length
                 else:
-                    signed_d = expected_d
-                connected.append((signed_d, hw, thick_px, r))
+                    s = max(margin, min(centre_geom.length - margin, proj_s))
+                p0 = np.array(centre_geom.interpolate(s).coords[0], dtype=float)
+                t = self._tangent_at_dist(centre_geom, s)
+                n = np.array([-t[1], t[0]], dtype=float)
+
+                search_radius = max(120.0, ed["width"] + 6.0 * self.totalThickness)
+                transect = LineString([p0 - search_radius * n, p0 + search_radius * n])
+
+                for r in seq:
+                    thick_px = self._getLineThickness(fe_anchor, r)
+                    hw = 0.5 * thick_px * self.pixelSize
+                    expected_d = float(ed["offsets"][r])
+                    g = seg_geoms.get((fe_anchor, r))
+                    hit = self._transect_signed_distance(transect, g, p0, n) if g is not None else None
+                    if hit is not None and abs(hit[0] - expected_d) <= 2.0 * self.totalThickness:
+                        signed_d = hit[0]
+                    else:
+                        signed_d = expected_d
+                    connected.append((signed_d, hw, thick_px, r))
 
             candidates = []
             for (fe2, r2), g2 in seg_geoms.items():
-                if fe2 == fe_anchor:
+                if fe2 in anchor_edges:
                     continue
                 hit = self._transect_signed_distance(transect, g2, p0, n)
                 if hit is None:
