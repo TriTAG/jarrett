@@ -2040,6 +2040,20 @@ class SimpleMap():
         best_pt = min(pts, key=lambda q: abs(float(np.dot(q - p0, n))))
         return float(np.dot(best_pt - p0, n)), best_pt
 
+    def _is_dead_end_node(self, node, routes):
+        """Return True if none of *routes* continue through any junction incident to *node*."""
+        rset = set(routes)
+        for nbr in self.graph.nodes[node].get("order", ()):
+            if (node, nbr) not in self.graph.edges:
+                continue
+            junc = self.graph.edges[node, nbr]
+            if rset & set(junc.get("routes", ())):
+                return False
+            for (n1, r1), (n2, r2) in junc.get("interlines", {}):
+                if (n1 == node and r1 in rset) or (n2 == node and r2 in rset):
+                    return False
+        return True
+
     def _build_station_features(self, utm17, edge_centres, seg_geoms, max_snap_dist=500.0):
         """Build GeoJSON Polygon pill features for stops along ``self.stationRoutes``."""
         if not self.stationRoutes:
@@ -2083,7 +2097,16 @@ class SimpleMap():
                 (max_thick_anchor / 2.0 + self.spacing) * self.pixelSize,
                 centre_geom.length / 2.0,
             )
-            s = max(margin, min(centre_geom.length - margin, centre_geom.project(cpt)))
+            proj_s = centre_geom.project(cpt)
+            dead_a = self._is_dead_end_node(fe_anchor[0], seq)
+            dead_b = self._is_dead_end_node(fe_anchor[1], seq)
+            dead_snap_max = 150.0
+            if dead_a and not dead_b and proj_s <= dead_snap_max:
+                s = 0.0
+            elif dead_b and not dead_a and (centre_geom.length - proj_s) <= dead_snap_max:
+                s = centre_geom.length
+            else:
+                s = max(margin, min(centre_geom.length - margin, proj_s))
             p0 = np.array(centre_geom.interpolate(s).coords[0], dtype=float)
             t = self._tangent_at_dist(centre_geom, s)
             n = np.array([-t[1], t[0]], dtype=float)

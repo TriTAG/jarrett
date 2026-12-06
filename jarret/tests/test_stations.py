@@ -205,6 +205,46 @@ def test_single_route_station_renders_circular_marker(tmp_path):
     assert abs((maxx - minx) - (maxy - miny)) < 1.0
 
 
+def test_dead_end_terminal_station_snaps_to_stub_tip(tmp_path):
+    # Approach edge (1 -> 2) turns onto a 70m dead-end terminal stub (2 -> 3)
+    # where all routes terminate at node 3. Stop coordinates sit near node 2,
+    # yet the rendered station pill must snap to the tip at node 3 so lines
+    # do not overshoot past the station.
+    G = nx.MultiDiGraph()
+    G.add_edge(1, 2, key=0, geom=LineString([(540000.0, 4809800.0), (540000.0, 4810000.0)]))
+    G.add_edge(2, 1, key=0, geom=LineString([(540000.0, 4810000.0), (540000.0, 4809800.0)]))
+    G.add_edge(2, 3, key=0, geom=LineString([(540000.0, 4810000.0), (540070.0, 4810000.0)]))
+    G.add_edge(3, 2, key=0, geom=LineString([(540070.0, 4810000.0), (540000.0, 4810000.0)]))
+
+    paths = {
+        "s_302": [(1, 2, 0), (2, 3, 0)],
+        "s_51": [(1, 2, 0), (2, 3, 0)],
+    }
+
+    lat, lon = _to_wgs84(540005.0, 4810000.0)
+    feed = _make_feed(
+        stops_rows=[{"stop_id": "s_cc", "stop_name": "Cambridge Centre Station", "stop_lat": lat, "stop_lon": lon}],
+        route_ids=["302", "51"],
+        trip_stops={"302": ["s_cc"], "51": ["s_cc"]},
+        shapes_by_route={
+            "302": [(540000.0, 4809800.0), (540000.0, 4810000.0), (540070.0, 4810000.0)],
+            "51": [(540000.0, 4809800.0), (540000.0, 4810000.0), (540070.0, 4810000.0)],
+        },
+    )
+
+    tg = TransitGraph(G, paths, feed)
+    m = SimpleMap(tg, stationRoutes=["302"])
+    out = tmp_path / "terminal.geojson"
+    m.renderAsJson(str(out))
+    data = json.loads(out.read_text(encoding="utf-8"))
+    stations = [f for f in data["features"] if f["properties"].get("station")]
+    assert len(stations) == 1
+    ring_utm = [_UTM17(lon_c, lat_c) for lon_c, lat_c in stations[0]["geometry"]["coordinates"][0]]
+    cx, _ = Polygon(ring_utm).centroid.coords[0]
+    # Pill centroid x should sit at the dead-end tip x = 540070.0, not at x = 540005.0
+    assert abs(cx - 540070.0) < 2.0
+
+
 def test_parse_args_station_routes_default_and_override():
     args_default = parse_args([])
     assert args_default.station_routes == ["301", "302"]
