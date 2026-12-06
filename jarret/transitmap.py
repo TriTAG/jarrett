@@ -2844,6 +2844,69 @@ class SimpleMap():
         }
         return station_feat, removed_indices
 
+    @staticmethod
+    def _clip_station_dangling_overshoots(
+        route_features, station_features, utm17, max_overshoot=120.0
+    ):
+        """Clip short dead-end route tips that overshoot past a station pill back into the pill."""
+        if not route_features or not station_features:
+            return
+
+        by_route = {}
+        for idx, feat in enumerate(route_features):
+            if feat["geometry"]["type"] != "LineString":
+                continue
+            r = feat["properties"].get("route")
+            if r is None:
+                continue
+            pts = [np.array(utm17(lon, lat), dtype=float) for lon, lat in feat["geometry"]["coordinates"]]
+            if len(pts) < 2:
+                continue
+            by_route.setdefault(r, []).append((idx, pts, LineString(pts)))
+
+        for st in station_features:
+            poly = shapely.geometry.Polygon(
+                [utm17(lon, lat) for lon, lat in st["geometry"]["coordinates"][0]]
+            )
+            for r in st["properties"].get("routes", ()):
+                segs = by_route.get(r, ())
+                for pos_i, (idx, pts, ls) in enumerate(segs):
+                    if not ls.intersects(poly):
+                        continue
+                    for end_i, p_tip in ((0, pts[0]), (-1, pts[-1])):
+                        if poly.contains(Point(p_tip)):
+                            continue
+                        deg = sum(
+                            1
+                            for idx2, pts2, _ in segs
+                            if idx2 != idx
+                            and (
+                                float(np.linalg.norm(pts2[0] - p_tip)) <= 1.0
+                                or float(np.linalg.norm(pts2[-1] - p_tip)) <= 1.0
+                            )
+                        )
+                        if deg != 0:
+                            continue
+                        if poly.distance(Point(p_tip)) > max_overshoot:
+                            continue
+                        inter = ls.intersection(poly)
+                        if inter.is_empty:
+                            continue
+                        # Clip the overshoot off at the midpoint of the inside-pill portion.
+                        s_mid = float(ls.project(inter.centroid))
+                        if end_i == 0 and s_mid < ls.length - 1e-3:
+                            clipped = substring(ls, s_mid, ls.length)
+                        elif end_i == -1 and s_mid > 1e-3:
+                            clipped = substring(ls, 0.0, s_mid)
+                        else:
+                            continue
+                        new_pts = [np.array(c, dtype=float) for c in clipped.coords]
+                        route_features[idx]["geometry"]["coordinates"] = [
+                            list(utm17(p[0], p[1], inverse=True)) for p in new_pts
+                        ]
+                        segs[pos_i] = (idx, new_pts, clipped)
+                        break
+
     def _build_station_features(
         self, utm17, edge_centres, seg_geoms, junc_curves=None, route_features=None,
         max_snap_dist=500.0,
@@ -3234,6 +3297,8 @@ class SimpleMap():
                     },
                 }
             )
+        if route_features is not None:
+            self._clip_station_dangling_overshoots(route_features, station_features, utm17)
         return station_features
 
     def renderAsJson(self, filename):

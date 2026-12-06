@@ -521,6 +521,50 @@ def test_along_route_station_crosses_perpendicular_buses_and_adjusts_terminals(t
     assert r30_max_x < 540025.0
 
 
+def test_dangling_route_overshoot_past_station_is_clipped_into_pill(tmp_path):
+    # Corridor A: route 301 runs N-S along x = 540000 from y = 4809800 to 4810200.
+    # Corridor B (25m east): route 26 arrives from south, passes Block Line Station
+    # at y = 4810000, and overshoots 50m north to a dead end at y = 4810050.
+    G = nx.MultiDiGraph()
+    for u, v, p1, p2 in (
+        (1, 2, (540000.0, 4809800.0), (540000.0, 4810200.0)),
+        (3, 4, (540025.0, 4809700.0), (540025.0, 4809900.0)),
+        (4, 5, (540025.0, 4809900.0), (540025.0, 4810050.0)),
+    ):
+        G.add_edge(u, v, key=0, geom=LineString([p1, p2]))
+        G.add_edge(v, u, key=0, geom=LineString([p2, p1]))
+
+    paths = {"s_301": [(1, 2, 0)], "s_26": [(3, 4, 0), (4, 5, 0)]}
+    lat, lon = _to_wgs84(540000.0, 4810000.0)
+    feed = _make_feed(
+        stops_rows=[{"stop_id": "s_bl", "stop_name": "Block Line Station", "stop_lat": lat, "stop_lon": lon}],
+        route_ids=["301", "26"],
+        trip_stops={"301": ["s_bl"], "26": ["s_bl"]},
+        shapes_by_route={
+            "301": [(540000.0, 4809800.0), (540000.0, 4810200.0)],
+            "26": [(540025.0, 4809700.0), (540025.0, 4810050.0)],
+        },
+    )
+
+    tg = TransitGraph(G, paths, feed)
+    m = SimpleMap(tg, stationRoutes=["301"])
+    out = tmp_path / "blockline.geojson"
+    m.renderAsJson(str(out))
+    data = json.loads(out.read_text(encoding="utf-8"))
+
+    stations = [f for f in data["features"] if f["properties"].get("station")]
+    assert len(stations) == 1
+    poly = Polygon([_UTM17(lon_c, lat_c) for lon_c, lat_c in stations[0]["geometry"]["coordinates"][0]])
+    r26_max_y = max(
+        _UTM17(lon_c, lat_c)[1]
+        for f in data["features"]
+        if f["geometry"]["type"] == "LineString" and f["properties"].get("route") == "26"
+        for lon_c, lat_c in f["geometry"]["coordinates"]
+    )
+    # Route 26's north overshoot to y = 4810050 should be clipped cleanly back into the pill (~4810000)
+    assert r26_max_y <= poly.bounds[3] + 1.0
+
+
 def test_parse_args_station_routes_default_and_override():
     args_default = parse_args([])
     assert args_default.station_routes == ["301", "302"]
