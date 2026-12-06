@@ -3244,8 +3244,17 @@ class SimpleMap():
                         all_arm_routes.update(self.graph.edges[fe_nb]["sequence"])
                     p_center = np.mean(arm_pts, axis=0)
 
-                    # Collect incident rendered geometries (arm segments + junction curves)
-                    # and center the circle on their actual pairwise route-crossing points.
+                    # For a 4-way intersection, intersect the two opposing arm chords
+                    # (arm_pts are in cyclic angular order from node['order']) so asymmetric
+                    # trimming on one arm does not skew the hub center.
+                    if len(arm_pts) == 4:
+                        ch1 = LineString([arm_pts[0], arm_pts[2]])
+                        ch2 = LineString([arm_pts[1], arm_pts[3]])
+                        if ch1.intersects(ch2):
+                            inter_ch = ch1.intersection(ch2)
+                            if inter_ch.geom_type == "Point":
+                                p_center = np.array([inter_ch.x, inter_ch.y], dtype=float)
+
                     inc_lines = []
                     for fe_arm in arm_edges:
                         for r in self.graph.edges[fe_arm]["sequence"]:
@@ -3258,22 +3267,6 @@ class SimpleMap():
                                 inc_lines.append((info["routeA"], info["ls"]))
                                 if info["routeB"] != info["routeA"]:
                                     inc_lines.append((info["routeB"], info["ls"]))
-
-                    cross_pts = []
-                    for i_c in range(len(inc_lines)):
-                        r1, ls1 = inc_lines[i_c]
-                        for j_c in range(i_c + 1, len(inc_lines)):
-                            r2, ls2 = inc_lines[j_c]
-                            if r1 == r2 or not ls1.crosses(ls2):
-                                continue
-                            inter = ls1.intersection(ls2)
-                            if inter.geom_type == "Point":
-                                cross_pts.append(np.array([inter.x, inter.y], dtype=float))
-                            elif inter.geom_type == "MultiPoint":
-                                for pt_i in inter.geoms:
-                                    cross_pts.append(np.array([pt_i.x, pt_i.y], dtype=float))
-                    if cross_pts:
-                        p_center = np.mean(cross_pts, axis=0)
 
                     center_pt = Point(p_center)
                     route_min_dists = {}
