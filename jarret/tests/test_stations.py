@@ -403,6 +403,51 @@ def test_circular_station_encompasses_four_way_intersection(tmp_path):
     assert abs(cy - 4810000.0) < 5.0
 
 
+def test_same_name_gtfs_bus_stops_bridge_separated_bus_corridor(tmp_path):
+    # Route 301 runs N-S at x = 540000; connecting bus routes 9 and 91 run N-S 60m west
+    # (too far for generic adjacency, but GTFS names their stop "Research & Technology Station").
+    G = nx.MultiDiGraph()
+    G.add_edge(1, 2, key=0, geom=LineString([(540000.0, 4809800.0), (540000.0, 4810200.0)]))
+    G.add_edge(2, 1, key=0, geom=LineString([(540000.0, 4810200.0), (540000.0, 4809800.0)]))
+    G.add_edge(3, 4, key=0, geom=LineString([(539940.0, 4809800.0), (539940.0, 4810200.0)]))
+    G.add_edge(4, 3, key=0, geom=LineString([(539940.0, 4810200.0), (539940.0, 4809800.0)]))
+
+    paths = {
+        "s_301": [(1, 2, 0)],
+        "s_9": [(3, 4, 0)],
+        "s_91": [(3, 4, 0)],
+    }
+
+    lat_lrt, lon_lrt = _to_wgs84(540000.0, 4810000.0)
+    lat_bus, lon_bus = _to_wgs84(539940.0, 4810000.0)
+    feed = _make_feed(
+        stops_rows=[
+            {"stop_id": "s_lrt", "stop_name": "Research and Technology Station - Northbound", "stop_lat": lat_lrt, "stop_lon": lon_lrt},
+            {"stop_id": "s_bus", "stop_name": "Research & Technology Station", "stop_lat": lat_bus, "stop_lon": lon_bus},
+        ],
+        route_ids=["301", "9", "91"],
+        trip_stops={"301": ["s_lrt"], "9": ["s_bus"], "91": ["s_bus"]},
+        shapes_by_route={
+            "301": [(540000.0, 4809800.0), (540000.0, 4810200.0)],
+            "9": [(539940.0, 4809800.0), (539940.0, 4810200.0)],
+            "91": [(539940.0, 4809800.0), (539940.0, 4810200.0)],
+        },
+    )
+
+    tg = TransitGraph(G, paths, feed)
+    m = SimpleMap(tg, stationRoutes=["301"])
+    out = tmp_path / "rt.geojson"
+    m.renderAsJson(str(out))
+    data = json.loads(out.read_text(encoding="utf-8"))
+    stations = [f for f in data["features"] if f["properties"].get("station")]
+    assert len(stations) == 1
+    st = stations[0]
+    assert set(st["properties"]["routes"]) == {"301", "9", "91"}
+    ring_utm = [_UTM17(lon_c, lat_c) for lon_c, lat_c in st["geometry"]["coordinates"][0]]
+    minx, miny, maxx, maxy = Polygon(ring_utm).bounds
+    assert (maxx - minx) > (maxy - miny)
+
+
 def test_parse_args_station_routes_default_and_override():
     args_default = parse_args([])
     assert args_default.station_routes == ["301", "302"]

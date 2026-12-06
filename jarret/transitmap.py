@@ -26,6 +26,13 @@ def _normalize_station_name(name):
     return cleaned or str(name).strip()
 
 
+def _canonical_station_key(name):
+    """Case-insensitive canonical key normalizing '&' and 'and' for station matching."""
+    norm = _normalize_station_name(name).lower()
+    norm = re.sub(r"\s*&\s*", " and ", norm)
+    return re.sub(r"\s+", " ", norm).strip()
+
+
 def _group_station_stops(raw_stops, utm_proj, max_cluster_dist=250.0):
     """Group directional/platform GTFS stops into distinct physical stations."""
     if not raw_stops:
@@ -2117,6 +2124,14 @@ class SimpleMap():
         station_features = []
         max_adjacent_gap = 1.5 * self.totalThickness
 
+        # Index all GTFS stops by canonical station name so single-route stations
+        # (e.g. R&T, Northfield, Mill) can discover same-name connecting bus routes.
+        all_stops_by_key = {}
+        for stop in get_route_stops(self.schedule, None):
+            sx, sy = utm17(stop["stop_lon"], stop["stop_lat"])
+            key = _canonical_station_key(stop["stop_name"])
+            all_stops_by_key.setdefault(key, []).append((float(sx), float(sy), stop["routes"]))
+
         for station in stations:
             cpt = Point(station["x"], station["y"])
             sroutes = set(station["station_routes"])
@@ -2372,14 +2387,75 @@ class SimpleMap():
             d_max = max(item[0] for item in connected)
             p_start = p0 + d_min * n
             p_end = p0 + d_max * n
+            connected_routes = sorted({item[3] for item in connected} | sroutes)
 
-            if d_max - d_min < 1e-3:
+            # If the station still only covers its own route(s) (no bus routes yet),
+            # check for GTFS stops sharing the same canonical station name nearby
+            # (e.g. R&T Park, Northfield, Mill) and bridge to those connecting routes.
+            if set(connected_routes) <= sroutes:
+                key = _canonical_station_key(station["name"])
+                gtfs_connecting = set()
+                for sx, sy, srts in all_stops_by_key.get(key, ()):
+                    if math.hypot(sx - station["x"], sy - station["y"]) <= 250.0:
+                        gtfs_connecting.update(srts)
+                missing_bus = gtfs_connecting - sroutes
+                if missing_bus:
+                    # 1. Prefer a nearby shared corridor carrying both station & bus routes
+                    #    (e.g. Northfield Dr carrying 19, 9, 301).
+                    best_shared = None
+                    for fe_sh, cg_sh in edge_centres.items():
+                        seq_sh = self.graph.edges[fe_sh]["sequence"]
+                        sh_set = set(seq_sh)
+                        if not (sh_set & sroutes) or not (missing_bus <= sh_set):
+                            continue
+                        d_sh = cg_sh.distance(cpt)
+                        if d_sh <= 150.0:
+                            cand = (len(sh_set & missing_bus), -d_sh, fe_sh, cg_sh)
+                            if best_shared is None or cand[:2] > best_shared[:2]:
+                                best_shared = cand
+                    if best_shared is not None:
+                        _, _, fe_sh, cg_sh = best_shared
+                        ed_sh = self.graph.edges[fe_sh]
+                        seq_sh = ed_sh["sequence"]
+                        sh_margin = min(base_cap_radius, cg_sh.length / 2.0)
+                        s_sh = max(sh_margin, min(cg_sh.length - sh_margin, cg_sh.project(cpt)))
+                        p_sh = np.array(cg_sh.interpolate(s_sh).coords[0], dtype=float)
+                        t_sh = self._tangent_at_dist(cg_sh, s_sh)
+                        n_sh = np.array([-t_sh[1], t_sh[0]], dtype=float)
+                        offs_sh = [float(ed_sh["offsets"][r]) for r in seq_sh]
+                        max_thick = max(self._getLineThickness(fe_sh, r) for r in seq_sh)
+                        cap_radius = (max_thick / 2.0 + self.spacing) * self.pixelSize
+                        p_start = p_sh + min(offs_sh) * n_sh
+                        p_end = p_sh + max(offs_sh) * n_sh
+                        connected_routes = sorted(set(seq_sh) | sroutes)
+                    else:
+                        # 2. Otherwise bridge directly from p0 to the nearest rendered
+                        #    segments of the missing connecting bus routes (e.g. R&T, Mill).
+                        p0_pt = Point(p0)
+                        bus_hits = {}
+                        for (fe_b, r_b), g_b in seg_geoms.items():
+                            if r_b not in missing_bus:
+                                continue
+                            d_b = g_b.distance(p0_pt)
+                            if d_b <= 150.0:
+                                pt_b = np.array(
+                                    g_b.interpolate(g_b.project(p0_pt)).coords[0],
+                                    dtype=float,
+                                )
+                                if r_b not in bus_hits or d_b < bus_hits[r_b][0]:
+                                    bus_hits[r_b] = (d_b, pt_b)
+                        if bus_hits:
+                            _, far_pt = max(bus_hits.values(), key=lambda item: item[0])
+                            p_start = p0
+                            p_end = far_pt
+                            connected_routes = sorted(set(connected_routes) | set(bus_hits))
+
+            if float(np.linalg.norm(p_end - p_start)) < 1e-3:
                 poly = Point(p_start).buffer(cap_radius, quad_segs=16)
             else:
                 poly = LineString([p_start, p_end]).buffer(cap_radius, cap_style=1, quad_segs=16)
 
             ring_coords = [list(utm17(*c, inverse=True)) for c in poly.exterior.coords]
-            connected_routes = sorted({item[3] for item in connected} | sroutes)
             station_features.append(
                 {
                     "type": "Feature",

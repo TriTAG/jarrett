@@ -144,11 +144,11 @@ def get_trip_start_times(feed: gk.Feed) -> dict[str, float]:
 
 def get_route_stops(
     feed: gk.Feed,
-    route_ids: Sequence[str],
+    route_ids: Sequence[str] | None,
 ) -> list[dict[str, object]]:
-    """Return unique stops served by *route_ids* with coordinates and serving routes."""
-    wanted = {str(r) for r in route_ids}
-    if not wanted:
+    """Return unique stops served by *route_ids* (or all routes when *route_ids* is None)."""
+    wanted = None if route_ids is None else {str(r) for r in route_ids}
+    if wanted is not None and not wanted:
         return []
     if (
         getattr(feed, "trips", None) is None
@@ -162,7 +162,8 @@ def get_route_stops(
 
     trips_df = feed.trips[["trip_id", "route_id"]].dropna().copy()
     trips_df["route_id"] = trips_df["route_id"].astype(str)
-    trips_df = trips_df[trips_df["route_id"].isin(wanted)]
+    if wanted is not None:
+        trips_df = trips_df[trips_df["route_id"].isin(wanted)]
     if trips_df.empty:
         return []
 
