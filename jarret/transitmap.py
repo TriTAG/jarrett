@@ -2613,6 +2613,7 @@ class SimpleMap():
         # Extend dangling bus stubs that stop short of r_line (e.g. route 9 or route 30 at UW).
         extended_routes = set()
         initial_hit_routes = set(hit_routes)
+        curved_dangling = {}
         for r, fe, end_idx, tip, g in dangling_tips:
             if r in initial_hit_routes:
                 continue
@@ -2637,17 +2638,15 @@ class SimpleMap():
                         key=lambda q: float(np.linalg.norm(q - tip)),
                     )
             if pt_hit is None:
-                tip_pt = Point(tip)
-                if r_line.distance(tip_pt) <= 80.0:
-                    near_p = r_line.interpolate(r_line.project(tip_pt))
-                    pt_hit = np.array([near_p.x, near_p.y], dtype=float)
-            if pt_hit is None:
+                if r_line.distance(Point(tip)) <= 80.0:
+                    curved_dangling.setdefault(r, []).append((fe, end_idx, tip, d_out, g))
                 continue
+
             crossings_s.append(float(r_line.project(Point(pt_hit))))
             hit_routes.add(r)
             extended_routes.add(r)
 
-            # Extend the matching rendered feature in route_features to pt_hit.
+            # Extend the matching rendered feature in route_features straight to pt_hit.
             lon_hit, lat_hit = utm17(pt_hit[0], pt_hit[1], inverse=True)
             for feat in route_features:
                 if (
@@ -2664,6 +2663,87 @@ class SimpleMap():
                     break
                 if float(np.linalg.norm(p1_f - tip)) <= 1.0:
                     fcoords.append([lon_hit, lat_hit])
+                    break
+
+        # For dangling routes whose approach is parallel to r_line (e.g. route 30 on Ring Rd),
+        # curve them smoothly into the outer end of the crossing bundle via C1 cubic Beziers.
+        for r, tips_list in curved_dangling.items():
+            if not crossings_s:
+                continue
+            s_min_cur, s_max_cur = min(crossings_s), max(crossings_s)
+            mean_s = float(np.mean([r_line.project(Point(t[2])) for t in tips_list]))
+            if mean_s <= 0.5 * (s_min_cur + s_max_cur):
+                s_tgt = max(0.0, s_min_cur - self.totalThickness)
+            else:
+                s_tgt = min(r_line.length, s_max_cur + self.totalThickness)
+            p_tgt = np.array(r_line.interpolate(s_tgt).coords[0], dtype=float)
+            t_r = self._tangent_at_dist(r_line, s_tgt)
+            t_in = np.array([-t_r[1], t_r[0]], dtype=float)
+            mean_tip = np.mean([t[2] for t in tips_list], axis=0)
+            if float(np.dot(t_in, p_tgt - mean_tip)) < 0:
+                t_in = -t_in
+
+            crossings_s.append(s_tgt)
+            hit_routes.add(r)
+            extended_routes.add(r)
+
+            for fe, end_idx, tip, d_out, g in tips_list:
+                # Find the matching rendered feature in route_features.
+                for feat in route_features:
+                    if (
+                        feat["geometry"]["type"] != "LineString"
+                        or feat["properties"].get("junction")
+                        or feat["properties"].get("route") != r
+                    ):
+                        continue
+                    fcoords = feat["geometry"]["coordinates"]
+                    fpts = [np.array(utm17(lon, lat), dtype=float) for lon, lat in fcoords]
+                    if float(np.linalg.norm(fpts[0] - tip)) <= 1.0:
+                        at_start = True
+                    elif float(np.linalg.norm(fpts[-1] - tip)) <= 1.0:
+                        at_start = False
+                    else:
+                        continue
+
+                    # If the segment overshot past p_tgt along d_out, clip it back so
+                    # the curve turns smoothly into p_tgt without doubling back.
+                    ls_f = LineString(fpts)
+                    along = float(np.dot(p_tgt - tip, d_out))
+                    clip_back = max(0.0, 20.0 - along)
+                    if clip_back > 1.0 and ls_f.length > clip_back + 10.0:
+                        if at_start:
+                            ls_clipped = substring(ls_f, clip_back, ls_f.length)
+                            base_pts = [np.array(c, dtype=float) for c in ls_clipped.coords]
+                            p_curve_start = base_pts[0]
+                            d_cur = base_pts[0] - base_pts[1]
+                        else:
+                            ls_clipped = substring(ls_f, 0.0, ls_f.length - clip_back)
+                            base_pts = [np.array(c, dtype=float) for c in ls_clipped.coords]
+                            p_curve_start = base_pts[-1]
+                            d_cur = base_pts[-1] - base_pts[-2]
+                        dn = float(np.linalg.norm(d_cur))
+                        d_start = d_cur / dn if dn > 1e-6 else d_out
+                    else:
+                        base_pts = fpts
+                        p_curve_start = tip
+                        d_start = d_out
+
+                    chord = float(np.linalg.norm(p_tgt - p_curve_start))
+                    h = 0.45 * chord
+                    bez = _cubic_bezier_points(
+                        p_curve_start,
+                        p_curve_start + h * d_start,
+                        p_tgt - h * t_in,
+                        p_tgt,
+                        steps=16,
+                    )
+                    if at_start:
+                        new_pts = list(reversed(bez[1:])) + base_pts
+                    else:
+                        new_pts = base_pts + bez[1:]
+                    feat["geometry"]["coordinates"] = [
+                        list(utm17(p[0], p[1], inverse=True)) for p in new_pts
+                    ]
                     break
 
         if not crossings_s:
