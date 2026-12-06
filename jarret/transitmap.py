@@ -2196,6 +2196,122 @@ class SimpleMap():
             return set()
         return to_remove
 
+    def _shift_interline_handoff_to_station(
+        self, route_features, r_near, r_far, handoff_pt, poly, r_line, utm17
+    ):
+        """Shift an interline handoff ``r_near <-> r_far`` to meet right inside *poly*.
+
+        Walks along *r_near* from *handoff_pt* to the segment crossing *poly*,
+        recoloring the intervening segments to *r_far* and splitting the crossing
+        segment at *r_line* so *r_near* and *r_far* meet cleanly inside the pill.
+        """
+        r_indices = [
+            idx
+            for idx, feat in enumerate(route_features)
+            if feat["geometry"]["type"] == "LineString"
+            and feat["properties"].get("route") == r_near
+        ]
+        if not r_indices:
+            return False
+
+        pts_by_idx = {}
+        for idx in r_indices:
+            coords = route_features[idx]["geometry"]["coordinates"]
+            pts_by_idx[idx] = [np.array(utm17(lon, lat), dtype=float) for lon, lat in coords]
+
+        best_start = None
+        for idx, pts in pts_by_idx.items():
+            for end_i, p in ((0, pts[0]), (-1, pts[-1])):
+                d = float(np.linalg.norm(p - handoff_pt))
+                if best_start is None or d < best_start[0]:
+                    best_start = (d, idx, end_i)
+        if best_start is None or best_start[0] > 5.0:
+            return False
+
+        chain = []
+        visited = set()
+        cur_idx = best_start[1]
+        cur_end = best_start[2]
+        split_info = None
+
+        while cur_idx is not None:
+            visited.add(cur_idx)
+            pts = pts_by_idx[cur_idx]
+            ls = LineString(pts)
+            other_pt = pts[-1] if cur_end == 0 else pts[0]
+
+            if ls.intersects(poly):
+                split_info = (cur_idx, cur_end, pts, ls)
+                break
+
+            chain.append(cur_idx)
+            nbrs = []
+            for idx2, pts2 in pts_by_idx.items():
+                if idx2 in visited:
+                    continue
+                d0 = float(np.linalg.norm(pts2[0] - other_pt))
+                d1 = float(np.linalg.norm(pts2[-1] - other_pt))
+                if d0 <= 1.0 and d1 <= 1.0:
+                    visited.add(idx2)
+                    chain.append(idx2)
+                    continue
+                if d0 <= 1.0:
+                    nbrs.append((idx2, 0))
+                elif d1 <= 1.0:
+                    nbrs.append((idx2, -1))
+            if len(nbrs) != 1:
+                break
+            cur_idx, cur_end = nbrs[0]
+
+        if split_info is None:
+            return False
+
+        far_color = "#" + self.route_colors.get(r_far, "666666")
+        far_thick = self._getLineThickness(None, r_far)
+
+        for idx in chain:
+            props = route_features[idx]["properties"]
+            props["route"] = r_far
+            props["stroke"] = far_color
+            props["stroke-width"] = far_thick
+
+        sp_idx, sp_end, sp_pts, sp_ls = split_info
+        # Split sp_ls at its intersection with r_line (or poly centroid projection)
+        # so the half facing the handoff becomes r_far and the far half stays r_near.
+        if sp_ls.intersects(r_line):
+            inter = sp_ls.intersection(r_line)
+            if inter.geom_type == "Point":
+                split_pt = inter
+            elif inter.geom_type == "MultiPoint":
+                split_pt = inter.geoms[0]
+            else:
+                split_pt = sp_ls.interpolate(sp_ls.project(poly.centroid))
+        else:
+            split_pt = sp_ls.interpolate(sp_ls.project(poly.centroid))
+
+        s_split = float(sp_ls.project(split_pt))
+        if 1e-3 < s_split < sp_ls.length - 1e-3:
+            part_a = substring(sp_ls, 0.0, s_split)
+            part_b = substring(sp_ls, s_split, sp_ls.length)
+            # cur_end == 0 means coords[0] faces the handoff (so part_a becomes r_far);
+            # cur_end == -1 means coords[-1] faces the handoff (so part_b becomes r_far).
+            far_geom, near_geom = (part_a, part_b) if sp_end == 0 else (part_b, part_a)
+            near_coords = [list(utm17(*c, inverse=True)) for c in near_geom.coords]
+            far_coords = [list(utm17(*c, inverse=True)) for c in far_geom.coords]
+            route_features[sp_idx]["geometry"]["coordinates"] = near_coords
+            far_props = dict(route_features[sp_idx]["properties"])
+            far_props["route"] = r_far
+            far_props["stroke"] = far_color
+            far_props["stroke-width"] = far_thick
+            route_features.append(
+                {
+                    "type": "Feature",
+                    "properties": far_props,
+                    "geometry": {"type": "LineString", "coordinates": far_coords},
+                }
+            )
+        return True
+
     def _build_along_route_station(
         self, station, cpt, sroutes, base_cap_radius, all_stops_by_key,
         utm17, seg_geoms, route_features,
@@ -2344,16 +2460,56 @@ class SimpleMap():
         for _, cand in best_trim_by_route.values():
             removed_indices.update(cand)
 
-        # Also include routes interlined directly onto hit_routes at this station (e.g. 19<->13).
-        for feat in route_features:
+        # Shift interlined route handoffs (e.g. 19<->13 at UW) so both routes meet
+        # cleanly right inside the station pill instead of handing off down the road.
+        shifted_interlines = set()
+        for feat in list(route_features):
             il = feat.get("properties", {}).get("interline")
             if not il or "<->" not in str(il):
                 continue
             r1, r2 = str(il).split("<->", 1)
-            if (r1 in hit_routes and r2 in connecting_bus) or (r2 in hit_routes and r1 in connecting_bus):
-                ls = LineString([utm17(lon, lat) for lon, lat in feat["geometry"]["coordinates"]])
-                if ls.distance(cpt) <= 150.0:
-                    hit_routes.update((r1, r2))
+            il_key = tuple(sorted((r1, r2)))
+            if il_key in shifted_interlines:
+                continue
+            if (r1 in hit_routes and r2 in connecting_bus and r2 not in hit_routes):
+                r_near, r_far = r1, r2
+            elif (r2 in hit_routes and r1 in connecting_bus and r1 not in hit_routes):
+                r_near, r_far = r2, r1
+            else:
+                continue
+            ls = LineString([utm17(lon, lat) for lon, lat in feat["geometry"]["coordinates"]])
+            if ls.distance(cpt) > 150.0:
+                continue
+            # Find the shared handoff midpoint between the two interline half-curves.
+            if feat["properties"].get("route") != r_near:
+                continue
+            # The endpoint of r_near's interline half-curve that touches r_far's half-curve
+            # is the handoff point.
+            f_pts = [np.array(utm17(lon, lat), dtype=float) for lon, lat in feat["geometry"]["coordinates"]]
+            handoff_pt = None
+            for feat2 in route_features:
+                if (
+                    feat2 is feat
+                    or feat2.get("properties", {}).get("interline") != il
+                    or feat2.get("properties", {}).get("route") != r_far
+                ):
+                    continue
+                f2_pts = [np.array(utm17(lon, lat), dtype=float) for lon, lat in feat2["geometry"]["coordinates"]]
+                for p_a in (f_pts[0], f_pts[-1]):
+                    for p_b in (f2_pts[0], f2_pts[-1]):
+                        if float(np.linalg.norm(p_a - p_b)) <= 1.0:
+                            handoff_pt = p_a
+                            break
+                    if handoff_pt is not None:
+                        break
+                if handoff_pt is not None:
+                    break
+            if handoff_pt is not None:
+                if self._shift_interline_handoff_to_station(
+                    route_features, r_near, r_far, handoff_pt, poly, r_line, utm17
+                ):
+                    shifted_interlines.add(il_key)
+                    hit_routes.add(r_far)
 
         ring_coords = [list(utm17(*c, inverse=True)) for c in poly.exterior.coords]
         station_feat = {
