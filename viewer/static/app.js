@@ -81,6 +81,8 @@
     routeSearchInput: document.getElementById("route-search-input"),
     showJunctionsCheckbox: document.getElementById("show-junctions-checkbox"),
     junctionCount: document.getElementById("junction-count"),
+    showStationsCheckbox: document.getElementById("show-stations-checkbox"),
+    stationCount: document.getElementById("station-count"),
     routeList: document.getElementById("route-list"),
     statusToast: document.getElementById("status-toast"),
     inspector: document.getElementById("inspector"),
@@ -120,6 +122,8 @@
     junctionCount: 0,
     hasLabeledJunctions: false,
     showJunctions: true,
+    stationCount: 0,
+    showStations: true,
     legacyJunctionColors: Boolean(els.legacyJunctionColorsCheckbox?.checked),
     colorMode: els.colorModeSelect.value,
     widthScale: parseFloat(els.widthScaleInput.value),
@@ -196,7 +200,25 @@
     return String(props.route);
   }
 
+  function isStationFeature(feature) {
+    const props = (feature && feature.properties) || {};
+    return Boolean(props.station);
+  }
+
+  function getStationRoutes(feature) {
+    const props = (feature && feature.properties) || {};
+    const list = Array.isArray(props.routes)
+      ? props.routes
+      : Array.isArray(props.station_routes)
+        ? props.station_routes
+        : [];
+    return list.map((r) => String(r));
+  }
+
   function isJunctionFeature(feature) {
+    if (isStationFeature(feature)) {
+      return false;
+    }
     const props = (feature && feature.properties) || {};
     if (typeof props.junction === "boolean") {
       return props.junction;
@@ -243,6 +265,21 @@
 
   function styleFeature(feature) {
     const props = (feature && feature.properties) || {};
+    if (isStationFeature(feature)) {
+      const baseWidth = Number(props["stroke-width"] ?? 2);
+      const baseOpacity = Number(props["stroke-opacity"] ?? 1);
+      const fillOpacity = Number(props["fill-opacity"] ?? 1);
+      return {
+        color: props.stroke || "#1e293b",
+        weight: Math.max(1, baseWidth * Math.sqrt(state.widthScale)),
+        opacity: Math.max(0.05, Math.min(1, baseOpacity * state.opacityScale)),
+        fillColor: props.fill || "#ffffff",
+        fillOpacity: Math.max(0.05, Math.min(1, fillOpacity * state.opacityScale)),
+        lineCap: "round",
+        lineJoin: "round",
+      };
+    }
+
     const baseWidth = Number(props["stroke-width"] ?? 3);
     const baseOpacity = Number(props["stroke-opacity"] ?? 1);
     const fillOpacity = Number(props["fill-opacity"] ?? 0.25);
@@ -313,7 +350,9 @@
     const props = feature.properties || {};
     const routeId = getRouteId(feature);
     const isJunction = isJunctionFeature(feature);
-    if (routeId !== null) {
+    if (isStationFeature(feature)) {
+      els.inspectorTitle.textContent = props.name || "Station";
+    } else if (routeId !== null) {
       els.inspectorTitle.textContent = isJunction ? `Route ${routeId} (Curve)` : `Route ${routeId}`;
     } else {
       els.inspectorTitle.textContent = feature.geometry?.type || "Feature";
@@ -358,9 +397,14 @@
     const features = Array.isArray(geojson?.features) ? geojson.features : [];
     const counts = new Map();
     let junctionCount = 0;
+    let stationCount = 0;
     let hasLabeledJunctions = false;
 
     for (const feature of features) {
+      if (isStationFeature(feature)) {
+        stationCount += 1;
+        continue;
+      }
       const routeId = getRouteId(feature);
       const isJunction = isJunctionFeature(feature);
       if (isJunction) {
@@ -383,9 +427,13 @@
     });
 
     state.junctionCount = junctionCount;
+    state.stationCount = stationCount;
     state.hasLabeledJunctions = hasLabeledJunctions;
     state.enabledRoutes = new Set(sortedIds);
     els.junctionCount.textContent = String(junctionCount);
+    if (els.stationCount) {
+      els.stationCount.textContent = String(stationCount);
+    }
     els.routeSummary.textContent = String(sortedIds.length);
   }
 
@@ -471,6 +519,12 @@
     }
 
     const filteredFeatures = (state.rawData.features || []).filter((feature) => {
+      if (isStationFeature(feature)) {
+        if (!state.showStations) return false;
+        const routes = getStationRoutes(feature);
+        if (!routes.length) return true;
+        return routes.some((r) => state.enabledRoutes.has(r));
+      }
       const isJunction = isJunctionFeature(feature);
       if (isJunction && !state.showJunctions) return false;
       const routeId = getRouteId(feature);
@@ -659,6 +713,13 @@
     state.showJunctions = els.showJunctionsCheckbox.checked;
     renderGeoJSONLayer(false);
   });
+
+  if (els.showStationsCheckbox) {
+    els.showStationsCheckbox.addEventListener("change", () => {
+      state.showStations = els.showStationsCheckbox.checked;
+      renderGeoJSONLayer(false);
+    });
+  }
 
   els.routeSearchInput.addEventListener("input", renderRouteList);
 
