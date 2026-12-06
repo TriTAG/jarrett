@@ -1748,6 +1748,7 @@ class SimpleMap():
 
         # Pass 1: peel circular-arc turns cleanly off curved straight-through siblings at minRadius.
         filleted = set()
+        fillet_hosts = set()
         for (shared_node, _), inc in by_node_route.items():
             if len(inc) < 2:
                 continue
@@ -1793,6 +1794,7 @@ class SimpleMap():
                         info['pts'], info['ls'] = fillet
                         info['used_fallback'] = False
                         filleted.add(k_adj)
+                        fillet_hosts.add(k_other_pair)
                         break
 
         # Pass 2: Bézier fallback for any remaining sibling-branch crossings.
@@ -1838,56 +1840,74 @@ class SimpleMap():
             by_node.setdefault(info['A'], []).append((key, info['routeA'], info['B'], info['routeB']))
             by_node.setdefault(info['B'], []).append((key, info['routeB'], info['A'], info['routeA']))
 
-        for k_adj, info in junc_curves.items():
-            if not info['used_fallback']:
-                continue
-            refs = []
-            for end_node, end_route, opp_node in (
-                (info['A'], info['routeA'], info['B']),
-                (info['B'], info['routeB'], info['A']),
-            ):
-                seq = self.graph.edges[fullEdge(end_node)]['sequence']
-                if end_route not in seq:
+        for _ in range(3):
+            moved = False
+            for k_adj, info in junc_curves.items():
+                if not info['used_fallback'] or k_adj in fillet_hosts:
                     continue
-                idx = seq.index(end_route)
-                for k_other, r_other, o_other, _ in by_node.get(end_node, ()):
-                    if k_other == k_adj or r_other == end_route or o_other == opp_node:
+                refs = []
+                seen_refs = set()
+                for end_node, end_route, opp_node in (
+                    (info['A'], info['routeA'], info['B']),
+                    (info['B'], info['routeB'], info['A']),
+                ):
+                    seq = self.graph.edges[fullEdge(end_node)]['sequence']
+                    if end_route not in seq:
                         continue
-                    if r_other not in seq or abs(seq.index(r_other) - idx) != 1:
-                        continue
-                    if not self._are_non_crossing_at_node(end_node, end_route, opp_node, r_other, o_other):
-                        continue
-                    refs.append((junc_curves[k_other]['ls'], self._target_curve_spacing(end_node, end_route, r_other)))
-            if not refs:
-                continue
-            cur_min_ratio = min(info['ls'].distance(ref_ls) / sep for ref_ls, sep in refs if sep > 1e-6)
-            if cur_min_ratio >= 0.92:
-                continue
-            ptA, dA, ptB, dB = info['ptA'], info['dA'], info['ptB'], info['dB']
-            chord_len = float(np.linalg.norm(ptB - ptA))
-            if chord_len < 1.0:
-                continue
-            tA, tB = -dA, dB
-            best = None
-            for f0 in (0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50):
-                p1 = ptA + (f0 * chord_len) * tA
-                for f1 in (0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50):
-                    p2 = ptB - (f1 * chord_len) * tB
-                    pts = _cubic_bezier_points(ptA, p1, p2, ptB, steps=14)
-                    ls = LineString(pts)
-                    if not ls.is_simple or ls.length / chord_len > 1.35:
-                        continue
-                    if _min_polyline_dot(pts) < 0.2:
-                        continue
-                    min_ratio = min(ls.distance(ref_ls) / sep for ref_ls, sep in refs if sep > 1e-6)
-                    if min_ratio <= cur_min_ratio + 0.03:
-                        continue
-                    deficit = max(0.0, 1.0 - min_ratio)
-                    score = deficit * 100.0 + (f0 - 0.35) ** 2 + (f1 - 0.35) ** 2
-                    if best is None or score < best[0]:
-                        best = (score, pts, ls)
-            if best is not None:
-                info['pts'], info['ls'] = best[1], best[2]
+                    idx = seq.index(end_route)
+                    for k_other, r_other, o_other, _ in by_node.get(end_node, ()):
+                        if k_other == k_adj or r_other == end_route or k_other in seen_refs:
+                            continue
+                        if r_other not in seq or abs(seq.index(r_other) - idx) != 1:
+                            continue
+                        if o_other == opp_node:
+                            if self._curves_topologically_cross(info, junc_curves[k_other]):
+                                continue
+                        elif not self._are_non_crossing_at_node(end_node, end_route, opp_node, r_other, o_other):
+                            continue
+                        seen_refs.add(k_other)
+                        refs.append((junc_curves[k_other]['ls'], self._target_curve_spacing(end_node, end_route, r_other)))
+                if not refs:
+                    continue
+                cur_min_ratio = min(info['ls'].distance(ref_ls) / sep for ref_ls, sep in refs if sep > 1e-6)
+                if cur_min_ratio >= 0.92:
+                    continue
+                sibling_obs = [
+                    junc_curves[k_sib]['ls']
+                    for end_node, end_route in ((info['A'], info['routeA']), (info['B'], info['routeB']))
+                    for k_sib, _, _ in by_node_route.get((end_node, end_route), ())
+                    if k_sib != k_adj
+                ]
+                ptA, dA, ptB, dB = info['ptA'], info['dA'], info['ptB'], info['dB']
+                chord_len = float(np.linalg.norm(ptB - ptA))
+                if chord_len < 1.0:
+                    continue
+                tA, tB = -dA, dB
+                best = None
+                for f0 in (0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50):
+                    p1 = ptA + (f0 * chord_len) * tA
+                    for f1 in (0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50):
+                        p2 = ptB - (f1 * chord_len) * tB
+                        pts = _cubic_bezier_points(ptA, p1, p2, ptB, steps=14)
+                        ls = LineString(pts)
+                        if not ls.is_simple or ls.length / chord_len > 1.35:
+                            continue
+                        if _min_polyline_dot(pts) < 0.2:
+                            continue
+                        if any(_curves_strictly_cross(ls, obs) for obs in sibling_obs):
+                            continue
+                        min_ratio = min(ls.distance(ref_ls) / sep for ref_ls, sep in refs if sep > 1e-6)
+                        if min_ratio <= cur_min_ratio + 0.03:
+                            continue
+                        deficit = max(0.0, 1.0 - min_ratio)
+                        score = deficit * 100.0 + (f0 - 0.35) ** 2 + (f1 - 0.35) ** 2
+                        if best is None or score < best[0]:
+                            best = (score, pts, ls)
+                if best is not None:
+                    info['pts'], info['ls'] = best[1], best[2]
+                    moved = True
+            if not moved:
+                break
 
     def renderAsJson(self, filename):
         bb = get_stop_bounding_box(self.schedule)

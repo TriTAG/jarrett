@@ -1217,6 +1217,92 @@ def test_resolve_branch_crossings_ignores_topologically_crossing_peers():
     assert not junc_curves[k_turn]["used_fallback"]
 
 
+def test_resolve_branch_crossings_respects_parallel_same_junction_neighbor():
+    """Refitting a Bézier away from a branching neighbor must not crowd its parallel same-junction neighbor."""
+    from jarret.transitmap import _cubic_bezier_points
+
+    eA = (1, 2, 0)
+    eB = (2, 3, 0)
+    eTurn = (2, 4, 0)
+    nA = (2, eA)
+    nB = (2, eB)
+    nTurn = (2, eTurn)
+
+    g = nx.Graph()
+    g.add_node((1, eA), order=[])
+    g.add_node(nA, order=[nTurn, nB])
+    g.add_node(nB, order=[nA, nTurn])
+    g.add_node(nTurn, order=[nB, nA])
+    g.add_node((3, eB), order=[])
+    g.add_node((4, eTurn), order=[])
+
+    # Shared S-curve junction (nA -> nB) carries parallel routes "13" (left) and "29" (middle),
+    # while "202" (right) branches off to nTurn and crowds "29" on the right.
+    edgeA = {"junction": False, "sequence": ["202", "29", "13"], "offsets": {"202": -19.0, "29": 0.0, "13": 14.0}}
+    edgeB = {"junction": False, "sequence": ["13", "29"], "offsets": {"13": -7.0, "29": 7.0}}
+    edgeT = {"junction": False, "sequence": ["202"], "offsets": {"202": 0.0}}
+    g.add_edge((1, eA), nA, **edgeA)
+    g.add_edge(nB, (3, eB), **edgeB)
+    g.add_edge(nTurn, (4, eTurn), **edgeT)
+    g.add_edge(nA, nB, junction=True, routes={"13": [("t1", 1)], "29": [("t2", 1)]})
+    g.add_edge(nA, nTurn, junction=True, routes={"202": [("t3", 1)]})
+
+    # S-curve geometry: dA points south (0, -1), dB points north (0, 1) with a lateral shift.
+    dA = np.array([0.0, -1.0])
+    dB = np.array([0.0, 1.0])
+    ptA_29, ptB_29 = np.array([0.0, 0.0]), np.array([-20.0, 90.0])
+    ptA_13, ptB_13 = np.array([-14.0, 0.0]), np.array([-34.0, 90.0])
+
+    def _init_bez(p0, p3):
+        chord_len = float(np.linalg.norm(p3 - p0))
+        pts = _cubic_bezier_points(p0, p0 + 0.35 * chord_len * (-dA), p3 - 0.35 * chord_len * dB, p3, steps=10)
+        return pts, LineString(pts)
+
+    pts_29, ls_29 = _init_bez(ptA_29, ptB_29)
+    pts_13, ls_13 = _init_bez(ptA_13, ptB_13)
+    # Turning route "202" curves rightward but bulges close to "29" near the lower-middle of the S-curve.
+    pts_202 = [np.array([19.0, 0.0]), np.array([6.0, 28.0]), np.array([25.0, 55.0])]
+    ls_202 = LineString(pts_202)
+
+    k_29 = ((nA, nB), "29")
+    k_13 = ((nA, nB), "13")
+    k_202 = ((nA, nTurn), "202")
+    junc_curves = {
+        k_29: {
+            "pts": pts_29, "ls": ls_29, "used_fallback": True,
+            "A": nA, "B": nB, "routeA": "29", "routeB": "29", "is_interline": False,
+            "ptA": ptA_29, "ptB": ptB_29, "dA": dA, "dB": dB,
+            "edgeA": edgeA, "edgeB": edgeB, "n_routes": 2,
+        },
+        k_13: {
+            "pts": pts_13, "ls": ls_13, "used_fallback": True,
+            "A": nA, "B": nB, "routeA": "13", "routeB": "13", "is_interline": False,
+            "ptA": ptA_13, "ptB": ptB_13, "dA": dA, "dB": dB,
+            "edgeA": edgeA, "edgeB": edgeB, "n_routes": 2,
+        },
+        k_202: {
+            "pts": pts_202, "ls": ls_202, "used_fallback": False,
+            "A": nA, "B": nTurn, "routeA": "202", "routeB": "202", "is_interline": False,
+            "ptA": pts_202[0], "ptB": pts_202[-1], "dA": dA, "dB": np.array([1.0, 0.0]),
+            "edgeA": edgeA, "edgeB": edgeT, "n_routes": 1,
+        },
+    }
+
+    dummy = SimpleMap.__new__(SimpleMap)
+    dummy.graph = g
+    dummy.minRadius = 10.0
+    dummy.thickness = 3
+    dummy.spacing = 1
+    dummy.pixelSize = 3.5
+    dummy.totalThickness = 14.0
+    dummy._resolve_branch_crossings(junc_curves, {})
+
+    gap_13_29 = junc_curves[k_13]["ls"].distance(junc_curves[k_29]["ls"])
+    # Before fix, pushing 29 away from 202 ignored 13 and crushed gap_13_29 to ~4.5m;
+    # with parallel-neighbor awareness, both shift together and preserve >= 9.5m spacing.
+    assert gap_13_29 >= 9.5, f"Expected parallel routes 13 and 29 to stay spaced, got {gap_13_29:.2f}m"
+
+
 def test_fit_fillet_off_sibling_handles_two_sided_branch_at_min_radius():
     """Both north and south branches peeling off a curved straight-through sibling get min-radius fillets."""
     from jarret.transitmap import _curves_strictly_cross, _cubic_bezier_points, _fit_fillet_off_sibling
