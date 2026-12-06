@@ -1176,83 +1176,172 @@ class SimpleMap():
         return req
 
     def _resolve_pinched_corners(self):
-        """Widen the smaller-bundle turning corner when a middle route is pinched between two turns."""
-        seg_geoms = {}
-        node_points = {}
-        node_dirs = {}
-        for edge in self.graph.edges:
-            if self.graph.edges[edge]['junction']:
-                continue
-            A, B = fullEdge(edge[0])
-            currentEdge = self.graph.edges[edge]
-            trimA = self.graph.nodes[A]['trim']
-            trimB = self.graph.nodes[B]['trim']
-            if trimA + trimB >= currentEdge['geom'].length - 1e-3:
-                continue
-            trimmed = _slice_edge_geom(currentEdge['geom'], trimA, trimB)
-            centreGeom = trimmed.simplify(self.totalThickness / 2.)
-            _, node_dirs[A] = getDirection(centreGeom, True)
-            _, node_dirs[B] = getDirection(centreGeom, False)
-            node_points[A] = {}
-            node_points[B] = {}
-            for route in currentEdge['sequence']:
-                geom = _oriented_offset_curve(centreGeom, currentEdge['offsets'][route])
-                node_points[A][route] = geom.coords[0]
-                node_points[B][route] = geom.coords[-1]
-                seg_geoms[(fullEdge(A), route)] = geom
-
-        junc_curves = self._build_junction_curves(node_points, node_dirs)
-        by_node = {}
-        for key, info in junc_curves.items():
-            by_node.setdefault(info['A'], []).append((key, info['routeA'], info['B']))
-            by_node.setdefault(info['B'], []).append((key, info['routeB'], info['A']))
-
-        for k_mid, info in junc_curves.items():
-            if not info['used_fallback']:
-                continue
-            A, B = info['A'], info['B']
-            rA, rB = info['routeA'], info['routeB']
-            seqA = self.graph.edges[fullEdge(A)]['sequence']
-            seqB = self.graph.edges[fullEdge(B)]['sequence']
-            if rA not in seqA or rB not in seqB:
-                continue
-            idxA, idxB = seqA.index(rA), seqB.index(rB)
-
-            nbrs_A = [
-                (k, r, self._target_curve_spacing(A, rA, r))
-                for k, r, o in by_node.get(A, ())
-                if k != k_mid
-                and r != rA
-                and o != B
-                and not junc_curves[k]['used_fallback']
-                and r in seqA
-                and abs(seqA.index(r) - idxA) == 1
-                and self._are_non_crossing_at_node(A, rA, B, r, o)
-            ]
-            nbrs_B = [
-                (k, r, self._target_curve_spacing(B, rB, r))
-                for k, r, o in by_node.get(B, ())
-                if k != k_mid
-                and r != rB
-                and o != A
-                and not junc_curves[k]['used_fallback']
-                and r in seqB
-                and abs(seqB.index(r) - idxB) == 1
-                and self._are_non_crossing_at_node(B, rB, A, r, o)
-            ]
-
-            for (k1, _, sep1), (k2, _, sep2) in product(nbrs_A, nbrs_B):
-                ls1, ls2 = junc_curves[k1]['ls'], junc_curves[k2]['ls']
-                gap = ls1.distance(ls2)
-                needed = sep1 + sep2
-                if gap >= needed * 0.9:
+        """Widen the smaller-bundle turning corner when opposite turns collide or pinch a middle route."""
+        def _widen_corner(candidates, deficit, node_dirs):
+            for k_widen in candidates:
+                junc_edge = k_widen[0]
+                u, v = junc_edge
+                if u not in node_dirs or v not in node_dirs:
                     continue
-                d1 = info['ls'].distance(ls1)
-                d2 = info['ls'].distance(ls2)
-                if min(d1, d2) >= min(sep1, sep2) * 0.85:
+                d_u, d_v = node_dirs[u], node_dirs[v]
+                angle = float(np.arctan2(abs(_cross2d(d_u, d_v)), np.dot(d_u, d_v)))
+                if not (np.deg2rad(35.0) <= angle <= np.deg2rad(145.0)):
                     continue
+                apex_factor = 1.0 / math.sin(angle / 2.0) - 1.0
+                if apex_factor < 0.1:
+                    continue
+                cur_extra_r = self.graph.edges[junc_edge].get('extra_radius', 0.0)
+                delta_r = deficit / apex_factor
+                target_extra_r = min(60.0, cur_extra_r + delta_r)
 
-                # Prefer widening the turning corner with fewer routes
+                # Cap extra_radius so neither leg is over-trimmed
+                tan_half = math.tan(angle / 2.0)
+                for w, opp in ((u, v), (v, u)):
+                    fe = fullEdge(w)
+                    other_end = fe[1] if w == fe[0] else fe[0]
+                    g_len = self.graph.edges[fe]['geom'].length
+                    max_trim = g_len - self.graph.nodes[other_end]['trim'] - max(15.0, g_len * 0.25)
+                    req = self._required_corner_trim(w, opp, junc_edge, self.minRadius + target_extra_r)
+                    if req > max_trim:
+                        excess = req - max_trim
+                        target_extra_r = min(target_extra_r, max(cur_extra_r, target_extra_r - excess * tan_half))
+
+                if target_extra_r <= cur_extra_r + 1.0:
+                    continue
+                req_u = self._required_corner_trim(u, v, junc_edge, self.minRadius + target_extra_r)
+                req_v = self._required_corner_trim(v, u, junc_edge, self.minRadius + target_extra_r)
+                self.graph.edges[junc_edge]['extra_radius'] = target_extra_r
+                self.graph.nodes[u]['trim'] = max(self.graph.nodes[u]['trim'], req_u)
+                self.graph.nodes[v]['trim'] = max(self.graph.nodes[v]['trim'], req_v)
+                return True
+            return False
+
+        for _ in range(2):
+            node_points = {}
+            node_dirs = {}
+            for edge in self.graph.edges:
+                if self.graph.edges[edge]['junction']:
+                    continue
+                A, B = fullEdge(edge[0])
+                currentEdge = self.graph.edges[edge]
+                trimA = self.graph.nodes[A]['trim']
+                trimB = self.graph.nodes[B]['trim']
+                if trimA + trimB >= currentEdge['geom'].length - 1e-3:
+                    continue
+                trimmed = _slice_edge_geom(currentEdge['geom'], trimA, trimB)
+                centreGeom = trimmed.simplify(self.totalThickness / 2.)
+                _, node_dirs[A] = getDirection(centreGeom, True)
+                _, node_dirs[B] = getDirection(centreGeom, False)
+                node_points[A] = {}
+                node_points[B] = {}
+                for route in currentEdge['sequence']:
+                    geom = _oriented_offset_curve(centreGeom, currentEdge['offsets'][route])
+                    node_points[A][route] = geom.coords[0]
+                    node_points[B][route] = geom.coords[-1]
+
+            junc_curves = self._build_junction_curves(node_points, node_dirs)
+            by_node = {}
+            by_vertex = {}
+            for key, info in junc_curves.items():
+                by_node.setdefault(info['A'], []).append((key, info['routeA'], info['B']))
+                by_node.setdefault(info['B'], []).append((key, info['routeB'], info['A']))
+                if not info['used_fallback'] and info['A'][0] == info['B'][0]:
+                    d_a, d_b = node_dirs[info['A']], node_dirs[info['B']]
+                    ang = float(np.arctan2(abs(_cross2d(d_a, d_b)), np.dot(d_a, d_b)))
+                    if np.deg2rad(35.0) <= ang <= np.deg2rad(145.0):
+                        by_vertex.setdefault(info['A'][0], []).append((key, info))
+
+            widened = False
+
+            # Pass 1: middle straight-through route pinched between two opposite turning corners.
+            for k_mid, info in junc_curves.items():
+                if not info['used_fallback']:
+                    continue
+                A, B = info['A'], info['B']
+                rA, rB = info['routeA'], info['routeB']
+                seqA = self.graph.edges[fullEdge(A)]['sequence']
+                seqB = self.graph.edges[fullEdge(B)]['sequence']
+                if rA not in seqA or rB not in seqB:
+                    continue
+                idxA, idxB = seqA.index(rA), seqB.index(rB)
+
+                nbrs_A = [
+                    (k, r, self._target_curve_spacing(A, rA, r))
+                    for k, r, o in by_node.get(A, ())
+                    if k != k_mid
+                    and r != rA
+                    and o != B
+                    and not junc_curves[k]['used_fallback']
+                    and r in seqA
+                    and abs(seqA.index(r) - idxA) == 1
+                    and self._are_non_crossing_at_node(A, rA, B, r, o)
+                ]
+                nbrs_B = [
+                    (k, r, self._target_curve_spacing(B, rB, r))
+                    for k, r, o in by_node.get(B, ())
+                    if k != k_mid
+                    and r != rB
+                    and o != A
+                    and not junc_curves[k]['used_fallback']
+                    and r in seqB
+                    and abs(seqB.index(r) - idxB) == 1
+                    and self._are_non_crossing_at_node(B, rB, A, r, o)
+                ]
+
+                for (k1, _, sep1), (k2, _, sep2) in product(nbrs_A, nbrs_B):
+                    ls1, ls2 = junc_curves[k1]['ls'], junc_curves[k2]['ls']
+                    gap = ls1.distance(ls2)
+                    needed = sep1 + sep2
+                    if gap >= needed * 0.9:
+                        continue
+                    d1 = info['ls'].distance(ls1)
+                    d2 = info['ls'].distance(ls2)
+                    if min(d1, d2) >= min(sep1, sep2) * 0.85:
+                        continue
+
+                    candidates = sorted(
+                        (k1, k2),
+                        key=lambda k: (
+                            junc_curves[k]['n_routes'],
+                            self.graph.edges[k[0]].get('extra_radius', 0.0),
+                        ),
+                    )
+                    if _widen_corner(candidates, needed - gap, node_dirs):
+                        widened = True
+
+            # Pass 2: two opposite non-crossing turning corners at the same intersection
+            # colliding or overlapping directly (without a middle straight-through route).
+            worst_by_junc_pair = {}
+            for items in by_vertex.values():
+                if len(items) < 2:
+                    continue
+                for (k1, i1), (k2, i2) in combinations(items, 2):
+                    A1, B1 = i1['A'], i1['B']
+                    A2, B2 = i2['A'], i2['B']
+                    if not {A1, B1}.isdisjoint({A2, B2}):
+                        continue
+                    order = self.graph.nodes[A1]['order']
+                    if B1 not in order or A2 not in order or B2 not in order:
+                        continue
+                    ib = order.index(B1)
+                    ia2 = order.index(A2)
+                    ib2 = order.index(B2)
+                    if not ((ia2 < ib and ib2 < ib) or (ia2 > ib and ib2 > ib)):
+                        continue
+                    sep = 0.5 * (
+                        self._getTotalThickness(fullEdge(A1), i1['routeA'])
+                        + self._getTotalThickness(fullEdge(A2), i2['routeA'])
+                    )
+                    gap = i1['ls'].distance(i2['ls'])
+                    if gap >= sep * 0.9:
+                        continue
+                    deficit = sep - gap
+                    jp = (k1[0], k2[0]) if k1[0] <= k2[0] else (k2[0], k1[0])
+                    prev = worst_by_junc_pair.get(jp)
+                    if prev is None or deficit > prev[0]:
+                        worst_by_junc_pair[jp] = (deficit, k1, k2)
+
+            for deficit, k1, k2 in worst_by_junc_pair.values():
                 candidates = sorted(
                     (k1, k2),
                     key=lambda k: (
@@ -1260,42 +1349,11 @@ class SimpleMap():
                         self.graph.edges[k[0]].get('extra_radius', 0.0),
                     ),
                 )
-                for k_widen in candidates:
-                    junc_edge = k_widen[0]
-                    u, v = junc_edge
-                    if u not in node_dirs or v not in node_dirs:
-                        continue
-                    d_u, d_v = node_dirs[u], node_dirs[v]
-                    angle = float(np.arctan2(abs(_cross2d(d_u, d_v)), np.dot(d_u, d_v)))
-                    if not (np.deg2rad(35.0) <= angle <= np.deg2rad(145.0)):
-                        continue
-                    apex_factor = 1.0 / math.sin(angle / 2.0) - 1.0
-                    if apex_factor < 0.1:
-                        continue
-                    cur_extra_r = self.graph.edges[junc_edge].get('extra_radius', 0.0)
-                    delta_r = (needed - gap) / apex_factor
-                    target_extra_r = min(60.0, cur_extra_r + delta_r)
+                if _widen_corner(candidates, deficit, node_dirs):
+                    widened = True
 
-                    # Cap extra_radius so neither leg is over-trimmed
-                    tan_half = math.tan(angle / 2.0)
-                    for w, opp in ((u, v), (v, u)):
-                        fe = fullEdge(w)
-                        other_end = fe[1] if w == fe[0] else fe[0]
-                        g_len = self.graph.edges[fe]['geom'].length
-                        max_trim = g_len - self.graph.nodes[other_end]['trim'] - max(15.0, g_len * 0.25)
-                        req = self._required_corner_trim(w, opp, junc_edge, self.minRadius + target_extra_r)
-                        if req > max_trim:
-                            excess = req - max_trim
-                            target_extra_r = min(target_extra_r, max(cur_extra_r, target_extra_r - excess * tan_half))
-
-                    if target_extra_r <= cur_extra_r + 1.0:
-                        continue
-                    req_u = self._required_corner_trim(u, v, junc_edge, self.minRadius + target_extra_r)
-                    req_v = self._required_corner_trim(v, u, junc_edge, self.minRadius + target_extra_r)
-                    self.graph.edges[junc_edge]['extra_radius'] = target_extra_r
-                    self.graph.nodes[u]['trim'] = max(self.graph.nodes[u]['trim'], req_u)
-                    self.graph.nodes[v]['trim'] = max(self.graph.nodes[v]['trim'], req_v)
-                    break
+            if not widened:
+                break
 
     def _resolve_corner_overshoots(self):
         """Increase trims when post-trim simplification sharpens a corner and causes inner routes to overshoot."""

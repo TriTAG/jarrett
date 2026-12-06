@@ -640,6 +640,85 @@ def test_pinched_middle_route_widens_smaller_turning_corner(tmp_path):
     assert min_91_13 >= 10.0, f"Route 91 pinched against Route 13 ({min_91_13:.2f}m)"
 
 
+def test_opposite_turning_corners_widen_smaller_bundle_without_middle_route(tmp_path):
+    """Two opposite turning corners at a 4-way intersection widen the smaller corner so they do not overlap."""
+    import json
+
+    utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm17(-80.54637, 43.47474)
+
+    # Mirror Columbia & Hagey without a middle route separating 9 and 13:
+    # - Route 9 turns from Hagey NNW onto Columbia ENE (1-route turn)
+    # - Routes 13, 201, 31 turn from Columbia WSW onto Hagey SSE (3-route turn with thick 201)
+    p_mid = (ox, oy)
+    p_nnw = (ox - 250.0 * 0.448, oy + 250.0 * 0.894)
+    p_sse = (ox + 250.0 * 0.454, oy - 250.0 * 0.891)
+    p_ene = (ox + 250.0 * 0.902, oy + 250.0 * 0.432)
+    p_wsw = (ox - 250.0 * 0.895, oy - 250.0 * 0.446)
+
+    G = nx.MultiDiGraph()
+    coords = {1: p_mid, 2: p_nnw, 3: p_ene, 4: p_wsw, 5: p_sse}
+    for nid, (x, y) in coords.items():
+        G.add_node(nid, x=x, y=y)
+    for u, v in ((1, 2), (1, 3), (1, 4), (1, 5)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        G.add_edge(v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False)
+
+    paths = {
+        "r9": [(2, 1, 0), (1, 3, 0)],
+        "r13": [(4, 1, 0), (1, 5, 0)],
+        "r201": [(4, 1, 0), (1, 5, 0)],
+        "r31": [(4, 1, 0), (1, 5, 0)],
+    }
+    lon_min, lat_min = utm17(ox - 300.0, oy - 300.0, inverse=True)
+    lon_max, lat_max = utm17(ox + 300.0, oy + 300.0, inverse=True)
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame(
+            [
+                {"route_id": "9", "route_color": "66AA00"},
+                {"route_id": "13", "route_color": "008888"},
+                {"route_id": "201", "route_color": "006633"},
+                {"route_id": "31", "route_color": "0044AA"},
+            ]
+        ),
+        trips=pd.DataFrame(
+            [
+                {"route_id": "9", "trip_id": "t9", "shape_id": "r9", "block_id": ""},
+                {"route_id": "13", "trip_id": "t13", "shape_id": "r13", "block_id": ""},
+                {"route_id": "201", "trip_id": "t201", "shape_id": "r201", "block_id": ""},
+                {"route_id": "31", "trip_id": "t31", "shape_id": "r31", "block_id": ""},
+            ]
+        ),
+        stops=pd.DataFrame(
+            [
+                {"stop_id": "s1", "stop_lat": lat_min, "stop_lon": lon_min},
+                {"stop_id": "s2", "stop_lat": lat_max, "stop_lon": lon_max},
+            ]
+        ),
+        stop_times=pd.DataFrame(),
+    )
+
+    out_file = tmp_path / "opposite_turns.geojson"
+    SimpleMap(TransitGraph(G, paths, schedule)).renderAsJson(str(out_file))
+    geojson = json.loads(out_file.read_text(encoding="utf-8"))
+    report = audit_geojson_data(geojson)
+    assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
+
+    def route_lines(color):
+        return [
+            LineString([utm17(lon, lat) for lon, lat in f["geometry"]["coordinates"]])
+            for f in geojson["features"]
+            if f["properties"].get("stroke", "").lower() == color
+        ]
+
+    r9_lines = route_lines("#66aa00")
+    r13_lines = route_lines("#008888")
+    assert r9_lines and r13_lines
+    min_9_13 = min(a.distance(b) for a in r9_lines for b in r13_lines)
+    assert min_9_13 >= 11.0, f"Route 9 overlaps or crowds Route 13 ({min_9_13:.2f}m)"
+
+
 def test_resolve_corner_overshoots_fixes_inner_route_when_simplification_sharpens_bend():
     """Post-trim simplification sharpening a corner must not leave the innermost route overshooting."""
     eA = (1, 2, 0)
