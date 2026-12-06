@@ -1,6 +1,6 @@
 # GeoJSON Map Viewer
 
-A lightweight, zero-dependency local web server and interactive Leaflet map viewer for inspecting GeoJSON transit maps (defaults to `~/dev/e2e_test.geojson`).
+A lightweight, zero-dependency local web server and interactive Leaflet map viewer for inspecting GeoJSON transit maps (defaults to `test.geojson` in the repo root).
 
 ## Quick Start
 
@@ -19,14 +19,14 @@ python3 viewer/server.py [FILE] [--host 127.0.0.1] [--port 8000] [--carto-key-fi
 Examples:
 
 ```bash
-# Default: serves ~/dev/e2e_test.geojson on http://127.0.0.1:8000
+# Default: serves test.geojson on http://127.0.0.1:8000
 python3 viewer/server.py
 
 # Serve externally on a remote server
 python3 viewer/server.py --host 0.0.0.0 --port 8000
 
 # Serve a different GeoJSON file on port 8080 and open the browser
-python3 viewer/server.py test.geojson --port 8080 --open
+python3 viewer/server.py path/to/other.geojson --port 8080 --open
 ```
 
 ## CARTO Basemap API Key (Kept Out of Git & Browser)

@@ -117,9 +117,9 @@ class GeoJSONViewerServerTests(unittest.TestCase):
             urlopen(f"{base_url}/static/%2e%2e/server.py")
         self.assertEqual(ctx.exception.code, 403)
 
-    def test_default_cli_path_is_e2e_geojson(self) -> None:
+    def test_default_cli_path_is_test_geojson(self) -> None:
         args = viewer_server.parse_args([])
-        self.assertEqual(args.file, "~/dev/e2e_test.geojson")
+        self.assertEqual(args.file, str(VIEWER_DIR.parent / "test.geojson"))
         self.assertEqual(args.host, "127.0.0.1")
         self.assertEqual(args.port, 8000)
         self.assertIsNone(args.carto_key_file)

@@ -19,10 +19,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlparse
 from urllib.request import Request, urlopen
 
-DEFAULT_GEOJSON_PATH = "~/dev/e2e_test.geojson"
 VIEWER_DIR = Path(__file__).resolve().parent
+REPO_ROOT = VIEWER_DIR.parent
+DEFAULT_GEOJSON_PATH = str(REPO_ROOT / "test.geojson")
 STATIC_DIR = VIEWER_DIR / "static"
-DEFAULT_DOTENV_PATHS = (VIEWER_DIR / ".env", VIEWER_DIR.parent / ".env")
+DEFAULT_DOTENV_PATHS = (VIEWER_DIR / ".env", REPO_ROOT / ".env")
 
 CARTO_STYLES = {
     "positron": "light_all",
