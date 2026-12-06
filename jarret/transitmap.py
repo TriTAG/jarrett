@@ -472,6 +472,7 @@ class SimpleMap():
                 self.graph.edges[edge]['width'] = 0
                 self.graph.edges[edge]['geom'] = self.graph.edges[edge]['geom'].simplify(self.totalThickness / 2.)
         self._align_along_route_station_terminals()
+        self._trim_station_dead_ends_in_graph()
         self._sortRoutes()
         # for route in self.schedule.GetRouteList():
         #     if route.route_color != '':
@@ -703,6 +704,204 @@ class SimpleMap():
                             else ((nbr, r_near), (hub_in, r_far))
                         )
                         junc_h.setdefault("interlines", {})[il_new] = cnt
+
+    def _split_graph_edge(self, fe, split_s, new_topo_id, drop_route_after=None, from_start=True):
+        """Split non-junction edge *fe* at arc-length *split_s* into two edges joined at *new_topo_id*.
+
+        When *drop_route_after* is set, that route is removed from the second half
+        (after *split_s* when *from_start* is True, or before *split_s* when False)
+        and from the new junction at *new_topo_id* so it terminates cleanly at *split_s*.
+        """
+        A, B = fe
+        u, ek = A
+        v, _ = B
+        ed = self.graph.edges[fe]
+        geom = ed["geom"]
+        g1 = substring(geom, 0.0, split_s)
+        g2 = substring(geom, split_s, geom.length)
+        if g1.length < 1e-3 or g2.length < 1e-3:
+            return False
+
+        # Canonical edge keys for the two halves.
+        def _canon_edge(n1, n2, g):
+            if n1 <= n2:
+                return (n1, n2, 0), g
+            return (n2, n1, 0), LineString(list(reversed(g.coords)))
+
+        ek1, cg1 = _canon_edge(u, new_topo_id, g1)
+        ek2, cg2 = _canon_edge(new_topo_id, v, g2)
+        n1_u, n1_s = (u, ek1), (new_topo_id, ek1)
+        n2_s, n2_v = (new_topo_id, ek2), (v, ek2)
+
+        routes_all = {r: list(tlist) for r, tlist in ed["routes"].items()}
+        routes_1 = {r: list(tlist) for r, tlist in routes_all.items()}
+        routes_2 = {r: list(tlist) for r, tlist in routes_all.items()}
+        if drop_route_after is not None:
+            if from_start:
+                routes_2.pop(drop_route_after, None)
+            else:
+                routes_1.pop(drop_route_after, None)
+
+        # Save existing endpoint junction connections before removing A, B.
+        end_info = {}
+        for old_end, new_end in ((A, n1_u), (B, n2_v)):
+            order = list(self.graph.nodes[old_end].get("order", ()))
+            juncs = []
+            for nbr in order:
+                if (old_end, nbr) in self.graph.edges:
+                    jd = self.graph.edges[old_end, nbr]
+                    juncs.append((nbr, dict(jd)))
+            end_info[old_end] = (new_end, order, juncs)
+
+        self.graph.remove_nodes_from([A, B])
+
+        # Add the two split non-junction edges.
+        self.graph.add_node(n1_u, order=[])
+        self.graph.add_node(n1_s, order=[n2_s])
+        self.graph.add_node(n2_s, order=[n1_s])
+        self.graph.add_node(n2_v, order=[])
+        self.graph.add_edge(n1_u, n1_s, geom=cg1, junction=False, routes=routes_1, sides={}, sequence=[], width=0)
+        self.graph.add_edge(n2_s, n2_v, geom=cg2, junction=False, routes=routes_2, sides={}, sequence=[], width=0)
+
+        # Add degree-2 junction at new_topo_id carrying all routes present on both halves.
+        junc_routes = {}
+        for r in set(routes_1) & set(routes_2):
+            jdir = 1 if ek1 < ek2 else -1
+            junc_routes[r] = [(tid, jdir) for tid, _ in routes_1[r]]
+        self.graph.add_edge(n1_s, n2_s, junction=True, routes=junc_routes, interlines={})
+
+        # Rewire endpoint junctions from old_end -> new_end.
+        for old_end, (new_end, order, juncs) in end_info.items():
+            self.graph.nodes[new_end]["order"] = list(order)
+            keep_routes = routes_1 if old_end == A else routes_2
+            for nbr, jd in juncs:
+                if nbr not in self.graph:
+                    continue
+                nbr_ord = self.graph.nodes[nbr].get("order", [])
+                if old_end in nbr_ord:
+                    nbr_ord[nbr_ord.index(old_end)] = new_end
+                new_jroutes = {
+                    r: list(tl) for r, tl in jd.get("routes", {}).items() if r in keep_routes
+                }
+                new_il = {}
+                for (na, ra), (nb, rb) in jd.get("interlines", {}):
+                    na2 = new_end if na == old_end else na
+                    nb2 = new_end if nb == old_end else nb
+                    if (na2 == new_end and ra not in keep_routes) or (nb2 == new_end and rb not in keep_routes):
+                        continue
+                    key = ((na2, ra), (nb2, rb)) if na2 <= nb2 else ((nb2, rb), (na2, ra))
+                    new_il[key] = jd["interlines"][((na, ra), (nb, rb))]
+                self.graph.add_edge(
+                    new_end, nbr, junction=True, routes=new_jroutes, interlines=new_il
+                )
+        return True
+
+    def _trim_station_dead_ends_in_graph(self):
+        """Split edges at stations where a connecting bus route overshoots into a short dead end.
+
+        Removing the overshoot in the graph before route ordering and offset
+        calculation prevents adjacent bus routes from curving around the dead-end's
+        ghost slot (e.g. route 26 past Block Line Station).
+        """
+        if not self.stationRoutes:
+            return
+
+        bb = get_stop_bounding_box(self.schedule)
+        longitude = (bb[1] + bb[3]) / 2.0
+        zone = (int((longitude + 180.0) / 6.0) % 60) + 1
+        utm17 = pyproj.Proj(proj="utm", zone=zone, ellps="WGS84")
+
+        raw_stops = get_route_stops(self.schedule, self.stationRoutes)
+        stations = _group_station_stops(raw_stops, utm17)
+        if not stations:
+            return
+
+        next_topo_id = (
+            max((n[0] for n in self.graph.nodes if isinstance(n[0], int)), default=0) + 1000
+        )
+
+        for station in stations:
+            if (
+                station["name"].lower() in self.alongRouteStations
+                or station["name"].lower() in self.circularStations
+            ):
+                continue
+            cpt = Point(station["x"], station["y"])
+            sroutes = set(station["station_routes"])
+
+            # Find dangling ends of non-station bus routes within 120m of the station.
+            dangling = []
+            for edge in list(self.graph.edges):
+                if edge not in self.graph.edges or self.graph.edges[edge]["junction"]:
+                    continue
+                fe = fullEdge(edge[0])
+                ed = self.graph.edges[fe]
+                rts = list(ed["routes"].keys())
+                for end_idx, node in enumerate(fe):
+                    pt = Point(ed["geom"].coords[0 if end_idx == 0 else -1])
+                    if pt.distance(cpt) > 120.0:
+                        continue
+                    cont = self._continuing_routes_at_node(node, rts)
+                    for r in set(rts) - cont:
+                        if r not in sroutes:
+                            dangling.append((r, node, fe))
+
+            for r, d_node, fe_start in dangling:
+                if fe_start not in self.graph.edges or r not in self.graph.edges[fe_start]["routes"]:
+                    continue
+                # Walk backward along r from d_node looking for an edge passing beside the station.
+                tail_edges = []
+                cur_fe = fe_start
+                cur_tip = d_node
+                walked_m = 0.0
+                split_target = None
+
+                while walked_m <= 150.0:
+                    ed_cur = self.graph.edges[cur_fe]
+                    geom = ed_cur["geom"]
+                    other_end = cur_fe[1] if cur_tip == cur_fe[0] else cur_fe[0]
+                    if geom.distance(cpt) <= 60.0 and len(ed_cur["routes"]) >= 2:
+                        s_proj = float(geom.project(cpt))
+                        if 20.0 < s_proj < geom.length - 20.0:
+                            from_start = cur_tip == cur_fe[1]
+                            # Offset split slightly past the station toward the dead-end tip
+                            # so the approach edge (carrying r) still spans the station transect
+                            # while the past-station edge drops r immediately past the pill.
+                            shift = 12.0 if from_start else -12.0
+                            s_split = max(20.0, min(geom.length - 20.0, s_proj + shift))
+                            split_target = (cur_fe, s_split, from_start)
+                            break
+                    tail_edges.append(cur_fe)
+                    walked_m += geom.length
+                    # Step to unique predecessor edge of r at other_end.
+                    preds = [
+                        nb
+                        for nb in self.graph.nodes[other_end].get("order", ())
+                        if (other_end, nb) in self.graph.edges
+                        and r in self.graph.edges[other_end, nb]["routes"]
+                    ]
+                    if len(preds) != 1:
+                        break
+                    cur_tip = preds[0]
+                    cur_fe = fullEdge(cur_tip)
+                    if cur_fe in tail_edges:
+                        break
+
+                if split_target is None:
+                    continue
+
+                fe_split, s_proj, from_start = split_target
+                for fe_rm in tail_edges:
+                    if fe_rm in self.graph.edges:
+                        self.graph.edges[fe_rm]["routes"].pop(r, None)
+                        for end_n in fe_rm:
+                            for nbr in self.graph.nodes[end_n].get("order", ()):
+                                if (end_n, nbr) in self.graph.edges:
+                                    self.graph.edges[end_n, nbr]["routes"].pop(r, None)
+                self._split_graph_edge(
+                    fe_split, s_proj, next_topo_id, drop_route_after=r, from_start=from_start
+                )
+                next_topo_id += 1
 
     def _sortRoutes(self, timeLimit=30):
         def edgeString(edge):
