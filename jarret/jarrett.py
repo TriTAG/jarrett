@@ -469,6 +469,139 @@ def unpinchParallelCorridorBridges(G, paths, maxBridgeLength=30.0, minParallelDo
     return G, cleaned_paths
 
 
+def collapseParallelTransitBypasses(
+    G,
+    paths,
+    schedule=None,
+    minLength=50.0,
+    maxLength=300.0,
+    maxMidDist=45.0,
+    minMultiRatio=0.5,
+):
+    """Merge short single-route parallel bypasses onto their adjacent multi-route street.
+
+    When a transit-only right-of-way (e.g. the ION track beside Courtland Ave at
+    Block Line Station) separates by <= *maxMidDist* metres from a parallel
+    multi-route street corridor for <= *maxLength* metres and rejoins at both ends,
+    reroute the bypass shapes onto the parallel corridor and drop the bypass edge.
+    """
+    G = G.copy()
+    cleaned_paths = {sid: list(p) for sid, p in paths.items()}
+
+    shape_to_route: dict[str, str] = {}
+    if (
+        schedule is not None
+        and getattr(schedule, "trips", None) is not None
+        and not schedule.trips.empty
+    ):
+        trips = schedule.trips[["shape_id", "route_id"]].dropna().drop_duplicates()
+        for row in trips.itertuples(index=False):
+            shape_to_route[str(row.shape_id)] = str(row.route_id)
+
+    U = nx.Graph()
+    for u, v, k, d in G.edges(keys=True, data=True):
+        if d.get("terminal") or u >= v:
+            continue
+        length = float(d["geom"].length)
+        if not U.has_edge(u, v) or length < U[u][v]["length"]:
+            U.add_edge(u, v, key=k, geom=d["geom"], length=length, routes=set())
+
+    for sid, p in cleaned_paths.items():
+        r = shape_to_route.get(sid, sid)
+        for u, v, _ in p:
+            a, b = (u, v) if u < v else (v, u)
+            if U.has_edge(a, b):
+                U[a][b]["routes"].add(r)
+
+    def _cancel_backtracks(seq):
+        stack = []
+        for edge in seq:
+            if stack and stack[-1][0] == edge[1] and stack[-1][1] == edge[0]:
+                stack.pop()
+            else:
+                stack.append(edge)
+        return stack
+
+    candidates = [
+        (u, v, d)
+        for u, v, d in U.edges(data=True)
+        if len(d["routes"]) == 1 and minLength <= d["length"] <= maxLength
+    ]
+
+    for u, v, d in candidates:
+        if not U.has_edge(u, v) or not G.has_edge(u, v):
+            continue
+        r_only = next(iter(d["routes"]))
+        U_tmp = U.copy()
+        U_tmp.remove_edge(u, v)
+        try:
+            alt = nx.shortest_path(U_tmp, u, v, weight="length")
+            alt_len = nx.shortest_path_length(U_tmp, u, v, weight="length")
+        except nx.NetworkXNoPath:
+            continue
+        if alt_len > d["length"] * 1.6 + 60.0:
+            continue
+
+        alt_coords = []
+        multi_len = 0.0
+        alt_edges_fwd = []
+        valid_alt = True
+        for a, b in zip(alt[:-1], alt[1:]):
+            if not G.has_edge(a, b):
+                valid_alt = False
+                break
+            k_ab = next(iter(G[a][b]))
+            alt_edges_fwd.append((a, b, k_ab))
+            ed = U[a][b]
+            if len(ed["routes"] - {r_only}) >= 2:
+                multi_len += ed["length"]
+            pts = list(ed["geom"].coords)
+            if alt_coords and (
+                math.hypot(pts[0][0] - alt_coords[-1][0], pts[0][1] - alt_coords[-1][1])
+                > math.hypot(pts[-1][0] - alt_coords[-1][0], pts[-1][1] - alt_coords[-1][1])
+            ):
+                pts.reverse()
+            alt_coords.extend(pts)
+
+        if not valid_alt or multi_len < minMultiRatio * d["length"] or len(alt_coords) < 2:
+            continue
+
+        alt_ls = LineString(alt_coords)
+        mid = d["geom"].interpolate(0.5, normalized=True)
+        if alt_ls.distance(mid) > maxMidDist:
+            continue
+
+        alt_edges_rev = []
+        for a, b in zip(reversed(alt[1:]), reversed(alt[:-1])):
+            if not G.has_edge(a, b):
+                valid_alt = False
+                break
+            alt_edges_rev.append((a, b, next(iter(G[a][b]))))
+        if not valid_alt:
+            continue
+
+        for sid, p in cleaned_paths.items():
+            if not any((a, b) in ((u, v), (v, u)) for a, b, _ in p):
+                continue
+            new_p = []
+            for a, b, k in p:
+                if (a, b) == (u, v):
+                    new_p.extend(alt_edges_fwd)
+                elif (a, b) == (v, u):
+                    new_p.extend(alt_edges_rev)
+                else:
+                    new_p.append((a, b, k))
+            cleaned_paths[sid] = _cancel_backtracks(new_p)
+
+        for a, b in ((u, v), (v, u)):
+            if G.has_edge(a, b):
+                G.remove_edges_from([(a, b, k) for k in list(G[a][b])])
+        U.remove_edge(u, v)
+
+    G.remove_nodes_from(list(nx.isolates(G)))
+    return G, cleaned_paths
+
+
 def mergeColinearPassthroughs(G, paths, maxTurnDeg=30.0, maxSpanDeg=45.0):
     """Strip unused terminal stubs and merge gentle degree-2 pass-through nodes.
 
@@ -1727,6 +1860,7 @@ def main(argv=None):
     G, shapePaths = collapseMultiPortalTerminals(G, shapePaths, schedule)
     G, shapePaths = collapseRoundabouts(G, shapePaths, roundabouts)
     G, shapePaths = unpinchParallelCorridorBridges(G, shapePaths)
+    G, shapePaths = collapseParallelTransitBypasses(G, shapePaths, schedule)
     G, shapePaths = mergeColinearPassthroughs(G, shapePaths)
     TG = TransitGraph(G, shapePaths, schedule)
     M = SimpleMap(

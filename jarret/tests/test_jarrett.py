@@ -7,6 +7,7 @@ from shapely.geometry import LineString
 
 from ..jarrett import (
     collapseMultiPortalTerminals,
+    collapseParallelTransitBypasses,
     collapseRoundabouts,
     collapseTerminalStations,
     mergeColinearPassthroughs,
@@ -709,3 +710,35 @@ def test_prune_path_end_defects_trims_cached_path_and_removes_orphan_edges():
     # Running again on the already-trimmed path is a no-op.
     pruned_g2, pruned_paths2 = prunePathEndDefects(pruned_g, pruned_paths, raw_lines, clean_lines)
     assert pruned_paths2 == pruned_paths
+
+
+def test_collapse_parallel_transit_bypasses_merges_adjacent_rail_row():
+    # Street corridor 1 -- 2 -- 3 -- 4 carries bus routes r6 and r22.
+    # Single-route rail bypass 2 -- 5 -- 6 -- 3 runs 25m parallel to 2 -- 3 (len 160m).
+    g = nx.MultiDiGraph()
+    coords = {
+        1: (-100.0, 0.0),
+        2: (0.0, 0.0),
+        3: (160.0, 0.0),
+        4: (260.0, 0.0),
+        5: (0.0, -25.0),
+        6: (160.0, -25.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(1, 2), (2, 3), (3, 4), (2, 5), (5, 6), (6, 3)]:
+        ls = LineString([coords[u], coords[v]])
+        g.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g.add_edge(v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False)
+
+    paths = {
+        "r6": [(1, 2, 0), (2, 3, 0), (3, 4, 0)],
+        "r22": [(1, 2, 0), (2, 3, 0), (3, 4, 0)],
+        "r301": [(1, 2, 0), (2, 5, 0), (5, 6, 0), (6, 3, 0), (3, 4, 0)],
+    }
+
+    cg, cpaths = collapseParallelTransitBypasses(g, paths)
+    assert not cg.has_edge(5, 6)
+    assert cpaths["r301"] == [(1, 2, 0), (2, 3, 0), (3, 4, 0)]
+    assert cpaths["r6"] == paths["r6"]
+    assert cpaths["r22"] == paths["r22"]
