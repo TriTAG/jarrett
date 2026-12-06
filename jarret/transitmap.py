@@ -1265,7 +1265,7 @@ class SimpleMap():
                 idxA, idxB = seqA.index(rA), seqB.index(rB)
 
                 nbrs_A = [
-                    (k, r, self._target_curve_spacing(A, rA, r))
+                    (k, o, self._target_curve_spacing(A, rA, r))
                     for k, r, o in by_node.get(A, ())
                     if k != k_mid
                     and r != rA
@@ -1276,7 +1276,7 @@ class SimpleMap():
                     and self._are_non_crossing_at_node(A, rA, B, r, o)
                 ]
                 nbrs_B = [
-                    (k, r, self._target_curve_spacing(B, rB, r))
+                    (k, o, self._target_curve_spacing(B, rB, r))
                     for k, r, o in by_node.get(B, ())
                     if k != k_mid
                     and r != rB
@@ -1287,7 +1287,9 @@ class SimpleMap():
                     and self._are_non_crossing_at_node(B, rB, A, r, o)
                 ]
 
-                for (k1, _, sep1), (k2, _, sep2) in product(nbrs_A, nbrs_B):
+                for (k1, o1, sep1), (k2, o2, sep2) in product(nbrs_A, nbrs_B):
+                    if o1 == o2:
+                        continue
                     ls1, ls2 = junc_curves[k1]['ls'], junc_curves[k2]['ls']
                     gap = ls1.distance(ls2)
                     needed = sep1 + sep2

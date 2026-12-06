@@ -719,6 +719,51 @@ def test_opposite_turning_corners_widen_smaller_bundle_without_middle_route(tmp_
     assert min_9_13 >= 11.0, f"Route 9 overlaps or crowds Route 13 ({min_9_13:.2f}m)"
 
 
+def test_pinched_corners_ignores_shared_exit_arm_on_y_junction():
+    """On a 3-way Y-junction, two turning curves sharing the same exit arm must not trigger corner widening."""
+    e_se = (1, 2, 0)
+    e_sw = (2, 3, 0)
+    e_nw = (4, 2, 0)
+    n_se = (2, e_se)
+    n_sw = (2, e_sw)
+    n_nw = (2, e_nw)
+
+    g = nx.Graph()
+    g.add_node((1, e_se), order=[], trim=0.0)
+    g.add_node((3, e_sw), order=[], trim=0.0)
+    g.add_node((4, e_nw), order=[], trim=0.0)
+    g.add_node(n_se, order=[n_nw, n_sw], trim=17.0)
+    g.add_node(n_sw, order=[n_se, n_nw], trim=28.0)
+    g.add_node(n_nw, order=[n_sw, n_se], trim=10.0)
+
+    # Mirror Old Carriage & Homer Watson: 3-way Y-junction where 201 (SE->NW) and 76 (SW->NW)
+    # both exit onto the same NW arm, while 10 runs SE->SW.
+    g.add_edge((1, e_se), n_se, junction=False, geom=LineString([(300.0, -75.0), (0.0, 0.0)]),
+               sequence=["201", "10", "16"], offsets={"201": -16.5, "10": 0.0, "16": 13.9}, width=47.0)
+    g.add_edge(n_sw, (3, e_sw), junction=False, geom=LineString([(0.0, 0.0), (-60.0, -60.0), (-200.0, -90.0)]),
+               sequence=["10", "76", "16"], offsets={"10": -13.9, "76": 0.0, "16": 13.9}, width=41.6)
+    g.add_edge((4, e_nw), n_nw, junction=False, geom=LineString([(-120.0, 300.0), (0.0, 0.0)]),
+               sequence=["76", "201"], offsets={"76": -8.25, "201": 8.25}, width=33.0)
+
+    g.add_edge(n_se, n_sw, junction=True, routes={"10": [("t1", 1)], "16": [("t2", 1)]})
+    g.add_edge(n_se, n_nw, junction=True, routes={"201": [("t3", 1)]})
+    g.add_edge(n_sw, n_nw, junction=True, routes={"76": [("t4", 1)]})
+
+    dummy = SimpleMap.__new__(SimpleMap)
+    dummy.graph = g
+    dummy.minRadius = 10.0
+    dummy.maxAngle = np.deg2rad(20.0)
+    dummy.thickness = 3
+    dummy.spacing = 1
+    dummy.pixelSize = 3.47
+    dummy.totalThickness = 13.87
+    dummy._resolve_pinched_corners()
+
+    assert g.edges[n_sw, n_nw].get("extra_radius", 0.0) == 0.0
+    assert g.nodes[n_sw]["trim"] == 28.0
+    assert g.nodes[n_nw]["trim"] == 10.0
+
+
 def test_resolve_corner_overshoots_fixes_inner_route_when_simplification_sharpens_bend():
     """Post-trim simplification sharpening a corner must not leave the innermost route overshooting."""
     eA = (1, 2, 0)
