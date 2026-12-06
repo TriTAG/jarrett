@@ -919,6 +919,40 @@ def test_separate_parallel_corridors_ignores_adjacent_corridor_linked_by_submete
     assert len(small_geom.coords) == 2
 
 
+def test_separate_parallel_corridors_blends_degree2_node_push_without_elbow():
+    """Pushing a movable degree-2 node on a curved ramp blends smoothly along incident edges without an outward elbow."""
+    e_wide = (1, 2, 0)
+    e_r1 = (3, 4, 0)
+    e_r2 = (4, 5, 0)
+    e_r3 = (5, 6, 0)
+
+    g = nx.Graph()
+    for ek in (e_wide, e_r1, e_r2, e_r3):
+        g.add_node((ek[0], ek), order=[])
+        g.add_node((ek[1], ek), order=[])
+
+    # Mirror Sportsworld Dr (wide bundle) next to Highway 8 circular on-ramp (e_r1 -> e_r2 -> e_r3).
+    g.add_edge((1, e_wide), (2, e_wide), junction=False,
+               geom=LineString([(97.9, 90.0), (56.4, 3.8)]), width=90.1)
+    g.add_edge((3, e_r1), (4, e_r1), junction=False,
+               geom=LineString([(45.3, -1.1), (53.4, 63.3)]), width=24.3)
+    g.add_edge((4, e_r2), (5, e_r2), junction=False,
+               geom=LineString([(53.4, 63.3), (45.6, 91.3), (20.9, 117.1)]), width=24.3)
+    # Short third leg (< 60m) keeps node 5 fixed, just like on the Sportsworld ramp.
+    g.add_edge((5, e_r3), (6, e_r3), junction=False,
+               geom=LineString([(20.9, 117.1), (-7.7, 123.7)]), width=24.3)
+
+    dummy = SimpleMap.__new__(SimpleMap)
+    dummy.graph = g
+    dummy.totalThickness = 13.87
+    dummy._separate_parallel_corridors()
+
+    geom_r2 = g.edges[(4, e_r2), (5, e_r2)]["geom"]
+    # Before fix, an unblended interior point stuck out to x=33.2 while endpoints were at x~18-21.
+    max_x = max(pt[0] for pt in geom_r2.coords)
+    assert max_x <= 25.0, f"Expected smooth ramp without outward elbow, got coords={list(geom_r2.coords)}"
+
+
 def test_apply_edge_collapses_preserves_block_turnaround_across_chained_collapses():
     """Same-route block turnaround survives collapsing short edges on both sides of the hub."""
     # Chain: 1 --e0-- 2 --e1-- 3 (turnaround hub) --e2-- 4 --e3-- 5

@@ -787,37 +787,85 @@ class SimpleMap():
             if any(displaced) or e_small[0][0] in node_pushes or e_small[1][0] in node_pushes:
                 updated_pts[e_small] = (new_pts, displaced)
 
-        # Apply shared degree-2 node displacements to both incident edges first
+        # Apply shared degree-2 node displacements to both incident edges first,
+        # blending the endpoint push smoothly along each incident edge so interior
+        # vertices do not lag behind and form sharp elbows or concave dents.
         for u, push in node_pushes.items():
+            push_norm = float(np.linalg.norm(push))
+            push_dir = push / push_norm if push_norm > 1e-9 else None
             for fe in topo_node_edges[u]:
+                orig_pts = self._densify_coords(list(self.graph.edges[fe]['geom'].coords), max_seg=25.0)
                 entry = updated_pts.get(fe)
                 if entry is None:
-                    pts = self._densify_coords(list(self.graph.edges[fe]['geom'].coords), max_seg=25.0)
+                    pts = [p.copy() for p in orig_pts]
                     disp = [False] * len(pts)
                 else:
                     pts, disp = entry
+                n = len(pts)
+                cum_s = [0.0]
+                for a, b in zip(orig_pts[:-1], orig_pts[1:]):
+                    cum_s.append(cum_s[-1] + float(np.linalg.norm(b - a)))
+                total_len = cum_s[-1]
                 if fe[0][0] == u:
                     pts[0] = pts[0] + push
-                    for k in range(1, min(3, len(pts) - 1)):
-                        disp[k] = True
+                    if push_dir is not None and total_len > 1e-6:
+                        for k in range(1, n - 1):
+                            blend = (1.0 - cum_s[k] / total_len) * push_norm
+                            existing = float(np.dot(pts[k] - orig_pts[k], push_dir))
+                            if blend > existing:
+                                pts[k] = pts[k] + (blend - existing) * push_dir
+                            disp[k] = True
                 if fe[1][0] == u:
                     pts[-1] = pts[-1] + push
-                    for k in range(max(1, len(pts) - 3), len(pts) - 1):
-                        disp[k] = True
+                    if push_dir is not None and total_len > 1e-6:
+                        for k in range(1, n - 1):
+                            blend = (cum_s[k] / total_len) * push_norm
+                            existing = float(np.dot(pts[k] - orig_pts[k], push_dir))
+                            if blend > existing:
+                                pts[k] = pts[k] + (blend - existing) * push_dir
+                            disp[k] = True
                 updated_pts[fe] = (pts, disp)
 
-        # Smooth displaced interior vertices (including transitions into moved degree-2 nodes)
-        for fe, (pts, disp) in updated_pts.items():
-            n = len(pts)
-            if n >= 3 and any(disp):
-                cur = [p.copy() for p in pts]
-                for _ in range(3):
-                    nxt = [p.copy() for p in cur]
+        # Smooth displaced interior vertices and moved degree-2 nodes jointly
+        # while preserving nominal non-overlapping clearance from crowders.
+        node_min_clear = {}
+        for u in node_pushes:
+            reqs = []
+            for fe in topo_node_edges[u]:
+                w_s = self.graph.edges[fe]['width']
+                for e_wide, _ in crowders.get(fe, ()):
+                    w_w = self.graph.edges[e_wide]['width']
+                    reqs.append((self.graph.edges[e_wide]['geom'], 0.5 * (w_w + w_s)))
+            node_min_clear[u] = reqs
+
+        for _ in range(4):
+            for fe, (pts, disp) in updated_pts.items():
+                n = len(pts)
+                if n >= 3 and any(disp):
+                    nxt = [p.copy() for p in pts]
                     for i in range(1, n - 1):
                         if disp[i]:
-                            nxt[i] = 0.25 * cur[i - 1] + 0.5 * cur[i] + 0.25 * cur[i + 1]
-                    cur = nxt
-                pts = cur
+                            nxt[i] = 0.25 * pts[i - 1] + 0.5 * pts[i] + 0.25 * pts[i + 1]
+                    updated_pts[fe] = (nxt, disp)
+            for u in node_pushes:
+                elist = topo_node_edges[u]
+                if len(elist) != 2:
+                    continue
+                fe1, fe2 = elist
+                pts1, _ = updated_pts[fe1]
+                pts2, _ = updated_pts[fe2]
+                if len(pts1) < 2 or len(pts2) < 2:
+                    continue
+                i1, nb1 = (0, 1) if fe1[0][0] == u else (-1, -2)
+                i2, nb2 = (0, 1) if fe2[0][0] == u else (-1, -2)
+                p_u = pts1[i1]
+                p_cand = 0.25 * pts1[nb1] + 0.5 * p_u + 0.25 * pts2[nb2]
+                pt_cand = Point(p_cand)
+                if all(pt_cand.distance(g_w) >= req for g_w, req in node_min_clear.get(u, ())):
+                    pts1[i1] = p_cand
+                    pts2[i2] = p_cand
+
+        for fe, (pts, _) in updated_pts.items():
             self.graph.edges[fe]['geom'] = LineString([tuple(p) for p in pts]).simplify(self.totalThickness / 2.)
 
     def _apply_edge_collapses(self, toKill):
