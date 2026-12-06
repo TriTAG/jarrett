@@ -698,6 +698,8 @@ class SimpleMap():
                 w_wide = d_wide['width']
                 if w_wide <= w_small + 1e-6:
                     continue
+                if d_wide['geom'].length < max(60.0, w_wide):
+                    continue
                 if not near_nodes_s.isdisjoint({e_wide[0][0], e_wide[1][0]}):
                     continue
                 min_clear = 0.5 * (w_wide + w_small) + extra_gap

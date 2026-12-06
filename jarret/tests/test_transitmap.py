@@ -953,6 +953,31 @@ def test_separate_parallel_corridors_blends_degree2_node_push_without_elbow():
     assert max_x <= 25.0, f"Expected smooth ramp without outward elbow, got coords={list(geom_r2.coords)}"
 
 
+def test_separate_parallel_corridors_ignores_short_wide_stub_that_will_collapse():
+    """A short wide terminal/intersection stub (shorter than its own width) must not push a parallel highway."""
+    e_stub = (1, 2, 0)
+    e_hwy = (3, 4, 0)
+
+    g = nx.Graph()
+    for ek in (e_stub, e_hwy):
+        g.add_node((ek[0], ek), order=[])
+        g.add_node((ek[1], ek), order=[])
+
+    # Mirror Sportsworld Station's 55.6m x 90m-wide loop stub next to Highway 8 eastbound (540m).
+    g.add_edge((1, e_stub), (2, e_stub), junction=False,
+               geom=LineString([(0.0, -45.0), (55.0, -45.0)]), width=90.1)
+    g.add_edge((3, e_hwy), (4, e_hwy), junction=False,
+               geom=LineString([(-200.0, 0.0), (300.0, 0.0)]), width=24.3)
+
+    dummy = SimpleMap.__new__(SimpleMap)
+    dummy.graph = g
+    dummy.totalThickness = 13.87
+    dummy._separate_parallel_corridors()
+
+    hwy_geom = g.edges[(3, e_hwy), (4, e_hwy)]["geom"]
+    assert all(abs(y) < 1e-6 for _, y in hwy_geom.coords)
+
+
 def test_apply_edge_collapses_preserves_block_turnaround_across_chained_collapses():
     """Same-route block turnaround survives collapsing short edges on both sides of the hub."""
     # Chain: 1 --e0-- 2 --e1-- 3 (turnaround hub) --e2-- 4 --e3-- 5
