@@ -845,6 +845,35 @@ def test_separate_parallel_corridors_pushes_smaller_path_away_from_wide_bundle()
     assert mid_pt.distance(wide_geom) >= 40.0, f"Expected >= 40m separation, got {mid_pt.distance(wide_geom):.1f}m"
 
 
+def test_separate_parallel_corridors_ignores_adjacent_corridor_linked_by_submeter_stub():
+    """A sub-1m intersection stub must keep its incident intersection fixed and exclude adjacent wide arms."""
+    e_stub = (1, 2, 0)
+    e_wide = (2, 3, 0)
+    e_small = (1, 4, 0)
+    e_other = (1, 5, 0)
+
+    g = nx.Graph()
+    for ek in (e_stub, e_wide, e_small, e_other):
+        g.add_node((ek[0], ek), order=[])
+        g.add_node((ek[1], ek), order=[])
+
+    # Node 1 and node 2 are 0.6m apart at a T-intersection (like Franklin/Ottawa or Langs/Hespeler).
+    g.add_edge((1, e_stub), (2, e_stub), junction=False, geom=LineString([(0.0, 0.0), (0.6, 0.0)]), width=30.0)
+    g.add_edge((2, e_wide), (3, e_wide), junction=False, geom=LineString([(0.6, 0.0), (300.0, 0.0)]), width=40.0)
+    g.add_edge((1, e_small), (4, e_small), junction=False, geom=LineString([(0.0, 0.0), (200.0, -80.0)]), width=13.87)
+    g.add_edge((1, e_other), (5, e_other), junction=False, geom=LineString([(0.0, 0.0), (-200.0, 0.0)]), width=20.0)
+
+    dummy = SimpleMap.__new__(SimpleMap)
+    dummy.graph = g
+    dummy.totalThickness = 13.87
+    dummy._separate_parallel_corridors()
+
+    # Neither the intersection vertex (0, 0) nor the small approach should be pushed away from e_wide.
+    small_geom = g.edges[(1, e_small), (4, e_small)]["geom"]
+    assert small_geom.coords[0] == (0.0, 0.0)
+    assert len(small_geom.coords) == 2
+
+
 def test_apply_edge_collapses_preserves_block_turnaround_across_chained_collapses():
     """Same-route block turnaround survives collapsing short edges on both sides of the hub."""
     # Chain: 1 --e0-- 2 --e1-- 3 (turnaround hub) --e2-- 4 --e3-- 5

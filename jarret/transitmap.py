@@ -655,27 +655,26 @@ class SimpleMap():
         """Push smaller non-touching parallel corridors away from wider bundles to prevent crowding."""
         non_junc = []
         topo_node_edges = {}
+        topo_adj = {}
         for edge in self.graph.edges:
             data = self.graph.edges[edge]
             if data['junction'] or data.get('width', 0.0) <= 0.0:
                 continue
             fe = fullEdge(edge[0])
+            u, v = fe[0][0], fe[1][0]
+            topo_node_edges.setdefault(u, []).append(fe)
+            topo_node_edges.setdefault(v, []).append(fe)
+            topo_adj.setdefault(u, set()).add(v)
+            topo_adj.setdefault(v, set()).add(u)
             if data['geom'].length < 1.0:
                 continue
             non_junc.append(fe)
-            topo_node_edges.setdefault(fe[0][0], []).append(fe)
-            topo_node_edges.setdefault(fe[1][0], []).append(fe)
 
         movable_nodes = {
             u
             for u, elist in topo_node_edges.items()
             if len(elist) == 2 and all(self.graph.edges[fe]['geom'].length >= 60.0 for fe in elist)
         }
-        topo_adj = {}
-        for fe in non_junc:
-            u, v = fe[0][0], fe[1][0]
-            topo_adj.setdefault(u, set()).add(v)
-            topo_adj.setdefault(v, set()).add(u)
         bounds = {fe: self.graph.edges[fe]['geom'].bounds for fe in non_junc}
         extra_gap = 0.75 * self.totalThickness
 
