@@ -2536,9 +2536,9 @@ class SimpleMap():
             props["stroke-width"] = far_thick
 
         sp_idx, sp_end, sp_pts, sp_ls = split_info
-        # Split sp_ls at its intersection with r_line (or poly centroid projection)
+        # Split sp_ls at its intersection with r_line (or the inside-pill midpoint)
         # so the half facing the handoff becomes r_far and the far half stays r_near.
-        if sp_ls.intersects(r_line):
+        if r_line is not None and sp_ls.intersects(r_line):
             inter = sp_ls.intersection(r_line)
             if inter.geom_type == "Point":
                 split_pt = inter
@@ -2547,7 +2547,11 @@ class SimpleMap():
             else:
                 split_pt = sp_ls.interpolate(sp_ls.project(poly.centroid))
         else:
-            split_pt = sp_ls.interpolate(sp_ls.project(poly.centroid))
+            inter_poly = sp_ls.intersection(poly)
+            if not inter_poly.is_empty:
+                split_pt = sp_ls.interpolate(sp_ls.project(inter_poly.centroid))
+            else:
+                split_pt = sp_ls.interpolate(sp_ls.project(poly.centroid))
 
         s_split = float(sp_ls.project(split_pt))
         if 1e-3 < s_split < sp_ls.length - 1e-3:
@@ -2570,6 +2574,13 @@ class SimpleMap():
                     "geometry": {"type": "LineString", "coordinates": far_coords},
                 }
             )
+        elif (sp_end == 0 and s_split >= sp_ls.length - 1e-3) or (
+            sp_end == -1 and s_split <= 1e-3
+        ):
+            props = route_features[sp_idx]["properties"]
+            props["route"] = r_far
+            props["stroke"] = far_color
+            props["stroke-width"] = far_thick
         return True
 
     def _build_along_route_station(
@@ -2985,6 +2996,87 @@ class SimpleMap():
                         ]
                         segs[pos_i] = (idx, new_pts, clipped)
                         break
+
+    def _shift_nearby_interlines_to_stations(
+        self, route_features, station_features, utm17, max_dist=150.0
+    ):
+        """Shift nearby interline handoffs into a station pill when one route hits the pill and the other belongs to it."""
+        if not route_features or not station_features:
+            return
+
+        shifted_global = set()
+        for st in station_features:
+            poly = shapely.geometry.Polygon(
+                [utm17(lon, lat) for lon, lat in st["geometry"]["coordinates"][0]]
+            )
+            st_routes = set(st["properties"].get("routes", ())) | set(
+                st["properties"].get("station_routes", ())
+            )
+            hit_routes = set()
+            for feat in route_features:
+                if feat["geometry"]["type"] != "LineString":
+                    continue
+                r = feat["properties"].get("route")
+                if r is None:
+                    continue
+                ls = LineString(
+                    [utm17(lon, lat) for lon, lat in feat["geometry"]["coordinates"]]
+                )
+                if ls.intersects(poly):
+                    hit_routes.add(r)
+
+            for feat in list(route_features):
+                if feat["geometry"]["type"] != "LineString":
+                    continue
+                il = feat.get("properties", {}).get("interline")
+                if not il or "<->" not in str(il):
+                    continue
+                r1, r2 = str(il).split("<->", 1)
+                il_key = tuple(sorted((r1, r2)))
+                if il_key in shifted_global:
+                    continue
+                if r1 in hit_routes and r2 in st_routes and r2 not in hit_routes:
+                    r_near, r_far = r1, r2
+                elif r2 in hit_routes and r1 in st_routes and r1 not in hit_routes:
+                    r_near, r_far = r2, r1
+                else:
+                    continue
+                if feat["properties"].get("route") != r_near:
+                    continue
+                f_pts = [
+                    np.array(utm17(lon, lat), dtype=float)
+                    for lon, lat in feat["geometry"]["coordinates"]
+                ]
+                ls = LineString(f_pts)
+                if ls.distance(poly) > max_dist:
+                    continue
+                handoff_pt = None
+                for feat2 in route_features:
+                    if (
+                        feat2 is feat
+                        or feat2.get("properties", {}).get("interline") != il
+                        or feat2.get("properties", {}).get("route") != r_far
+                    ):
+                        continue
+                    f2_pts = [
+                        np.array(utm17(lon, lat), dtype=float)
+                        for lon, lat in feat2["geometry"]["coordinates"]
+                    ]
+                    for p_a in (f_pts[0], f_pts[-1]):
+                        for p_b in (f2_pts[0], f2_pts[-1]):
+                            if float(np.linalg.norm(p_a - p_b)) <= 1.0:
+                                handoff_pt = p_a
+                                break
+                        if handoff_pt is not None:
+                            break
+                    if handoff_pt is not None:
+                        break
+                if handoff_pt is not None:
+                    if self._shift_interline_handoff_to_station(
+                        route_features, r_near, r_far, handoff_pt, poly, None, utm17
+                    ):
+                        shifted_global.add(il_key)
+                        hit_routes.add(r_far)
 
     def _get_stations(self, utm17):
         """Return grouped stations from ``self.stationRoutes`` plus ``self.extraStations``."""
@@ -3407,6 +3499,7 @@ class SimpleMap():
                 }
             )
         if route_features is not None:
+            self._shift_nearby_interlines_to_stations(route_features, station_features, utm17)
             self._clip_station_dangling_overshoots(route_features, station_features, utm17)
         return station_features
 

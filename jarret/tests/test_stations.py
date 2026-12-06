@@ -778,6 +778,87 @@ def test_clip_station_overshoots_shifts_nearby_interline_into_pill(tmp_path):
     assert min(ls.distance(poly) for ls in r3_lines) == 0.0
 
 
+def test_circular_station_shifts_nearby_interline_handoff_into_hub(tmp_path):
+    # Mimics King/University: 4-way intersection at node 2 (540200, 4810000),
+    # route 7 north-south, route 12 west up to node 1 (540110, 4810000),
+    # route 8 interlining with 12 at node 1 and continuing east through node 2 to node 3.
+    G = nx.MultiDiGraph()
+    edges = [
+        (0, 1, LineString([(539950.0, 4810000.0), (540110.0, 4810000.0)])),
+        (1, 2, LineString([(540110.0, 4810000.0), (540200.0, 4810000.0)])),
+        (2, 3, LineString([(540200.0, 4810000.0), (540400.0, 4810000.0)])),
+        (4, 2, LineString([(540200.0, 4809850.0), (540200.0, 4810000.0)])),
+        (2, 5, LineString([(540200.0, 4810000.0), (540200.0, 4810150.0)])),
+    ]
+    for u, v, geom in edges:
+        G.add_edge(u, v, key=0, geom=geom)
+        G.add_edge(v, u, key=0, geom=LineString(list(reversed(geom.coords))))
+
+    paths = {
+        "s_12": [(0, 1, 0)],
+        "s_8": [(1, 2, 0), (2, 3, 0)],
+        "s_7": [(4, 2, 0), (2, 5, 0)],
+    }
+
+    lat_p, lon_p = _to_wgs84(540200.0, 4810000.0)
+    stops_rows = [
+        {
+            "stop_id": "place_KUN",
+            "stop_name": "King/University",
+            "stop_lat": lat_p,
+            "stop_lon": lon_p,
+            "location_type": 1,
+            "parent_station": "",
+        },
+        {
+            "stop_id": "2785",
+            "stop_name": "University Ave. / King",
+            "stop_lat": lat_p,
+            "stop_lon": lon_p,
+            "location_type": 0,
+            "parent_station": "place_KUN",
+        },
+    ]
+    feed = _make_feed(
+        stops_rows=stops_rows,
+        route_ids=["12", "8", "7"],
+        trip_stops={"12": ["2785"], "8": ["2785"], "7": ["2785"]},
+        shapes_by_route={
+            "12": [(539950.0, 4810000.0), (540110.0, 4810000.0)],
+            "8": [(540110.0, 4810000.0), (540200.0, 4810000.0), (540400.0, 4810000.0)],
+            "7": [(540200.0, 4809850.0), (540200.0, 4810000.0), (540200.0, 4810150.0)],
+        },
+    )
+    feed.trips["block_id"] = ["blk_128", "blk_128", "blk_7"]
+    feed.stop_times.loc[feed.stop_times["trip_id"] == "t_12", "arrival_time"] = "08:00:00"
+    feed.stop_times.loc[feed.stop_times["trip_id"] == "t_12", "departure_time"] = "08:00:00"
+    feed.stop_times.loc[feed.stop_times["trip_id"] == "t_8", "arrival_time"] = "08:10:00"
+    feed.stop_times.loc[feed.stop_times["trip_id"] == "t_8", "departure_time"] = "08:10:00"
+
+    tg = TransitGraph(G, paths, feed)
+    m = SimpleMap(tg, extraStations=["King/University"], circularStations=["King/University"])
+    out = tmp_path / "ku.geojson"
+    m.renderAsJson(str(out))
+    data = json.loads(out.read_text(encoding="utf-8"))
+
+    stations = [f for f in data["features"] if f["properties"].get("station")]
+    assert len(stations) == 1
+    poly = Polygon([_UTM17(lon_c, lat_c) for lon_c, lat_c in stations[0]["geometry"]["coordinates"][0]])
+    r12_lines = [
+        LineString([_UTM17(lon_c, lat_c) for lon_c, lat_c in f["geometry"]["coordinates"]])
+        for f in data["features"]
+        if f["geometry"]["type"] == "LineString" and f["properties"].get("route") == "12"
+    ]
+    r8_lines = [
+        LineString([_UTM17(lon_c, lat_c) for lon_c, lat_c in f["geometry"]["coordinates"]])
+        for f in data["features"]
+        if f["geometry"]["type"] == "LineString" and f["properties"].get("route") == "8"
+    ]
+    assert r12_lines and r8_lines
+    assert min(ls.distance(poly) for ls in r12_lines) == 0.0
+    assert min(ls.distance(poly) for ls in r8_lines) == 0.0
+
+
 def test_parse_args_station_routes_default_and_override():
     args_default = parse_args([])
     assert args_default.station_routes == ["301", "302"]
