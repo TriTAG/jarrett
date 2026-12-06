@@ -598,6 +598,55 @@ def collapseParallelTransitBypasses(
                 G.remove_edges_from([(a, b, k) for k in list(G[a][b])])
         U.remove_edge(u, v)
 
+        # Straighten any Voronoi zigzag along the degree-2 interior of *alt* so the
+        # merged corridor runs smoothly without stair-step kinks.
+        i_start = 0
+        while i_start < len(alt) - 2:
+            if alt[i_start] not in G:
+                i_start += 1
+                continue
+            j_end = i_start + 1
+            while j_end < len(alt) - 1 and alt[j_end] in G and len(G[alt[j_end]]) == 2:
+                j_end += 1
+            if j_end - i_start >= 2 and alt[j_end] in G:
+                chain = alt[i_start : j_end + 1]
+                p_a = np.array([G.nodes[chain[0]]["x"], G.nodes[chain[0]]["y"]], dtype=float)
+                p_b = np.array([G.nodes[chain[-1]]["x"], G.nodes[chain[-1]]["y"]], dtype=float)
+                chord = p_b - p_a
+                chord_len = float(np.linalg.norm(chord))
+                if chord_len > 20.0:
+                    u_c = chord / chord_len
+                    projs = []
+                    ok = True
+                    for mid_n in chain[1:-1]:
+                        pm = np.array([G.nodes[mid_n]["x"], G.nodes[mid_n]["y"]], dtype=float)
+                        rel = pm - p_a
+                        t_m = float(np.dot(rel, u_c))
+                        perp = float(np.linalg.norm(rel - t_m * u_c))
+                        if perp > 15.0 or t_m <= 1.0 or t_m >= chord_len - 1.0:
+                            ok = False
+                            break
+                        projs.append((mid_n, t_m))
+                    if ok and all(projs[k][1] < projs[k + 1][1] for k in range(len(projs) - 1)):
+                        for mid_n, t_m in projs:
+                            p_new = p_a + t_m * u_c
+                            G.nodes[mid_n]["x"] = float(p_new[0])
+                            G.nodes[mid_n]["y"] = float(p_new[1])
+                        for a_c, b_c in zip(chain[:-1], chain[1:]):
+                            pa = (G.nodes[a_c]["x"], G.nodes[a_c]["y"])
+                            pb = (G.nodes[b_c]["x"], G.nodes[b_c]["y"])
+                            ls_ab = LineString([pa, pb])
+                            ls_ba = LineString([pb, pa])
+                            if G.has_edge(a_c, b_c):
+                                for k_c in G[a_c][b_c]:
+                                    G[a_c][b_c][k_c]["geom"] = ls_ab
+                                    G[a_c][b_c][k_c]["length"] = ls_ab.length
+                            if G.has_edge(b_c, a_c):
+                                for k_c in G[b_c][a_c]:
+                                    G[b_c][a_c][k_c]["geom"] = ls_ba
+                                    G[b_c][a_c][k_c]["length"] = ls_ba.length
+            i_start = j_end
+
     G.remove_nodes_from(list(nx.isolates(G)))
     return G, cleaned_paths
 
