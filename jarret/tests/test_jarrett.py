@@ -11,6 +11,8 @@ from ..jarrett import (
     collapseTerminalStations,
     mergeColinearPassthroughs,
     parse_args,
+    prunePathEndDefects,
+    pruneShapeEndDefects,
     pruneSpuriousReversals,
     unpinchParallelCorridorBridges,
 )
@@ -629,3 +631,81 @@ def test_collapse_roundabouts_absorbs_approach_flares():
     cg0, cpaths0 = collapseRoundabouts(g, paths, rbs, bufferRadius=15.0, flareMargin=0.0)
     assert 4 in cg0 and 5 in cg0
     assert cpaths0 == paths
+
+
+def test_prune_shape_end_defects_trims_suffix_and_prefix_shortcuts():
+    """Straight-line chords near shape ends that cut across empty space are trimmed."""
+    # Legitimate street corridor going east then north to a terminal at (600, 400).
+    good_corridor = LineString(
+        [(0.0, 0.0), (200.0, 0.0), (400.0, 0.0), (600.0, 0.0), (600.0, 200.0), (600.0, 400.0)]
+    )
+    # Defective suffix: follows street to (200, 0), then jumps straight across
+    # diagonal (~566m) to (600, 400) and continues 40m into the terminal bay.
+    bad_suffix = LineString(
+        [(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (600.0, 400.0), (640.0, 400.0)]
+    )
+    # Defective prefix on a separate corridor: starts with a 40m stub at (600, 400)
+    # and jumps straight (~600m) to (0, 0) instead of following the street.
+    bad_prefix = LineString(
+        [(640.0, 400.0), (600.0, 400.0), (0.0, 0.0), (0.0, 100.0), (0.0, 200.0)]
+    )
+    # Legitimate isolated one-way suburban terminal loop far from other shapes.
+    suburban_loop = LineString(
+        [(0.0, 0.0), (0.0, -300.0), (-300.0, -300.0), (-300.0, -600.0), (-200.0, -600.0)]
+    )
+
+    cleaned = pruneShapeEndDefects(
+        {
+            "good": good_corridor,
+            "bad_suffix": bad_suffix,
+            "bad_prefix": bad_prefix,
+            "loop": suburban_loop,
+        }
+    )
+
+    assert list(cleaned["good"].coords) == list(good_corridor.coords)
+    assert list(cleaned["bad_suffix"].coords) == [(0.0, 0.0), (100.0, 0.0), (200.0, 0.0)]
+    assert list(cleaned["bad_prefix"].coords) == [(0.0, 0.0), (0.0, 100.0), (0.0, 200.0)]
+    assert list(cleaned["loop"].coords) == list(suburban_loop.coords)
+
+
+def test_prune_path_end_defects_trims_cached_path_and_removes_orphan_edges():
+    """Cached matched paths are trimmed at the cut point and unused shortcut edges removed."""
+    good_ls = LineString([(0.0, 0.0), (200.0, 0.0), (600.0, 0.0), (600.0, 400.0), (640.0, 400.0)])
+    bad_ls = LineString([(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (600.0, 400.0), (640.0, 400.0)])
+    raw_lines = {"good": good_ls, "bad": bad_ls}
+    clean_lines = pruneShapeEndDefects(raw_lines)
+
+    g = nx.MultiDiGraph()
+    coords = {
+        1: (0.0, 0.0),
+        2: (200.0, 0.0),
+        3: (600.0, 0.0),
+        4: (600.0, 400.0),
+        5: (640.0, 400.0),
+        6: (400.0, 200.0),  # intermediate node on the bogus diagonal chord
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(1, 2), (2, 3), (3, 4), (4, 5), (2, 6), (6, 4)]:
+        ls = LineString([coords[u], coords[v]])
+        g.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g.add_edge(v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False)
+
+    paths = {
+        "good": [(1, 2, 0), (2, 3, 0), (3, 4, 0), (4, 5, 0)],
+        "bad": [(1, 2, 0), (2, 6, 0), (6, 4, 0), (4, 5, 0)],
+    }
+
+    pruned_g, pruned_paths = prunePathEndDefects(g, paths, raw_lines, clean_lines)
+    assert pruned_paths["good"] == paths["good"]
+    assert pruned_paths["bad"] == [(1, 2, 0)]
+    # Bogus diagonal edges and isolated node 6 are removed; shared edge (4, 5) stays.
+    assert 6 not in pruned_g
+    assert not pruned_g.has_edge(2, 6)
+    assert not pruned_g.has_edge(6, 4)
+    assert pruned_g.has_edge(4, 5)
+
+    # Running again on the already-trimmed path is a no-op.
+    pruned_g2, pruned_paths2 = prunePathEndDefects(pruned_g, pruned_paths, raw_lines, clean_lines)
+    assert pruned_paths2 == pruned_paths

@@ -15,6 +15,7 @@ import numpy as np
 import pyproj
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
+from shapely.strtree import STRtree
 
 from .graph import TransitGraph
 from .gtfs import DEFAULT_CACHE_DIR, DEFAULT_FEED_URLS, get_shape_points, load_feeds
@@ -76,6 +77,238 @@ def getScheduleAndShapes(
                     roundabouts.append(LineString(list(zip(xs, ys))))
 
     return schedule, linestrings, terminals, roundabouts
+
+
+def pruneShapeEndDefects(
+    linestrings,
+    minJumpLength=250.0,
+    maxTailLength=250.0,
+    endpointTolerance=30.0,
+    minDeviation=50.0,
+):
+    """Trim defective straight-line shortcut jumps near the start or end of GTFS shapes.
+
+    GTFS exporters occasionally fail to snap the first or last inter-stop segment of a
+    shape to the street network and emit a single straight-line chord directly between
+    two stops.  Such a chord has both endpoints on the existing transit network (within
+    *endpointTolerance* metres of other shapes) while its interior cuts across empty
+    space (at least *minDeviation* metres away from all other shapes) over at least
+    *minJumpLength* metres within *maxTailLength* metres of a shape endpoint.
+    """
+    if len(linestrings) < 2:
+        return dict(linestrings)
+
+    sids = list(linestrings.keys())
+    lss = [linestrings[sid] for sid in sids]
+    tree = STRtree(lss)
+
+    def _within_other(pt: Point, skip_idx: int, radius: float) -> bool:
+        for cand_idx in tree.query(pt.buffer(radius)):
+            j = int(cand_idx)
+            if j != skip_idx and pt.distance(lss[j]) <= radius:
+                return True
+        return False
+
+    cleaned = {}
+    sample_ts = (0.2, 0.35, 0.5, 0.65, 0.8)
+
+    for idx_s, sid in enumerate(sids):
+        ls = lss[idx_s]
+        coords = list(ls.coords)
+        if len(coords) < 3:
+            cleaned[sid] = ls
+            continue
+
+        clean = [coords[0]]
+        for c in coords[1:]:
+            if math.hypot(c[0] - clean[-1][0], c[1] - clean[-1][1]) > 1e-3:
+                clean.append(c)
+        if len(clean) < 3:
+            cleaned[sid] = ls
+            continue
+
+        cum = [0.0]
+        for i in range(len(clean) - 1):
+            cum.append(
+                cum[-1]
+                + math.hypot(clean[i + 1][0] - clean[i][0], clean[i + 1][1] - clean[i][1])
+            )
+        total = cum[-1]
+
+        def _is_defective_jump(i: int) -> bool:
+            if cum[i + 1] - cum[i] < minJumpLength:
+                return False
+            p0, p1 = clean[i], clean[i + 1]
+            if not _within_other(Point(p0), idx_s, endpointTolerance):
+                return False
+            if not _within_other(Point(p1), idx_s, endpointTolerance):
+                return False
+            dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+            return any(
+                not _within_other(Point(p0[0] + t * dx, p0[1] + t * dy), idx_s, minDeviation)
+                for t in sample_ts
+            )
+
+        end_idx = len(clean)
+        best_end_i = None
+        for i in range(len(clean) - 2, 0, -1):
+            suffix_len = total - cum[i + 1]
+            if suffix_len > maxTailLength:
+                break
+            if suffix_len <= cum[i] and _is_defective_jump(i):
+                best_end_i = i
+        if best_end_i is not None and best_end_i >= 1:
+            end_idx = best_end_i + 1
+
+        start_idx = 0
+        best_start_i = None
+        for i in range(0, end_idx - 2):
+            prefix_len = cum[i]
+            if prefix_len > maxTailLength:
+                break
+            if prefix_len < total - cum[i + 1] and _is_defective_jump(i):
+                best_start_i = i
+        if best_start_i is not None and best_start_i + 1 <= end_idx - 2:
+            start_idx = best_start_i + 1
+
+        if start_idx > 0 or end_idx < len(clean):
+            cleaned[sid] = LineString(clean[start_idx:end_idx])
+        else:
+            cleaned[sid] = ls
+
+    return cleaned
+
+
+def _dropped_end_lengths(raw_ls: LineString, clean_ls: LineString) -> tuple[float, float]:
+    """Return ``(dropped_prefix_len, dropped_suffix_len)`` between *raw_ls* and *clean_ls*."""
+    raw_coords = list(raw_ls.coords)
+    c_start = clean_ls.coords[0]
+    c_end = clean_ls.coords[-1]
+
+    cum = [0.0]
+    for i in range(len(raw_coords) - 1):
+        cum.append(
+            cum[-1]
+            + math.hypot(
+                raw_coords[i + 1][0] - raw_coords[i][0],
+                raw_coords[i + 1][1] - raw_coords[i][1],
+            )
+        )
+    total = cum[-1]
+
+    drop_prefix = 0.0
+    if math.hypot(c_start[0] - raw_coords[0][0], c_start[1] - raw_coords[0][1]) > 1e-3:
+        for i, pt in enumerate(raw_coords):
+            if math.hypot(pt[0] - c_start[0], pt[1] - c_start[1]) <= 1e-3:
+                drop_prefix = cum[i]
+                break
+        else:
+            drop_prefix = float(raw_ls.project(Point(c_start)))
+
+    drop_suffix = 0.0
+    if math.hypot(c_end[0] - raw_coords[-1][0], c_end[1] - raw_coords[-1][1]) > 1e-3:
+        for i in range(len(raw_coords) - 1, -1, -1):
+            pt = raw_coords[i]
+            if math.hypot(pt[0] - c_end[0], pt[1] - c_end[1]) <= 1e-3:
+                drop_suffix = total - cum[i]
+                break
+        else:
+            drop_suffix = max(0.0, total - float(raw_ls.project(Point(c_end))))
+
+    return drop_prefix, drop_suffix
+
+
+def prunePathEndDefects(
+    G,
+    paths,
+    rawLinestrings,
+    cleanedLinestrings=None,
+    maxCutSnapDist=60.0,
+):
+    """Trim matched paths corresponding to end-defects removed by :func:`pruneShapeEndDefects`.
+
+    When topology and matched paths are loaded from a cache built on untrimmed shapes,
+    this trims the defective prefix/suffix edges from each affected path and removes
+    any topology edges that become unused as a result.
+    """
+    if cleanedLinestrings is None:
+        cleanedLinestrings = pruneShapeEndDefects(rawLinestrings)
+
+    G = G.copy()
+    cleaned_paths = {sid: list(p) for sid, p in paths.items()}
+    dropped_undir: set[tuple[int, int, int]] = set()
+
+    for sid, path in cleaned_paths.items():
+        if not path or sid not in rawLinestrings or sid not in cleanedLinestrings:
+            continue
+        raw_ls = rawLinestrings[sid]
+        clean_ls = cleanedLinestrings[sid]
+        drop_prefix, drop_suffix = _dropped_end_lengths(raw_ls, clean_ls)
+
+        if drop_suffix > 1e-3 and path:
+            cut_x, cut_y = clean_ls.coords[-1]
+            end_node = path[-1][1]
+            end_dist = math.hypot(G.nodes[end_node]["x"] - cut_x, G.nodes[end_node]["y"] - cut_y)
+            if end_dist > maxCutSnapDist:
+                dropped_len = 0.0
+                best_k = None
+                best_score = None
+                for k in range(len(path) - 1, 0, -1):
+                    u, v, ek = path[k]
+                    dropped_len += G[u][v][ek]["geom"].length
+                    node = path[k - 1][1]
+                    d_pt = math.hypot(G.nodes[node]["x"] - cut_x, G.nodes[node]["y"] - cut_y)
+                    if d_pt <= maxCutSnapDist:
+                        score = (abs(dropped_len - drop_suffix), d_pt)
+                        if best_score is None or score < best_score:
+                            best_score = score
+                            best_k = k
+                if best_k is not None:
+                    for u, v, ek in path[best_k:]:
+                        dropped_undir.add((min(u, v), max(u, v), ek))
+                    path = path[:best_k]
+
+        if drop_prefix > 1e-3 and path:
+            cut_x, cut_y = clean_ls.coords[0]
+            start_node = path[0][0]
+            start_dist = math.hypot(
+                G.nodes[start_node]["x"] - cut_x, G.nodes[start_node]["y"] - cut_y
+            )
+            if start_dist > maxCutSnapDist:
+                dropped_len = 0.0
+                best_k = None
+                best_score = None
+                for k in range(1, len(path)):
+                    u, v, ek = path[k - 1]
+                    dropped_len += G[u][v][ek]["geom"].length
+                    node = path[k][0]
+                    d_pt = math.hypot(G.nodes[node]["x"] - cut_x, G.nodes[node]["y"] - cut_y)
+                    if d_pt <= maxCutSnapDist:
+                        score = (abs(dropped_len - drop_prefix), d_pt)
+                        if best_score is None or score < best_score:
+                            best_score = score
+                            best_k = k
+                if best_k is not None:
+                    for u, v, ek in path[:best_k]:
+                        dropped_undir.add((min(u, v), max(u, v), ek))
+                    path = path[best_k:]
+
+        cleaned_paths[sid] = path
+
+    if dropped_undir:
+        used_undir = {
+            (min(u, v), max(u, v), ek)
+            for p in cleaned_paths.values()
+            for u, v, ek in p
+        }
+        for u, v, ek in dropped_undir - used_undir:
+            if G.has_edge(u, v, key=ek):
+                G.remove_edge(u, v, key=ek)
+            if G.has_edge(v, u, key=ek):
+                G.remove_edge(v, u, key=ek)
+        G.remove_nodes_from(list(nx.isolates(G)))
+
+    return G, cleaned_paths
 
 
 def pruneSpuriousReversals(paths, G, routeLines, maxDistToTurnaround=40.0, minTurnaroundLength=80.0):
@@ -1424,14 +1657,17 @@ def main(argv=None):
     if args.exclude_shapes:
         excluded = set(args.exclude_shapes)
         linestrings = {k: v for k, v in linestrings.items() if k not in excluded}
-        terminals = [
-            Point(p)
-            for p in {
-                coord
-                for ls in linestrings.values()
-                for coord in (ls.coords[0], ls.coords[-1])
-            }
-        ]
+
+    raw_linestrings = linestrings
+    linestrings = pruneShapeEndDefects(raw_linestrings)
+    terminals = [
+        Point(p)
+        for p in {
+            coord
+            for ls in linestrings.values()
+            for coord in (ls.coords[0], ls.coords[-1])
+        }
+    ]
 
     if args.full_run or not os.path.exists(args.cache_file):
         G, shapePaths = getTopologyAndRoutes(
@@ -1451,6 +1687,7 @@ def main(argv=None):
         with open(args.cache_file, "rb") as fp:
             G, shapePaths = pickle.load(fp)
 
+    G, shapePaths = prunePathEndDefects(G, shapePaths, raw_linestrings, linestrings)
     G, shapePaths = collapseTerminalStations(G, shapePaths, schedule)
     G, shapePaths = collapseMultiPortalTerminals(G, shapePaths, schedule)
     G, shapePaths = collapseRoundabouts(G, shapePaths, roundabouts)
