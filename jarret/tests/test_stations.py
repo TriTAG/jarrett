@@ -721,6 +721,63 @@ def test_terminal_arrival_edge_preserved_so_terminating_route_reaches_pill(tmp_p
     assert min(ls.distance(poly) for ls in r33_lines) == 0.0
 
 
+def test_clip_station_overshoots_shifts_nearby_interline_into_pill(tmp_path):
+    # Route 3 runs through Frederick Station pill and hands off to Route 4 just north of the pill.
+    # _clip_station_dangling_overshoots must shift the 3<->4 handoff into the pill rather than
+    # severing Route 3 and leaving Route 4 disconnected outside the pill.
+    G = nx.MultiDiGraph()
+    G.add_edge(1, 2, key=0, geom=LineString([(540000.0, 4809900.0), (540000.0, 4810030.0)]))
+    G.add_edge(2, 1, key=0, geom=LineString([(540000.0, 4810030.0), (540000.0, 4809900.0)]))
+    G.add_edge(2, 3, key=0, geom=LineString([(540000.0, 4810030.0), (540000.0, 4810200.0)]))
+    G.add_edge(3, 2, key=0, geom=LineString([(540000.0, 4810200.0), (540000.0, 4810030.0)]))
+    paths = {
+        "s_301": [(1, 2, 0), (2, 3, 0)],
+        "s_3": [(1, 2, 0)],
+        "s_4": [(2, 3, 0)],
+    }
+
+    lat, lon = _to_wgs84(540000.0, 4810000.0)
+    feed = _make_feed(
+        stops_rows=[{"stop_id": "6113", "stop_name": "Frederick Station", "stop_lat": lat, "stop_lon": lon}],
+        route_ids=["301", "3", "4"],
+        trip_stops={"301": ["6113"], "3": ["6113"], "4": ["6113"]},
+        shapes_by_route={
+            "301": [(540000.0, 4809900.0), (540000.0, 4810030.0), (540000.0, 4810200.0)],
+            "3": [(540000.0, 4809900.0), (540000.0, 4810030.0)],
+            "4": [(540000.0, 4810030.0), (540000.0, 4810200.0)],
+        },
+    )
+    feed.trips["block_id"] = ["blk_301", "blk_34", "blk_34"]
+    feed.stop_times.loc[feed.stop_times["trip_id"] == "t_3", "arrival_time"] = "08:00:00"
+    feed.stop_times.loc[feed.stop_times["trip_id"] == "t_3", "departure_time"] = "08:00:00"
+    feed.stop_times.loc[feed.stop_times["trip_id"] == "t_4", "arrival_time"] = "08:10:00"
+    feed.stop_times.loc[feed.stop_times["trip_id"] == "t_4", "departure_time"] = "08:10:00"
+
+    tg = TransitGraph(G, paths, feed)
+    m = SimpleMap(tg, stationRoutes=["301"])
+    out = tmp_path / "frederick.geojson"
+    m.renderAsJson(str(out))
+    data = json.loads(out.read_text(encoding="utf-8"))
+
+    stations = [f for f in data["features"] if f["properties"].get("station")]
+    assert len(stations) == 1
+    assert "4" in stations[0]["properties"]["routes"]
+    poly = Polygon([_UTM17(lon_c, lat_c) for lon_c, lat_c in stations[0]["geometry"]["coordinates"][0]])
+    r4_lines = [
+        LineString([_UTM17(lon_c, lat_c) for lon_c, lat_c in f["geometry"]["coordinates"]])
+        for f in data["features"]
+        if f["geometry"]["type"] == "LineString" and f["properties"].get("route") == "4"
+    ]
+    r3_lines = [
+        LineString([_UTM17(lon_c, lat_c) for lon_c, lat_c in f["geometry"]["coordinates"]])
+        for f in data["features"]
+        if f["geometry"]["type"] == "LineString" and f["properties"].get("route") == "3"
+    ]
+    assert r4_lines and r3_lines
+    assert min(ls.distance(poly) for ls in r4_lines) == 0.0
+    assert min(ls.distance(poly) for ls in r3_lines) == 0.0
+
+
 def test_parse_args_station_routes_default_and_override():
     args_default = parse_args([])
     assert args_default.station_routes == ["301", "302"]

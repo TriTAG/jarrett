@@ -2879,11 +2879,10 @@ class SimpleMap():
         }
         return station_feat, removed_indices
 
-    @staticmethod
     def _clip_station_dangling_overshoots(
-        route_features, station_features, utm17, max_overshoot=120.0
+        self, route_features, station_features, utm17, max_overshoot=120.0
     ):
-        """Clip short dead-end route tips that overshoot past a station pill back into the pill."""
+        """Clip short dead-end route tips past a station pill, or shift nearby interline handoffs into the pill."""
         if not route_features or not station_features:
             return
 
@@ -2903,7 +2902,7 @@ class SimpleMap():
             poly = shapely.geometry.Polygon(
                 [utm17(lon, lat) for lon, lat in st["geometry"]["coordinates"][0]]
             )
-            for r in st["properties"].get("routes", ()):
+            for r in list(st["properties"].get("routes", ())):
                 segs = by_route.get(r, ())
                 for pos_i, (idx, pts, ls) in enumerate(segs):
                     if not ls.intersects(poly):
@@ -2924,17 +2923,62 @@ class SimpleMap():
                             continue
                         if poly.distance(Point(p_tip)) > max_overshoot:
                             continue
+                        # Check whether p_tip is an interline handoff to another route
+                        # rather than a true dead-end overshoot.
+                        other_hits = []
+                        for r2, segs2 in by_route.items():
+                            if r2 == r:
+                                continue
+                            for idx2, pts2, _ in segs2:
+                                if (
+                                    float(np.linalg.norm(pts2[0] - p_tip)) <= 1.0
+                                    or float(np.linalg.norm(pts2[-1] - p_tip)) <= 1.0
+                                ):
+                                    other_hits.append((r2, idx2))
                         inter = ls.intersection(poly)
                         if inter.is_empty:
                             continue
-                        # Clip the overshoot off at the midpoint of the inside-pill portion.
+                        # Split at the midpoint of the inside-pill portion.
                         s_mid = float(ls.project(inter.centroid))
                         if end_i == 0 and s_mid < ls.length - 1e-3:
                             clipped = substring(ls, s_mid, ls.length)
+                            handoff_stub = substring(ls, 0.0, s_mid) if s_mid > 1e-3 else None
                         elif end_i == -1 and s_mid > 1e-3:
                             clipped = substring(ls, 0.0, s_mid)
+                            handoff_stub = substring(ls, s_mid, ls.length) if s_mid < ls.length - 1e-3 else None
                         else:
                             continue
+
+                        if other_hits:
+                            other_routes = {r2 for r2, _ in other_hits}
+                            if len(other_routes) != 1 or handoff_stub is None:
+                                # Non-trivial multi-route junction; do not sever it.
+                                continue
+                            r_other = next(iter(other_routes))
+                            stub_pts = [np.array(c, dtype=float) for c in handoff_stub.coords]
+                            new_idx = len(route_features)
+                            route_features.append(
+                                {
+                                    "type": "Feature",
+                                    "properties": {
+                                        "route": r_other,
+                                        "stroke": "#" + self.route_colors.get(r_other, "666666"),
+                                        "stroke-width": self._getLineThickness(None, r_other),
+                                        "stroke-opacity": 1,
+                                    },
+                                    "geometry": {
+                                        "type": "LineString",
+                                        "coordinates": [
+                                            list(utm17(p[0], p[1], inverse=True)) for p in stub_pts
+                                        ],
+                                    },
+                                }
+                            )
+                            by_route.setdefault(r_other, []).append((new_idx, stub_pts, handoff_stub))
+                            st_routes = set(st["properties"].get("routes", ()))
+                            st_routes.add(r_other)
+                            st["properties"]["routes"] = sorted(st_routes)
+
                         new_pts = [np.array(c, dtype=float) for c in clipped.coords]
                         route_features[idx]["geometry"]["coordinates"] = [
                             list(utm17(p[0], p[1], inverse=True)) for p in new_pts
