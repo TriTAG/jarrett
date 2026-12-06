@@ -529,27 +529,52 @@ class SimpleMap():
                             if y is not None:
                                 problem += c <= y, ''
                             crossings.append(w_junc * c)
-                    for o1, o2 in combinations(currentNode['order'], 2):
+                    order = currentNode['order']
+                    idx_map = {o: i for i, o in enumerate(order)}
+                    arm_nbr_indices = {}
+                    if len(order) >= 3:
+                        for o in order:
+                            r_to_idxs = {}
+                            for o_other in order:
+                                if o_other == o or (o, o_other) not in self.graph.edges:
+                                    continue
+                                for rA, _, _ in _junction_route_pairs(
+                                    self.graph.edges[o, o_other], o, o_other
+                                ):
+                                    r_to_idxs.setdefault(rA, set()).add(idx_map[o_other])
+                            arm_nbr_indices[o] = r_to_idxs
+                    for o1, o2 in combinations(order, 2):
                         j1 = self.graph.edges[end, o1]
                         j2 = self.graph.edges[end, o2]
                         jr1 = list(dict.fromkeys(
-                            rA for rA, _, _ in _junction_route_pairs(j1, end, o1)
+                            (rA, rB) for rA, rB, _ in _junction_route_pairs(j1, end, o1)
                             if rA in rset
                         ))
                         jr2 = list(dict.fromkeys(
-                            rA for rA, _, _ in _junction_route_pairs(j2, end, o2)
+                            (rA, rB) for rA, rB, _ in _junction_route_pairs(j2, end, o2)
                             if rA in rset
                         ))
-                        for r1, r2 in product(jr1, jr2):
+                        i1, i2 = idx_map[o1], idx_map[o2]
+                        for (r1, r1_o), (r2, r2_o) in product(jr1, jr2):
                             if r1 == r2:
                                 continue
+                            # If r2 already crosses end->o1 via another arm before o1,
+                            # or r1 already crosses end->o2 via another arm after o2,
+                            # the two routes already cross at this intersection; placing
+                            # the branching route on the far side peels off its existing
+                            # through-line without adding a new crossing.
+                            already_crosses = (
+                                any(ix < i1 for ix in arm_nbr_indices.get(o2, {}).get(r2_o, ()))
+                                or any(ix > i2 for ix in arm_nbr_indices.get(o1, {}).get(r1_o, ()))
+                            )
+                            w_branch = 0.05 if already_crosses else 0.5
                             reverse = not firstNode(end)
                             if r1 > r2:
                                 p = p_edge[r2, r1]
                                 reverse = not reverse
                             else:
                                 p = p_edge[r1, r2]
-                            crossings.append((1 - p) * 0.5 if reverse else p * 0.5)
+                            crossings.append((1 - p) * w_branch if reverse else p * w_branch)
 
             if crossings:
                 problem.setObjective(lpSum(crossings))

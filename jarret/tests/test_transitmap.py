@@ -1240,6 +1240,66 @@ def test_sort_routes_keeps_straight_through_arm_crossing_free_on_t_loop():
     assert seq_stem == seq_straight, f"Expected 0 crossings on straight-through arm, got {seq_stem} vs {seq_straight}"
 
 
+def test_sort_routes_discounts_already_crossing_through_branch():
+    """When a route already crosses another at a 4-way intersection, prefer branching on the side avoiding a downstream crossing."""
+    from jarret.util import fullEdge
+
+    # Layout (mirroring Northfield between Parkside=2 and Kumpf=3):
+    #   Route 9:  west(1) -> Parkside(2) -> Kumpf(3) -> east(6)
+    #   Route 19: south(4) -> Parkside(2) -> north(5)   (already crosses route 9 at node 2)
+    #             AND south(4) -> Parkside(2) -> Kumpf(3) -> north_kumpf(7)
+    G = nx.MultiDiGraph()
+    coords = {
+        1: (-200.0, 0.0),    # west
+        2: (0.0, 0.0),       # 4-way intersection (Parkside)
+        3: (200.0, 0.0),     # T-junction (Kumpf)
+        4: (0.0, -200.0),    # south
+        5: (0.0, 200.0),     # north (Parkside)
+        6: (400.0, 0.0),     # east
+        7: (200.0, 200.0),   # north (Kumpf)
+    }
+    for n, (x, y) in coords.items():
+        G.add_node(n, x=x, y=y)
+    for u, v in ((1, 2), (2, 3), (3, 6), (4, 2), (2, 5), (3, 7)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        ls_rev = LineString([coords[v], coords[u]])
+        G.add_edge(v, u, key=0, geom=ls_rev, length=ls_rev.length, terminal=False)
+
+    paths = {
+        "r9": [(1, 2, 0), (2, 3, 0), (3, 6, 0)],
+        "r19_ns": [(4, 2, 0), (2, 5, 0)],
+        "r19_ek": [(4, 2, 0), (2, 3, 0), (3, 7, 0)],
+    }
+    trips_rows = [
+        {"route_id": "9", "trip_id": "t9", "shape_id": "r9"},
+        {"route_id": "19", "trip_id": "t19_a", "shape_id": "r19_ns"},
+        {"route_id": "19", "trip_id": "t19_b", "shape_id": "r19_ek"},
+    ]
+    routes_df = pd.DataFrame([
+        {"route_id": "9", "route_color": "666666"},
+        {"route_id": "19", "route_color": "666666"},
+    ])
+    stops_df = pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.497, "stop_lon": -80.546}])
+    schedule = SimpleNamespace(
+        trips=pd.DataFrame(trips_rows),
+        stop_times=pd.DataFrame(),
+        routes=routes_df,
+        stops=stops_df,
+    )
+
+    tg = TransitGraph(G, paths, schedule)
+    m = SimpleMap(tg)
+
+    # Edge (2, 3, 0) runs west->east, so positive offset = north (above) and negative = south (below).
+    # Route 19 should be placed north (above) route 9 so it exits north at node 3 with 0 crossings.
+    e_shared = fullEdge((2, (2, 3, 0)))
+    offsets = m.graph.edges[e_shared]["offsets"]
+    assert offsets["19"] > offsets["9"], (
+        f"Expected route 19 north of route 9 along shared corridor, got offsets={offsets}"
+    )
+
+
 def test_balance_t_stub_radii_widens_smaller_approach_turn():
     """At an asymmetric dead-end T-stub, the narrower approach turn gets extra_radius to balance both fans."""
     G = nx.MultiDiGraph()
