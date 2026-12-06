@@ -307,12 +307,111 @@ def test_head_to_head_terminal_hub_bridges_both_opposing_bundles(tmp_path):
     assert abs(cx - 540060.0) < 2.0
 
 
+def test_single_route_spur_promotes_to_adjacent_corridor_at_corner(tmp_path):
+    # King St (1 -> 2 -> 3) carries 301, 7, 16; LRT spur (2 -> 4) carries only 301.
+    # Stop sits 2m west of corner 2 on the spur, yet the pill should anchor on King St
+    # perpendicular to King St to span 301, 7, and 16.
+    G = nx.MultiDiGraph()
+    G.add_edge(1, 2, key=0, geom=LineString([(540000.0, 4809800.0), (540000.0, 4810000.0)]))
+    G.add_edge(2, 1, key=0, geom=LineString([(540000.0, 4810000.0), (540000.0, 4809800.0)]))
+    G.add_edge(2, 3, key=0, geom=LineString([(540000.0, 4810000.0), (540000.0, 4810200.0)]))
+    G.add_edge(3, 2, key=0, geom=LineString([(540000.0, 4810200.0), (540000.0, 4810000.0)]))
+    G.add_edge(2, 4, key=0, geom=LineString([(540000.0, 4810000.0), (539800.0, 4810000.0)]))
+    G.add_edge(4, 2, key=0, geom=LineString([(539800.0, 4810000.0), (540000.0, 4810000.0)]))
+
+    paths = {
+        "s_301": [(1, 2, 0), (2, 4, 0)],
+        "s_7": [(1, 2, 0), (2, 3, 0)],
+        "s_16": [(1, 2, 0), (2, 3, 0)],
+    }
+
+    lat, lon = _to_wgs84(539998.0, 4810000.0)
+    feed = _make_feed(
+        stops_rows=[{"stop_id": "s_wps", "stop_name": "Waterloo Public Square Station - Northbound", "stop_lat": lat, "stop_lon": lon}],
+        route_ids=["301", "7", "16"],
+        trip_stops={"301": ["s_wps"], "7": ["s_wps"], "16": ["s_wps"]},
+        shapes_by_route={
+            "301": [(540000.0, 4809800.0), (540000.0, 4810000.0), (539800.0, 4810000.0)],
+            "7": [(540000.0, 4809800.0), (540000.0, 4810200.0)],
+            "16": [(540000.0, 4809800.0), (540000.0, 4810200.0)],
+        },
+    )
+
+    tg = TransitGraph(G, paths, feed)
+    m = SimpleMap(tg, stationRoutes=["301"])
+    out = tmp_path / "wps.geojson"
+    m.renderAsJson(str(out))
+    data = json.loads(out.read_text(encoding="utf-8"))
+    stations = [f for f in data["features"] if f["properties"].get("station")]
+    assert len(stations) == 1
+    st = stations[0]
+    assert set(st["properties"]["routes"]) == {"16", "301", "7"}
+    # Pill should be elongated E-W (perpendicular to N-S King St)
+    ring_utm = [_UTM17(lon_c, lat_c) for lon_c, lat_c in st["geometry"]["coordinates"][0]]
+    minx, miny, maxx, maxy = Polygon(ring_utm).bounds
+    assert (maxx - minx) > (maxy - miny)
+
+
+def test_circular_station_encompasses_four_way_intersection(tmp_path):
+    # 4-way intersection at (540000, 4810000): E-W carries 301 & 7; N-S carries 20 & 34.
+    G = nx.MultiDiGraph()
+    for u, v, p1, p2 in (
+        (1, 2, (539800.0, 4810000.0), (540000.0, 4810000.0)),
+        (2, 3, (540000.0, 4810000.0), (540200.0, 4810000.0)),
+        (4, 2, (540000.0, 4809800.0), (540000.0, 4810000.0)),
+        (2, 5, (540000.0, 4810000.0), (540000.0, 4810200.0)),
+    ):
+        G.add_edge(u, v, key=0, geom=LineString([p1, p2]))
+        G.add_edge(v, u, key=0, geom=LineString([p2, p1]))
+
+    paths = {
+        "s_301": [(1, 2, 0), (2, 3, 0)],
+        "s_7": [(1, 2, 0), (2, 3, 0)],
+        "s_20": [(4, 2, 0), (2, 5, 0)],
+        "s_34": [(4, 2, 0), (2, 5, 0)],
+    }
+
+    lat, lon = _to_wgs84(539970.0, 4810000.0)
+    feed = _make_feed(
+        stops_rows=[{"stop_id": "s_cen", "stop_name": "Central Station - Northbound", "stop_lat": lat, "stop_lon": lon}],
+        route_ids=["301", "7", "20", "34"],
+        trip_stops={"301": ["s_cen"], "7": ["s_cen"], "20": ["s_cen"], "34": ["s_cen"]},
+        shapes_by_route={
+            "301": [(539800.0, 4810000.0), (540200.0, 4810000.0)],
+            "7": [(539800.0, 4810000.0), (540200.0, 4810000.0)],
+            "20": [(540000.0, 4809800.0), (540000.0, 4810200.0)],
+            "34": [(540000.0, 4809800.0), (540000.0, 4810200.0)],
+        },
+    )
+
+    tg = TransitGraph(G, paths, feed)
+    m = SimpleMap(tg, stationRoutes=["301"], circularStations=["Central Station"])
+    out = tmp_path / "central.geojson"
+    m.renderAsJson(str(out))
+    data = json.loads(out.read_text(encoding="utf-8"))
+    stations = [f for f in data["features"] if f["properties"].get("station")]
+    assert len(stations) == 1
+    st = stations[0]
+    assert set(st["properties"]["routes"]) == {"20", "301", "34", "7"}
+    ring_utm = [_UTM17(lon_c, lat_c) for lon_c, lat_c in st["geometry"]["coordinates"][0]]
+    poly = Polygon(ring_utm)
+    minx, miny, maxx, maxy = poly.bounds
+    # Must be circular (equal width and height) and centered near the intersection
+    assert abs((maxx - minx) - (maxy - miny)) < 1.0
+    cx, cy = poly.centroid.coords[0]
+    assert abs(cx - 540000.0) < 5.0
+    assert abs(cy - 4810000.0) < 5.0
+
+
 def test_parse_args_station_routes_default_and_override():
     args_default = parse_args([])
     assert args_default.station_routes == ["301", "302"]
+    assert args_default.circular_stations == ["Central Station"]
 
-    args_custom = parse_args(["--station-routes", "7", "201"])
+    args_custom = parse_args(["--station-routes", "7", "201", "--circular-stations", "Fairway Station"])
     assert args_custom.station_routes == ["7", "201"]
+    assert args_custom.circular_stations == ["Fairway Station"]
 
-    args_empty = parse_args(["--station-routes"])
+    args_empty = parse_args(["--station-routes", "--circular-stations"])
     assert args_empty.station_routes == []
+    assert args_empty.circular_stations == []

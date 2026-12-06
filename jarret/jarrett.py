@@ -1649,6 +1649,13 @@ def parse_args(argv=None):
         help="GTFS route_id values whose stops are rendered as station markers "
         "(default: 301 302; pass --station-routes with no values to disable).",
     )
+    parser.add_argument(
+        "--circular-stations",
+        nargs="*",
+        default=["Central Station"],
+        help="Station names rendered as circular interchange hubs encompassing "
+        "their intersection (default: 'Central Station').",
+    )
     return parser.parse_args(argv)
 
 
@@ -1701,7 +1708,11 @@ def main(argv=None):
     G, shapePaths = unpinchParallelCorridorBridges(G, shapePaths)
     G, shapePaths = mergeColinearPassthroughs(G, shapePaths)
     TG = TransitGraph(G, shapePaths, schedule)
-    M = SimpleMap(TG, stationRoutes=args.station_routes)
+    M = SimpleMap(
+        TG,
+        stationRoutes=args.station_routes,
+        circularStations=args.circular_stations,
+    )
     M.renderAsJson(args.output)
 
 

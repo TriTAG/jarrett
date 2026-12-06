@@ -432,10 +432,15 @@ def _fit_non_crossing_bezier(ptA, dA, ptB, dB, obstacles):
 
 class SimpleMap():
     def __init__(self, transitGraph, thickness=3, spacing=1, minRadius=10,
-                 zoom=15, maxAngle=20., stationRoutes=None):
+                 zoom=15, maxAngle=20., stationRoutes=None, circularStations=None):
         self.graph = transitGraph.graph.copy()
         self.schedule = transitGraph.schedule
         self.stationRoutes = tuple(str(r) for r in stationRoutes) if stationRoutes else ()
+        self.circularStations = (
+            {str(name).strip().lower() for name in circularStations}
+            if circularStations
+            else set()
+        )
         self.route_colors = get_route_colors(self.schedule)
         bb = get_stop_bounding_box(self.schedule)
         latitude = (bb[0] + bb[2]) / 2.
@@ -2098,8 +2103,10 @@ class SimpleMap():
                 best = (dist_to_end, node, nb, fe_opp)
         return None if best is None else best[1:]
 
-    def _build_station_features(self, utm17, edge_centres, seg_geoms, max_snap_dist=500.0):
-        """Build GeoJSON Polygon pill features for stops along ``self.stationRoutes``."""
+    def _build_station_features(
+        self, utm17, edge_centres, seg_geoms, junc_curves=None, max_snap_dist=500.0
+    ):
+        """Build GeoJSON Polygon pill/circle features for stops along ``self.stationRoutes``."""
         if not self.stationRoutes:
             return []
         raw_stops = get_route_stops(self.schedule, self.stationRoutes)
@@ -2136,12 +2143,124 @@ class SimpleMap():
             if not seq:
                 continue
 
-            max_thick_anchor = max(self._getLineThickness(fe_anchor, r) for r in seq)
-            margin = min(
-                (max_thick_anchor / 2.0 + self.spacing) * self.pixelSize,
-                centre_geom.length / 2.0,
-            )
             proj_s = centre_geom.project(cpt)
+
+            # When a single-route spur turns off a richer multi-route corridor right at
+            # the station (e.g. Waterloo Public Square turning off King St), anchor to
+            # the multi-route corridor so the pill spans the connecting bus routes.
+            if len(seq) == 1:
+                best_promo = None
+                for idx, node in enumerate(fe_anchor):
+                    d_end = proj_s if idx == 0 else (centre_geom.length - proj_s)
+                    if d_end > 25.0:
+                        continue
+                    for nb in self.graph.nodes[node].get("order", ()):
+                        fe_nb = fullEdge(nb)
+                        if fe_nb == fe_anchor or fe_nb not in edge_centres:
+                            continue
+                        seq_nb = self.graph.edges[fe_nb]["sequence"]
+                        if len(seq_nb) > len(seq) and (sroutes & set(seq_nb)):
+                            cand = (len(seq_nb), -d_end, fe_nb, edge_centres[fe_nb])
+                            if best_promo is None or cand[:2] > best_promo[:2]:
+                                best_promo = cand
+                if best_promo is not None:
+                    fe_anchor = best_promo[2]
+                    centre_geom = best_promo[3]
+                    ed = self.graph.edges[fe_anchor]
+                    seq = ed["sequence"]
+                    proj_s = centre_geom.project(cpt)
+
+            max_thick_anchor = max(self._getLineThickness(fe_anchor, r) for r in seq)
+            base_cap_radius = (max_thick_anchor / 2.0 + self.spacing) * self.pixelSize
+
+            # Circular interchange marker (e.g. Central Station at King & Victoria)
+            if station["name"].lower() in self.circularStations:
+                best_junc = None
+                for idx, node in enumerate(fe_anchor):
+                    d_end = proj_s if idx == 0 else (centre_geom.length - proj_s)
+                    nbrs = [
+                        nb
+                        for nb in self.graph.nodes[node].get("order", ())
+                        if fullEdge(nb) in edge_centres
+                    ]
+                    if d_end <= 100.0 and len(nbrs) >= 2:
+                        if best_junc is None or d_end < best_junc[0]:
+                            best_junc = (d_end, idx, node, nbrs)
+
+                if best_junc is not None:
+                    _, j_idx, j_node, j_nbrs = best_junc
+                    arm_edges = {fe_anchor}
+                    arm_pts = [
+                        np.array(centre_geom.coords[0 if j_idx == 0 else -1], dtype=float)
+                    ]
+                    all_arm_routes = set(seq)
+                    junc_nodes = {j_node}
+                    for nb in j_nbrs:
+                        fe_nb = fullEdge(nb)
+                        arm_edges.add(fe_nb)
+                        junc_nodes.add(nb)
+                        cg_nb = edge_centres[fe_nb]
+                        arm_pts.append(
+                            np.array(
+                                cg_nb.coords[0 if nb == fe_nb[0] else -1], dtype=float
+                            )
+                        )
+                        all_arm_routes.update(self.graph.edges[fe_nb]["sequence"])
+                    p_center = np.mean(arm_pts, axis=0)
+                    center_pt = Point(p_center)
+
+                    route_min_dists = {}
+                    for fe_arm in arm_edges:
+                        for r in self.graph.edges[fe_arm]["sequence"]:
+                            g = seg_geoms.get((fe_arm, r))
+                            if g is not None:
+                                d = g.distance(center_pt)
+                                if r not in route_min_dists or d < route_min_dists[r]:
+                                    route_min_dists[r] = d
+                    if junc_curves:
+                        for info in junc_curves.values():
+                            if info["A"] in junc_nodes or info["B"] in junc_nodes:
+                                d = info["ls"].distance(center_pt)
+                                for r in (info["routeA"], info["routeB"]):
+                                    if r in all_arm_routes:
+                                        if r not in route_min_dists or d < route_min_dists[r]:
+                                            route_min_dists[r] = d
+
+                    max_r_dist = max(route_min_dists.values(), default=0.0)
+                    circle_radius = max(base_cap_radius, max_r_dist + 0.5 * base_cap_radius)
+                    poly = center_pt.buffer(circle_radius, quad_segs=32)
+                    connected_routes = sorted(all_arm_routes | sroutes)
+                else:
+                    p_center = np.array(centre_geom.interpolate(proj_s).coords[0], dtype=float)
+                    circle_radius = max(base_cap_radius, 0.5 * ed["width"] + 0.5 * base_cap_radius)
+                    poly = Point(p_center).buffer(circle_radius, quad_segs=32)
+                    connected_routes = sorted(set(seq) | sroutes)
+
+                ring_coords = [list(utm17(*c, inverse=True)) for c in poly.exterior.coords]
+                station_features.append(
+                    {
+                        "type": "Feature",
+                        "properties": {
+                            "station": True,
+                            "name": station["name"],
+                            "stop_ids": station["stop_ids"],
+                            "station_routes": station["station_routes"],
+                            "routes": connected_routes,
+                            "stroke": "#1e293b",
+                            "stroke-width": 2,
+                            "stroke-opacity": 1,
+                            "fill": "#ffffff",
+                            "fill-opacity": 1,
+                        },
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [ring_coords],
+                        },
+                    }
+                )
+                continue
+
+            margin = min(base_cap_radius, centre_geom.length / 2.0)
             dead_a = self._is_dead_end_node(fe_anchor[0], seq)
             dead_b = self._is_dead_end_node(fe_anchor[1], seq)
             dead_snap_max = 150.0
@@ -2386,7 +2505,9 @@ class SimpleMap():
                                         "coordinates": coord_list
                                      }})
 
-        features.extend(self._build_station_features(utm17, edge_centres, seg_geoms))
+        features.extend(
+            self._build_station_features(utm17, edge_centres, seg_geoms, junc_curves)
+        )
 
         data = {"type": "FeatureCollection",
                 "features": features}
