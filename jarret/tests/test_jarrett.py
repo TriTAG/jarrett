@@ -5,13 +5,14 @@ from __future__ import annotations
 import networkx as nx
 from shapely.geometry import LineString
 
-from ..jarrett import (
+from ..jarrett import parse_args
+from ..topology import (
     collapseMultiPortalTerminals,
     collapseParallelTransitBypasses,
     collapseRoundabouts,
     collapseTerminalStations,
     mergeColinearPassthroughs,
-    parse_args,
+    normalize_topology,
     prunePathEndDefects,
     pruneShapeEndDefects,
     pruneSpuriousReversals,
@@ -742,3 +743,44 @@ def test_collapse_parallel_transit_bypasses_merges_adjacent_rail_row():
     assert cpaths["r301"] == [(1, 2, 0), (2, 3, 0), (3, 4, 0)]
     assert cpaths["r6"] == paths["r6"]
     assert cpaths["r22"] == paths["r22"]
+
+
+def test_normalize_topology_runs_full_pipeline_in_order():
+    """normalize_topology chains reversal pruning, bypass collapse, and colinear merging through one seam."""
+    # Corridor 1 -- 2 -- 3 -- 4 carries r6 and r22; single-route bypass 2 -- 5 -- 6 -- 3 runs 25m south;
+    # node 7 is a short spurious side bounce off node 2 (40m).
+    g = nx.MultiDiGraph()
+    coords = {
+        1: (-100.0, 0.0),
+        2: (0.0, 0.0),
+        3: (160.0, 0.0),
+        4: (260.0, 0.0),
+        5: (0.0, -25.0),
+        6: (160.0, -25.0),
+        7: (0.0, 40.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(1, 2), (2, 3), (3, 4), (2, 5), (5, 6), (6, 3), (2, 7)]:
+        ls = LineString([coords[u], coords[v]])
+        g.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g.add_edge(v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False)
+
+    straight = LineString([coords[1], coords[4]])
+    clean_lines = {"r6": straight, "r22": straight, "r301": straight}
+    paths = {
+        "r6": [(1, 2, 0), (2, 7, 0), (7, 2, 0), (2, 3, 0), (3, 4, 0)],
+        "r22": [(1, 2, 0), (2, 3, 0), (3, 4, 0)],
+        "r301": [(1, 2, 0), (2, 5, 0), (5, 6, 0), (6, 3, 0), (3, 4, 0)],
+    }
+
+    ng, npaths = normalize_topology(
+        g, paths, raw_linestrings=clean_lines, clean_linestrings=clean_lines
+    )
+
+    # Spurious bounce (2->7->2) is pruned, parallel bypass (5-6) is collapsed, and the remaining
+    # straight corridor 1--2--3--4 collapses cleanly so all 3 shapes share the same normalized path.
+    assert not ng.has_edge(5, 6)
+    assert all((2, 7, 0) not in p and (7, 2, 0) not in p for p in npaths.values())
+    assert npaths["r6"] == npaths["r22"] == npaths["r301"]
+    assert npaths["r6"][0][0] == 1 and npaths["r6"][-1][1] == 4

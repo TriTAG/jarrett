@@ -14,7 +14,7 @@ from shapely.geometry import LineString, Point
 from ..audit import audit_geojson_data
 from ..corridors import LayoutConfig, separate_parallel_corridors
 from ..graph import TransitGraph
-from ..jarrett import mergeColinearPassthroughs, pruneSpuriousReversals
+from ..topology import mergeColinearPassthroughs, pruneSpuriousReversals
 from ..junctions import (
     build_junction_curves,
     build_junction_points,

@@ -4,34 +4,18 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import pickle
 from pathlib import Path
 
 import network_topology as nt
-import networkx as nx
-import numpy as np
 import pyproj
-from shapely.geometry import LineString, Point, Polygon
-from shapely.ops import unary_union
-from shapely.strtree import STRtree
+from shapely.geometry import LineString, Point
 
 from .graph import TransitGraph
 from .gtfs import DEFAULT_CACHE_DIR, DEFAULT_FEED_URLS, get_shape_points, load_feeds
+from .topology import normalize_topology, pruneShapeEndDefects
 from .transitmap import SimpleMap
-from .topology import (
-    collapseMultiPortalTerminals,
-    collapseParallelTransitBypasses,
-    collapseRoundabouts,
-    collapseTerminalStations,
-    mergeColinearPassthroughs,
-    normalize_topology,
-    prunePathEndDefects,
-    pruneShapeEndDefects,
-    pruneSpuriousReversals,
-    unpinchParallelCorridorBridges,
-)
 
 _UTM17_CRS = pyproj.CRS.from_proj4("+proj=utm +zone=17 +ellps=WGS84")
 _WGS84_TO_UTM17 = pyproj.Transformer.from_crs("EPSG:4326", _UTM17_CRS, always_xy=True)
