@@ -12,16 +12,35 @@ import pyproj
 from shapely.geometry import LineString, Point
 
 from ..audit import audit_geojson_data
+from ..corridors import LayoutConfig, separate_parallel_corridors
 from ..graph import TransitGraph
 from ..jarrett import mergeColinearPassthroughs, pruneSpuriousReversals
-from ..transitmap import SimpleMap, _build_junction_points
+from ..junctions import (
+    build_junction_curves,
+    build_junction_points,
+    cubic_bezier_points,
+    curves_strictly_cross,
+    fit_fillet_off_sibling,
+    junction_curve_radius,
+    oriented_offset_curve,
+    resolve_branch_crossings,
+)
+from ..transitmap import SimpleMap
+from ..trimming import (
+    apply_edge_collapses,
+    calc_edge_trim,
+    resolve_corner_overshoots,
+    resolve_pinched_corners,
+    resolve_reversal_trims,
+    slice_edge_geom,
+)
 
 
 def test_zero_gap_junction_returns_none():
     pt = np.array([100.0, 200.0])
     dA = np.array([1.0, 0.0])
     dB = np.array([0.0, 1.0])
-    pts, fallback = _build_junction_points(pt, dA, pt, dB, 10.0, True, np.pi / 2, np.deg2rad(20.0))
+    pts, fallback = build_junction_points(pt, dA, pt, dB, 10.0, True, np.pi / 2, np.deg2rad(20.0))
     assert pts is None
     assert not fallback
 
@@ -31,7 +50,7 @@ def test_clean_right_angle_uses_circular_arc():
     dA = np.array([-1.0, 0.0])
     ptB = np.array([0.0, 20.0])
     dB = np.array([0.0, 1.0])
-    pts, fallback = _build_junction_points(ptA, dA, ptB, dB, 10.0, False, np.pi / 2, np.deg2rad(20.0))
+    pts, fallback = build_junction_points(ptA, dA, ptB, dB, 10.0, False, np.pi / 2, np.deg2rad(20.0))
     assert not fallback
     ls = LineString(pts)
     assert ls.is_simple
@@ -46,7 +65,7 @@ def test_overshooting_corner_falls_back_without_folding():
     ptB = np.array([25.0, 5.0])
     dB = np.array([1.0, 0.2])
     dB = dB / np.linalg.norm(dB)
-    pts, fallback = _build_junction_points(ptA, dA, ptB, dB, 15.0, False, np.deg2rad(165.0), np.deg2rad(20.0))
+    pts, fallback = build_junction_points(ptA, dA, ptB, dB, 15.0, False, np.deg2rad(165.0), np.deg2rad(20.0))
     assert fallback
     ls = LineString(pts)
     assert ls.is_simple
@@ -60,7 +79,7 @@ def test_shallow_s_bend_bezier_is_simple_and_monotonic():
     dA = np.array([-1.0, 0.0])
     ptB = np.array([40.0, 12.0])
     dB = np.array([1.0, 0.0])
-    pts, fallback = _build_junction_points(ptA, dA, ptB, dB, 25.0, False, np.pi, np.deg2rad(20.0))
+    pts, fallback = build_junction_points(ptA, dA, ptB, dB, 25.0, False, np.pi, np.deg2rad(20.0))
     assert fallback
     ls = LineString(pts)
     assert ls.is_simple
@@ -84,9 +103,7 @@ def test_resolve_reversal_trims_synchronizes_parallel_unequal_trims():
     g.add_edge(b1, b2, junction=False, geom=LineString([(0.0, 0.0), (150.0, 30.0)]))
     g.add_edge(a1, b1, junction=True, routes={"6": [0]})
 
-    dummy = SimpleMap.__new__(SimpleMap)
-    dummy.graph = g
-    dummy._resolve_reversal_trims()
+    resolve_reversal_trims(g, LayoutConfig())
 
     assert g.nodes[a1]["trim"] >= 60.0
     assert abs(g.nodes[a1]["trim"] - g.nodes[b1]["trim"]) < 5.0
@@ -120,12 +137,8 @@ def test_calc_edge_trim_accounts_for_shifted_endpoint_after_collapse():
     )
     g.add_edge(a1, b1, junction=True, routes={"8": [("t1", 1)]})
 
-    dummy = SimpleMap.__new__(SimpleMap)
-    dummy.graph = g
-    dummy.minRadius = 10.0
-    dummy.maxAngle = np.deg2rad(20.0)
-
-    trim_b1 = dummy._calcEdgeTrim(b1, g.edges[b1, b2])
+    cfg = LayoutConfig(min_radius=10.0, max_angle=float(np.deg2rad(20.0)))
+    trim_b1 = calc_edge_trim(g, b1, g.edges[b1, b2], cfg)
     # Corner of offset lines y=+20 and x=-20 is at (-20, +20), which is behind b1's start (0, 30);
     # with minRadius=10 setback, b1 needs 0 trim (previously it demanded 40 m).
     assert trim_b1 == 0.0
@@ -155,14 +168,12 @@ def test_apply_edge_collapses_preserves_routes_on_existing_triangle_junction():
     # Pre-existing empty junction edge from an earlier triangle neighbor
     g.add_edge(n_l2, n_r3, junction=True, routes={})
 
-    dummy = SimpleMap.__new__(SimpleMap)
-    dummy.graph = g
-    dummy._apply_edge_collapses([(n_m2, n_m3)])
+    apply_edge_collapses(g, [(n_m2, n_m3)])
 
     assert "301" in g.edges[n_l2, n_r3]["routes"]
 
 
-def test_perpendicular_crossing_over_wide_parallel_corridor_does_not_loop(tmp_path):
+def test_perpendicular_crossing_over_wide_parallel_corridor_does_not_loop():
     """End-to-end Central Station regression: perpendicular routes cross cleanly without looping."""
     utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
     ox, oy = utm17(-80.4981, 43.4529)
@@ -220,13 +231,8 @@ def test_perpendicular_crossing_over_wide_parallel_corridor_does_not_loop(tmp_pa
         stop_times=pd.DataFrame(),
     )
 
-    out_file = tmp_path / "central_regression.geojson"
     tg = TransitGraph(G, paths, schedule)
-    SimpleMap(tg).renderAsJson(str(out_file))
-
-    import json
-
-    geojson = json.loads(out_file.read_text(encoding="utf-8"))
+    geojson = SimpleMap(tg).build_scene().to_geojson()
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected geometric anomalies: {report['anomalies']}"
 
@@ -244,7 +250,7 @@ def test_perpendicular_crossing_over_wide_parallel_corridor_does_not_loop(tmp_pa
     assert max_west_excursion < 30.0, f"Perpendicular route detoured {max_west_excursion:.1f}m west"
 
 
-def test_branch_convergence_straight_and_right_turn_does_not_self_cross(tmp_path):
+def test_branch_convergence_straight_and_right_turn_does_not_self_cross():
     """Route branching straight (shifted) and turning right at a T-junction must not cross itself."""
     import json
     from itertools import combinations
@@ -309,9 +315,7 @@ def test_branch_convergence_straight_and_right_turn_does_not_self_cross(tmp_path
         stop_times=pd.DataFrame(),
     )
 
-    out_file = tmp_path / "branch_301.geojson"
-    SimpleMap(TransitGraph(G, paths, schedule)).renderAsJson(str(out_file))
-    geojson = json.loads(out_file.read_text(encoding="utf-8"))
+    geojson = SimpleMap(TransitGraph(G, paths, schedule)).build_scene().to_geojson()
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 
@@ -325,7 +329,7 @@ def test_branch_convergence_straight_and_right_turn_does_not_self_cross(tmp_path
         assert not l1.crosses(l2), "Route 301 branches crossed each other"
 
 
-def test_branch_convergence_straight_and_wide_turning_bundle_does_not_self_cross(tmp_path):
+def test_branch_convergence_straight_and_wide_turning_bundle_does_not_self_cross():
     """Single-route straight branch meeting a wide multi-route turning bundle must not self-cross."""
     import json
     from itertools import combinations
@@ -390,9 +394,7 @@ def test_branch_convergence_straight_and_wide_turning_bundle_does_not_self_cross
         stop_times=pd.DataFrame(),
     )
 
-    out_file = tmp_path / "branch_91.geojson"
-    SimpleMap(TransitGraph(G, paths, schedule)).renderAsJson(str(out_file))
-    geojson = json.loads(out_file.read_text(encoding="utf-8"))
+    geojson = SimpleMap(TransitGraph(G, paths, schedule)).build_scene().to_geojson()
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 
@@ -407,19 +409,15 @@ def test_branch_convergence_straight_and_wide_turning_bundle_does_not_self_cross
 
 
 def test_thick_route_thickness_includes_all_200_series_route_7_and_ion():
-    dummy = SimpleMap.__new__(SimpleMap)
-    dummy.thickness = 3
-    dummy.spacing = 1
-    dummy.pixelSize = 2.0
-    dummy.totalThickness = (dummy.thickness + dummy.spacing) * dummy.pixelSize
+    cfg = LayoutConfig(thickness=3, spacing=1, pixel_size=2.0)
 
     for route in ("7", "200", "201", "204", "205", "206", "299", "301", "302"):
-        assert dummy._getLineThickness(None, route) == 6
-        assert dummy._getTotalThickness(None, route) == (2 * 3 + 1) * 2.0
+        assert cfg.route_line_thickness(route) == 6
+        assert cfg.route_total_thickness(route) == (2 * 3 + 1) * 2.0
 
     for route in ("6", "20", "29", "303", "91"):
-        assert dummy._getLineThickness(None, route) == 3
-        assert dummy._getTotalThickness(None, route) == dummy.totalThickness
+        assert cfg.route_line_thickness(route) == 3
+        assert cfg.route_total_thickness(route) == cfg.total_thickness
 
 
 def test_obtuse_bend_with_offset_shift_does_not_overtrim_one_leg():
@@ -450,21 +448,15 @@ def test_obtuse_bend_with_offset_shift_does_not_overtrim_one_leg():
     )
     g.add_edge(n_sw1, n_ne1, junction=True, routes={"20": [("t1", 1)]})
 
-    dummy = SimpleMap.__new__(SimpleMap)
-    dummy.graph = g
-    dummy.minRadius = 10.0
-    dummy.maxAngle = np.deg2rad(20.0)
-
-    trim_sw = dummy._calcEdgeTrim(n_sw1, g.edges[n_sw1, n_sw2])
-    trim_ne = dummy._calcEdgeTrim(n_ne1, g.edges[n_ne1, n_ne2])
+    cfg = LayoutConfig(min_radius=10.0, max_angle=float(np.deg2rad(20.0)))
+    trim_sw = calc_edge_trim(g, n_sw1, g.edges[n_sw1, n_sw2], cfg)
+    trim_ne = calc_edge_trim(g, n_ne1, g.edges[n_ne1, n_ne2], cfg)
     assert trim_sw < 20.0, f"SW leg over-trimmed to {trim_sw:.1f}m"
     assert trim_ne > 0.0, "NE leg should share the transition trim"
 
 
-def test_obtuse_crossing_maintains_clearance_around_turning_corner(tmp_path):
+def test_obtuse_crossing_maintains_clearance_around_turning_corner():
     """Route crossing an intersection on a slight bend must not cross or pinch an adjacent turning route."""
-    import json
-
     utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
     ox, oy = utm17(-80.4865, 43.4511)
 
@@ -526,9 +518,7 @@ def test_obtuse_crossing_maintains_clearance_around_turning_corner(tmp_path):
         stop_times=pd.DataFrame(),
     )
 
-    out_file = tmp_path / "frederick_weber.geojson"
-    SimpleMap(TransitGraph(G, paths, schedule)).renderAsJson(str(out_file))
-    geojson = json.loads(out_file.read_text(encoding="utf-8"))
+    geojson = SimpleMap(TransitGraph(G, paths, schedule)).build_scene().to_geojson()
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 
@@ -547,7 +537,7 @@ def test_obtuse_crossing_maintains_clearance_around_turning_corner(tmp_path):
     assert min_dist >= 10.0, f"Route 20 came within {min_dist:.2f}m of Route 1 at corner"
 
 
-def test_pinched_middle_route_widens_smaller_turning_corner(tmp_path):
+def test_pinched_middle_route_widens_smaller_turning_corner():
     """A straight route squeezed between two opposite turning corners widens the smaller turn."""
     import json
 
@@ -617,9 +607,7 @@ def test_pinched_middle_route_widens_smaller_turning_corner(tmp_path):
         stop_times=pd.DataFrame(),
     )
 
-    out_file = tmp_path / "columbia_hagey.geojson"
-    SimpleMap(TransitGraph(G, paths, schedule)).renderAsJson(str(out_file))
-    geojson = json.loads(out_file.read_text(encoding="utf-8"))
+    geojson = SimpleMap(TransitGraph(G, paths, schedule)).build_scene().to_geojson()
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 
@@ -640,7 +628,7 @@ def test_pinched_middle_route_widens_smaller_turning_corner(tmp_path):
     assert min_91_13 >= 10.0, f"Route 91 pinched against Route 13 ({min_91_13:.2f}m)"
 
 
-def test_opposite_turning_corners_widen_smaller_bundle_without_middle_route(tmp_path):
+def test_opposite_turning_corners_widen_smaller_bundle_without_middle_route():
     """Two opposite turning corners at a 4-way intersection widen the smaller corner so they do not overlap."""
     import json
 
@@ -699,9 +687,7 @@ def test_opposite_turning_corners_widen_smaller_bundle_without_middle_route(tmp_
         stop_times=pd.DataFrame(),
     )
 
-    out_file = tmp_path / "opposite_turns.geojson"
-    SimpleMap(TransitGraph(G, paths, schedule)).renderAsJson(str(out_file))
-    geojson = json.loads(out_file.read_text(encoding="utf-8"))
+    geojson = SimpleMap(TransitGraph(G, paths, schedule)).build_scene().to_geojson()
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 
@@ -749,15 +735,14 @@ def test_pinched_corners_ignores_shared_exit_arm_on_y_junction():
     g.add_edge(n_se, n_nw, junction=True, routes={"201": [("t3", 1)]})
     g.add_edge(n_sw, n_nw, junction=True, routes={"76": [("t4", 1)]})
 
-    dummy = SimpleMap.__new__(SimpleMap)
-    dummy.graph = g
-    dummy.minRadius = 10.0
-    dummy.maxAngle = np.deg2rad(20.0)
-    dummy.thickness = 3
-    dummy.spacing = 1
-    dummy.pixelSize = 3.47
-    dummy.totalThickness = 13.87
-    dummy._resolve_pinched_corners()
+    cfg = LayoutConfig(
+        thickness=3,
+        spacing=1,
+        pixel_size=3.47,
+        min_radius=10.0,
+        max_angle=float(np.deg2rad(20.0)),
+    )
+    resolve_pinched_corners(g, cfg)
 
     assert g.edges[n_sw, n_nw].get("extra_radius", 0.0) == 0.0
     assert g.nodes[n_sw]["trim"] == 28.0
@@ -803,36 +788,36 @@ def test_resolve_corner_overshoots_fixes_inner_route_when_simplification_sharpen
     )
     g.add_edge(a2, b2, junction=True, routes={r: [("t", 1)] for r in seq})
 
-    dummy = SimpleMap.__new__(SimpleMap)
-    dummy.graph = g
-    dummy.minRadius = 10.0
-    dummy.maxAngle = np.deg2rad(20.0)
-    dummy.totalThickness = 13.87
-
-    dummy._resolve_corner_overshoots()
+    cfg = LayoutConfig(
+        thickness=3,
+        spacing=1,
+        pixel_size=13.87 / 4.0,
+        min_radius=10.0,
+        max_angle=float(np.deg2rad(20.0)),
+    )
+    resolve_corner_overshoots(g, cfg)
 
     # Both legs should be trimmed further so all 5 routes use concentric circular arcs (used_fallback=False).
     assert g.nodes[a2]["trim"] > 20.0
     assert g.nodes[b2]["trim"] > 20.0
 
-    from ..transitmap import _oriented_offset_curve, _slice_edge_geom
     from ..util import getDirection
 
     node_points, node_dirs = {}, {}
     for edge in (eA, eB):
         u, v = (edge[0], edge), (edge[1], edge)
         ce = g.edges[u, v]
-        trimmed = _slice_edge_geom(ce["geom"], g.nodes[u]["trim"], g.nodes[v]["trim"])
-        centre = trimmed.simplify(dummy.totalThickness / 2.0)
+        trimmed = slice_edge_geom(ce["geom"], g.nodes[u]["trim"], g.nodes[v]["trim"])
+        centre = trimmed.simplify(cfg.total_thickness / 2.0)
         _, node_dirs[u] = getDirection(centre, True)
         _, node_dirs[v] = getDirection(centre, False)
         node_points[u], node_points[v] = {}, {}
         for r in ce["sequence"]:
-            off_ls = _oriented_offset_curve(centre, ce["offsets"][r])
+            off_ls = oriented_offset_curve(centre, ce["offsets"][r])
             node_points[u][r] = off_ls.coords[0]
             node_points[v][r] = off_ls.coords[-1]
 
-    curves = dummy._build_junction_curves(node_points, node_dirs)
+    curves = build_junction_curves(g, node_points, node_dirs, cfg)
     assert len(curves) == 5
     by_route = {info["routeA"]: info for info in curves.values()}
     # All 5 routes must curve smoothly forward (no 2-point backwards stub) with monotonic lengths.
@@ -877,10 +862,7 @@ def test_separate_parallel_corridors_pushes_smaller_path_away_from_wide_bundle()
         width=13.87,
     )
 
-    dummy = SimpleMap.__new__(SimpleMap)
-    dummy.graph = g
-    dummy.totalThickness = 13.87
-    dummy._separate_parallel_corridors()
+    separate_parallel_corridors(g, LayoutConfig(pixel_size=13.87 / 4.0))
 
     wide_geom = g.edges[w1, w2]["geom"]
     small_geom = g.edges[s1, s2]["geom"]
@@ -908,10 +890,7 @@ def test_separate_parallel_corridors_ignores_adjacent_corridor_linked_by_submete
     g.add_edge((1, e_small), (4, e_small), junction=False, geom=LineString([(0.0, 0.0), (200.0, -80.0)]), width=13.87)
     g.add_edge((1, e_other), (5, e_other), junction=False, geom=LineString([(0.0, 0.0), (-200.0, 0.0)]), width=20.0)
 
-    dummy = SimpleMap.__new__(SimpleMap)
-    dummy.graph = g
-    dummy.totalThickness = 13.87
-    dummy._separate_parallel_corridors()
+    separate_parallel_corridors(g, LayoutConfig(pixel_size=13.87 / 4.0))
 
     # Neither the intersection vertex (0, 0) nor the small approach should be pushed away from e_wide.
     small_geom = g.edges[(1, e_small), (4, e_small)]["geom"]
@@ -942,10 +921,7 @@ def test_separate_parallel_corridors_blends_degree2_node_push_without_elbow():
     g.add_edge((5, e_r3), (6, e_r3), junction=False,
                geom=LineString([(20.9, 117.1), (-7.7, 123.7)]), width=24.3)
 
-    dummy = SimpleMap.__new__(SimpleMap)
-    dummy.graph = g
-    dummy.totalThickness = 13.87
-    dummy._separate_parallel_corridors()
+    separate_parallel_corridors(g, LayoutConfig(pixel_size=13.87 / 4.0))
 
     geom_r2 = g.edges[(4, e_r2), (5, e_r2)]["geom"]
     # Before fix, an unblended interior point stuck out to x=33.2 while endpoints were at x~18-21.
@@ -969,10 +945,7 @@ def test_separate_parallel_corridors_ignores_short_wide_stub_that_will_collapse(
     g.add_edge((3, e_hwy), (4, e_hwy), junction=False,
                geom=LineString([(-200.0, 0.0), (300.0, 0.0)]), width=24.3)
 
-    dummy = SimpleMap.__new__(SimpleMap)
-    dummy.graph = g
-    dummy.totalThickness = 13.87
-    dummy._separate_parallel_corridors()
+    separate_parallel_corridors(g, LayoutConfig(pixel_size=13.87 / 4.0))
 
     hwy_geom = g.edges[(3, e_hwy), (4, e_hwy)]["geom"]
     assert all(abs(y) < 1e-6 for _, y in hwy_geom.coords)
@@ -1029,19 +1002,16 @@ def test_apply_edge_collapses_preserves_block_turnaround_across_chained_collapse
     assert hub_tids == {"t_in", "t_out"}
     assert ("t_in", "t_out") in hub_junc["block_pairs"]["205"]
 
-    dummy = SimpleMap.__new__(SimpleMap)
-    dummy.graph = tg.graph
-
     # Collapse e1 (inbound approach to hub): turnaround must survive on (2, e0) <-> (3, e2).
-    dummy._apply_edge_collapses([((2, e1), (3, e1))])
-    assert "205" in dummy.graph.edges[(2, e0), (3, e2)]["routes"]
+    apply_edge_collapses(tg.graph, [((2, e1), (3, e1))])
+    assert "205" in tg.graph.edges[(2, e0), (3, e2)]["routes"]
     # Unrelated branch e_other (t_other) must NOT be falsely linked to outbound e2.
-    assert "205" not in dummy.graph.edges[(2, e_other), (3, e2)]["routes"]
+    assert "205" not in tg.graph.edges[(2, e_other), (3, e2)]["routes"]
 
     # Collapse e2 (outbound departure from hub): turnaround must STILL survive on (2, e0) <-> (4, e3).
-    dummy._apply_edge_collapses([((3, e2), (4, e2))])
-    assert "205" in dummy.graph.edges[(2, e0), (4, e3)]["routes"]
-    assert "205" not in dummy.graph.edges[(2, e_other), (4, e3)]["routes"]
+    apply_edge_collapses(tg.graph, [((3, e2), (4, e2))])
+    assert "205" in tg.graph.edges[(2, e0), (4, e3)]["routes"]
+    assert "205" not in tg.graph.edges[(2, e_other), (4, e3)]["routes"]
 
 
 def test_link_head_to_tail_ends_closes_interlined_loop_and_survives_collapse():
@@ -1097,10 +1067,8 @@ def test_link_head_to_tail_ends_closes_interlined_loop_and_survives_collapse():
     assert not tg._is_dangling_end("36", (3, e2))
 
     # Collapsing short approach edge e1 must preserve route 36 on the merged junction.
-    dummy = SimpleMap.__new__(SimpleMap)
-    dummy.graph = tg.graph
-    dummy._apply_edge_collapses([((2, e1), (3, e1))])
-    assert "36" in dummy.graph.edges[(2, e0), (3, e2)]["routes"]
+    apply_edge_collapses(tg.graph, [((2, e1), (3, e1))])
+    assert "36" in tg.graph.edges[(2, e0), (3, e2)]["routes"]
 
 
 def test_sort_routes_pushes_loop_crossings_to_branching_point():
@@ -1187,17 +1155,17 @@ def test_junction_curve_radius_skips_nesting_for_crossing_routes():
     base_r = 10.0
 
     for r in ("A", "B", "C", "D"):
-        rad = SimpleMap._junction_curve_radius(edgeA, edgeB, 0.0, 0.0, idxA, idxB, pairs, r, r, base_r)
+        rad = junction_curve_radius(edgeA, edgeB, 0.0, 0.0, idxA, idxB, pairs, r, r, base_r)
         assert rad == base_r, f"Crossing route {r} should keep base_r={base_r}, got {rad}"
 
     # Non-crossing outer route E keeps nested radius base_r + 40.0.
-    rad_e = SimpleMap._junction_curve_radius(edgeA, edgeB, 0.0, 0.0, idxA, idxB, pairs, "E", "E", base_r)
+    rad_e = junction_curve_radius(edgeA, edgeB, 0.0, 0.0, idxA, idxB, pairs, "E", "E", base_r)
     assert rad_e == base_r + 40.0
 
     # Normal parallel non-crossing turn keeps nested radii for all routes.
     idxB_par = dict(idxA)
     for r, off in edgeA["offsets"].items():
-        rad = SimpleMap._junction_curve_radius(edgeA, edgeA, 0.0, 0.0, idxA, idxB_par, pairs, r, r, base_r)
+        rad = junction_curve_radius(edgeA, edgeA, 0.0, 0.0, idxA, idxB_par, pairs, r, r, base_r)
         assert rad == base_r + off
 
 
@@ -1230,13 +1198,9 @@ def test_calc_edge_trim_keeps_corner_trim_for_wide_121deg_turn():
     )
     g.add_edge(nA, nB, junction=True, routes={"201": [("t1", 1)], "203": [("t2", 1)]})
 
-    dummy = SimpleMap.__new__(SimpleMap)
-    dummy.graph = g
-    dummy.minRadius = 10.0
-    dummy.maxAngle = np.radians(15.0)
-
-    trimA = dummy._calcEdgeTrim(nA, g.edges[(1, eA), nA])
-    trimB = dummy._calcEdgeTrim(nB, g.edges[nB, (3, eB)])
+    cfg = LayoutConfig(min_radius=10.0, max_angle=float(np.radians(15.0)))
+    trimA = calc_edge_trim(g, nA, g.edges[(1, eA), nA], cfg)
+    trimB = calc_edge_trim(g, nB, g.edges[nB, (3, eB)], cfg)
     # Both outermost reversing routes require substantial corner trims (> 40 m), not ~10 m straight fallback.
     assert trimA > 40.0, f"Expected full corner trim on A (>40m), got {trimA:.1f}m"
     assert trimB > 40.0, f"Expected full corner trim on B (>40m), got {trimB:.1f}m"
@@ -1244,8 +1208,6 @@ def test_calc_edge_trim_keeps_corner_trim_for_wide_121deg_turn():
 
 def test_resolve_branch_crossings_ignores_topologically_crossing_peers():
     """A turning branch on a reversing junction avoids self-crossing even while crossing peer routes."""
-    from jarret.transitmap import _curves_strictly_cross, _cubic_bezier_points
-
     e_stem = (1, 2, 0)
     e_straight = (2, 3, 0)
     e_turn = (2, 4, 0)
@@ -1270,7 +1232,7 @@ def test_resolve_branch_crossings_ignores_topologically_crossing_peers():
     # Straight-through curve leans slightly right to (35, 160).
     ptB_str = np.array([35.0, 160.0])
     dB_str = np.array([0.1, 0.995])
-    pts_str = _cubic_bezier_points(ptA_b, ptA_b + np.array([0.0, 56.0]), ptB_str - 56.0 * dB_str, ptB_str)
+    pts_str = cubic_bezier_points(ptA_b, ptA_b + np.array([0.0, 56.0]), ptB_str - 56.0 * dB_str, ptB_str)
 
     # Turning curve goes straight up along x=15 to y=120 then right to (120, 130) -> crosses pts_str!
     ptB_turn = np.array([120.0, 130.0])
@@ -1338,22 +1300,17 @@ def test_resolve_branch_crossings_ignores_topologically_crossing_peers():
             "n_routes": 2,
         },
     }
-    assert _curves_strictly_cross(junc_curves[k_str]["ls"], junc_curves[k_turn]["ls"])
+    assert curves_strictly_cross(junc_curves[k_str]["ls"], junc_curves[k_turn]["ls"])
 
-    dummy = SimpleMap.__new__(SimpleMap)
-    dummy.graph = g
-    dummy.minRadius = 10.0
-    dummy._resolve_branch_crossings(junc_curves, {})
+    resolve_branch_crossings(g, junc_curves, {}, LayoutConfig(min_radius=10.0))
 
-    assert not _curves_strictly_cross(junc_curves[k_str]["ls"], junc_curves[k_turn]["ls"])
+    assert not curves_strictly_cross(junc_curves[k_str]["ls"], junc_curves[k_turn]["ls"])
     # Both turning branches should preserve a tight circular arc (used_fallback=False).
     assert not junc_curves[k_turn]["used_fallback"]
 
 
 def test_resolve_branch_crossings_respects_parallel_same_junction_neighbor():
     """Refitting a Bézier away from a branching neighbor must not crowd its parallel same-junction neighbor."""
-    from jarret.transitmap import _cubic_bezier_points
-
     eA = (1, 2, 0)
     eB = (2, 3, 0)
     eTurn = (2, 4, 0)
@@ -1388,7 +1345,7 @@ def test_resolve_branch_crossings_respects_parallel_same_junction_neighbor():
 
     def _init_bez(p0, p3):
         chord_len = float(np.linalg.norm(p3 - p0))
-        pts = _cubic_bezier_points(p0, p0 + 0.35 * chord_len * (-dA), p3 - 0.35 * chord_len * dB, p3, steps=10)
+        pts = cubic_bezier_points(p0, p0 + 0.35 * chord_len * (-dA), p3 - 0.35 * chord_len * dB, p3, steps=10)
         return pts, LineString(pts)
 
     pts_29, ls_29 = _init_bez(ptA_29, ptB_29)
@@ -1421,14 +1378,8 @@ def test_resolve_branch_crossings_respects_parallel_same_junction_neighbor():
         },
     }
 
-    dummy = SimpleMap.__new__(SimpleMap)
-    dummy.graph = g
-    dummy.minRadius = 10.0
-    dummy.thickness = 3
-    dummy.spacing = 1
-    dummy.pixelSize = 3.5
-    dummy.totalThickness = 14.0
-    dummy._resolve_branch_crossings(junc_curves, {})
+    cfg = LayoutConfig(thickness=3, spacing=1, pixel_size=3.5, min_radius=10.0)
+    resolve_branch_crossings(g, junc_curves, {}, cfg)
 
     gap_13_29 = junc_curves[k_13]["ls"].distance(junc_curves[k_29]["ls"])
     # Before fix, pushing 29 away from 202 ignored 13 and crushed gap_13_29 to ~4.5m;
@@ -1438,28 +1389,26 @@ def test_resolve_branch_crossings_respects_parallel_same_junction_neighbor():
 
 def test_fit_fillet_off_sibling_handles_two_sided_branch_at_min_radius():
     """Both north and south branches peeling off a curved straight-through sibling get min-radius fillets."""
-    from jarret.transitmap import _curves_strictly_cross, _cubic_bezier_points, _fit_fillet_off_sibling
-
     # Gently curved north-south straight-through sibling from (0, 0) to (10, 200).
     pt_s = np.array([0.0, 0.0])
     pt_n = np.array([10.0, 200.0])
-    str_pts = _cubic_bezier_points(pt_s, np.array([0.0, 70.0]), np.array([10.0, 130.0]), pt_n)
+    str_pts = cubic_bezier_points(pt_s, np.array([0.0, 70.0]), np.array([10.0, 130.0]), pt_n)
     str_ls = LineString(str_pts)
 
     # Eastbound branch approaching from (120, 100) along (-1, 0) (so dB = (1, 0)).
     pt_e = np.array([120.0, 100.0])
     dB = np.array([1.0, 0.0])
 
-    fillet_s = _fit_fillet_off_sibling(str_pts, pt_e, dB, radius=10.0)
-    fillet_n = _fit_fillet_off_sibling(list(reversed(str_pts)), pt_e, dB, radius=10.0)
+    fillet_s = fit_fillet_off_sibling(str_pts, pt_e, dB, radius=10.0)
+    fillet_n = fit_fillet_off_sibling(list(reversed(str_pts)), pt_e, dB, radius=10.0)
     assert fillet_s is not None and fillet_n is not None
-    assert not _curves_strictly_cross(fillet_s[1], str_ls)
-    assert not _curves_strictly_cross(fillet_n[1], str_ls)
+    assert not curves_strictly_cross(fillet_s[1], str_ls)
+    assert not curves_strictly_cross(fillet_n[1], str_ls)
     assert not fillet_s[1].crosses(fillet_n[1])
 
     # Tight clearance (dist_b = 4m < minRadius setback): still fits a smaller non-crossing circular fillet.
     pt_tight = np.array([9.0, 100.0])
-    fillet_tight = _fit_fillet_off_sibling(str_pts, pt_tight, dB, radius=10.0)
+    fillet_tight = fit_fillet_off_sibling(str_pts, pt_tight, dB, radius=10.0)
     assert fillet_tight is not None
     assert not LineString(fillet_tight[0][1:]).crosses(str_ls)
 
@@ -1480,13 +1429,9 @@ def test_calc_edge_trim_scales_longitudinal_span_for_large_s_curve_jog():
     g.add_edge(nB, (4, eB), junction=False, geom=LineString([(206.0, 0.0), (406.0, 0.0)]), offsets={"201": 0.0})
     g.add_edge(nA, nB, junction=True, routes={"201": [("t1", 1)]})
 
-    dummy = SimpleMap.__new__(SimpleMap)
-    dummy.graph = g
-    dummy.minRadius = 10.0
-    dummy.maxAngle = np.radians(15.0)
-
-    trimA = dummy._calcEdgeTrim(nA, g.edges[(1, eA), nA])
-    trimB = dummy._calcEdgeTrim(nB, g.edges[nB, (4, eB)])
+    cfg = LayoutConfig(min_radius=10.0, max_angle=float(np.radians(15.0)))
+    trimA = calc_edge_trim(g, nA, g.edges[(1, eA), nA], cfg)
+    trimB = calc_edge_trim(g, nB, g.edges[nB, (4, eB)], cfg)
     # Total longitudinal span (6 + trimA + trimB) should be ~2.5 * lat_shift (>= 80 m) for a 34 m jog.
     assert 6.0 + trimA + trimB >= 80.0, f"Expected >= 80m S-curve span, got {6.0 + trimA + trimB:.1f}m"
 
@@ -1648,10 +1593,8 @@ def test_balance_t_stub_radii_widens_smaller_approach_turn():
     assert north_junc.get("extra_radius", 0.0) == 0.0
 
 
-def test_rendered_junction_curves_include_route_and_junction_metadata(tmp_path):
+def test_rendered_junction_curves_include_route_and_junction_metadata():
     """Rendered curves and corners include route metadata, junction=True, and route stroke color."""
-    import json
-
     utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
     ox, oy = utm17(-80.52, 43.46)
     coords = {
@@ -1682,10 +1625,13 @@ def test_rendered_junction_curves_include_route_and_junction_metadata(tmp_path):
         stop_times=pd.DataFrame(),
     )
 
-    out_file = tmp_path / "corner_meta.geojson"
-    SimpleMap(TransitGraph(G, paths, schedule)).renderAsJson(str(out_file))
-    geojson = json.loads(out_file.read_text(encoding="utf-8"))
+    scene = SimpleMap(TransitGraph(G, paths, schedule)).build_scene()
+    assert len(scene.strokes) == 2
+    assert len(scene.junctions) == 1
+    assert scene.junctions[0].route == "7"
+    assert scene.junctions[0].stroke_color.lower() == "#009933"
 
+    geojson = scene.to_geojson()
     junc_feats = [f for f in geojson["features"] if f["properties"].get("junction") is True]
     seg_feats = [f for f in geojson["features"] if not f["properties"].get("junction")]
     assert len(seg_feats) == 2

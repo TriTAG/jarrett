@@ -4,16 +4,7 @@ import json
 import numpy as np
 from shapely.geometry import Point, LineString
 import networkx as nx
-from .corridors import (
-    LayoutConfig,
-    _densify_coords,
-    _tangent_at_dist,
-    find_offsets,
-    junction_route_pairs as _junction_route_pairs,
-    layout_corridors,
-    separate_parallel_corridors,
-    sort_routes,
-)
+from .corridors import LayoutConfig, layout_corridors
 from .gtfs import (
     get_route_colors,
     get_route_stops,
@@ -30,36 +21,15 @@ from .scene import (
     group_station_stops as _group_station_stops,
     index_stops_by_canonical_key,
     make_utm_projector,
-    normalize_station_name as _normalize_station_name,
 )
 from .junctions import (
-    _cross2d,
-    are_non_crossing_at_node,
     build_junction_curves,
-    build_junction_points as _build_junction_points,
-    cubic_bezier_points as _cubic_bezier_points,
-    curves_strictly_cross as _curves_strictly_cross,
-    curves_topologically_cross,
-    fit_fillet_off_sibling as _fit_fillet_off_sibling,
-    junction_curve_radius,
     oriented_offset_curve as _oriented_offset_curve,
     resolve_branch_crossings,
     split_polyline_midpoint as _split_polyline_midpoint,
-    target_curve_spacing,
 )
-from .trimming import (
-    apply_edge_collapses,
-    balance_t_stub_radii,
-    calc_edge_trim,
-    resolve_branch_clearances,
-    resolve_corner_overshoots,
-    resolve_pinched_corners,
-    resolve_reversal_trims,
-    run_trim_collapses,
-    slice_edge_geom as _slice_edge_geom,
-    trim_and_collapse_edges,
-)
-from .util import firstNode, fullEdge, getDirection
+from .trimming import trim_and_collapse_edges
+from .util import fullEdge, getDirection
 
 
 class SimpleMap():
@@ -111,27 +81,7 @@ class SimpleMap():
                 self.graph.edges[edge]['geom'] = self.graph.edges[edge]['geom'].simplify(self.totalThickness / 2.)
         self._align_along_route_station_terminals()
         layout_corridors(self.graph, self.route_colors, self.config)
-        self._collapseEdges()
-
-    def _layout_config(self) -> LayoutConfig:
-        cfg = getattr(self, "config", None)
-        if cfg is not None:
-            return cfg
-        thickness = getattr(self, "thickness", 3)
-        spacing = getattr(self, "spacing", 1)
-        if hasattr(self, "pixelSize"):
-            pixel_size = self.pixelSize
-        elif hasattr(self, "totalThickness"):
-            pixel_size = self.totalThickness / (thickness + spacing)
-        else:
-            pixel_size = 1.0
-        return LayoutConfig(
-            thickness=thickness,
-            spacing=spacing,
-            pixel_size=pixel_size,
-            min_radius=getattr(self, "minRadius", 10),
-            max_angle=float(getattr(self, "maxAngle", np.deg2rad(20.0))),
-        )
+        trim_and_collapse_edges(self.graph, self.config)
 
     def _get_all_stops_by_key(self):
         if self._all_stops_by_key is None:
@@ -353,80 +303,6 @@ class SimpleMap():
                         )
                         junc_h.setdefault("interlines", {})[il_new] = cnt
 
-    def _sortRoutes(self, timeLimit=30):
-        return sort_routes(self.graph, self.route_colors, self._layout_config(), time_limit=timeLimit)
-
-    @staticmethod
-    def _isThickRoute(route):
-        return LayoutConfig.is_thick_route(route)
-
-    def _getTotalThickness(self, edge, route):
-        return self._layout_config().route_total_thickness(route)
-
-    def _getLineThickness(self, edge, route):
-        return self._layout_config().route_line_thickness(route)
-
-    def _findOffsets(self):
-        find_offsets(self.graph, self._layout_config())
-
-    @staticmethod
-    def _densify_coords(coords, max_seg=25.0):
-        return _densify_coords(coords, max_seg=max_seg)
-
-    @staticmethod
-    def _tangent_at_dist(geom, dist):
-        return _tangent_at_dist(geom, dist)
-
-    def _separate_parallel_corridors(self):
-        separate_parallel_corridors(self.graph, self._layout_config())
-
-    def _apply_edge_collapses(self, toKill):
-        apply_edge_collapses(self.graph, toKill)
-
-    def _run_trim_collapses(self):
-        run_trim_collapses(self.graph, self._layout_config())
-
-    def _resolve_reversal_trims(self):
-        resolve_reversal_trims(self.graph, self._layout_config())
-
-    def _are_non_crossing_at_node(self, node, r1, o1, r2, o2):
-        return are_non_crossing_at_node(self.graph, node, r1, o1, r2, o2)
-
-    def _target_curve_spacing(self, node, r1, r2):
-        return target_curve_spacing(self.graph, node, r1, r2, self._layout_config())
-
-    def _resolve_branch_clearances(self):
-        resolve_branch_clearances(self.graph, self._layout_config())
-
-    def _resolve_pinched_corners(self):
-        resolve_pinched_corners(self.graph, self._layout_config())
-
-    def _resolve_corner_overshoots(self):
-        resolve_corner_overshoots(self.graph, self._layout_config())
-
-    def _balance_t_stub_radii(self):
-        balance_t_stub_radii(self.graph, self._layout_config())
-
-    def _collapseEdges(self):
-        trim_and_collapse_edges(self.graph, self._layout_config())
-
-    def _calcEdgeTrim(self, A, currentEdge):
-        return calc_edge_trim(self.graph, A, currentEdge, self._layout_config())
-
-    @staticmethod
-    def _junction_curve_radius(edgeA, edgeB, offsetA0, offsetB0, idxA, idxB, pair_list, rA, rB, base_r):
-        return junction_curve_radius(edgeA, edgeB, offsetA0, offsetB0, idxA, idxB, pair_list, rA, rB, base_r)
-
-    def _build_junction_curves(self, node_points, node_dirs):
-        return build_junction_curves(self.graph, node_points, node_dirs, self._layout_config())
-
-    @staticmethod
-    def _curves_topologically_cross(info1, info2):
-        return curves_topologically_cross(info1, info2)
-
-    def _resolve_branch_crossings(self, junc_curves, seg_geoms):
-        resolve_branch_crossings(self.graph, junc_curves, seg_geoms, self._layout_config())
-
     def _continuing_routes_at_node(self, node, routes):
         """Return subset of *routes* that continue through any junction incident to *node*."""
         return _scene_continuing_routes_at_node(self.graph, node, routes)
@@ -467,14 +343,14 @@ class SimpleMap():
                             route=route,
                             geometry=geom,
                             stroke_color="#" + route_color,
-                            stroke_width=self._getLineThickness(edge, route),
+                            stroke_width=self.config.route_line_thickness(route),
                             stroke_opacity=1,
                             sides=sides_str,
                         )
                     )
 
-        junc_curves = self._build_junction_curves(node_points, node_dirs)
-        self._resolve_branch_crossings(junc_curves, seg_geoms)
+        junc_curves = build_junction_curves(self.graph, node_points, node_dirs, self.config)
+        resolve_branch_crossings(self.graph, junc_curves, seg_geoms, self.config)
 
         for _, info in junc_curves.items():
             rA, rB = info["routeA"], info["routeB"]
@@ -484,8 +360,8 @@ class SimpleMap():
                 continue
             colorA = self.route_colors.get(rA, "666666")
             colorB = self.route_colors.get(rB, "666666")
-            thickA = self._getLineThickness(info["edgeA"], rA)
-            thickB = self._getLineThickness(info["edgeB"], rB)
+            thickA = self.config.route_line_thickness(rA)
+            thickB = self.config.route_line_thickness(rB)
             interline = (rA, rB) if info["is_interline"] else None
             if not info["is_interline"] or rA == rB:
                 junctions.append(
@@ -534,7 +410,7 @@ class SimpleMap():
             seg_geoms=seg_geoms,
             junc_curves=junc_curves,
             route_colors=self.route_colors,
-            line_thickness_fn=self._getLineThickness,
+            line_thickness_fn=lambda _edge, r: self.config.route_line_thickness(r),
             pixel_size=self.pixelSize,
             spacing=self.spacing,
             total_thickness=self.totalThickness,
