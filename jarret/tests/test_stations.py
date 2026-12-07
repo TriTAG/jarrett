@@ -8,12 +8,13 @@ import gtfs_kit as gk
 import networkx as nx
 import pandas as pd
 import pyproj
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString
 
 from ..graph import TransitGraph
 from ..gtfs import get_parent_stations
 from ..jarrett import parse_args
-from ..transitmap import SimpleMap, _group_station_stops, _normalize_station_name
+from ..scene import group_station_stops, normalize_station_name
+from ..transitmap import SimpleMap
 
 _UTM17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
 
@@ -92,10 +93,18 @@ def _make_feed(stops_rows, route_ids, trip_stops, shapes_by_route):
     )
 
 
+def _scene_route_lines(scene, route: str) -> list[LineString]:
+    return [
+        item.geometry
+        for item in (*scene.strokes, *scene.junctions)
+        if item.route == route
+    ]
+
+
 def test_normalize_and_group_station_stops():
-    assert _normalize_station_name("Allen Station - Northbound") == "Allen Station"
-    assert _normalize_station_name("Allen Station - Southbound") == "Allen Station"
-    assert _normalize_station_name("Fairway Station") == "Fairway Station"
+    assert normalize_station_name("Allen Station - Northbound") == "Allen Station"
+    assert normalize_station_name("Allen Station - Southbound") == "Allen Station"
+    assert normalize_station_name("Fairway Station") == "Fairway Station"
 
     lat1, lon1 = _to_wgs84(540000.0, 4810000.0)
     lat2, lon2 = _to_wgs84(540010.0, 4810005.0)
@@ -105,7 +114,7 @@ def test_normalize_and_group_station_stops():
         {"stop_id": "6117", "stop_name": "Allen Station - Northbound", "stop_lat": lat2, "stop_lon": lon2, "parent_station": None, "routes": ["301"]},
         {"stop_id": "9999", "stop_name": "Allen Station - Northbound", "stop_lat": lat3, "stop_lon": lon3, "parent_station": None, "routes": ["301"]},
     ]
-    grouped = _group_station_stops(raw, _UTM17, max_cluster_dist=250.0)
+    grouped = group_station_stops(raw, _UTM17, max_cluster_dist=250.0)
     assert len(grouped) == 2
     assert grouped[0]["stop_ids"] == ["6007", "6117"]
     assert grouped[1]["stop_ids"] == ["9999"]
@@ -150,36 +159,37 @@ def test_station_pill_spans_shared_corridor_and_adjacent_parallel_routes(tmp_pat
 
     tg = TransitGraph(G, paths, feed)
     # Disabled by default
-    m_off = SimpleMap(tg)
-    out_off = tmp_path / "off.geojson"
-    m_off.renderAsJson(str(out_off))
-    data_off = json.loads(out_off.read_text(encoding="utf-8"))
-    assert [f for f in data_off["features"] if f["properties"].get("station")] == []
+    scene_off = SimpleMap(tg).build_scene()
+    assert scene_off.stations == []
 
     # Enabled for route 301
     m_on = SimpleMap(tg, stationRoutes=["301"])
+    scene_on = m_on.build_scene()
+    assert len(scene_on.stations) == 1
+    st = scene_on.stations[0]
+    assert st.name == "Central Station"
+    assert st.station_routes == ["301"]
+    assert st.routes == ["22", "301", "7"]
+    assert "99" not in st.routes
+    assert st.fill_color == "#ffffff"
+    assert st.polygon.is_valid
+    minx, miny, maxx, maxy = st.polygon.bounds
+    # Pill should be elongated perpendicular (y-span > x-span) across the east-west lines
+    assert (maxy - miny) > (maxx - minx)
+
+    # Outer GeoJSON export seam (renderAsJson -> file)
     out_on = tmp_path / "on.geojson"
     m_on.renderAsJson(str(out_on))
     data_on = json.loads(out_on.read_text(encoding="utf-8"))
-    stations = [f for f in data_on["features"] if f["properties"].get("station")]
-    assert len(stations) == 1
-    st = stations[0]
-    assert st["geometry"]["type"] == "Polygon"
-    assert st["properties"]["name"] == "Central Station"
-    assert st["properties"]["station_routes"] == ["301"]
-    assert st["properties"]["routes"] == ["22", "301", "7"]
-    assert "99" not in st["properties"]["routes"]
-    assert st["properties"]["fill"] == "#ffffff"
-
-    # Pill should be elongated perpendicular (y-span > x-span) across the east-west lines
-    ring_utm = [_UTM17(lon, lat) for lon, lat in st["geometry"]["coordinates"][0]]
-    poly = Polygon(ring_utm)
-    assert poly.is_valid
-    minx, miny, maxx, maxy = poly.bounds
-    assert (maxy - miny) > (maxx - minx)
+    st_feats = [f for f in data_on["features"] if f["properties"].get("station")]
+    assert len(st_feats) == 1
+    assert st_feats[0]["geometry"]["type"] == "Polygon"
+    assert st_feats[0]["properties"]["name"] == "Central Station"
+    assert st_feats[0]["properties"]["routes"] == ["22", "301", "7"]
+    assert st_feats[0]["properties"]["fill"] == "#ffffff"
 
 
-def test_single_route_station_renders_circular_marker(tmp_path):
+def test_single_route_station_renders_circular_marker():
     G = nx.MultiDiGraph()
     G.add_edge(1, 2, key=0, geom=LineString([(540000.0, 4810000.0), (540400.0, 4810000.0)]))
     G.add_edge(2, 1, key=0, geom=LineString([(540400.0, 4810000.0), (540000.0, 4810000.0)]))
@@ -194,19 +204,14 @@ def test_single_route_station_renders_circular_marker(tmp_path):
     )
 
     tg = TransitGraph(G, paths, feed)
-    m = SimpleMap(tg, stationRoutes=["301"])
-    out = tmp_path / "single.geojson"
-    m.renderAsJson(str(out))
-    data = json.loads(out.read_text(encoding="utf-8"))
-    stations = [f for f in data["features"] if f["properties"].get("station")]
-    assert len(stations) == 1
-    ring_utm = [_UTM17(lon_c, lat_c) for lon_c, lat_c in stations[0]["geometry"]["coordinates"][0]]
-    minx, miny, maxx, maxy = Polygon(ring_utm).bounds
+    scene = SimpleMap(tg, stationRoutes=["301"]).build_scene()
+    assert len(scene.stations) == 1
+    minx, miny, maxx, maxy = scene.stations[0].polygon.bounds
     # Single-line station should be circular (x-span ~= y-span)
     assert abs((maxx - minx) - (maxy - miny)) < 1.0
 
 
-def test_dead_end_terminal_station_snaps_to_stub_tip(tmp_path):
+def test_dead_end_terminal_station_snaps_to_stub_tip():
     # Approach edge (1 -> 2) turns onto a 70m dead-end terminal stub (2 -> 3)
     # where all routes terminate at node 3. Stop coordinates sit near node 2,
     # yet the rendered station pill must snap to the tip at node 3 so lines
@@ -234,19 +239,14 @@ def test_dead_end_terminal_station_snaps_to_stub_tip(tmp_path):
     )
 
     tg = TransitGraph(G, paths, feed)
-    m = SimpleMap(tg, stationRoutes=["302"])
-    out = tmp_path / "terminal.geojson"
-    m.renderAsJson(str(out))
-    data = json.loads(out.read_text(encoding="utf-8"))
-    stations = [f for f in data["features"] if f["properties"].get("station")]
-    assert len(stations) == 1
-    ring_utm = [_UTM17(lon_c, lat_c) for lon_c, lat_c in stations[0]["geometry"]["coordinates"][0]]
-    cx, _ = Polygon(ring_utm).centroid.coords[0]
+    scene = SimpleMap(tg, stationRoutes=["302"]).build_scene()
+    assert len(scene.stations) == 1
+    cx, _ = scene.stations[0].polygon.centroid.coords[0]
     # Pill centroid x should sit at the dead-end tip x = 540070.0, not at x = 540005.0
     assert abs(cx - 540070.0) < 2.0
 
 
-def test_head_to_head_terminal_hub_bridges_both_opposing_bundles(tmp_path):
+def test_head_to_head_terminal_hub_bridges_both_opposing_bundles():
     # Mated platform W (1) -- M (2) -- E (3):
     # Routes 301, 6, 7 arrive from W and terminate at M;
     # Routes 302, 1, 8 arrive from E and terminate at M;
@@ -294,21 +294,16 @@ def test_head_to_head_terminal_hub_bridges_both_opposing_bundles(tmp_path):
     )
 
     tg = TransitGraph(G, paths, feed)
-    m = SimpleMap(tg, stationRoutes=["301", "302"])
-    out = tmp_path / "hub.geojson"
-    m.renderAsJson(str(out))
-    data = json.loads(out.read_text(encoding="utf-8"))
-    stations = [f for f in data["features"] if f["properties"].get("station")]
-    assert len(stations) == 1
-    st = stations[0]
-    assert set(st["properties"]["routes"]) == {"1", "14", "301", "302", "6", "7", "8"}
-    ring_utm = [_UTM17(lon_c, lat_c) for lon_c, lat_c in st["geometry"]["coordinates"][0]]
-    cx, _ = Polygon(ring_utm).centroid.coords[0]
+    scene = SimpleMap(tg, stationRoutes=["301", "302"]).build_scene()
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    assert set(st.routes) == {"1", "14", "301", "302", "6", "7", "8"}
+    cx, _ = st.polygon.centroid.coords[0]
     # Pill centroid x should sit at the central hub M (x = 540060.0), not at x = 540010.0
     assert abs(cx - 540060.0) < 2.0
 
 
-def test_single_route_spur_promotes_to_adjacent_corridor_at_corner(tmp_path):
+def test_single_route_spur_promotes_to_adjacent_corridor_at_corner():
     # King St (1 -> 2 -> 3) carries 301, 7, 16; LRT spur (2 -> 4) carries only 301.
     # Stop sits 2m west of corner 2 on the spur, yet the pill should anchor on King St
     # perpendicular to King St to span 301, 7, and 16.
@@ -339,21 +334,16 @@ def test_single_route_spur_promotes_to_adjacent_corridor_at_corner(tmp_path):
     )
 
     tg = TransitGraph(G, paths, feed)
-    m = SimpleMap(tg, stationRoutes=["301"])
-    out = tmp_path / "wps.geojson"
-    m.renderAsJson(str(out))
-    data = json.loads(out.read_text(encoding="utf-8"))
-    stations = [f for f in data["features"] if f["properties"].get("station")]
-    assert len(stations) == 1
-    st = stations[0]
-    assert set(st["properties"]["routes"]) == {"16", "301", "7"}
+    scene = SimpleMap(tg, stationRoutes=["301"]).build_scene()
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    assert set(st.routes) == {"16", "301", "7"}
     # Pill should be elongated E-W (perpendicular to N-S King St)
-    ring_utm = [_UTM17(lon_c, lat_c) for lon_c, lat_c in st["geometry"]["coordinates"][0]]
-    minx, miny, maxx, maxy = Polygon(ring_utm).bounds
+    minx, miny, maxx, maxy = st.polygon.bounds
     assert (maxx - minx) > (maxy - miny)
 
 
-def test_circular_station_encompasses_four_way_intersection(tmp_path):
+def test_circular_station_encompasses_four_way_intersection():
     # 4-way intersection at (540000, 4810000): E-W carries 301 & 7; N-S carries 20 & 34.
     G = nx.MultiDiGraph()
     for u, v, p1, p2 in (
@@ -386,25 +376,19 @@ def test_circular_station_encompasses_four_way_intersection(tmp_path):
     )
 
     tg = TransitGraph(G, paths, feed)
-    m = SimpleMap(tg, stationRoutes=["301"], circularStations=["Central Station"])
-    out = tmp_path / "central.geojson"
-    m.renderAsJson(str(out))
-    data = json.loads(out.read_text(encoding="utf-8"))
-    stations = [f for f in data["features"] if f["properties"].get("station")]
-    assert len(stations) == 1
-    st = stations[0]
-    assert set(st["properties"]["routes"]) == {"20", "301", "34", "7"}
-    ring_utm = [_UTM17(lon_c, lat_c) for lon_c, lat_c in st["geometry"]["coordinates"][0]]
-    poly = Polygon(ring_utm)
-    minx, miny, maxx, maxy = poly.bounds
+    scene = SimpleMap(tg, stationRoutes=["301"], circularStations=["Central Station"]).build_scene()
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    assert set(st.routes) == {"20", "301", "34", "7"}
+    minx, miny, maxx, maxy = st.polygon.bounds
     # Must be circular (equal width and height) and centered near the intersection
     assert abs((maxx - minx) - (maxy - miny)) < 1.0
-    cx, cy = poly.centroid.coords[0]
+    cx, cy = st.polygon.centroid.coords[0]
     assert abs(cx - 540000.0) < 5.0
     assert abs(cy - 4810000.0) < 5.0
 
 
-def test_same_name_gtfs_bus_stops_bridge_separated_bus_corridor(tmp_path):
+def test_same_name_gtfs_bus_stops_bridge_separated_bus_corridor():
     # Route 301 runs N-S at x = 540000; connecting bus routes 9 and 91 run N-S 60m west
     # (too far for generic adjacency, but GTFS names their stop "Research & Technology Station").
     G = nx.MultiDiGraph()
@@ -436,20 +420,15 @@ def test_same_name_gtfs_bus_stops_bridge_separated_bus_corridor(tmp_path):
     )
 
     tg = TransitGraph(G, paths, feed)
-    m = SimpleMap(tg, stationRoutes=["301"])
-    out = tmp_path / "rt.geojson"
-    m.renderAsJson(str(out))
-    data = json.loads(out.read_text(encoding="utf-8"))
-    stations = [f for f in data["features"] if f["properties"].get("station")]
-    assert len(stations) == 1
-    st = stations[0]
-    assert set(st["properties"]["routes"]) == {"301", "9", "91"}
-    ring_utm = [_UTM17(lon_c, lat_c) for lon_c, lat_c in st["geometry"]["coordinates"][0]]
-    minx, miny, maxx, maxy = Polygon(ring_utm).bounds
+    scene = SimpleMap(tg, stationRoutes=["301"]).build_scene()
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    assert set(st.routes) == {"301", "9", "91"}
+    minx, miny, maxx, maxy = st.polygon.bounds
     assert (maxx - minx) > (maxy - miny)
 
 
-def test_along_route_station_crosses_perpendicular_buses_and_adjusts_terminals(tmp_path):
+def test_along_route_station_crosses_perpendicular_buses_and_adjusts_terminals():
     # Route 301 runs N-S along x = 540000.
     # Perpendicular E-W bus corridors cross 301 at y = 4810000 (route 201, through)
     # and y = 4809970 (route 30, crosses 301 then overshoots 100m east to a dead end).
@@ -489,40 +468,30 @@ def test_along_route_station_crosses_perpendicular_buses_and_adjusts_terminals(t
     )
 
     tg = TransitGraph(G, paths, feed)
-    m = SimpleMap(tg, stationRoutes=["301"], alongRouteStations=["University Of Waterloo Station"])
-    out = tmp_path / "uw.geojson"
-    m.renderAsJson(str(out))
-    data = json.loads(out.read_text(encoding="utf-8"))
+    scene = SimpleMap(
+        tg, stationRoutes=["301"], alongRouteStations=["University Of Waterloo Station"]
+    ).build_scene()
 
-    stations = [f for f in data["features"] if f["properties"].get("station")]
-    assert len(stations) == 1
-    st = stations[0]
-    assert set(st["properties"]["routes"]) == {"201", "30", "301", "9"}
-    ring_utm = [_UTM17(lon_c, lat_c) for lon_c, lat_c in st["geometry"]["coordinates"][0]]
-    poly = Polygon(ring_utm)
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    assert set(st.routes) == {"201", "30", "301", "9"}
+    poly = st.polygon
     minx, miny, maxx, maxy = poly.bounds
     # Pill runs N-S along 301 across all 3 perpendicular bus corridors
     assert (maxy - miny) > (maxx - minx)
 
     # Route 9 should have been extended westward into the pill
-    r9_lines = [
-        LineString([_UTM17(lon_c, lat_c) for lon_c, lat_c in f["geometry"]["coordinates"]])
-        for f in data["features"]
-        if f["geometry"]["type"] == "LineString" and f["properties"].get("route") == "9"
-    ]
+    r9_lines = _scene_route_lines(scene, "9")
     assert any(ls.intersects(poly) for ls in r9_lines)
 
     # Route 30's east dead-end overshoot (reaching x = 540110) should be trimmed back
     r30_max_x = max(
-        _UTM17(lon_c, lat_c)[0]
-        for f in data["features"]
-        if f["geometry"]["type"] == "LineString" and f["properties"].get("route") == "30"
-        for lon_c, lat_c in f["geometry"]["coordinates"]
+        x for ls in _scene_route_lines(scene, "30") for x, _ in ls.coords
     )
     assert r30_max_x < 540025.0
 
 
-def test_dangling_route_overshoot_past_station_is_clipped_into_pill(tmp_path):
+def test_dangling_route_overshoot_past_station_is_clipped_into_pill():
     # Corridor A: route 301 runs N-S along x = 540000 from y = 4809800 to 4810200.
     # Corridor B (25m east): route 26 arrives from south, passes Block Line Station
     # at y = 4810000, and overshoots 50m north to a dead end at y = 4810050.
@@ -548,25 +517,18 @@ def test_dangling_route_overshoot_past_station_is_clipped_into_pill(tmp_path):
     )
 
     tg = TransitGraph(G, paths, feed)
-    m = SimpleMap(tg, stationRoutes=["301"])
-    out = tmp_path / "blockline.geojson"
-    m.renderAsJson(str(out))
-    data = json.loads(out.read_text(encoding="utf-8"))
+    scene = SimpleMap(tg, stationRoutes=["301"]).build_scene()
 
-    stations = [f for f in data["features"] if f["properties"].get("station")]
-    assert len(stations) == 1
-    poly = Polygon([_UTM17(lon_c, lat_c) for lon_c, lat_c in stations[0]["geometry"]["coordinates"][0]])
+    assert len(scene.stations) == 1
+    poly = scene.stations[0].polygon
     r26_max_y = max(
-        _UTM17(lon_c, lat_c)[1]
-        for f in data["features"]
-        if f["geometry"]["type"] == "LineString" and f["properties"].get("route") == "26"
-        for lon_c, lat_c in f["geometry"]["coordinates"]
+        y for ls in _scene_route_lines(scene, "26") for _, y in ls.coords
     )
     # Route 26's north overshoot to y = 4810050 should be clipped cleanly back into the pill (~4810000)
     assert r26_max_y <= poly.bounds[3] + 1.0
 
 
-def test_extra_parent_station_renders_pill_and_ignores_distant_child(tmp_path):
+def test_extra_parent_station_renders_pill_and_ignores_distant_child():
     G = nx.MultiDiGraph()
     G.add_edge(1, 2, key=0, geom=LineString([(540000.0, 4810000.0), (540400.0, 4810000.0)]))
     G.add_edge(2, 1, key=0, geom=LineString([(540400.0, 4810000.0), (540000.0, 4810000.0)]))
@@ -622,25 +584,19 @@ def test_extra_parent_station_renders_pill_and_ignores_distant_child(tmp_path):
     assert len(get_parent_stations(feed, ["place_TBW"])) == 1
 
     tg = TransitGraph(G, paths, feed)
-    m = SimpleMap(tg, extraStations=["The Boardwalk Station"])
-    out = tmp_path / "extra.geojson"
-    m.renderAsJson(str(out))
-    data = json.loads(out.read_text(encoding="utf-8"))
-    stations = [f for f in data["features"] if f["properties"].get("station")]
-    assert len(stations) == 1
-    assert stations[0]["properties"]["name"] == "The Boardwalk Station"
-    assert stations[0]["properties"]["routes"] == ["20", "202"]
+    scene = SimpleMap(tg, extraStations=["The Boardwalk Station"]).build_scene()
+    assert len(scene.stations) == 1
+    assert scene.stations[0].name == "The Boardwalk Station"
+    assert scene.stations[0].routes == ["20", "202"]
 
     # Deduplication when also covered by stationRoutes
-    m_dup = SimpleMap(tg, stationRoutes=["20"], extraStations=["The Boardwalk Station"])
-    out_dup = tmp_path / "extra_dup.geojson"
-    m_dup.renderAsJson(str(out_dup))
-    data_dup = json.loads(out_dup.read_text(encoding="utf-8"))
-    stations_dup = [f for f in data_dup["features"] if f["properties"].get("station")]
-    assert len(stations_dup) == 1
+    scene_dup = SimpleMap(
+        tg, stationRoutes=["20"], extraStations=["The Boardwalk Station"]
+    ).build_scene()
+    assert len(scene_dup.stations) == 1
 
 
-def test_terminal_arrival_edge_preserved_so_terminating_route_reaches_pill(tmp_path):
+def test_terminal_arrival_edge_preserved_so_terminating_route_reaches_pill():
     # Geometry mimicking Sunrise Centre:
     # Approach edge (1 -> 2) turns sharply onto short arrival edge (2 -> 3, 42m) carrying
     # continuing routes (3, 22, 35, 205) plus route 33 which terminates at hub node 3,
@@ -704,24 +660,16 @@ def test_terminal_arrival_edge_preserved_so_terminating_route_reaches_pill(tmp_p
     )
 
     tg = TransitGraph(G, paths, feed)
-    m = SimpleMap(tg, extraStations=["Sunrise Centre"])
-    out = tmp_path / "sunrise.geojson"
-    m.renderAsJson(str(out))
-    data = json.loads(out.read_text(encoding="utf-8"))
+    scene = SimpleMap(tg, extraStations=["Sunrise Centre"]).build_scene()
 
-    stations = [f for f in data["features"] if f["properties"].get("station")]
-    assert len(stations) == 1
-    poly = Polygon([_UTM17(lon_c, lat_c) for lon_c, lat_c in stations[0]["geometry"]["coordinates"][0]])
-    r33_lines = [
-        LineString([_UTM17(lon_c, lat_c) for lon_c, lat_c in f["geometry"]["coordinates"]])
-        for f in data["features"]
-        if f["geometry"]["type"] == "LineString" and f["properties"].get("route") == "33"
-    ]
+    assert len(scene.stations) == 1
+    poly = scene.stations[0].polygon
+    r33_lines = _scene_route_lines(scene, "33")
     assert r33_lines
     assert min(ls.distance(poly) for ls in r33_lines) == 0.0
 
 
-def test_clip_station_overshoots_shifts_nearby_interline_into_pill(tmp_path):
+def test_clip_station_overshoots_shifts_nearby_interline_into_pill():
     # Route 3 runs through Frederick Station pill and hands off to Route 4 just north of the pill.
     # _clip_station_dangling_overshoots must shift the 3<->4 handoff into the pill rather than
     # severing Route 3 and leaving Route 4 disconnected outside the pill.
@@ -754,31 +702,19 @@ def test_clip_station_overshoots_shifts_nearby_interline_into_pill(tmp_path):
     feed.stop_times.loc[feed.stop_times["trip_id"] == "t_4", "departure_time"] = "08:10:00"
 
     tg = TransitGraph(G, paths, feed)
-    m = SimpleMap(tg, stationRoutes=["301"])
-    out = tmp_path / "frederick.geojson"
-    m.renderAsJson(str(out))
-    data = json.loads(out.read_text(encoding="utf-8"))
+    scene = SimpleMap(tg, stationRoutes=["301"]).build_scene()
 
-    stations = [f for f in data["features"] if f["properties"].get("station")]
-    assert len(stations) == 1
-    assert "4" in stations[0]["properties"]["routes"]
-    poly = Polygon([_UTM17(lon_c, lat_c) for lon_c, lat_c in stations[0]["geometry"]["coordinates"][0]])
-    r4_lines = [
-        LineString([_UTM17(lon_c, lat_c) for lon_c, lat_c in f["geometry"]["coordinates"]])
-        for f in data["features"]
-        if f["geometry"]["type"] == "LineString" and f["properties"].get("route") == "4"
-    ]
-    r3_lines = [
-        LineString([_UTM17(lon_c, lat_c) for lon_c, lat_c in f["geometry"]["coordinates"]])
-        for f in data["features"]
-        if f["geometry"]["type"] == "LineString" and f["properties"].get("route") == "3"
-    ]
+    assert len(scene.stations) == 1
+    assert "4" in scene.stations[0].routes
+    poly = scene.stations[0].polygon
+    r4_lines = _scene_route_lines(scene, "4")
+    r3_lines = _scene_route_lines(scene, "3")
     assert r4_lines and r3_lines
     assert min(ls.distance(poly) for ls in r4_lines) == 0.0
     assert min(ls.distance(poly) for ls in r3_lines) == 0.0
 
 
-def test_circular_station_shifts_nearby_interline_handoff_into_hub(tmp_path):
+def test_circular_station_shifts_nearby_interline_handoff_into_hub():
     # Mimics King/University: 4-way intersection at node 2 (540200, 4810000),
     # route 7 north-south, route 12 west up to node 1 (540110, 4810000),
     # route 8 interlining with 12 at node 1 and continuing east through node 2 to node 3.
@@ -836,24 +772,14 @@ def test_circular_station_shifts_nearby_interline_handoff_into_hub(tmp_path):
     feed.stop_times.loc[feed.stop_times["trip_id"] == "t_8", "departure_time"] = "08:10:00"
 
     tg = TransitGraph(G, paths, feed)
-    m = SimpleMap(tg, extraStations=["King/University"], circularStations=["King/University"])
-    out = tmp_path / "ku.geojson"
-    m.renderAsJson(str(out))
-    data = json.loads(out.read_text(encoding="utf-8"))
+    scene = SimpleMap(
+        tg, extraStations=["King/University"], circularStations=["King/University"]
+    ).build_scene()
 
-    stations = [f for f in data["features"] if f["properties"].get("station")]
-    assert len(stations) == 1
-    poly = Polygon([_UTM17(lon_c, lat_c) for lon_c, lat_c in stations[0]["geometry"]["coordinates"][0]])
-    r12_lines = [
-        LineString([_UTM17(lon_c, lat_c) for lon_c, lat_c in f["geometry"]["coordinates"]])
-        for f in data["features"]
-        if f["geometry"]["type"] == "LineString" and f["properties"].get("route") == "12"
-    ]
-    r8_lines = [
-        LineString([_UTM17(lon_c, lat_c) for lon_c, lat_c in f["geometry"]["coordinates"]])
-        for f in data["features"]
-        if f["geometry"]["type"] == "LineString" and f["properties"].get("route") == "8"
-    ]
+    assert len(scene.stations) == 1
+    poly = scene.stations[0].polygon
+    r12_lines = _scene_route_lines(scene, "12")
+    r8_lines = _scene_route_lines(scene, "8")
     assert r12_lines and r8_lines
     assert min(ls.distance(poly) for ls in r12_lines) == 0.0
     assert min(ls.distance(poly) for ls in r8_lines) == 0.0

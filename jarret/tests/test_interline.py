@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 
 import networkx as nx
@@ -50,7 +49,7 @@ def _make_schedule(
     )
 
 
-def test_interline_overlap_trims_redundant_segment_and_aligns_routes(tmp_path):
+def test_interline_overlap_trims_redundant_segment_and_aligns_routes():
     """Opposite-direction overlap stubs (like 12/8 on University Ave) trim to one handoff node."""
     utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
     ox, oy = utm17(-80.5259, 43.4758)
@@ -117,9 +116,7 @@ def test_interline_overlap_trims_redundant_segment_and_aligns_routes(tmp_path):
     off_8 = m.graph.edges[(3, (3, 4, 0)), (4, (3, 4, 0))]["offsets"]["8"]
     assert abs(off_12 - off_8) < 1e-6
 
-    out_file = tmp_path / "interline_overlap.geojson"
-    m.renderAsJson(str(out_file))
-    geojson = json.loads(out_file.read_text(encoding="utf-8"))
+    geojson = m.build_scene().to_geojson()
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 
@@ -180,7 +177,7 @@ def test_interline_multi_edge_overlap_meets_at_intermediate_intersection():
     assert junc.get("interlines"), "Expected interline link at intermediate intersection node 3"
 
 
-def test_interline_same_node_meet_renders_split_colored_junction(tmp_path):
+def test_interline_same_node_meet_renders_split_colored_junction():
     """Two interlined routes meeting at a corner render a smooth split-color junction curve."""
     utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
     ox, oy = utm17(-80.5406, 43.4740)
@@ -213,24 +210,24 @@ def test_interline_same_node_meet_renders_split_colored_junction(tmp_path):
     )
 
     tg = TransitGraph(g, paths, schedule)
-    out_file = tmp_path / "interline_meet.geojson"
-    SimpleMap(tg).renderAsJson(str(out_file))
-    geojson = json.loads(out_file.read_text(encoding="utf-8"))
+    scene = SimpleMap(tg).build_scene()
 
+    il_curves = [j for j in scene.junctions if j.interline is not None]
+    assert len(il_curves) == 2
+    assert {j.stroke_color.upper() for j in il_curves} == {"#FF0000", "#0000FF"}
+    assert {j.route for j in il_curves} == {"13", "19"}
+    # The two planar half-curves meet at the midpoint.
+    assert il_curves[0].geometry.coords[-1] == il_curves[1].geometry.coords[0]
+
+    geojson = scene.to_geojson()
     il_feats = [f for f in geojson["features"] if "interline" in f["properties"]]
     assert len(il_feats) == 2
-    strokes = {f["properties"]["stroke"].upper() for f in il_feats}
-    assert strokes == {"#FF0000", "#0000FF"}
-    routes = {f["properties"]["route"] for f in il_feats}
-    assert routes == {"13", "19"}
     assert all(f["properties"].get("junction") is True for f in il_feats)
-    # The two half-curves meet at the midpoint.
-    assert il_feats[0]["geometry"]["coordinates"][-1] == il_feats[1]["geometry"]["coordinates"][0]
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 
 
-def test_interline_gap_bridges_short_unserved_segment(tmp_path):
+def test_interline_gap_bridges_short_unserved_segment():
     """Interlined dangling ends separated by a short unserved edge are bridged cleanly."""
     utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
     ox, oy = utm17(-80.4634, 43.4234)
@@ -280,9 +277,7 @@ def test_interline_gap_bridges_short_unserved_segment(tmp_path):
     ]
     assert len(interlines) == 1
 
-    out_file = tmp_path / "interline_gap.geojson"
-    SimpleMap(tg).renderAsJson(str(out_file))
-    geojson = json.loads(out_file.read_text(encoding="utf-8"))
+    geojson = SimpleMap(tg).build_scene().to_geojson()
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 
@@ -324,7 +319,7 @@ def test_rapid_transit_extension_links_rail_and_matching_brand_bus():
     assert junc.get("interlines"), "Expected 301 <-> 302 rapid transit extension link at node 2"
 
 
-def test_head_to_tail_bridges_short_same_route_gap(tmp_path):
+def test_head_to_tail_bridges_short_same_route_gap():
     """Same-route arriving and departing dangling ends separated by a short bay offset are bridged."""
     utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
     ox, oy = utm17(-80.4634, 43.4234)
@@ -369,8 +364,6 @@ def test_head_to_tail_bridges_short_same_route_gap(tmp_path):
     junc_out = tg.graph.edges[(3, (2, 3, 0)), (3, (3, 4, 0))]
     assert ("t22_in", "t22_out") in junc_out.get("block_pairs", {}).get("22", set())
 
-    out_file = tmp_path / "same_route_gap.geojson"
-    SimpleMap(tg).renderAsJson(str(out_file))
-    geojson = json.loads(out_file.read_text(encoding="utf-8"))
+    geojson = SimpleMap(tg).build_scene().to_geojson()
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
