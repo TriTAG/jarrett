@@ -4,6 +4,14 @@ Schematic transit map generation from GTFS schedules and road network topology.
 
 ## Language
 
+**Corridor**:
+A street segment carrying one or more parallel transit routes in a fixed transverse order.
+_Avoid_: Bundle, edge, street link
+
+**Edge Trim**:
+The setback distance shaved off a **Corridor** endpoint so turning **Junction Curves** clear each other without overlapping.
+_Avoid_: Clip distance, corner margin, stub cut
+
 **Map Scene**:
 The planar (UTM) representation of a rendered transit map—containing its **Route Strokes**, **Junction Curves**, and **Station Markers**—before projection and export to GeoJSON.
 _Avoid_: Rendered map, planar canvas, feature collection
