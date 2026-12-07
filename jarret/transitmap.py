@@ -2,13 +2,22 @@
 import math
 import json
 import numpy as np
-from itertools import product, combinations, count
+from itertools import combinations, product
 import shapely
 from shapely.geometry import Point, LineString
 from bisect import bisect_left
 from scipy.interpolate import interp1d
-from pulp import LpProblem, LpVariable, PULP_CBC_CMD, LpStatus, lpSum, value as lpvalue
 import networkx as nx
+from .corridors import (
+    LayoutConfig,
+    _densify_coords,
+    _tangent_at_dist,
+    find_offsets,
+    junction_route_pairs as _junction_route_pairs,
+    layout_corridors,
+    separate_parallel_corridors,
+    sort_routes,
+)
 from .gtfs import (
     get_route_colors,
     get_route_stops,
@@ -33,17 +42,6 @@ from .util import firstNode, fullEdge, getDirection, intersection
 def _cross2d(a, b):
     """Return 2D scalar cross product of vectors *a* and *b*."""
     return float(a[0] * b[1] - a[1] * b[0])
-
-
-def _junction_route_pairs(junc_edge, nodeA, nodeB):
-    """Return ``[(rA, rB, is_interline), ...]`` for all connections across *junc_edge*."""
-    pairs = [(r, r, False) for r in junc_edge['routes']]
-    for (n1, r1), (n2, r2) in junc_edge.get('interlines', {}):
-        if n1 == nodeA and n2 == nodeB:
-            pairs.append((r1, r2, True))
-        elif n1 == nodeB and n2 == nodeA:
-            pairs.append((r2, r1, True))
-    return pairs
 
 
 def _split_polyline_midpoint(pts):
@@ -418,6 +416,13 @@ class SimpleMap():
         self.totalThickness = (thickness + spacing) * self.pixelSize
         self.minRadius = minRadius
         self.maxAngle = np.deg2rad(maxAngle)
+        self.config = LayoutConfig(
+            thickness=thickness,
+            spacing=spacing,
+            pixel_size=self.pixelSize,
+            min_radius=minRadius,
+            max_angle=float(self.maxAngle),
+        )
 
         for edge in self.graph.edges:
             if not self.graph.edges[edge]['junction']:
@@ -425,13 +430,28 @@ class SimpleMap():
                 self.graph.edges[edge]['width'] = 0
                 self.graph.edges[edge]['geom'] = self.graph.edges[edge]['geom'].simplify(self.totalThickness / 2.)
         self._align_along_route_station_terminals()
-        self._sortRoutes()
-        # for route in self.schedule.GetRouteList():
-        #     if route.route_color != '':
-        #         self._placeRoute(route.route_id)
-        self._findOffsets()
-        self._separate_parallel_corridors()
+        layout_corridors(self.graph, self.route_colors, self.config)
         self._collapseEdges()
+
+    def _layout_config(self) -> LayoutConfig:
+        cfg = getattr(self, "config", None)
+        if cfg is not None:
+            return cfg
+        thickness = getattr(self, "thickness", 3)
+        spacing = getattr(self, "spacing", 1)
+        if hasattr(self, "pixelSize"):
+            pixel_size = self.pixelSize
+        elif hasattr(self, "totalThickness"):
+            pixel_size = self.totalThickness / (thickness + spacing)
+        else:
+            pixel_size = 1.0
+        return LayoutConfig(
+            thickness=thickness,
+            spacing=spacing,
+            pixel_size=pixel_size,
+            min_radius=getattr(self, "minRadius", 10),
+            max_angle=float(getattr(self, "maxAngle", np.deg2rad(20.0))),
+        )
 
     def _get_all_stops_by_key(self):
         if self._all_stops_by_key is None:
@@ -654,477 +674,31 @@ class SimpleMap():
                         junc_h.setdefault("interlines", {})[il_new] = cnt
 
     def _sortRoutes(self, timeLimit=30):
-        def edgeString(edge):
-            (a, (a, b, i)), (b, (a, b, i)) = edge
-            return '{}_{}_{}'.format(a, b, i)
-
-        edge_routes = {}
-        comp_graph = nx.Graph()
-        for edge in self.graph.edges:
-            currentEdge = self.graph.edges[edge]
-            if not currentEdge['junction']:
-                canon = fullEdge(edge[0])
-                routes = [r for r in sorted(currentEdge['routes'])
-                          if self.route_colors.get(r, '') != '']
-                if len(routes) <= 1:
-                    for r in routes:
-                        currentEdge['sequence'].append(r)
-                        currentEdge['width'] += self._getTotalThickness(canon, r)
-                else:
-                    edge_routes[canon] = routes
-                    comp_graph.add_node(canon)
-
-        for edge, routes in edge_routes.items():
-            rset = set(routes)
-            for end in edge:
-                for other in self.graph.nodes[end]['order']:
-                    otherEdge = fullEdge(other)
-                    if otherEdge in edge_routes:
-                        other_rset = set(edge_routes[otherEdge])
-                        j_pairs = [
-                            (rA, rB)
-                            for rA, rB, _ in _junction_route_pairs(
-                                self.graph.edges[end, other], end, other
-                            )
-                            if rA in rset and rB in other_rset
-                        ]
-                        if len(j_pairs) >= 2:
-                            comp_graph.add_edge(edge, otherEdge)
-
-        total_obj = 0.0
-        for comp_idx, comp in enumerate(sorted(nx.connected_components(comp_graph), key=len, reverse=True)):
-            problem = LpProblem(f'route_crossings_{comp_idx}')
-            problem += 0, 'Minimize crossings'
-            crossings = []
-            seq_vars = {}
-            pre_vars = {}
-
-            for edge in comp:
-                routes = edge_routes[edge]
-                N = len(routes)
-                estr = 'edge_' + edgeString(edge) + '_{}'
-                s = {r: LpVariable(estr.format(r), 0, N - 1, cat='Integer')
-                     for r in routes}
-                seq_vars[edge] = s
-                estr += '_{}'
-                pre_vars[edge] = {}
-                for (r1, r2) in combinations(routes, 2):
-                    pre = LpVariable(estr.format(r1, r2), cat='Binary')
-                    pre_vars[edge][r1, r2] = pre
-                    problem += s[r1] + 1 <= s[r2] + N * (1 - pre), ''
-                    problem += s[r2] + 1 <= s[r1] + N * pre, ''
-
-            c_ctr = count()
-            junc_ind = {}
-            for edge in comp:
-                routes = edge_routes[edge]
-                rset = set(routes)
-                p_edge = pre_vars[edge]
-                for end in edge:
-                    currentNode = self.graph.nodes[end]
-                    # Prefer pushing unavoidable crossings (e.g. loop reversals)
-                    # to turning arms at branching junctions (deg >= 3) rather than
-                    # degree-2 bends or straight-through corridors.
-                    is_deg2 = len(currentNode['order']) == 1
-                    _, d_end = getDirection(self.graph.edges[edge]['geom'], firstNode(end))
-                    for other in currentNode['order']:
-                        otherEdge = fullEdge(other)
-                        if otherEdge not in pre_vars:
-                            continue
-                        if is_deg2:
-                            w_junc = 2.0
-                        else:
-                            _, d_oth = getDirection(self.graph.edges[otherEdge]['geom'], firstNode(other))
-                            w_junc = 1.5 if float(np.dot(d_end, d_oth)) < -0.85 else 1.0
-                        p_other = pre_vars[otherEdge]
-                        other_rset = set(edge_routes[otherEdge])
-                        j_pairs = [
-                            (rA, rB)
-                            for rA, rB, _ in _junction_route_pairs(
-                                self.graph.edges[end, other], end, other
-                            )
-                            if rA in rset and rB in other_rset
-                        ]
-                        y = None
-                        if len(j_pairs) >= 2:
-                            jk = (end, other) if end <= other else (other, end)
-                            if jk not in junc_ind:
-                                y = LpVariable(f'y_{len(junc_ind)}', 0, 1, cat='Continuous')
-                                junc_ind[jk] = y
-                                # Small per-junction penalty concentrates unavoidable
-                                # loop crossings at one junction instead of scrambling
-                                # route order across multiple turns.
-                                crossings.append(0.25 * y)
-                            y = junc_ind[jk]
-                        for (r1_a, r1_b), (r2_a, r2_b) in combinations(j_pairs, 2):
-                            if r1_a == r2_a or r1_b == r2_b:
-                                continue
-                            if r1_a < r2_a:
-                                if (r1_a, r2_a) not in p_edge:
-                                    continue
-                                pa = p_edge[r1_a, r2_a]
-                            else:
-                                if (r2_a, r1_a) not in p_edge:
-                                    continue
-                                pa = 1 - p_edge[r2_a, r1_a]
-                            if r1_b < r2_b:
-                                if (r1_b, r2_b) not in p_other:
-                                    continue
-                                pb = p_other[r1_b, r2_b]
-                            else:
-                                if (r2_b, r1_b) not in p_other:
-                                    continue
-                                pb = 1 - p_other[r2_b, r1_b]
-                            c = LpVariable('c_{}'.format(next(c_ctr)), 0, 1, cat='Continuous')
-                            if firstNode(end) == firstNode(other):
-                                problem += pa + pb - 1 <= c, ''
-                                problem += 1 - pa - pb <= c, ''
-                            else:
-                                problem += pa - pb <= c, ''
-                                problem += pb - pa <= c, ''
-                            if y is not None:
-                                problem += c <= y, ''
-                            crossings.append(w_junc * c)
-                    order = currentNode['order']
-                    idx_map = {o: i for i, o in enumerate(order)}
-                    arm_nbr_indices = {}
-                    if len(order) >= 3:
-                        for o in order:
-                            r_to_idxs = {}
-                            for o_other in order:
-                                if o_other == o or (o, o_other) not in self.graph.edges:
-                                    continue
-                                for rA, _, _ in _junction_route_pairs(
-                                    self.graph.edges[o, o_other], o, o_other
-                                ):
-                                    r_to_idxs.setdefault(rA, set()).add(idx_map[o_other])
-                            arm_nbr_indices[o] = r_to_idxs
-                    for o1, o2 in combinations(order, 2):
-                        j1 = self.graph.edges[end, o1]
-                        j2 = self.graph.edges[end, o2]
-                        jr1 = list(dict.fromkeys(
-                            (rA, rB) for rA, rB, _ in _junction_route_pairs(j1, end, o1)
-                            if rA in rset
-                        ))
-                        jr2 = list(dict.fromkeys(
-                            (rA, rB) for rA, rB, _ in _junction_route_pairs(j2, end, o2)
-                            if rA in rset
-                        ))
-                        i1, i2 = idx_map[o1], idx_map[o2]
-                        for (r1, r1_o), (r2, r2_o) in product(jr1, jr2):
-                            if r1 == r2:
-                                continue
-                            # If r2 already crosses end->o1 via another arm before o1,
-                            # or r1 already crosses end->o2 via another arm after o2,
-                            # the two routes already cross at this intersection; placing
-                            # the branching route on the far side peels off its existing
-                            # through-line without adding a new crossing.
-                            already_crosses = (
-                                any(ix < i1 for ix in arm_nbr_indices.get(o2, {}).get(r2_o, ()))
-                                or any(ix > i2 for ix in arm_nbr_indices.get(o1, {}).get(r1_o, ()))
-                            )
-                            w_branch = 0.05 if already_crosses else 0.5
-                            reverse = not firstNode(end)
-                            if r1 > r2:
-                                p = p_edge[r2, r1]
-                                reverse = not reverse
-                            else:
-                                p = p_edge[r1, r2]
-                            crossings.append((1 - p) * w_branch if reverse else p * w_branch)
-
-            if crossings:
-                problem.setObjective(lpSum(crossings))
-                problem.solve(PULP_CBC_CMD(msg=False, timeLimit=timeLimit))
-                obj = lpvalue(problem.objective)
-                if obj is not None:
-                    total_obj += obj
-
-            for edge, s_vars in seq_vars.items():
-                currentEdge = self.graph.edges[edge]
-                ordered = sorted(
-                    [(0.0 if s.value() is None else s.value(), r) for (r, s) in s_vars.items()]
-                )
-                for _, r in ordered:
-                    currentEdge['sequence'].append(r)
-                    currentEdge['width'] += self._getTotalThickness(edge, r)
-        print('total crossings objective:', total_obj)
+        return sort_routes(self.graph, self.route_colors, self._layout_config(), time_limit=timeLimit)
 
     @staticmethod
     def _isThickRoute(route):
-        route_str = str(route)
-        if route_str in {'7', '301', '302'}:
-            return True
-        return route_str.isdigit() and 200 <= int(route_str) < 300
+        return LayoutConfig.is_thick_route(route)
 
     def _getTotalThickness(self, edge, route):
-        if self._isThickRoute(route):
-            return (2 * self.thickness + self.spacing) * self.pixelSize
-        return self.totalThickness
+        return self._layout_config().route_total_thickness(route)
 
     def _getLineThickness(self, edge, route):
-        if self._isThickRoute(route):
-            return self.thickness * 2
-        return self.thickness
+        return self._layout_config().route_line_thickness(route)
 
     def _findOffsets(self):
-        for edge in self.graph.edges:
-            if not self.graph.edges[edge]['junction']:
-                offset = -self.graph.edges[edge]['width'] / 2.
-                self.graph.edges[edge]['offsets'] = {}
-                for route in self.graph.edges[edge]['sequence']:
-                    thickness = self._getTotalThickness(edge, route)
-                    offset += thickness / 2.
-                    self.graph.edges[edge]['offsets'][route] = 0.0 if abs(offset) < 1e-9 else offset
-                    offset += thickness / 2.
+        find_offsets(self.graph, self._layout_config())
 
     @staticmethod
     def _densify_coords(coords, max_seg=25.0):
-        """Subdivide polyline segments longer than *max_seg* metres."""
-        out = [np.asarray(coords[0], dtype=float)]
-        for p0, p1 in zip(coords[:-1], coords[1:]):
-            a = np.asarray(p0, dtype=float)
-            b = np.asarray(p1, dtype=float)
-            seg_len = float(np.linalg.norm(b - a))
-            if seg_len > max_seg:
-                steps = int(math.ceil(seg_len / max_seg))
-                for k in range(1, steps + 1):
-                    out.append(a + (k / steps) * (b - a))
-            else:
-                out.append(b)
-        return out
+        return _densify_coords(coords, max_seg=max_seg)
 
     @staticmethod
     def _tangent_at_dist(geom, dist):
-        """Return unit tangent vector of *geom* at arc-length *dist*."""
-        eps = min(2.0, geom.length * 0.1)
-        d0 = max(0.0, dist - eps)
-        d1 = min(geom.length, dist + eps)
-        if d1 - d0 < 1e-6:
-            return np.array([1.0, 0.0])
-        p0 = np.array(geom.interpolate(d0).coords[0])
-        p1 = np.array(geom.interpolate(d1).coords[0])
-        v = p1 - p0
-        n = float(np.linalg.norm(v))
-        return v / n if n > 1e-9 else np.array([1.0, 0.0])
+        return _tangent_at_dist(geom, dist)
 
     def _separate_parallel_corridors(self):
-        """Push smaller non-touching parallel corridors away from wider bundles to prevent crowding."""
-        non_junc = []
-        topo_node_edges = {}
-        topo_adj = {}
-        for edge in self.graph.edges:
-            data = self.graph.edges[edge]
-            if data['junction'] or data.get('width', 0.0) <= 0.0:
-                continue
-            fe = fullEdge(edge[0])
-            u, v = fe[0][0], fe[1][0]
-            topo_node_edges.setdefault(u, []).append(fe)
-            topo_node_edges.setdefault(v, []).append(fe)
-            topo_adj.setdefault(u, set()).add(v)
-            topo_adj.setdefault(v, set()).add(u)
-            if data['geom'].length < 1.0:
-                continue
-            non_junc.append(fe)
-
-        movable_nodes = {
-            u
-            for u, elist in topo_node_edges.items()
-            if len(elist) == 2 and all(self.graph.edges[fe]['geom'].length >= 60.0 for fe in elist)
-        }
-        bounds = {fe: self.graph.edges[fe]['geom'].bounds for fe in non_junc}
-        extra_gap = 0.75 * self.totalThickness
-
-        # Identify crowding wide edges for each smaller edge
-        crowders = {}
-        for e_small in non_junc:
-            d_small = self.graph.edges[e_small]
-            w_small = d_small['width']
-            g_small = d_small['geom']
-            if g_small.length < 60.0:
-                continue
-            bs = bounds[e_small]
-            nodes_s = {e_small[0][0], e_small[1][0]}
-            near_nodes_s = set(nodes_s)
-            for u in nodes_s:
-                near_nodes_s.update(topo_adj.get(u, ()))
-            for e_wide in non_junc:
-                if e_wide == e_small:
-                    continue
-                d_wide = self.graph.edges[e_wide]
-                w_wide = d_wide['width']
-                if w_wide <= w_small + 1e-6:
-                    continue
-                if d_wide['geom'].length < max(60.0, w_wide):
-                    continue
-                if not near_nodes_s.isdisjoint({e_wide[0][0], e_wide[1][0]}):
-                    continue
-                min_clear = 0.5 * (w_wide + w_small) + extra_gap
-                bw = bounds[e_wide]
-                if (
-                    bs[2] + min_clear < bw[0]
-                    or bw[2] + min_clear < bs[0]
-                    or bs[3] + min_clear < bw[1]
-                    or bw[3] + min_clear < bs[1]
-                ):
-                    continue
-                g_wide = d_wide['geom']
-                if g_small.distance(g_wide) >= min_clear or g_small.crosses(g_wide):
-                    continue
-                crowders.setdefault(e_small, []).append((e_wide, min_clear))
-
-        if not crowders:
-            return
-
-        node_pushes = {}
-        updated_pts = {}
-        for e_small, wide_list in crowders.items():
-            g_small = self.graph.edges[e_small]['geom']
-            pts = self._densify_coords(list(g_small.coords), max_seg=25.0)
-            n = len(pts)
-            cum_s = [0.0]
-            for a, b in zip(pts[:-1], pts[1:]):
-                cum_s.append(cum_s[-1] + float(np.linalg.norm(b - a)))
-            total_len = cum_s[-1]
-            start_fixed = e_small[0][0] not in movable_nodes
-            end_fixed = e_small[1][0] not in movable_nodes
-            new_pts = [p.copy() for p in pts]
-            displaced = [False] * n
-            for i, p in enumerate(pts):
-                if i == 0 and start_fixed:
-                    continue
-                if i == n - 1 and end_fixed:
-                    continue
-                taper = 1.0
-                if start_fixed:
-                    taper = min(taper, min(1.0, cum_s[i] / 35.0))
-                if end_fixed:
-                    taper = min(taper, min(1.0, (total_len - cum_s[i]) / 35.0))
-                if taper <= 1e-3:
-                    continue
-                if i == 0:
-                    t_s = pts[1] - pts[0]
-                elif i == n - 1:
-                    t_s = pts[-1] - pts[-2]
-                else:
-                    t_s = pts[i + 1] - pts[i - 1]
-                tn = float(np.linalg.norm(t_s))
-                t_s = t_s / tn if tn > 1e-9 else np.array([1.0, 0.0])
-
-                best_push = None
-                best_mag = 0.0
-                for e_wide, min_clear in wide_list:
-                    g_wide = self.graph.edges[e_wide]['geom']
-                    s_q = g_wide.project(Point(p))
-                    q = np.array(g_wide.interpolate(s_q).coords[0])
-                    vec = p - q
-                    dist = float(np.linalg.norm(vec))
-                    if dist >= min_clear or dist < 1e-3:
-                        continue
-                    t_w = self._tangent_at_dist(g_wide, s_q)
-                    if abs(float(np.dot(t_s, t_w))) < 0.5:
-                        continue
-                    need = min_clear - dist
-                    if need > best_mag:
-                        best_mag = need
-                        best_push = (vec / dist) * need
-                if best_push is not None:
-                    if i == 0:
-                        u = e_small[0][0]
-                        prev = node_pushes.get(u)
-                        if prev is None or best_mag > float(np.linalg.norm(prev)):
-                            node_pushes[u] = best_push
-                    elif i == n - 1:
-                        u = e_small[1][0]
-                        prev = node_pushes.get(u)
-                        if prev is None or best_mag > float(np.linalg.norm(prev)):
-                            node_pushes[u] = best_push
-                    else:
-                        new_pts[i] = p + best_push * taper
-                        displaced[i] = True
-
-            if any(displaced) or e_small[0][0] in node_pushes or e_small[1][0] in node_pushes:
-                updated_pts[e_small] = (new_pts, displaced)
-
-        # Apply shared degree-2 node displacements to both incident edges first,
-        # blending the endpoint push smoothly along each incident edge so interior
-        # vertices do not lag behind and form sharp elbows or concave dents.
-        for u, push in node_pushes.items():
-            push_norm = float(np.linalg.norm(push))
-            push_dir = push / push_norm if push_norm > 1e-9 else None
-            for fe in topo_node_edges[u]:
-                orig_pts = self._densify_coords(list(self.graph.edges[fe]['geom'].coords), max_seg=25.0)
-                entry = updated_pts.get(fe)
-                if entry is None:
-                    pts = [p.copy() for p in orig_pts]
-                    disp = [False] * len(pts)
-                else:
-                    pts, disp = entry
-                n = len(pts)
-                cum_s = [0.0]
-                for a, b in zip(orig_pts[:-1], orig_pts[1:]):
-                    cum_s.append(cum_s[-1] + float(np.linalg.norm(b - a)))
-                total_len = cum_s[-1]
-                if fe[0][0] == u:
-                    pts[0] = pts[0] + push
-                    if push_dir is not None and total_len > 1e-6:
-                        for k in range(1, n - 1):
-                            blend = (1.0 - cum_s[k] / total_len) * push_norm
-                            existing = float(np.dot(pts[k] - orig_pts[k], push_dir))
-                            if blend > existing:
-                                pts[k] = pts[k] + (blend - existing) * push_dir
-                            disp[k] = True
-                if fe[1][0] == u:
-                    pts[-1] = pts[-1] + push
-                    if push_dir is not None and total_len > 1e-6:
-                        for k in range(1, n - 1):
-                            blend = (cum_s[k] / total_len) * push_norm
-                            existing = float(np.dot(pts[k] - orig_pts[k], push_dir))
-                            if blend > existing:
-                                pts[k] = pts[k] + (blend - existing) * push_dir
-                            disp[k] = True
-                updated_pts[fe] = (pts, disp)
-
-        # Smooth displaced interior vertices and moved degree-2 nodes jointly
-        # while preserving nominal non-overlapping clearance from crowders.
-        node_min_clear = {}
-        for u in node_pushes:
-            reqs = []
-            for fe in topo_node_edges[u]:
-                w_s = self.graph.edges[fe]['width']
-                for e_wide, _ in crowders.get(fe, ()):
-                    w_w = self.graph.edges[e_wide]['width']
-                    reqs.append((self.graph.edges[e_wide]['geom'], 0.5 * (w_w + w_s)))
-            node_min_clear[u] = reqs
-
-        for _ in range(4):
-            for fe, (pts, disp) in updated_pts.items():
-                n = len(pts)
-                if n >= 3 and any(disp):
-                    nxt = [p.copy() for p in pts]
-                    for i in range(1, n - 1):
-                        if disp[i]:
-                            nxt[i] = 0.25 * pts[i - 1] + 0.5 * pts[i] + 0.25 * pts[i + 1]
-                    updated_pts[fe] = (nxt, disp)
-            for u in node_pushes:
-                elist = topo_node_edges[u]
-                if len(elist) != 2:
-                    continue
-                fe1, fe2 = elist
-                pts1, _ = updated_pts[fe1]
-                pts2, _ = updated_pts[fe2]
-                if len(pts1) < 2 or len(pts2) < 2:
-                    continue
-                i1, nb1 = (0, 1) if fe1[0][0] == u else (-1, -2)
-                i2, nb2 = (0, 1) if fe2[0][0] == u else (-1, -2)
-                p_u = pts1[i1]
-                p_cand = 0.25 * pts1[nb1] + 0.5 * p_u + 0.25 * pts2[nb2]
-                pt_cand = Point(p_cand)
-                if all(pt_cand.distance(g_w) >= req for g_w, req in node_min_clear.get(u, ())):
-                    pts1[i1] = p_cand
-                    pts2[i2] = p_cand
-
-        for fe, (pts, _) in updated_pts.items():
-            self.graph.edges[fe]['geom'] = LineString([tuple(p) for p in pts]).simplify(self.totalThickness / 2.)
+        separate_parallel_corridors(self.graph, self._layout_config())
 
     def _apply_edge_collapses(self, toKill):
         """Collapse short edges in *toKill* that do not share endpoints in this pass."""
