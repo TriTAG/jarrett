@@ -215,7 +215,6 @@ class RouteStroke:
     stroke_color: str
     stroke_width: float
     stroke_opacity: float = 1
-    sides: str | None = None
 
 
 @dataclass
@@ -267,8 +266,6 @@ class MapScene:
                 "stroke-opacity": stroke.stroke_opacity,
                 "route": stroke.route,
             }
-            if stroke.sides is not None:
-                props["sides"] = stroke.sides
             features.append(
                 {
                     "type": "Feature",
@@ -914,7 +911,6 @@ def _clip_station_dangling_overshoots(
                                 stroke_color="#" + route_colors.get(r_other, "666666"),
                                 stroke_width=line_thickness_fn(None, r_other),
                                 stroke_opacity=1,
-                                sides=None,
                             )
                         )
                         by_route.setdefault(r_other, []).append(

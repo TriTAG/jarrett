@@ -330,7 +330,6 @@ class SimpleMap():
                 __, self.graph.nodes[B]["dir"] = getDirection(centreGeom, False)
                 node_dirs[A] = self.graph.nodes[A]["dir"]
                 node_dirs[B] = self.graph.nodes[B]["dir"]
-                sides_str = str(list(self.graph.edges[edge]["sides"].items()))
                 for route in currentEdge["sequence"]:
                     route_color = self.route_colors.get(route, "666666")
                     offset = currentEdge["offsets"][route]
@@ -345,7 +344,6 @@ class SimpleMap():
                             stroke_color="#" + route_color,
                             stroke_width=self.config.route_line_thickness(route),
                             stroke_opacity=1,
-                            sides=sides_str,
                         )
                     )
 
