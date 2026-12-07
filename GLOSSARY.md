@@ -4,6 +4,10 @@ Schematic transit map generation from GTFS schedules and road network topology.
 
 ## Language
 
+**Road Topology**:
+The simplified directed road network graph and map-matched transit shape paths produced before constructing a transit graph.
+_Avoid_: Raw graph, street network, matched shapes
+
 **Corridor**:
 A street segment carrying one or more parallel transit routes in a fixed transverse order.
 _Avoid_: Bundle, edge, street link
