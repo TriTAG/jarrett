@@ -1,3 +1,4 @@
+import copy
 import networkx as nx
 import math
 from itertools import combinations, cycle
@@ -17,6 +18,10 @@ class TransitGraph():
         self._buildGraph(graph)
         print('map trips to graph')
         self._mapTripsToGraph(paths)
+
+    def clone_graph(self):
+        """Return an independent deep copy of the internal half-edge graph."""
+        return copy.deepcopy(self.graph)
 
     def _buildGraph(self, graph):
         for u in graph:

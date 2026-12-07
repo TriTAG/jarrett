@@ -53,6 +53,29 @@ edgeNodes = [
 
 class SideTestCase(unittest.TestCase):
 
+    def test_SimpleMap_does_not_mutate_TransitGraph(self):
+        TG = TransitGraph(self.G, self.paths, self.schedule)
+        orig_nodes = set(TG.graph.nodes)
+        orig_orders = {n: list(TG.graph.nodes[n]['order']) for n in TG.graph.nodes}
+        orig_routes = {
+            e: {r: list(v) for r, v in TG.graph.edges[e]['routes'].items()}
+            for e in TG.graph.edges
+        }
+
+        scene1 = SimpleMap(TG).build_scene()
+        scene2 = SimpleMap(TG).build_scene()
+
+        self.assertEqual(set(TG.graph.nodes), orig_nodes)
+        for n, order in orig_orders.items():
+            self.assertEqual(TG.graph.nodes[n]['order'], order)
+            self.assertNotIn('trim', TG.graph.nodes[n])
+        for e, routes in orig_routes.items():
+            self.assertEqual(TG.graph.edges[e]['routes'], routes)
+            self.assertNotIn('sequence', TG.graph.edges[e])
+            self.assertNotIn('offsets', TG.graph.edges[e])
+        self.assertEqual(len(scene1.strokes), len(scene2.strokes))
+        self.assertEqual(len(scene1.junctions), len(scene2.junctions))
+
     def test_Render(self):
         TG = TransitGraph(self.G, self.paths, self.schedule)
         with tempfile.TemporaryDirectory() as tmpdir:

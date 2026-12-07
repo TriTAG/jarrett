@@ -36,7 +36,7 @@ class SimpleMap():
     def __init__(self, transitGraph, thickness=3, spacing=1, minRadius=10,
                  zoom=15, maxAngle=20., stationRoutes=None, circularStations=None,
                  alongRouteStations=None, extraStations=None):
-        self.graph = transitGraph.graph.copy()
+        self.graph = transitGraph.clone_graph()
         self.schedule = transitGraph.schedule
         self.stationRoutes = tuple(str(r) for r in stationRoutes) if stationRoutes else ()
         self.extraStations = (
