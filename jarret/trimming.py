@@ -1,0 +1,838 @@
+"""Edge trimming and short-edge collapse: resolves trims, corner clearances, and slices corridor edges."""
+from bisect import bisect_left
+from itertools import combinations, product
+import math
+import numpy as np
+from scipy.interpolate import interp1d
+from shapely.geometry import LineString, Point
+
+from .corridors import LayoutConfig, junction_route_pairs
+from .junctions import (
+    _cross2d,
+    are_non_crossing_at_node,
+    build_junction_curves,
+    curves_strictly_cross,
+    junction_curve_radius,
+    oriented_offset_curve,
+    target_curve_spacing,
+)
+from .scene import _continuing_routes_at_node
+from .util import firstNode, fullEdge, getDirection, intersection
+
+
+def slice_edge_geom(geom, trim_start, trim_end):
+    """Return *geom* trimmed by *trim_start* at its start and *trim_end* at its end."""
+    distances = [
+        LineString([p, q]).length
+        for p, q in zip(geom.coords[:-1], geom.coords[1:])
+    ]
+    distances = [0.0] + list(np.cumsum(distances))
+    x, y = zip(*geom.coords)
+    X = interp1d(distances, x)
+    Y = interp1d(distances, y)
+    starti = bisect_left(distances, trim_start)
+    startP = [float(X(trim_start)), float(Y(trim_start))]
+    d = geom.length - trim_end
+    endi = bisect_left(distances, d)
+    endP = [float(X(d)), float(Y(d))]
+    coords = [startP] + list(geom.coords)[starti:endi] + [endP]
+    return LineString(coords).simplify(1)
+
+
+def _trimmed_offset_snapshot(graph, config: LayoutConfig, *, collect_segs=False):
+    """Compute provisional trimmed offset endpoints/directions (and optionally segments)."""
+    seg_geoms = {} if collect_segs else None
+    node_points = {}
+    node_dirs = {}
+    for edge in graph.edges:
+        if graph.edges[edge]["junction"]:
+            continue
+        A, B = fullEdge(edge[0])
+        current_edge = graph.edges[edge]
+        trimA = graph.nodes[A]["trim"]
+        trimB = graph.nodes[B]["trim"]
+        if trimA + trimB >= current_edge["geom"].length - 1e-3:
+            continue
+        trimmed = slice_edge_geom(current_edge["geom"], trimA, trimB)
+        centre_geom = trimmed.simplify(config.total_thickness / 2.0)
+        _, node_dirs[A] = getDirection(centre_geom, True)
+        _, node_dirs[B] = getDirection(centre_geom, False)
+        node_points[A] = {}
+        node_points[B] = {}
+        for route in current_edge["sequence"]:
+            geom = oriented_offset_curve(centre_geom, current_edge["offsets"][route])
+            node_points[A][route] = geom.coords[0]
+            node_points[B][route] = geom.coords[-1]
+            if collect_segs:
+                seg_geoms[(fullEdge(A), route)] = geom
+    return node_points, node_dirs, seg_geoms
+
+
+def apply_edge_collapses(graph, to_kill):
+    """Collapse short edges in *to_kill* that do not share endpoints in this pass."""
+    touched = set()
+    for edge in to_kill:
+        A, B = edge
+        if A not in graph or B not in graph or A in touched or B in touched:
+            continue
+        orderA = list(graph.nodes[A]["order"])
+        orderB = list(graph.nodes[B]["order"])
+        if any(o in touched for o in orderA) or any(o in touched for o in orderB):
+            continue
+        ab_routes = graph.edges[A, B]["routes"]
+        for endA, endB in product(orderA, orderB):
+            if endA == endB:
+                continue
+            juncA = graph.edges[A, endA]
+            juncB = graph.edges[B, endB]
+            routesA = juncA["routes"]
+            routesB = juncB["routes"]
+            bpA = juncA.get("block_pairs", {})
+            bpB = juncB.get("block_pairs", {})
+            routes = {}
+            block_pairs = {}
+            for r in set(routesA).intersection(routesB).intersection(ab_routes):
+                tripsA = {t[0] for t in routesA[r]}
+                tripsB = {t[0] for t in routesB[r]}
+                common = tripsA.intersection(tripsB)
+                if common:
+                    merged_trips = set(common)
+                    merged_bp = set()
+                    for t1, t2 in bpA.get(r, set()) | bpB.get(r, set()):
+                        if t1 in common or t2 in common:
+                            merged_trips.add(t1)
+                            merged_trips.add(t2)
+                            merged_bp.add((t1, t2))
+                    routes[r] = [(tid, 1) for tid in sorted(merged_trips)]
+                    if merged_bp:
+                        block_pairs[r] = merged_bp
+                elif not routesA[r] or not routesB[r]:
+                    routes[r] = []
+            interlines = {}
+            pairsA = [
+                (r_end, r_ab)
+                for r_end, r_ab, _ in junction_route_pairs(juncA, endA, A)
+                if r_ab in ab_routes
+            ]
+            pairsB = [
+                (r_ab, r_end)
+                for r_ab, r_end, _ in junction_route_pairs(juncB, B, endB)
+                if r_ab in ab_routes
+            ]
+            for r_endA, r_ab1 in pairsA:
+                for r_ab2, r_endB in pairsB:
+                    if r_ab1 == r_ab2 and r_endA != r_endB:
+                        key = (
+                            ((endA, r_endA), (endB, r_endB))
+                            if endA <= endB
+                            else ((endB, r_endB), (endA, r_endA))
+                        )
+                        interlines[key] = interlines.get(key, 0) + 1
+            if (endA, endB) not in graph.edges:
+                graph.add_edge(
+                    endA,
+                    endB,
+                    junction=True,
+                    routes=routes,
+                    interlines=interlines,
+                    block_pairs=block_pairs,
+                )
+            else:
+                if routes:
+                    existing = graph.edges[endA, endB]["routes"]
+                    for r, tlist in routes.items():
+                        existing.setdefault(r, []).extend(tlist)
+                if block_pairs:
+                    existing_bp = graph.edges[endA, endB].setdefault("block_pairs", {})
+                    for r, bps in block_pairs.items():
+                        existing_bp.setdefault(r, set()).update(bps)
+                if interlines:
+                    existing_il = graph.edges[endA, endB].setdefault("interlines", {})
+                    for k, cnt in interlines.items():
+                        existing_il[k] = existing_il.get(k, 0) + cnt
+        for endA in orderA:
+            order = graph.nodes[endA]["order"]
+            i = order.index(A)
+            replacement = [n for n in orderB if n != endA and n not in order]
+            graph.nodes[endA]["order"] = order[0:i] + replacement + order[i + 1 :]
+        for endB in orderB:
+            order = graph.nodes[endB]["order"]
+            i = order.index(B)
+            replacement = [n for n in orderA if n != endB and n not in order]
+            graph.nodes[endB]["order"] = order[0:i] + replacement + order[i + 1 :]
+        graph.remove_nodes_from(edge)
+        touched.update([A, B, *orderA, *orderB])
+
+
+def calc_edge_trim(graph, A, current_edge, config: LayoutConfig):
+    """Compute the required setback trim at corridor endpoint *A*."""
+    T = np.array([[0, 1], [-1, 0]])
+    trimA = 0
+    endA, dA = getDirection(current_edge["geom"], firstNode(A))
+    graph.nodes[A]["dir"] = dA
+    for other in graph.nodes[A]["order"]:
+        if (A, other) in graph.edges:
+            other_edge = graph.edges[fullEdge(other)]
+            for rA, rO, _ in junction_route_pairs(graph.edges[A, other], A, other):
+                if rA not in current_edge["offsets"] or rO not in other_edge["offsets"]:
+                    continue
+                offsetA = (
+                    current_edge["offsets"][rA]
+                    if firstNode(A)
+                    else -current_edge["offsets"][rA]
+                )
+                pA = endA + offsetA * np.dot(dA, T)
+
+                endO, dO = getDirection(other_edge["geom"], firstNode(other))
+                offsetO = (
+                    other_edge["offsets"][rO]
+                    if firstNode(other)
+                    else -other_edge["offsets"][rO]
+                )
+                pO = endO + offsetO * np.dot(dO, T)
+                cosAO = np.dot(dA, dO)
+                sinAO = _cross2d(dA, dO)
+                angle = np.arctan2(abs(sinAO), cosAO)
+                graph.edges[A, other]["angle"] = angle
+                use_straight_trim = np.sin(config.max_angle) > np.sin(angle)
+                if not use_straight_trim:
+                    tAO2 = abs(sinAO) / max(1 + cosAO, 1e-300)
+                    setback = config.min_radius / tAO2
+                    adjustment = _cross2d(pO - pA, dO) / sinAO
+                    other_adjustment = _cross2d(pO - pA, dA) / sinAO
+                    if cosAO < -0.85 and (
+                        setback + adjustment < 0.0 or setback + other_adjustment < 0.0
+                    ):
+                        use_straight_trim = True
+                if use_straight_trim:
+                    lat_shift = abs(_cross2d(pO - pA, dA))
+                    along = float(np.dot(pO - pA, dA))
+                    radius = config.min_radius
+                    needed = (
+                        np.sqrt(
+                            max(0.0, radius ** 2.0 - max(0.0, radius - lat_shift * 0.5) ** 2.0)
+                        )
+                        * 1.1
+                    )
+                    center_lat = abs(_cross2d(endO - endA, dA))
+                    s_curve_need = min(center_lat * 1.25, current_edge["geom"].length * 0.3)
+                    needed = max(needed, s_curve_need)
+                    trim = max(0.0, needed + along * 0.5)
+                else:
+                    trim = max(0.0, setback + adjustment)
+                trimA = max(trimA, trim)
+    return trimA
+
+
+def run_trim_collapses(graph, config: LayoutConfig):
+    """Iteratively trim and collapse edges whose combined endpoint trims exceed length."""
+    while True:
+        to_kill = []
+        for edge in graph.edges:
+            current_edge = graph.edges[edge]
+            if not current_edge["junction"]:
+                A, B = edge
+                trimA = calc_edge_trim(graph, A, current_edge, config)
+                trimB = calc_edge_trim(graph, B, current_edge, config)
+                graph.nodes[A]["trim"] = trimA
+                graph.nodes[B]["trim"] = trimB
+                length = current_edge["geom"].length
+                if trimA + trimB > length:
+                    ab_routes = set(current_edge["routes"])
+                    contA = _continuing_routes_at_node(graph, A, ab_routes)
+                    contB = _continuing_routes_at_node(graph, B, ab_routes)
+                    termA = ab_routes - contA
+                    termB = ab_routes - contB
+                    min_keep = min(2.0, 0.1 * length)
+                    if termB and (termB & contA) and not termA and trimA + min_keep < length:
+                        graph.nodes[B]["trim"] = max(0.0, length - trimA - min_keep)
+                        continue
+                    if termA and (termA & contB) and not termB and trimB + min_keep < length:
+                        graph.nodes[A]["trim"] = max(0.0, length - trimB - min_keep)
+                        continue
+                    to_kill.append(edge)
+                elif length - (trimA + trimB) < 5.0:
+                    ordA = graph.nodes[A].get("order", ())
+                    ordB = graph.nodes[B].get("order", ())
+                    if ordA and ordB and (len(ordA) == 1 or len(ordB) == 1):
+                        ab_routes = set(current_edge["routes"])
+                        contA = _continuing_routes_at_node(graph, A, ab_routes)
+                        contB = _continuing_routes_at_node(graph, B, ab_routes)
+                        if ab_routes <= contA and ab_routes <= contB:
+                            to_kill.append(edge)
+        if not to_kill:
+            break
+        apply_edge_collapses(graph, to_kill)
+
+
+def resolve_reversal_trims(graph, config: LayoutConfig):
+    """Synchronize trims on surviving junctions whose endpoints still double back."""
+    for _ in range(8):
+        to_kill = []
+        fixes = 0
+        for edge in list(graph.edges):
+            if edge not in graph.edges or not graph.edges[edge]["junction"]:
+                continue
+            if not graph.edges[edge]["routes"] and not graph.edges[edge].get("interlines"):
+                continue
+            A, B = edge
+            eA, eB = fullEdge(A), fullEdge(B)
+            gA, gB = graph.edges[eA]["geom"], graph.edges[eB]["geom"]
+            otherA = eA[1] if A == eA[0] else eA[0]
+            otherB = eB[1] if B == eB[0] else eB[0]
+            tA = graph.nodes[A]["trim"]
+            tB = graph.nodes[B]["trim"]
+            remA = gA.length - graph.nodes[otherA]["trim"]
+            remB = gB.length - graph.nodes[otherB]["trim"]
+            posA = tA if firstNode(A) else max(0.0, gA.length - tA)
+            posB = tB if firstNode(B) else max(0.0, gB.length - tB)
+            pA = np.array(gA.interpolate(min(max(0.0, posA), gA.length)).coords[0])
+            pB = np.array(gB.interpolate(min(max(0.0, posB), gB.length)).coords[0])
+            _, dA = getDirection(gA, firstNode(A))
+            _, dB = getDirection(gB, firstNode(B))
+            diff = pB - pA
+            dist = float(np.linalg.norm(diff))
+            if dist < 2.0:
+                continue
+            projA = float(np.dot(diff, dA))
+            projB = float(np.dot(-diff, dB))
+            if projA / dist > 0.25:
+                if tA + projA < remA - 5.0:
+                    graph.nodes[A]["trim"] = tA + projA
+                    fixes += 1
+                elif eA not in to_kill:
+                    to_kill.append(eA)
+            if projB / dist > 0.25:
+                if tB + projB < remB - 5.0:
+                    graph.nodes[B]["trim"] = tB + projB
+                    fixes += 1
+                elif eB not in to_kill:
+                    to_kill.append(eB)
+        if to_kill:
+            apply_edge_collapses(graph, to_kill)
+            run_trim_collapses(graph, config)
+        elif fixes == 0:
+            break
+
+
+def _required_corner_trim(graph, node, other, junc_edge, radius):
+    """Return the trim required at *node* for a circular corner of *radius* to *other*."""
+    T = np.array([[0, 1], [-1, 0]])
+    ce = graph.edges[fullEdge(node)]
+    oe = graph.edges[fullEdge(other)]
+    endA, dA = getDirection(ce["geom"], firstNode(node))
+    endO, dO = getDirection(oe["geom"], firstNode(other))
+    cosAO = np.dot(dA, dO)
+    sinAO = _cross2d(dA, dO)
+    if abs(sinAO) < 1e-9:
+        return 0.0
+    tAO2 = abs(sinAO) / max(1.0 + cosAO, 1e-300)
+    setback = radius / tAO2
+    req = 0.0
+    for rA, rO, _ in junction_route_pairs(graph.edges[junc_edge], node, other):
+        if rA not in ce["offsets"] or rO not in oe["offsets"]:
+            continue
+        offA = ce["offsets"][rA] if firstNode(node) else -ce["offsets"][rA]
+        offO = oe["offsets"][rO] if firstNode(other) else -oe["offsets"][rO]
+        pA = endA + offA * np.dot(dA, T)
+        pO = endO + offO * np.dot(dO, T)
+        adjustment = _cross2d(pO - pA, dO) / sinAO
+        req = max(req, max(0.0, setback + adjustment))
+    return req
+
+
+def resolve_branch_clearances(graph, config: LayoutConfig):
+    """Trim branch endpoints whose offset segment is crossed or pinched by a sibling junction."""
+    for _ in range(2):
+        node_points, node_dirs, seg_geoms = _trimmed_offset_snapshot(
+            graph, config, collect_segs=True
+        )
+        junc_curves = build_junction_curves(graph, node_points, node_dirs, config)
+        by_node_route = {}
+        by_node = {}
+        for key, info in junc_curves.items():
+            by_node_route.setdefault((info["A"], info["routeA"]), []).append(
+                (key, info["B"], info["routeB"])
+            )
+            by_node_route.setdefault((info["B"], info["routeB"]), []).append(
+                (key, info["A"], info["routeA"])
+            )
+            by_node.setdefault(info["A"], []).append(
+                (key, info["routeA"], info["B"], info["routeB"])
+            )
+            by_node.setdefault(info["B"], []).append(
+                (key, info["routeB"], info["A"], info["routeA"])
+            )
+
+        extra_trims = {}
+        for (_, _), inc in by_node_route.items():
+            if len(inc) < 2:
+                continue
+            for (k1, o1, ro1), (k2, o2, ro2) in combinations(inc, 2):
+                for (kj, _, _), (_, ok, rok) in (
+                    ((k1, o1, ro1), (k2, o2, ro2)),
+                    ((k2, o2, ro2), (k1, o1, ro1)),
+                ):
+                    c_ls = junc_curves[kj]["ls"]
+                    seg_key = (fullEdge(ok), rok)
+                    if seg_key not in seg_geoms:
+                        continue
+                    s_ls = seg_geoms[seg_key]
+                    if not curves_strictly_cross(c_ls, s_ls):
+                        continue
+                    inter = c_ls.intersection(s_ls)
+                    if inter.geom_type == "Point":
+                        ipts = (inter,)
+                    elif inter.geom_type == "MultiPoint":
+                        ipts = tuple(inter.geoms)
+                    elif inter.geom_type == "LineString":
+                        ipts = (inter.interpolate(0.0), inter.interpolate(1.0, normalized=True))
+                    else:
+                        continue
+                    max_s = 0.0
+                    for p in ipts:
+                        proj = s_ls.project(p)
+                        dist_from_ok = proj if firstNode(ok) else (s_ls.length - proj)
+                        if dist_from_ok < s_ls.length * 0.5:
+                            max_s = max(max_s, dist_from_ok)
+                    if max_s > 0.0:
+                        need = max_s + max(config.min_radius * 1.5, 15.0)
+                        extra_trims[ok] = max(extra_trims.get(ok, 0.0), need)
+
+        for node, inc in by_node.items():
+            if len(inc) < 2:
+                continue
+            for (k1, r1, o1, ro1), (k2, r2, o2, ro2) in combinations(inc, 2):
+                if r1 == r2 or o1 == o2:
+                    continue
+                if not are_non_crossing_at_node(graph, node, r1, o1, r2, o2):
+                    continue
+                target_sep = target_curve_spacing(graph, node, r1, r2, config)
+                if junc_curves[k1]["ls"].distance(junc_curves[k2]["ls"]) >= target_sep * 0.75:
+                    continue
+                for (k_bez, o_bez, ro_bez), (k_other, _, _) in (
+                    ((k1, o1, ro1), (k2, o2, ro2)),
+                    ((k2, o2, ro2), (k1, o1, ro1)),
+                ):
+                    if not junc_curves[k_bez]["used_fallback"]:
+                        continue
+                    if o_bez not in node_points or ro_bez not in node_points[o_bez]:
+                        continue
+                    other_ls = junc_curves[k_other]["ls"]
+                    if Point(node_points[o_bez][ro_bez]).distance(other_ls) >= target_sep * 0.9:
+                        continue
+                    seg_key = (fullEdge(o_bez), ro_bez)
+                    if seg_key not in seg_geoms:
+                        continue
+                    s_ls = seg_geoms[seg_key]
+                    inter = s_ls.intersection(other_ls.buffer(target_sep))
+                    if inter.is_empty:
+                        continue
+                    if inter.geom_type == "Point":
+                        ipts = [inter]
+                    elif inter.geom_type == "LineString":
+                        ipts = [Point(inter.coords[0]), Point(inter.coords[-1])]
+                    elif hasattr(inter, "geoms"):
+                        ipts = []
+                        for g in inter.geoms:
+                            if g.geom_type == "Point":
+                                ipts.append(g)
+                            elif g.geom_type == "LineString":
+                                ipts.extend([Point(g.coords[0]), Point(g.coords[-1])])
+                    else:
+                        continue
+                    max_allowed = min(s_ls.length * 0.4, target_sep * 2.5)
+                    max_s = 0.0
+                    for p in ipts:
+                        proj = s_ls.project(p)
+                        dist_from_o = proj if firstNode(o_bez) else (s_ls.length - proj)
+                        if dist_from_o < max_allowed:
+                            max_s = max(max_s, dist_from_o)
+                    if max_s > 0.0:
+                        need = max_s + config.min_radius
+                        extra_trims[o_bez] = max(extra_trims.get(o_bez, 0.0), need)
+
+        if not extra_trims:
+            break
+        applied = False
+        for node, extra in extra_trims.items():
+            fe = fullEdge(node)
+            other = fe[1] if node == fe[0] else fe[0]
+            g_len = graph.edges[fe]["geom"].length
+            cur_trim = graph.nodes[node]["trim"]
+            other_trim = graph.nodes[other]["trim"]
+            if cur_trim + extra + other_trim < g_len - 5.0:
+                graph.nodes[node]["trim"] = cur_trim + extra
+                applied = True
+        if not applied:
+            break
+
+
+def resolve_pinched_corners(graph, config: LayoutConfig):
+    """Widen the smaller-bundle turning corner when opposite turns collide or pinch a middle route."""
+    def _widen_corner(candidates, deficit, node_dirs):
+        for k_widen in candidates:
+            junc_edge = k_widen[0]
+            u, v = junc_edge
+            if u not in node_dirs or v not in node_dirs:
+                continue
+            d_u, d_v = node_dirs[u], node_dirs[v]
+            angle = float(np.arctan2(abs(_cross2d(d_u, d_v)), np.dot(d_u, d_v)))
+            if not (np.deg2rad(35.0) <= angle <= np.deg2rad(145.0)):
+                continue
+            apex_factor = 1.0 / math.sin(angle / 2.0) - 1.0
+            if apex_factor < 0.1:
+                continue
+            cur_extra_r = graph.edges[junc_edge].get("extra_radius", 0.0)
+            delta_r = deficit / apex_factor
+            target_extra_r = min(60.0, cur_extra_r + delta_r)
+
+            tan_half = math.tan(angle / 2.0)
+            for w, opp in ((u, v), (v, u)):
+                fe = fullEdge(w)
+                other_end = fe[1] if w == fe[0] else fe[0]
+                g_len = graph.edges[fe]["geom"].length
+                max_trim = g_len - graph.nodes[other_end]["trim"] - max(15.0, g_len * 0.25)
+                req = _required_corner_trim(
+                    graph, w, opp, junc_edge, config.min_radius + target_extra_r
+                )
+                if req > max_trim:
+                    excess = req - max_trim
+                    target_extra_r = min(
+                        target_extra_r, max(cur_extra_r, target_extra_r - excess * tan_half)
+                    )
+
+            if target_extra_r <= cur_extra_r + 1.0:
+                continue
+            req_u = _required_corner_trim(
+                graph, u, v, junc_edge, config.min_radius + target_extra_r
+            )
+            req_v = _required_corner_trim(
+                graph, v, u, junc_edge, config.min_radius + target_extra_r
+            )
+            graph.edges[junc_edge]["extra_radius"] = target_extra_r
+            graph.nodes[u]["trim"] = max(graph.nodes[u]["trim"], req_u)
+            graph.nodes[v]["trim"] = max(graph.nodes[v]["trim"], req_v)
+            return True
+        return False
+
+    for _ in range(2):
+        node_points, node_dirs, _ = _trimmed_offset_snapshot(graph, config)
+        junc_curves = build_junction_curves(graph, node_points, node_dirs, config)
+        by_node = {}
+        by_vertex = {}
+        for key, info in junc_curves.items():
+            by_node.setdefault(info["A"], []).append((key, info["routeA"], info["B"]))
+            by_node.setdefault(info["B"], []).append((key, info["routeB"], info["A"]))
+            if not info["used_fallback"] and info["A"][0] == info["B"][0]:
+                d_a, d_b = node_dirs[info["A"]], node_dirs[info["B"]]
+                ang = float(np.arctan2(abs(_cross2d(d_a, d_b)), np.dot(d_a, d_b)))
+                if np.deg2rad(35.0) <= ang <= np.deg2rad(145.0):
+                    by_vertex.setdefault(info["A"][0], []).append((key, info))
+
+        widened = False
+
+        for k_mid, info in junc_curves.items():
+            if not info["used_fallback"]:
+                continue
+            A, B = info["A"], info["B"]
+            rA, rB = info["routeA"], info["routeB"]
+            seqA = graph.edges[fullEdge(A)]["sequence"]
+            seqB = graph.edges[fullEdge(B)]["sequence"]
+            if rA not in seqA or rB not in seqB:
+                continue
+            idxA, idxB = seqA.index(rA), seqB.index(rB)
+
+            nbrs_A = [
+                (k, o, target_curve_spacing(graph, A, rA, r, config))
+                for k, r, o in by_node.get(A, ())
+                if k != k_mid
+                and r != rA
+                and o != B
+                and not junc_curves[k]["used_fallback"]
+                and r in seqA
+                and abs(seqA.index(r) - idxA) == 1
+                and are_non_crossing_at_node(graph, A, rA, B, r, o)
+            ]
+            nbrs_B = [
+                (k, o, target_curve_spacing(graph, B, rB, r, config))
+                for k, r, o in by_node.get(B, ())
+                if k != k_mid
+                and r != rB
+                and o != A
+                and not junc_curves[k]["used_fallback"]
+                and r in seqB
+                and abs(seqB.index(r) - idxB) == 1
+                and are_non_crossing_at_node(graph, B, rB, A, r, o)
+            ]
+
+            for (k1, o1, sep1), (k2, o2, sep2) in product(nbrs_A, nbrs_B):
+                if o1 == o2:
+                    continue
+                ls1, ls2 = junc_curves[k1]["ls"], junc_curves[k2]["ls"]
+                gap = ls1.distance(ls2)
+                needed = sep1 + sep2
+                if gap >= needed * 0.9:
+                    continue
+                d1 = info["ls"].distance(ls1)
+                d2 = info["ls"].distance(ls2)
+                if min(d1, d2) >= min(sep1, sep2) * 0.85:
+                    continue
+
+                candidates = sorted(
+                    (k1, k2),
+                    key=lambda k: (
+                        junc_curves[k]["n_routes"],
+                        graph.edges[k[0]].get("extra_radius", 0.0),
+                    ),
+                )
+                if _widen_corner(candidates, needed - gap, node_dirs):
+                    widened = True
+
+        worst_by_junc_pair = {}
+        for items in by_vertex.values():
+            if len(items) < 2:
+                continue
+            for (k1, i1), (k2, i2) in combinations(items, 2):
+                A1, B1 = i1["A"], i1["B"]
+                A2, B2 = i2["A"], i2["B"]
+                if not {A1, B1}.isdisjoint({A2, B2}):
+                    continue
+                order = graph.nodes[A1]["order"]
+                if B1 not in order or A2 not in order or B2 not in order:
+                    continue
+                ib = order.index(B1)
+                ia2 = order.index(A2)
+                ib2 = order.index(B2)
+                if not ((ia2 < ib and ib2 < ib) or (ia2 > ib and ib2 > ib)):
+                    continue
+                sep = 0.5 * (
+                    config.route_total_thickness(i1["routeA"])
+                    + config.route_total_thickness(i2["routeA"])
+                )
+                gap = i1["ls"].distance(i2["ls"])
+                if gap >= sep * 0.9:
+                    continue
+                deficit = sep - gap
+                jp = (k1[0], k2[0]) if k1[0] <= k2[0] else (k2[0], k1[0])
+                prev = worst_by_junc_pair.get(jp)
+                if prev is None or deficit > prev[0]:
+                    worst_by_junc_pair[jp] = (deficit, k1, k2)
+
+        for deficit, k1, k2 in worst_by_junc_pair.values():
+            candidates = sorted(
+                (k1, k2),
+                key=lambda k: (
+                    junc_curves[k]["n_routes"],
+                    graph.edges[k[0]].get("extra_radius", 0.0),
+                ),
+            )
+            if _widen_corner(candidates, deficit, node_dirs):
+                widened = True
+
+        if not widened:
+            break
+
+
+def resolve_corner_overshoots(graph, config: LayoutConfig):
+    """Increase trims when post-trim simplification sharpens a corner and causes inner routes to overshoot."""
+    for _ in range(2):
+        node_points, node_dirs, _ = _trimmed_offset_snapshot(graph, config)
+        extra_trims = {}
+        for edge in graph.edges:
+            if not graph.edges[edge]["junction"]:
+                continue
+            A, B = edge
+            if A not in node_points or B not in node_points:
+                continue
+            current_edge = graph.edges[edge]
+            edgeA = graph.edges[fullEdge(A)]
+            edgeB = graph.edges[fullEdge(B)]
+            dA = node_dirs[A]
+            dB = node_dirs[B]
+            sinAB = _cross2d(dA, dB)
+            cosAB = float(np.dot(dA, dB))
+            angle = float(np.arctan2(abs(sinAB), cosAB))
+            if abs(np.sin(angle)) < np.sin(config.max_angle) or abs(sinAB) <= 1e-9:
+                continue
+            tan_half = float(np.tan(angle / 2.0))
+            if abs(tan_half) <= 1e-9:
+                continue
+
+            seqA = list(edgeA["sequence"])
+            seqB = list(edgeB["sequence"])
+            if firstNode(A) == firstNode(B):
+                seqB.reverse()
+            right = sinAB > 0
+            if right and firstNode(A) or not right and not firstNode(A):
+                seqA.reverse()
+                seqB.reverse()
+            raw_pairs = [
+                (rA, rB)
+                for rA, rB, _ in junction_route_pairs(current_edge, A, B)
+                if rA in edgeA["offsets"]
+                and rB in edgeB["offsets"]
+                and rA in node_points[A]
+                and rB in node_points[B]
+            ]
+            if not raw_pairs:
+                continue
+            rA_set = {rA for rA, _ in raw_pairs}
+            rB_set = {rB for _, rB in raw_pairs}
+            routesA = [r for r in seqA if r in rA_set]
+            routesB = [r for r in seqB if r in rB_set]
+            if not routesA or not routesB:
+                continue
+            offsetA0 = edgeA["offsets"][routesA[0]]
+            offsetB0 = edgeB["offsets"][routesB[0]]
+            base_r = config.min_radius + current_edge.get("extra_radius", 0.0)
+            idxA = {r: i for i, r in enumerate(routesA)}
+            idxB = {r: i for i, r in enumerate(routesB)}
+            for rA, rB in raw_pairs:
+                radius = junction_curve_radius(
+                    edgeA, edgeB, offsetA0, offsetB0, idxA, idxB, raw_pairs, rA, rB, base_r
+                )
+                setback = radius / tan_half
+                if abs(setback - radius) / radius > 1.0:
+                    continue
+                ptA = np.array(node_points[A][rA])
+                ptB = np.array(node_points[B][rB])
+                corner = intersection(ptA, dA, ptB, dB)
+                if corner is None or not np.isfinite(corner).all():
+                    continue
+                endA = corner + dA * setback
+                endB = corner + dB * setback
+                overA = float(np.dot(endA - ptA, dA))
+                overB = float(np.dot(endB - ptB, dB))
+                if cosAB < -0.85 and min(overA, overB) < -config.min_radius:
+                    continue
+                if 0.5 < overA <= 50.0:
+                    extra_trims[A] = max(extra_trims.get(A, 0.0), overA + 1.0)
+                if 0.5 < overB <= 50.0:
+                    extra_trims[B] = max(extra_trims.get(B, 0.0), overB + 1.0)
+
+        if not extra_trims:
+            break
+        applied = False
+        for node, extra in extra_trims.items():
+            fe = fullEdge(node)
+            other = fe[1] if node == fe[0] else fe[0]
+            g_len = graph.edges[fe]["geom"].length
+            cur_trim = graph.nodes[node]["trim"]
+            other_trim = graph.nodes[other]["trim"]
+            if cur_trim + extra + other_trim < g_len - 5.0:
+                graph.nodes[node]["trim"] = cur_trim + extra
+                applied = True
+        if not applied:
+            break
+
+
+def balance_t_stub_radii(graph, config: LayoutConfig):
+    """Widen the smaller-bundle turn at asymmetric dead-end T-stubs to balance both fans."""
+    for edge in graph.edges:
+        if graph.edges[edge]["junction"]:
+            continue
+        fe = fullEdge(edge[0])
+        hub_end = None
+        j_end = None
+        for end in fe:
+            if len(graph.nodes[end]["order"]) == 0:
+                hub_end = end
+                j_end = fe[1] if end == fe[0] else fe[0]
+                break
+        if hub_end is None or j_end is None:
+            continue
+
+        nbrs = graph.nodes[j_end]["order"]
+        if len(nbrs) != 2:
+            continue
+        leg1, leg2 = nbrs
+        if (leg1, j_end) not in graph.edges or (leg2, j_end) not in graph.edges:
+            continue
+
+        fe_stub = fullEdge(j_end)
+        fe1 = fullEdge(leg1)
+        fe2 = fullEdge(leg2)
+        _, d_j = getDirection(graph.edges[fe_stub]["geom"], firstNode(j_end))
+        _, d1 = getDirection(graph.edges[fe1]["geom"], firstNode(leg1))
+        _, d2 = getDirection(graph.edges[fe2]["geom"], firstNode(leg2))
+        if float(np.dot(d1, d2)) > -0.7:
+            continue
+        if abs(float(np.dot(d1, d_j))) > 0.5 or abs(float(np.dot(d2, d_j))) > 0.5:
+            continue
+
+        r1 = {rA for rA, _, _ in junction_route_pairs(graph.edges[leg1, j_end], leg1, j_end)}
+        r2 = {rA for rA, _, _ in junction_route_pairs(graph.edges[leg2, j_end], leg2, j_end)}
+        shared = r1 & r2
+        if len(shared) < 2:
+            continue
+
+        w1 = graph.edges[fe1].get("width", 0.0)
+        w2 = graph.edges[fe2].get("width", 0.0)
+        width_diff = abs(w1 - w2)
+        if width_diff < config.total_thickness:
+            continue
+
+        small_leg = leg1 if w1 < w2 else leg2
+        junc_edge = (
+            (small_leg, j_end)
+            if (small_leg, j_end) in graph.edges
+            else (j_end, small_leg)
+        )
+        cur_extra_r = graph.edges[junc_edge].get("extra_radius", 0.0)
+        target_extra_r = min(50.0, max(cur_extra_r, 0.7 * width_diff))
+        if target_extra_r <= cur_extra_r + 1.0:
+            continue
+
+        d_s = d1 if small_leg == leg1 else d2
+        angle = float(np.arctan2(abs(_cross2d(d_s, d_j)), np.dot(d_s, d_j)))
+        tan_half = math.tan(angle / 2.0)
+        if tan_half <= 1e-6:
+            continue
+
+        for w, opp in ((small_leg, j_end), (j_end, small_leg)):
+            fe_w = fullEdge(w)
+            other_end = fe_w[1] if w == fe_w[0] else fe_w[0]
+            g_len = graph.edges[fe_w]["geom"].length
+            max_trim = g_len - graph.nodes[other_end]["trim"] - max(20.0, g_len * 0.15)
+            req = _required_corner_trim(
+                graph, w, opp, junc_edge, config.min_radius + target_extra_r
+            )
+            if req > max_trim:
+                excess = req - max_trim
+                target_extra_r = min(
+                    target_extra_r,
+                    max(cur_extra_r, target_extra_r - excess * tan_half),
+                )
+
+        if target_extra_r <= cur_extra_r + 1.0:
+            continue
+        req_s = _required_corner_trim(
+            graph, small_leg, j_end, junc_edge, config.min_radius + target_extra_r
+        )
+        req_j = _required_corner_trim(
+            graph, j_end, small_leg, junc_edge, config.min_radius + target_extra_r
+        )
+        graph.edges[junc_edge]["extra_radius"] = target_extra_r
+        graph.nodes[small_leg]["trim"] = max(graph.nodes[small_leg]["trim"], req_s)
+        graph.nodes[j_end]["trim"] = max(graph.nodes[j_end]["trim"], req_j)
+
+
+def trim_and_collapse_edges(graph, config: LayoutConfig):
+    """Run all edge-trim and collapse passes and slice every surviving corridor geometry."""
+    run_trim_collapses(graph, config)
+    resolve_reversal_trims(graph, config)
+    resolve_corner_overshoots(graph, config)
+    resolve_branch_clearances(graph, config)
+    resolve_pinched_corners(graph, config)
+    balance_t_stub_radii(graph, config)
+
+    for edge in graph.edges:
+        if not graph.edges[edge]["junction"]:
+            A, B = fullEdge(edge[0])
+            geom = slice_edge_geom(
+                graph.edges[edge]["geom"],
+                graph.nodes[A]["trim"],
+                graph.nodes[B]["trim"],
+            )
+            graph.edges[edge]["geom"] = geom
