@@ -1,0 +1,21 @@
+# Jarrett Transit Map
+
+Schematic transit map generation from GTFS schedules and road network topology.
+
+## Language
+
+**Map Scene**:
+The planar (UTM) representation of a rendered transit map—containing its **Route Strokes**, **Junction Curves**, and **Station Markers**—before projection and export to GeoJSON.
+_Avoid_: Rendered map, planar canvas, feature collection
+
+**Route Stroke**:
+A single offset polyline for one transit route along a street corridor segment in a **Map Scene**.
+_Avoid_: Segment feature, route line, edge geometry
+
+**Junction Curve**:
+A connecting polyline in a **Map Scene** that bridges two corridor endpoints for a continuing route turn or an interline handoff between routes.
+_Avoid_: Connector, filler curve, turn feature
+
+**Station Marker**:
+A planar polygon (pill or circular hub) in a **Map Scene** that marks a configured transit station and spans its served and connecting routes.
+_Avoid_: Station feature, station badge, stop polygon
