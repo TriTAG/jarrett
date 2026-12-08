@@ -7,7 +7,6 @@ import networkx as nx
 from .corridors import LayoutConfig, layout_corridors
 from .gtfs import (
     get_route_colors,
-    get_route_stops,
     get_stop_bounding_box,
 )
 from .scene import (
@@ -17,11 +16,9 @@ from .scene import (
     StationMarker,
     _continuing_routes_at_node as _scene_continuing_routes_at_node,
     assemble_scene,
-    canonical_station_key as _canonical_station_key,
-    group_station_stops as _group_station_stops,
-    index_stops_by_canonical_key,
     make_utm_projector,
 )
+from .stations import StationCatalog
 from .junctions import (
     build_junction_curves,
     oriented_offset_curve as _oriented_offset_curve,
@@ -56,7 +53,12 @@ class SimpleMap():
         )
         self.route_colors = get_route_colors(self.schedule)
         self.utm = make_utm_projector(self.schedule)
-        self._all_stops_by_key = None
+        self.station_catalog = StationCatalog.from_schedule(
+            self.schedule,
+            self.utm,
+            station_routes=self.stationRoutes,
+            extra_stations=self.extraStations,
+        )
         bb = get_stop_bounding_box(self.schedule)
         latitude = (bb[0] + bb[2]) / 2.
         self.pixelSize = (156543.03392 * math.cos(latitude * math.pi / 180.) /
@@ -83,11 +85,6 @@ class SimpleMap():
         layout_corridors(self.graph, self.route_colors, self.config)
         trim_and_collapse_edges(self.graph, self.config)
 
-    def _get_all_stops_by_key(self):
-        if self._all_stops_by_key is None:
-            self._all_stops_by_key = index_stops_by_canonical_key(self.schedule, self.utm)
-        return self._all_stops_by_key
-
     def _align_along_route_station_terminals(self):
         """Align nearby bus terminals/interlines to the crossing hub of along-route stations.
 
@@ -99,15 +96,13 @@ class SimpleMap():
         if not self.stationRoutes or not self.alongRouteStations:
             return
 
-        raw_stops = get_route_stops(self.schedule, self.stationRoutes)
-        stations = _group_station_stops(raw_stops, self.utm)
         target_stations = [
-            st for st in stations if st["name"].lower() in self.alongRouteStations
+            st
+            for st in self.station_catalog.stations
+            if st.from_station_routes and st.name.lower() in self.alongRouteStations
         ]
         if not target_stations:
             return
-
-        all_stops_by_key = self._get_all_stops_by_key()
 
         # Build lightweight undirected topology graph over non-junction edges.
         topo_g = nx.MultiGraph()
@@ -133,13 +128,11 @@ class SimpleMap():
             return fe[0] if fe[0][0] == topo_id else fe[1]
 
         for station in target_stations:
-            st_pt = np.array([station["x"], station["y"]], dtype=float)
-            sroutes = set(station["station_routes"])
-            key = _canonical_station_key(station["name"])
-            gtfs_connecting = set()
-            for sx, sy, srts in all_stops_by_key.get(key, ()):
-                if math.hypot(sx - station["x"], sy - station["y"]) <= 250.0:
-                    gtfs_connecting.update(srts)
+            st_pt = np.array([station.x, station.y], dtype=float)
+            sroutes = set(station.station_routes)
+            gtfs_connecting = self.station_catalog.connecting_routes_for(
+                station, max_dist=250.0
+            )
             connecting_bus = gtfs_connecting - sroutes
             if not connecting_bus:
                 continue
@@ -393,11 +386,6 @@ class SimpleMap():
                         )
                     )
 
-        all_stops_by_key = (
-            self._get_all_stops_by_key()
-            if (self.stationRoutes or self.extraStations)
-            else None
-        )
         return assemble_scene(
             strokes=strokes,
             junctions=junctions,
@@ -416,7 +404,7 @@ class SimpleMap():
             extra_stations=self.extraStations,
             circular_stations=self.circularStations,
             along_route_stations=self.alongRouteStations,
-            all_stops_by_key=all_stops_by_key,
+            station_catalog=self.station_catalog,
         )
 
     def renderAsJson(self, filename):

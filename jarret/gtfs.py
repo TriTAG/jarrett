@@ -143,51 +143,69 @@ def get_trip_start_times(feed: gk.Feed) -> dict[str, float]:
     return {str(trip_id): float(sec) for trip_id, sec in grouped.items()}
 
 
-def get_route_stops(
+def index_stop_routes(
     feed: gk.Feed,
-    route_ids: Sequence[str] | None,
-) -> list[dict[str, object]]:
-    """Return unique stops served by *route_ids* (or all routes when *route_ids* is None)."""
+    route_ids: Sequence[str] | None = None,
+) -> dict[str, set[str]]:
+    """Map each ``stop_id`` in *feed* to the set of serving ``route_id`` strings."""
     wanted = None if route_ids is None else {str(r) for r in route_ids}
     if wanted is not None and not wanted:
-        return []
+        return {}
     if (
         getattr(feed, "trips", None) is None
         or feed.trips.empty
         or getattr(feed, "stop_times", None) is None
         or feed.stop_times.empty
-        or getattr(feed, "stops", None) is None
-        or feed.stops.empty
     ):
-        return []
+        return {}
 
     trips_df = feed.trips[["trip_id", "route_id"]].dropna().copy()
     trips_df["route_id"] = trips_df["route_id"].astype(str)
     if wanted is not None:
         trips_df = trips_df[trips_df["route_id"].isin(wanted)]
     if trips_df.empty:
-        return []
+        return {}
 
-    trips_df["trip_id"] = trips_df["trip_id"].astype(str)
-    trip_to_route = dict(zip(trips_df["trip_id"], trips_df["route_id"]))
-
-    st_df = feed.stop_times[["trip_id", "stop_id"]].dropna().copy()
-    st_df["trip_id"] = st_df["trip_id"].astype(str)
-    st_df = st_df[st_df["trip_id"].isin(trip_to_route)]
-    if st_df.empty:
-        return []
-
+    trip_to_route = dict(zip(trips_df["trip_id"].astype(str), trips_df["route_id"]))
+    st_df = feed.stop_times[["trip_id", "stop_id"]].dropna()
     stop_routes: dict[str, set[str]] = {}
     for row in st_df.itertuples(index=False):
-        sid = str(row.stop_id)
-        stop_routes.setdefault(sid, set()).add(trip_to_route[row.trip_id])
+        r = trip_to_route.get(str(row.trip_id))
+        if r is not None:
+            stop_routes.setdefault(str(row.stop_id), set()).add(r)
+    return stop_routes
+
+
+def get_route_stops(
+    feed: gk.Feed,
+    route_ids: Sequence[str] | None,
+    *,
+    stop_routes: dict[str, set[str]] | None = None,
+) -> list[dict[str, object]]:
+    """Return unique stops served by *route_ids* (or all routes when *route_ids* is None)."""
+    wanted = None if route_ids is None else {str(r) for r in route_ids}
+    if wanted is not None and not wanted:
+        return []
+    if getattr(feed, "stops", None) is None or feed.stops.empty:
+        return []
+
+    if stop_routes is None:
+        filtered_routes = index_stop_routes(feed, route_ids)
+    elif wanted is None:
+        filtered_routes = stop_routes
+    else:
+        filtered_routes = {
+            sid: rts & wanted for sid, rts in stop_routes.items() if rts & wanted
+        }
+    if not filtered_routes:
+        return []
 
     has_parent = "parent_station" in feed.stops.columns
     has_name = "stop_name" in feed.stops.columns
     results: list[dict[str, object]] = []
     for _, row in feed.stops.iterrows():
         sid = str(row["stop_id"])
-        if sid not in stop_routes:
+        if sid not in filtered_routes:
             continue
         lat = row["stop_lat"]
         lon = row["stop_lon"]
@@ -208,7 +226,7 @@ def get_route_stops(
                 "stop_lat": float(lat),
                 "stop_lon": float(lon),
                 "parent_station": parent,
-                "routes": sorted(stop_routes[sid]),
+                "routes": sorted(filtered_routes[sid]),
             }
         )
     return results
@@ -226,6 +244,8 @@ def get_parent_stations(
     feed: gk.Feed,
     station_queries: Sequence[str],
     max_child_dist: float = 250.0,
+    *,
+    stop_routes: dict[str, set[str]] | None = None,
 ) -> list[dict[str, object]]:
     """Return GTFS parent stations (``location_type == 1``) matching *station_queries*.
 
@@ -249,23 +269,8 @@ def get_parent_stations(
     has_name = "stop_name" in stops_df.columns
     has_parent = "parent_station" in stops_df.columns
 
-    # Map every stop_id -> set of serving route_ids
-    stop_routes: dict[str, set[str]] = {}
-    if (
-        getattr(feed, "trips", None) is not None
-        and not feed.trips.empty
-        and getattr(feed, "stop_times", None) is not None
-        and not feed.stop_times.empty
-    ):
-        trips_df = feed.trips[["trip_id", "route_id"]].dropna().copy()
-        trip_to_route = dict(
-            zip(trips_df["trip_id"].astype(str), trips_df["route_id"].astype(str))
-        )
-        st_df = feed.stop_times[["trip_id", "stop_id"]].dropna()
-        for row in st_df.itertuples(index=False):
-            r = trip_to_route.get(str(row.trip_id))
-            if r is not None:
-                stop_routes.setdefault(str(row.stop_id), set()).add(r)
+    if stop_routes is None:
+        stop_routes = index_stop_routes(feed, None)
 
     # Index child stops by parent_station
     children_by_parent: dict[str, list[tuple[str, float, float, set[str]]]] = {}

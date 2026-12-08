@@ -1,93 +1,19 @@
 """Planar (UTM) Map Scene representation, station placement, and GeoJSON export."""
 from dataclasses import dataclass, replace
 import math
-import re
-import networkx as nx
 import numpy as np
 import pyproj
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import linemerge, substring
 
-from .gtfs import get_parent_stations, get_route_stops
-from .util import fullEdge, utm_projector_for_schedule as make_utm_projector
-
-_STATION_DIR_RE = re.compile(
-    r"\s*[-–]\s*(?:northbound|southbound|eastbound|westbound|inbound|outbound)\s*$",
-    re.IGNORECASE,
+from .stations import (
+    StationCatalog,
+    StationRecord,
+    canonical_station_key,
+    group_station_stops,
+    normalize_station_name,
 )
-
-
-def normalize_station_name(name):
-    """Strip trailing directional qualifiers (e.g. ' - Northbound') from a stop name."""
-    cleaned = _STATION_DIR_RE.sub("", str(name).strip()).strip()
-    return cleaned or str(name).strip()
-
-
-def canonical_station_key(name):
-    """Case-insensitive canonical key normalizing '&' and 'and' for station matching."""
-    norm = normalize_station_name(name).lower()
-    norm = re.sub(r"\s*&\s*", " and ", norm)
-    return re.sub(r"\s+", " ", norm).strip()
-
-
-def group_station_stops(raw_stops, utm_proj, max_cluster_dist=250.0):
-    """Group directional/platform GTFS stops into distinct physical stations."""
-    if not raw_stops:
-        return []
-
-    projected = []
-    for stop in raw_stops:
-        x, y = utm_proj(stop["stop_lon"], stop["stop_lat"])
-        projected.append(
-            {
-                **stop,
-                "x": float(x),
-                "y": float(y),
-                "norm_name": normalize_station_name(stop["stop_name"]),
-            }
-        )
-
-    g = nx.Graph()
-    g.add_nodes_from(range(len(projected)))
-    for i in range(len(projected)):
-        si = projected[i]
-        for j in range(i + 1, len(projected)):
-            sj = projected[j]
-            same_parent = (
-                si["parent_station"] is not None
-                and si["parent_station"] == sj["parent_station"]
-            )
-            same_name = si["norm_name"].lower() == sj["norm_name"].lower()
-            if same_parent or (
-                same_name
-                and math.hypot(si["x"] - sj["x"], si["y"] - sj["y"]) <= max_cluster_dist
-            ):
-                g.add_edge(i, j)
-
-    stations = []
-    for comp in nx.connected_components(g):
-        members = sorted((projected[idx] for idx in comp), key=lambda s: s["stop_id"])
-        stations.append(
-            {
-                "name": members[0]["norm_name"],
-                "stop_ids": [m["stop_id"] for m in members],
-                "station_routes": sorted({r for m in members for r in m["routes"]}),
-                "x": float(np.mean([m["x"] for m in members])),
-                "y": float(np.mean([m["y"] for m in members])),
-            }
-        )
-    stations.sort(key=lambda s: (s["name"].lower(), s["stop_ids"][0]))
-    return stations
-
-
-def index_stops_by_canonical_key(schedule, utm_proj):
-    """Index all GTFS stops in *schedule* by canonical station name in planar UTM."""
-    by_key = {}
-    for stop in get_route_stops(schedule, None):
-        sx, sy = utm_proj(stop["stop_lon"], stop["stop_lat"])
-        key = canonical_station_key(stop["stop_name"])
-        by_key.setdefault(key, []).append((float(sx), float(sy), stop["routes"]))
-    return by_key
+from .util import fullEdge, utm_projector_for_schedule as make_utm_projector
 
 
 def _cubic_bezier_points(p0, p1, p2, p3, steps=10):
@@ -487,11 +413,11 @@ def _shift_interline_handoff_to_station(
 
 def _build_along_route_station(
     graph,
-    station,
+    station: StationRecord,
     cpt,
     sroutes,
     base_cap_radius,
-    all_stops_by_key,
+    station_catalog: StationCatalog,
     seg_geoms,
     line_items,
     total_thickness,
@@ -513,11 +439,7 @@ def _build_along_route_station(
     else:
         r_line = merged
 
-    key = canonical_station_key(station["name"])
-    gtfs_connecting = set()
-    for sx, sy, srts in all_stops_by_key.get(key, ()):
-        if math.hypot(sx - station["x"], sy - station["y"]) <= 250.0:
-            gtfs_connecting.update(srts)
+    gtfs_connecting = station_catalog.connecting_routes_for(station, max_dist=250.0)
     connecting_bus = gtfs_connecting - sroutes
 
     crossings_s = []
@@ -748,10 +670,10 @@ def _build_along_route_station(
                 hit_routes.add(r_far)
 
     marker = StationMarker(
-        name=station["name"],
+        name=station.name,
         polygon=poly,
-        stop_ids=station["stop_ids"],
-        station_routes=station["station_routes"],
+        stop_ids=station.stop_ids,
+        station_routes=station.station_routes,
         routes=sorted(hit_routes),
     )
     return marker, removed_indices
@@ -916,40 +838,6 @@ def _clip_station_dangling_overshoots(
                     break
 
 
-def _resolve_stations(schedule, utm, station_routes, extra_stations):
-    """Return grouped stations from *station_routes* plus *extra_stations*."""
-    stations = []
-    if station_routes:
-        raw_stops = get_route_stops(schedule, station_routes)
-        stations.extend(group_station_stops(raw_stops, utm))
-    if extra_stations:
-        existing_keys = {canonical_station_key(st["name"]) for st in stations}
-        for pst in get_parent_stations(schedule, extra_stations):
-            x, y = utm(pst["stop_lon"], pst["stop_lat"])
-            key = canonical_station_key(pst["stop_name"])
-            if key in existing_keys:
-                continue
-            if any(
-                math.hypot(float(x) - st["x"], float(y) - st["y"]) <= 150.0
-                for st in stations
-            ):
-                continue
-            stations.append(
-                {
-                    "name": pst["stop_name"],
-                    "stop_ids": pst["child_stop_ids"],
-                    "station_routes": pst["routes"],
-                    "x": float(x),
-                    "y": float(y),
-                }
-            )
-            existing_keys.add(key)
-    stations.sort(
-        key=lambda s: (s["name"].lower(), s["stop_ids"][0] if s["stop_ids"] else "")
-    )
-    return stations
-
-
 def assemble_scene(
     *,
     strokes,
@@ -969,406 +857,403 @@ def assemble_scene(
     extra_stations=(),
     circular_stations=frozenset(),
     along_route_stations=frozenset(),
-    all_stops_by_key=None,
+    station_catalog: StationCatalog | None = None,
     max_snap_dist=500.0,
 ):
     """Place Station Markers, shift nearby interlines, and clip dangling overshoots in UTM."""
     line_items = list(strokes) + list(junctions)
     station_markers = []
 
-    if station_routes or extra_stations:
-        stations = _resolve_stations(schedule, utm, station_routes, extra_stations)
-        if stations:
-            max_adjacent_gap = 1.5 * total_thickness
-            if all_stops_by_key is None:
-                all_stops_by_key = index_stops_by_canonical_key(schedule, utm)
+    if station_catalog is None and (station_routes or extra_stations):
+        station_catalog = StationCatalog.from_schedule(
+            schedule, utm, station_routes=station_routes, extra_stations=extra_stations
+        )
 
-            for station in stations:
-                cpt = Point(station["x"], station["y"])
-                sroutes = set(station["station_routes"])
+    if station_catalog is not None and station_catalog.stations:
+        max_adjacent_gap = 1.5 * total_thickness
 
-                best = None
-                for fe, cgeom in edge_centres.items():
-                    ed = graph.edges[fe]
-                    matching = sroutes & set(ed["sequence"])
-                    if not matching:
+        for station in station_catalog.stations:
+            cpt = Point(station.x, station.y)
+            sroutes = set(station.station_routes)
+
+            best = None
+            for fe, cgeom in edge_centres.items():
+                ed = graph.edges[fe]
+                matching = sroutes & set(ed["sequence"])
+                if not matching:
+                    continue
+                for r in matching:
+                    g = seg_geoms.get((fe, r))
+                    if g is None:
                         continue
-                    for r in matching:
-                        g = seg_geoms.get((fe, r))
-                        if g is None:
-                            continue
-                        dist = g.distance(cpt)
-                        if best is None or dist < best[0]:
-                            best = (dist, fe, cgeom)
-                if best is None or best[0] > max_snap_dist:
-                    continue
+                    dist = g.distance(cpt)
+                    if best is None or dist < best[0]:
+                        best = (dist, fe, cgeom)
+            if best is None or best[0] > max_snap_dist:
+                continue
 
-                _, fe_anchor, centre_geom = best
-                ed = graph.edges[fe_anchor]
-                seq = ed["sequence"]
-                if not seq:
-                    continue
+            _, fe_anchor, centre_geom = best
+            ed = graph.edges[fe_anchor]
+            seq = ed["sequence"]
+            if not seq:
+                continue
 
-                proj_s = centre_geom.project(cpt)
+            proj_s = centre_geom.project(cpt)
 
-                if len(seq) == 1:
-                    best_promo = None
-                    for idx, node in enumerate(fe_anchor):
-                        d_end = proj_s if idx == 0 else (centre_geom.length - proj_s)
-                        if d_end > 25.0:
-                            continue
-                        for nb in graph.nodes[node].get("order", ()):
-                            fe_nb = fullEdge(nb)
-                            if fe_nb == fe_anchor or fe_nb not in edge_centres:
-                                continue
-                            seq_nb = graph.edges[fe_nb]["sequence"]
-                            if len(seq_nb) > len(seq) and (sroutes & set(seq_nb)):
-                                cand = (len(seq_nb), -d_end, fe_nb, edge_centres[fe_nb])
-                                if best_promo is None or cand[:2] > best_promo[:2]:
-                                    best_promo = cand
-                    if best_promo is not None:
-                        fe_anchor = best_promo[2]
-                        centre_geom = best_promo[3]
-                        ed = graph.edges[fe_anchor]
-                        seq = ed["sequence"]
-                        proj_s = centre_geom.project(cpt)
-
-                max_thick_anchor = max(line_thickness_fn(fe_anchor, r) for r in seq)
-                base_cap_radius = (max_thick_anchor / 2.0 + spacing) * pixel_size
-
-                if station["name"].lower() in along_route_stations:
-                    along_marker, removed = _build_along_route_station(
-                        graph,
-                        station,
-                        cpt,
-                        sroutes,
-                        base_cap_radius,
-                        all_stops_by_key,
-                        seg_geoms,
-                        line_items,
-                        total_thickness,
-                        route_colors,
-                        line_thickness_fn,
-                    )
-                    if along_marker is not None:
-                        if removed:
-                            for idx_rm in sorted(removed, reverse=True):
-                                del line_items[idx_rm]
-                        station_markers.append(along_marker)
+            if len(seq) == 1:
+                best_promo = None
+                for idx, node in enumerate(fe_anchor):
+                    d_end = proj_s if idx == 0 else (centre_geom.length - proj_s)
+                    if d_end > 25.0:
                         continue
+                    for nb in graph.nodes[node].get("order", ()):
+                        fe_nb = fullEdge(nb)
+                        if fe_nb == fe_anchor or fe_nb not in edge_centres:
+                            continue
+                        seq_nb = graph.edges[fe_nb]["sequence"]
+                        if len(seq_nb) > len(seq) and (sroutes & set(seq_nb)):
+                            cand = (len(seq_nb), -d_end, fe_nb, edge_centres[fe_nb])
+                            if best_promo is None or cand[:2] > best_promo[:2]:
+                                best_promo = cand
+                if best_promo is not None:
+                    fe_anchor = best_promo[2]
+                    centre_geom = best_promo[3]
+                    ed = graph.edges[fe_anchor]
+                    seq = ed["sequence"]
+                    proj_s = centre_geom.project(cpt)
 
-                if station["name"].lower() in circular_stations:
-                    best_junc = None
-                    for idx, node in enumerate(fe_anchor):
-                        d_end = proj_s if idx == 0 else (centre_geom.length - proj_s)
-                        nbrs = [
-                            nb
-                            for nb in graph.nodes[node].get("order", ())
-                            if fullEdge(nb) in edge_centres
-                        ]
-                        if d_end <= 100.0 and len(nbrs) >= 2:
-                            if best_junc is None or d_end < best_junc[0]:
-                                best_junc = (d_end, idx, node, nbrs)
+            max_thick_anchor = max(line_thickness_fn(fe_anchor, r) for r in seq)
+            base_cap_radius = (max_thick_anchor / 2.0 + spacing) * pixel_size
 
-                    if best_junc is not None:
-                        _, j_idx, j_node, j_nbrs = best_junc
-                        arm_edges = {fe_anchor}
-                        arm_pts = [
-                            np.array(
-                                centre_geom.coords[0 if j_idx == 0 else -1], dtype=float
-                            )
-                        ]
-                        all_arm_routes = set(seq)
-                        junc_nodes = {j_node}
-                        for nb in j_nbrs:
-                            fe_nb = fullEdge(nb)
-                            arm_edges.add(fe_nb)
-                            junc_nodes.add(nb)
-                            cg_nb = edge_centres[fe_nb]
-                            arm_pts.append(
-                                np.array(
-                                    cg_nb.coords[0 if nb == fe_nb[0] else -1],
-                                    dtype=float,
-                                )
-                            )
-                            all_arm_routes.update(graph.edges[fe_nb]["sequence"])
-                        p_center = np.mean(arm_pts, axis=0)
-
-                        if len(arm_pts) == 4:
-                            ch1 = LineString([arm_pts[0], arm_pts[2]])
-                            ch2 = LineString([arm_pts[1], arm_pts[3]])
-                            if ch1.intersects(ch2):
-                                inter_ch = ch1.intersection(ch2)
-                                if inter_ch.geom_type == "Point":
-                                    p_center = np.array(
-                                        [inter_ch.x, inter_ch.y], dtype=float
-                                    )
-
-                        inc_lines = []
-                        for fe_arm in arm_edges:
-                            for r in graph.edges[fe_arm]["sequence"]:
-                                g = seg_geoms.get((fe_arm, r))
-                                if g is not None:
-                                    inc_lines.append((r, g))
-                        if junc_curves:
-                            for info in junc_curves.values():
-                                if info["A"] in junc_nodes or info["B"] in junc_nodes:
-                                    inc_lines.append((info["routeA"], info["ls"]))
-                                    if info["routeB"] != info["routeA"]:
-                                        inc_lines.append((info["routeB"], info["ls"]))
-
-                        center_pt = Point(p_center)
-                        route_min_dists = {}
-                        for r, ls in inc_lines:
-                            if r in all_arm_routes:
-                                d = ls.distance(center_pt)
-                                if r not in route_min_dists or d < route_min_dists[r]:
-                                    route_min_dists[r] = d
-
-                        max_r_dist = max(route_min_dists.values(), default=0.0)
-                        circle_radius = max(
-                            base_cap_radius, max_r_dist + 0.5 * base_cap_radius
-                        )
-                        poly = center_pt.buffer(circle_radius, quad_segs=32)
-                        connected_routes = sorted(
-                            {r for r, ls in inc_lines if ls.intersects(poly)} | sroutes
-                        )
-                    else:
-                        p_center = np.array(
-                            centre_geom.interpolate(proj_s).coords[0], dtype=float
-                        )
-                        circle_radius = max(
-                            base_cap_radius, 0.5 * ed["width"] + 0.5 * base_cap_radius
-                        )
-                        poly = Point(p_center).buffer(circle_radius, quad_segs=32)
-                        connected_routes = sorted(set(seq) | sroutes)
-
-                    station_markers.append(
-                        StationMarker(
-                            name=station["name"],
-                            polygon=poly,
-                            stop_ids=station["stop_ids"],
-                            station_routes=station["station_routes"],
-                            routes=connected_routes,
-                        )
-                    )
-                    continue
-
-                margin = min(base_cap_radius, centre_geom.length / 2.0)
-                dead_a = _is_dead_end_node(graph, fe_anchor[0], seq)
-                dead_b = _is_dead_end_node(graph, fe_anchor[1], seq)
-                dead_snap_max = 150.0
-                hub = _find_head_to_head_hub(
+            if station.name.lower() in along_route_stations:
+                along_marker, removed = _build_along_route_station(
                     graph,
-                    fe_anchor,
-                    centre_geom,
-                    proj_s,
+                    station,
+                    cpt,
                     sroutes,
-                    edge_centres,
-                    max_dist=dead_snap_max,
+                    base_cap_radius,
+                    station_catalog,
+                    seg_geoms,
+                    line_items,
+                    total_thickness,
+                    route_colors,
+                    line_thickness_fn,
                 )
+                if along_marker is not None:
+                    if removed:
+                        for idx_rm in sorted(removed, reverse=True):
+                            del line_items[idx_rm]
+                    station_markers.append(along_marker)
+                    continue
 
-                connected = []
-                anchor_edges = {fe_anchor}
-                if hub is not None:
-                    hub_node, opp_node, fe_opp = hub
-                    anchor_edges.add(fe_opp)
-                    cg_opp = edge_centres[fe_opp]
-                    p_a = np.array(
-                        centre_geom.coords[0 if hub_node == fe_anchor[0] else -1],
-                        dtype=float,
-                    )
-                    p_b = np.array(
-                        cg_opp.coords[0 if opp_node == fe_opp[0] else -1], dtype=float
-                    )
-                    p0 = 0.5 * (p_a + p_b)
-                    t = _tangent_at_dist(
-                        centre_geom,
-                        0.0 if hub_node == fe_anchor[0] else centre_geom.length,
-                    )
-                    n = np.array([-t[1], t[0]], dtype=float)
-                    for fe_cur, node_cur in ((fe_anchor, hub_node), (fe_opp, opp_node)):
-                        is_start = node_cur == fe_cur[0]
-                        for r in graph.edges[fe_cur]["sequence"]:
-                            g = seg_geoms.get((fe_cur, r))
-                            if g is None:
-                                continue
-                            pt = np.array(g.coords[0 if is_start else -1], dtype=float)
-                            signed_d = float(np.dot(pt - p0, n))
-                            thick_px = line_thickness_fn(fe_cur, r)
-                            hw = 0.5 * thick_px * pixel_size
-                            connected.append((signed_d, hw, thick_px, r))
-                    search_radius = max(
-                        120.0,
-                        max(ed["width"], graph.edges[fe_opp]["width"])
-                        + 6.0 * total_thickness,
-                    )
-                    transect = LineString([p0 - search_radius * n, p0 + search_radius * n])
-                else:
-                    if dead_a and not dead_b and proj_s <= dead_snap_max:
-                        s = 0.0
-                    elif dead_b and not dead_a and (centre_geom.length - proj_s) <= dead_snap_max:
-                        s = centre_geom.length
-                    else:
-                        s = max(margin, min(centre_geom.length - margin, proj_s))
-                    p0 = np.array(centre_geom.interpolate(s).coords[0], dtype=float)
-                    t = _tangent_at_dist(centre_geom, s)
-                    n = np.array([-t[1], t[0]], dtype=float)
+            if station.name.lower() in circular_stations:
+                best_junc = None
+                for idx, node in enumerate(fe_anchor):
+                    d_end = proj_s if idx == 0 else (centre_geom.length - proj_s)
+                    nbrs = [
+                        nb
+                        for nb in graph.nodes[node].get("order", ())
+                        if fullEdge(nb) in edge_centres
+                    ]
+                    if d_end <= 100.0 and len(nbrs) >= 2:
+                        if best_junc is None or d_end < best_junc[0]:
+                            best_junc = (d_end, idx, node, nbrs)
 
-                    search_radius = max(120.0, ed["width"] + 6.0 * total_thickness)
-                    transect = LineString([p0 - search_radius * n, p0 + search_radius * n])
-
-                    for r in seq:
-                        thick_px = line_thickness_fn(fe_anchor, r)
-                        hw = 0.5 * thick_px * pixel_size
-                        expected_d = float(ed["offsets"][r])
-                        g = seg_geoms.get((fe_anchor, r))
-                        hit = (
-                            _transect_signed_distance(transect, g, p0, n)
-                            if g is not None
-                            else None
+                if best_junc is not None:
+                    _, j_idx, j_node, j_nbrs = best_junc
+                    arm_edges = {fe_anchor}
+                    arm_pts = [
+                        np.array(
+                            centre_geom.coords[0 if j_idx == 0 else -1], dtype=float
                         )
-                        if hit is not None and abs(hit[0] - expected_d) <= 2.0 * total_thickness:
-                            signed_d = hit[0]
-                        else:
-                            signed_d = expected_d
-                        connected.append((signed_d, hw, thick_px, r))
-
-                candidates = []
-                for (fe2, r2), g2 in seg_geoms.items():
-                    if fe2 in anchor_edges:
-                        continue
-                    hit = _transect_signed_distance(transect, g2, p0, n)
-                    if hit is None:
-                        continue
-                    signed_d, ipt = hit
-                    s2 = g2.project(Point(ipt))
-                    t2 = _tangent_at_dist(g2, s2)
-                    if abs(float(np.dot(t, t2))) < 0.7:
-                        continue
-                    thick2 = line_thickness_fn(fe2, r2)
-                    hw2 = 0.5 * thick2 * pixel_size
-                    candidates.append((signed_d, hw2, thick2, r2))
-
-                env_min = min(d - hw for d, hw, _, _ in connected)
-                env_max = max(d + hw for d, hw, _, _ in connected)
-                changed = True
-                while changed and candidates:
-                    changed = False
-                    remaining = []
-                    for cand in candidates:
-                        d, hw, _, _ = cand
-                        if d + hw >= env_min and d - hw <= env_max:
-                            gap = 0.0
-                        elif d < env_min:
-                            gap = env_min - (d + hw)
-                        else:
-                            gap = (d - hw) - env_max
-                        if gap <= max_adjacent_gap:
-                            connected.append(cand)
-                            env_min = min(env_min, d - hw)
-                            env_max = max(env_max, d + hw)
-                            changed = True
-                        else:
-                            remaining.append(cand)
-                    candidates = remaining
-
-                max_thick = max(item[2] for item in connected)
-                cap_radius = (max_thick / 2.0 + spacing) * pixel_size
-                d_min = min(item[0] for item in connected)
-                d_max = max(item[0] for item in connected)
-                p_start = p0 + d_min * n
-                p_end = p0 + d_max * n
-                connected_routes = sorted({item[3] for item in connected} | sroutes)
-
-                if set(connected_routes) <= sroutes:
-                    key = canonical_station_key(station["name"])
-                    gtfs_connecting = set()
-                    for sx, sy, srts in all_stops_by_key.get(key, ()):
-                        if math.hypot(sx - station["x"], sy - station["y"]) <= 250.0:
-                            gtfs_connecting.update(srts)
-                    missing_bus = gtfs_connecting - sroutes
-                    if missing_bus:
-                        best_shared = None
-                        for fe_sh, cg_sh in edge_centres.items():
-                            seq_sh = graph.edges[fe_sh]["sequence"]
-                            sh_set = set(seq_sh)
-                            if not (sh_set & sroutes) or not (missing_bus <= sh_set):
-                                continue
-                            d_sh = cg_sh.distance(cpt)
-                            if d_sh <= 150.0:
-                                cand = (len(sh_set & missing_bus), -d_sh, fe_sh, cg_sh)
-                                if best_shared is None or cand[:2] > best_shared[:2]:
-                                    best_shared = cand
-                        if best_shared is not None:
-                            _, _, fe_sh, cg_sh = best_shared
-                            ed_sh = graph.edges[fe_sh]
-                            seq_sh = ed_sh["sequence"]
-                            sh_margin = min(base_cap_radius, cg_sh.length / 2.0)
-                            s_sh = max(
-                                sh_margin,
-                                min(cg_sh.length - sh_margin, cg_sh.project(cpt)),
+                    ]
+                    all_arm_routes = set(seq)
+                    junc_nodes = {j_node}
+                    for nb in j_nbrs:
+                        fe_nb = fullEdge(nb)
+                        arm_edges.add(fe_nb)
+                        junc_nodes.add(nb)
+                        cg_nb = edge_centres[fe_nb]
+                        arm_pts.append(
+                            np.array(
+                                cg_nb.coords[0 if nb == fe_nb[0] else -1],
+                                dtype=float,
                             )
-                            p_sh = np.array(
-                                cg_sh.interpolate(s_sh).coords[0], dtype=float
-                            )
-                            t_sh = _tangent_at_dist(cg_sh, s_sh)
-                            n_sh = np.array([-t_sh[1], t_sh[0]], dtype=float)
-                            offs_sh = [float(ed_sh["offsets"][r]) for r in seq_sh]
-                            max_thick = max(
-                                line_thickness_fn(fe_sh, r) for r in seq_sh
-                            )
-                            cap_radius = (max_thick / 2.0 + spacing) * pixel_size
-                            p_start = p_sh + min(offs_sh) * n_sh
-                            p_end = p_sh + max(offs_sh) * n_sh
-                            connected_routes = sorted(set(seq_sh) | sroutes)
-                        else:
-                            p0_pt = Point(p0)
-                            bus_hits = {}
-                            for (fe_b, r_b), g_b in seg_geoms.items():
-                                if r_b not in missing_bus:
-                                    continue
-                                d_b = g_b.distance(p0_pt)
-                                if d_b <= 150.0:
-                                    pt_b = np.array(
-                                        g_b.interpolate(g_b.project(p0_pt)).coords[0],
-                                        dtype=float,
-                                    )
-                                    if r_b not in bus_hits or d_b < bus_hits[r_b][0]:
-                                        bus_hits[r_b] = (d_b, pt_b)
-                            if bus_hits:
-                                _, far_pt = max(
-                                    bus_hits.values(), key=lambda item: item[0]
-                                )
-                                p_start = p0
-                                p_end = far_pt
-                                connected_routes = sorted(
-                                    set(connected_routes) | set(bus_hits)
+                        )
+                        all_arm_routes.update(graph.edges[fe_nb]["sequence"])
+                    p_center = np.mean(arm_pts, axis=0)
+
+                    if len(arm_pts) == 4:
+                        ch1 = LineString([arm_pts[0], arm_pts[2]])
+                        ch2 = LineString([arm_pts[1], arm_pts[3]])
+                        if ch1.intersects(ch2):
+                            inter_ch = ch1.intersection(ch2)
+                            if inter_ch.geom_type == "Point":
+                                p_center = np.array(
+                                    [inter_ch.x, inter_ch.y], dtype=float
                                 )
 
-                if float(np.linalg.norm(p_end - p_start)) < 1e-3:
-                    poly = Point(p_start).buffer(cap_radius, quad_segs=16)
-                else:
-                    poly = LineString([p_start, p_end]).buffer(
-                        cap_radius, cap_style=1, quad_segs=16
+                    inc_lines = []
+                    for fe_arm in arm_edges:
+                        for r in graph.edges[fe_arm]["sequence"]:
+                            g = seg_geoms.get((fe_arm, r))
+                            if g is not None:
+                                inc_lines.append((r, g))
+                    if junc_curves:
+                        for info in junc_curves.values():
+                            if info["A"] in junc_nodes or info["B"] in junc_nodes:
+                                inc_lines.append((info["routeA"], info["ls"]))
+                                if info["routeB"] != info["routeA"]:
+                                    inc_lines.append((info["routeB"], info["ls"]))
+
+                    center_pt = Point(p_center)
+                    route_min_dists = {}
+                    for r, ls in inc_lines:
+                        if r in all_arm_routes:
+                            d = ls.distance(center_pt)
+                            if r not in route_min_dists or d < route_min_dists[r]:
+                                route_min_dists[r] = d
+
+                    max_r_dist = max(route_min_dists.values(), default=0.0)
+                    circle_radius = max(
+                        base_cap_radius, max_r_dist + 0.5 * base_cap_radius
                     )
+                    poly = center_pt.buffer(circle_radius, quad_segs=32)
+                    connected_routes = sorted(
+                        {r for r, ls in inc_lines if ls.intersects(poly)} | sroutes
+                    )
+                else:
+                    p_center = np.array(
+                        centre_geom.interpolate(proj_s).coords[0], dtype=float
+                    )
+                    circle_radius = max(
+                        base_cap_radius, 0.5 * ed["width"] + 0.5 * base_cap_radius
+                    )
+                    poly = Point(p_center).buffer(circle_radius, quad_segs=32)
+                    connected_routes = sorted(set(seq) | sroutes)
 
                 station_markers.append(
                     StationMarker(
-                        name=station["name"],
+                        name=station.name,
                         polygon=poly,
-                        stop_ids=station["stop_ids"],
-                        station_routes=station["station_routes"],
+                        stop_ids=station.stop_ids,
+                        station_routes=station.station_routes,
                         routes=connected_routes,
                     )
                 )
+                continue
 
-            _shift_nearby_interlines_to_stations(
-                line_items, station_markers, route_colors, line_thickness_fn
+            margin = min(base_cap_radius, centre_geom.length / 2.0)
+            dead_a = _is_dead_end_node(graph, fe_anchor[0], seq)
+            dead_b = _is_dead_end_node(graph, fe_anchor[1], seq)
+            dead_snap_max = 150.0
+            hub = _find_head_to_head_hub(
+                graph,
+                fe_anchor,
+                centre_geom,
+                proj_s,
+                sroutes,
+                edge_centres,
+                max_dist=dead_snap_max,
             )
-            _clip_station_dangling_overshoots(
-                line_items, station_markers, route_colors, line_thickness_fn
+
+            connected = []
+            anchor_edges = {fe_anchor}
+            if hub is not None:
+                hub_node, opp_node, fe_opp = hub
+                anchor_edges.add(fe_opp)
+                cg_opp = edge_centres[fe_opp]
+                p_a = np.array(
+                    centre_geom.coords[0 if hub_node == fe_anchor[0] else -1],
+                    dtype=float,
+                )
+                p_b = np.array(
+                    cg_opp.coords[0 if opp_node == fe_opp[0] else -1], dtype=float
+                )
+                p0 = 0.5 * (p_a + p_b)
+                t = _tangent_at_dist(
+                    centre_geom,
+                    0.0 if hub_node == fe_anchor[0] else centre_geom.length,
+                )
+                n = np.array([-t[1], t[0]], dtype=float)
+                for fe_cur, node_cur in ((fe_anchor, hub_node), (fe_opp, opp_node)):
+                    is_start = node_cur == fe_cur[0]
+                    for r in graph.edges[fe_cur]["sequence"]:
+                        g = seg_geoms.get((fe_cur, r))
+                        if g is None:
+                            continue
+                        pt = np.array(g.coords[0 if is_start else -1], dtype=float)
+                        signed_d = float(np.dot(pt - p0, n))
+                        thick_px = line_thickness_fn(fe_cur, r)
+                        hw = 0.5 * thick_px * pixel_size
+                        connected.append((signed_d, hw, thick_px, r))
+                search_radius = max(
+                    120.0,
+                    max(ed["width"], graph.edges[fe_opp]["width"])
+                    + 6.0 * total_thickness,
+                )
+                transect = LineString([p0 - search_radius * n, p0 + search_radius * n])
+            else:
+                if dead_a and not dead_b and proj_s <= dead_snap_max:
+                    s = 0.0
+                elif dead_b and not dead_a and (centre_geom.length - proj_s) <= dead_snap_max:
+                    s = centre_geom.length
+                else:
+                    s = max(margin, min(centre_geom.length - margin, proj_s))
+                p0 = np.array(centre_geom.interpolate(s).coords[0], dtype=float)
+                t = _tangent_at_dist(centre_geom, s)
+                n = np.array([-t[1], t[0]], dtype=float)
+
+                search_radius = max(120.0, ed["width"] + 6.0 * total_thickness)
+                transect = LineString([p0 - search_radius * n, p0 + search_radius * n])
+
+                for r in seq:
+                    thick_px = line_thickness_fn(fe_anchor, r)
+                    hw = 0.5 * thick_px * pixel_size
+                    expected_d = float(ed["offsets"][r])
+                    g = seg_geoms.get((fe_anchor, r))
+                    hit = (
+                        _transect_signed_distance(transect, g, p0, n)
+                        if g is not None
+                        else None
+                    )
+                    if hit is not None and abs(hit[0] - expected_d) <= 2.0 * total_thickness:
+                        signed_d = hit[0]
+                    else:
+                        signed_d = expected_d
+                    connected.append((signed_d, hw, thick_px, r))
+
+            candidates = []
+            for (fe2, r2), g2 in seg_geoms.items():
+                if fe2 in anchor_edges:
+                    continue
+                hit = _transect_signed_distance(transect, g2, p0, n)
+                if hit is None:
+                    continue
+                signed_d, ipt = hit
+                s2 = g2.project(Point(ipt))
+                t2 = _tangent_at_dist(g2, s2)
+                if abs(float(np.dot(t, t2))) < 0.7:
+                    continue
+                thick2 = line_thickness_fn(fe2, r2)
+                hw2 = 0.5 * thick2 * pixel_size
+                candidates.append((signed_d, hw2, thick2, r2))
+
+            env_min = min(d - hw for d, hw, _, _ in connected)
+            env_max = max(d + hw for d, hw, _, _ in connected)
+            changed = True
+            while changed and candidates:
+                changed = False
+                remaining = []
+                for cand in candidates:
+                    d, hw, _, _ = cand
+                    if d + hw >= env_min and d - hw <= env_max:
+                        gap = 0.0
+                    elif d < env_min:
+                        gap = env_min - (d + hw)
+                    else:
+                        gap = (d - hw) - env_max
+                    if gap <= max_adjacent_gap:
+                        connected.append(cand)
+                        env_min = min(env_min, d - hw)
+                        env_max = max(env_max, d + hw)
+                        changed = True
+                    else:
+                        remaining.append(cand)
+                candidates = remaining
+
+            max_thick = max(item[2] for item in connected)
+            cap_radius = (max_thick / 2.0 + spacing) * pixel_size
+            d_min = min(item[0] for item in connected)
+            d_max = max(item[0] for item in connected)
+            p_start = p0 + d_min * n
+            p_end = p0 + d_max * n
+            connected_routes = sorted({item[3] for item in connected} | sroutes)
+
+            if set(connected_routes) <= sroutes:
+                gtfs_connecting = station_catalog.connecting_routes_for(station, max_dist=250.0)
+                missing_bus = gtfs_connecting - sroutes
+                if missing_bus:
+                    best_shared = None
+                    for fe_sh, cg_sh in edge_centres.items():
+                        seq_sh = graph.edges[fe_sh]["sequence"]
+                        sh_set = set(seq_sh)
+                        if not (sh_set & sroutes) or not (missing_bus <= sh_set):
+                            continue
+                        d_sh = cg_sh.distance(cpt)
+                        if d_sh <= 150.0:
+                            cand = (len(sh_set & missing_bus), -d_sh, fe_sh, cg_sh)
+                            if best_shared is None or cand[:2] > best_shared[:2]:
+                                best_shared = cand
+                    if best_shared is not None:
+                        _, _, fe_sh, cg_sh = best_shared
+                        ed_sh = graph.edges[fe_sh]
+                        seq_sh = ed_sh["sequence"]
+                        sh_margin = min(base_cap_radius, cg_sh.length / 2.0)
+                        s_sh = max(
+                            sh_margin,
+                            min(cg_sh.length - sh_margin, cg_sh.project(cpt)),
+                        )
+                        p_sh = np.array(
+                            cg_sh.interpolate(s_sh).coords[0], dtype=float
+                        )
+                        t_sh = _tangent_at_dist(cg_sh, s_sh)
+                        n_sh = np.array([-t_sh[1], t_sh[0]], dtype=float)
+                        offs_sh = [float(ed_sh["offsets"][r]) for r in seq_sh]
+                        max_thick = max(
+                            line_thickness_fn(fe_sh, r) for r in seq_sh
+                        )
+                        cap_radius = (max_thick / 2.0 + spacing) * pixel_size
+                        p_start = p_sh + min(offs_sh) * n_sh
+                        p_end = p_sh + max(offs_sh) * n_sh
+                        connected_routes = sorted(set(seq_sh) | sroutes)
+                    else:
+                        p0_pt = Point(p0)
+                        bus_hits = {}
+                        for (fe_b, r_b), g_b in seg_geoms.items():
+                            if r_b not in missing_bus:
+                                continue
+                            d_b = g_b.distance(p0_pt)
+                            if d_b <= 150.0:
+                                pt_b = np.array(
+                                    g_b.interpolate(g_b.project(p0_pt)).coords[0],
+                                    dtype=float,
+                                )
+                                if r_b not in bus_hits or d_b < bus_hits[r_b][0]:
+                                    bus_hits[r_b] = (d_b, pt_b)
+                        if bus_hits:
+                            _, far_pt = max(
+                                bus_hits.values(), key=lambda item: item[0]
+                            )
+                            p_start = p0
+                            p_end = far_pt
+                            connected_routes = sorted(
+                                set(connected_routes) | set(bus_hits)
+                            )
+
+            if float(np.linalg.norm(p_end - p_start)) < 1e-3:
+                poly = Point(p_start).buffer(cap_radius, quad_segs=16)
+            else:
+                poly = LineString([p_start, p_end]).buffer(
+                    cap_radius, cap_style=1, quad_segs=16
+                )
+
+            station_markers.append(
+                StationMarker(
+                    name=station.name,
+                    polygon=poly,
+                    stop_ids=station.stop_ids,
+                    station_routes=station.station_routes,
+                    routes=connected_routes,
+                )
             )
+
+        _shift_nearby_interlines_to_stations(
+            line_items, station_markers, route_colors, line_thickness_fn
+        )
+        _clip_station_dangling_overshoots(
+            line_items, station_markers, route_colors, line_thickness_fn
+        )
 
     final_strokes = [item for item in line_items if isinstance(item, RouteStroke)]
     final_junctions = [item for item in line_items if isinstance(item, JunctionCurve)]
