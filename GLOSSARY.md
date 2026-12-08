@@ -31,3 +31,7 @@ _Avoid_: Connector, filler curve, turn feature
 **Station Marker**:
 A planar polygon (pill or circular hub) in a **Map Scene** that marks a configured transit station and spans its served and connecting routes.
 _Avoid_: Station feature, station badge, stop polygon
+
+**Station Catalog**:
+The resolved set of configured transit stations and their nearby connecting-route stops in planar UTM, derived from a GTFS schedule.
+_Avoid_: Stop index, station list, stop cache
