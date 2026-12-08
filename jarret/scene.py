@@ -6,13 +6,7 @@ import pyproj
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import linemerge, substring
 
-from .stations import (
-    StationCatalog,
-    StationRecord,
-    canonical_station_key,
-    group_station_stops,
-    normalize_station_name,
-)
+from .stations import StationCatalog, StationRecord
 from .util import fullEdge, utm_projector_for_schedule as make_utm_projector
 
 

@@ -13,7 +13,7 @@ from shapely.geometry import LineString
 from ..graph import TransitGraph
 from ..gtfs import get_parent_stations
 from ..jarrett import parse_args
-from ..scene import group_station_stops, normalize_station_name
+from ..stations import StationCatalog, group_station_stops, normalize_station_name
 from ..transitmap import SimpleMap
 
 _UTM17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
@@ -118,6 +118,49 @@ def test_normalize_and_group_station_stops():
     assert len(grouped) == 2
     assert grouped[0]["stop_ids"] == ["6007", "6117"]
     assert grouped[1]["stop_ids"] == ["9999"]
+
+
+def test_station_catalog_resolves_deduplicates_and_finds_connecting_routes():
+    lat_lrt, lon_lrt = _to_wgs84(540000.0, 4810000.0)
+    lat_bus, lon_bus = _to_wgs84(539950.0, 4810000.0)
+    lat_far, lon_far = _to_wgs84(541000.0, 4810000.0)
+    lat_ext, lon_ext = _to_wgs84(540500.0, 4810500.0)
+    stops_rows = [
+        {"stop_id": "p_rt", "stop_name": "Research and Technology Station", "stop_lat": lat_lrt, "stop_lon": lon_lrt, "location_type": 1, "parent_station": ""},
+        {"stop_id": "s_lrt", "stop_name": "Research and Technology Station - Northbound", "stop_lat": lat_lrt, "stop_lon": lon_lrt, "location_type": 0, "parent_station": "p_rt"},
+        {"stop_id": "s_bus", "stop_name": "Research & Technology Station", "stop_lat": lat_bus, "stop_lon": lon_bus, "location_type": 0, "parent_station": ""},
+        {"stop_id": "s_far", "stop_name": "Research & Technology Station", "stop_lat": lat_far, "stop_lon": lon_far, "location_type": 0, "parent_station": ""},
+        {"stop_id": "p_bw", "stop_name": "The Boardwalk Station", "stop_lat": lat_ext, "stop_lon": lon_ext, "location_type": 1, "parent_station": ""},
+        {"stop_id": "s_bw", "stop_name": "The Boardwalk Station", "stop_lat": lat_ext, "stop_lon": lon_ext, "location_type": 0, "parent_station": "p_bw"},
+    ]
+    feed = _make_feed(
+        stops_rows=stops_rows,
+        route_ids=["301", "9", "99", "20"],
+        trip_stops={"301": ["s_lrt"], "9": ["s_bus"], "99": ["s_far"], "20": ["s_bw"]},
+        shapes_by_route={
+            "301": [(540000.0, 4809900.0), (540000.0, 4810100.0)],
+            "9": [(539950.0, 4809900.0), (539950.0, 4810100.0)],
+            "99": [(541000.0, 4809900.0), (541000.0, 4810100.0)],
+            "20": [(540500.0, 4810400.0), (540500.0, 4810600.0)],
+        },
+    )
+
+    catalog = StationCatalog.from_schedule(
+        feed,
+        _UTM17,
+        station_routes=["301"],
+        extra_stations=["Research and Technology Station", "The Boardwalk Station"],
+    )
+    # Research & Technology is deduplicated; The Boardwalk is added from extra_stations.
+    assert [st.name for st in catalog.stations] == [
+        "Research and Technology Station",
+        "The Boardwalk Station",
+    ]
+    rt_st = catalog.stations[0]
+    assert rt_st.from_station_routes is True
+    assert catalog.stations[1].from_station_routes is False
+    # Nearby same-name bus stop (route 9) is found; distant same-name stop (route 99) is excluded.
+    assert catalog.connecting_routes_for(rt_st, max_dist=250.0) == {"301", "9"}
 
 
 def test_station_pill_spans_shared_corridor_and_adjacent_parallel_routes(tmp_path):
