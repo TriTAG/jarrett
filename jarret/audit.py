@@ -9,8 +9,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-import pyproj
 from shapely.geometry import LineString
+
+from .util import utm_projector_for_lon
 
 
 @dataclass(frozen=True)
@@ -33,11 +34,6 @@ class FeatureAnomaly:
             r.startswith(("self_intersect", "tortuous", "sharp_bend", "endpoint_reversal"))
             for r in self.reasons
         )
-
-
-def _utm_from_coords(lon: float) -> pyproj.Proj:
-    zone = (int((lon + 180.0) / 6.0) % 60) + 1
-    return pyproj.Proj(proj="utm", zone=zone, ellps="WGS84")
 
 
 def _min_segment_dot(pts: list[tuple[float, float]]) -> float:
@@ -116,7 +112,7 @@ def audit_geojson_data(
         return {"total_features": len(features), "counts": {}, "anomalies": [], "clusters": []}
 
     sample_lon = line_features[0][1]["geometry"]["coordinates"][0][0]
-    utm = _utm_from_coords(sample_lon)
+    utm = utm_projector_for_lon(sample_lon)
 
     projected: list[list[tuple[float, float]] | None] = []
     route_endpoints: dict[tuple[float, float], list[tuple[float, float]]] = {}

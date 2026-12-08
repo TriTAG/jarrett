@@ -1,5 +1,21 @@
 import numpy as np
+import pyproj
 from shapely.geometry import LineString
+
+from .gtfs import get_stop_bounding_box
+
+
+def utm_projector_for_lon(lon: float) -> pyproj.Proj:
+    """Return a WGS84 UTM projector for the zone containing *lon*."""
+    zone = (int((lon + 180.0) / 6.0) % 60) + 1
+    return pyproj.Proj(proj="utm", zone=zone, ellps="WGS84")
+
+
+def utm_projector_for_schedule(schedule) -> pyproj.Proj:
+    """Build a WGS84 UTM projector centered on *schedule*'s stop bounding box."""
+    bb = get_stop_bounding_box(schedule)
+    longitude = (bb[1] + bb[3]) / 2.0
+    return utm_projector_for_lon(longitude)
 
 
 def edgeKey(u, v, i):

@@ -9,17 +9,13 @@ import pickle
 from pathlib import Path
 
 import network_topology as nt
-import pyproj
 from shapely.geometry import LineString, Point
 
 from .graph import TransitGraph
 from .gtfs import DEFAULT_CACHE_DIR, DEFAULT_FEED_URLS, get_shape_points, load_feeds
 from .topology import normalize_topology, pruneShapeEndDefects
 from .transitmap import SimpleMap
-
-_UTM17_CRS = pyproj.CRS.from_proj4("+proj=utm +zone=17 +ellps=WGS84")
-_WGS84_TO_UTM17 = pyproj.Transformer.from_crs("EPSG:4326", _UTM17_CRS, always_xy=True)
-_UTM17_TO_WGS84 = pyproj.Transformer.from_crs(_UTM17_CRS, "EPSG:4326", always_xy=True)
+from .util import utm_projector_for_lon, utm_projector_for_schedule
 
 
 def getScheduleAndShapes(
@@ -28,9 +24,10 @@ def getScheduleAndShapes(
     cacheDir=DEFAULT_CACHE_DIR,
     refresh=False,
 ):
-    """Load GTFS feeds, project shapes to UTM17, and extract terminals and roundabouts."""
+    """Load GTFS feeds, project shapes to UTM, and extract terminals and roundabouts."""
     print("Loading GTFS...")
     schedule = load_feeds(feeds, dist_units="m", cache_dir=cacheDir, refresh=refresh)
+    utm = utm_projector_for_schedule(schedule)
 
     linestrings = {}
     terminals = []
@@ -40,7 +37,7 @@ def getScheduleAndShapes(
     for shape_id, shape_pts in raw_shapes.items():
         if len(shape_pts) < 2:
             continue
-        points = [list(_WGS84_TO_UTM17.transform(lng, lat)) for lat, lng in shape_pts]
+        points = [list(utm(lng, lat)) for lat, lng in shape_pts]
         linestring = LineString(points)
         linestrings[shape_id] = linestring
         for i in (0, -1):
@@ -68,7 +65,7 @@ def getScheduleAndShapes(
                 )
                 for coords in coord_lists:
                     lngs, lats = zip(*coords)
-                    xs, ys = _WGS84_TO_UTM17.transform(lngs, lats)
+                    xs, ys = utm(lngs, lats)
                     roundabouts.append(LineString(list(zip(xs, ys))))
 
     return schedule, linestrings, terminals, roundabouts
@@ -84,6 +81,7 @@ def getTopologyAndRoutes(
     turnThreshold=10.0,
     scope=35,
     mergeGap=0.0,
+    utm=None,
 ):
     """Compute simplified road topology and map-match transit shapes onto it."""
     print("Calculating topology...")
@@ -97,13 +95,14 @@ def getTopologyAndRoutes(
         mergeGap=mergeGap,
     )
     if debugFolder:
+        debug_utm = utm if utm is not None else utm_projector_for_lon(-80.5)
         os.makedirs(debugFolder, exist_ok=True)
         with open(os.path.join(debugFolder, "topology.pickle"), "wb") as fp:
             pickle.dump({"G": G, "linestrings": routeLines}, fp)
         features = []
         for u, v, i, data in G.edges(data=True, keys=True):
             coord_list = [
-                list(_UTM17_TO_WGS84.transform(x, y))
+                list(debug_utm(x, y, inverse=True))
                 for x, y in data["geom"].coords
             ]
             features.append(
@@ -129,6 +128,7 @@ def getTopologyAndRoutes(
     paths = nt.getMatchedRoutes(selectedRoutes, G, increment=50, scope=scope)
 
     if debugFolder:
+        debug_utm = utm if utm is not None else utm_projector_for_lon(-80.5)
         with open(os.path.join(debugFolder, "paths.pickle"), "wb") as fp:
             pickle.dump(paths, fp)
         for shape_id, path in paths.items():
@@ -139,7 +139,7 @@ def getTopologyAndRoutes(
                 "geometry": {
                     "type": "LineString",
                     "coordinates": [
-                        list(_UTM17_TO_WGS84.transform(x, y))
+                        list(debug_utm(x, y, inverse=True))
                         for x, y in ls.coords
                     ],
                 },
@@ -153,7 +153,7 @@ def getTopologyAndRoutes(
                         "geometry": {
                             "type": "LineString",
                             "coordinates": [
-                                list(_UTM17_TO_WGS84.transform(x, y))
+                                list(debug_utm(x, y, inverse=True))
                                 for x, y in G[u][v][i]["geom"].coords
                             ],
                         },
@@ -325,6 +325,7 @@ def main(argv=None):
             turnThreshold=args.turn_threshold,
             scope=args.scope,
             mergeGap=args.merge_gap,
+            utm=utm_projector_for_schedule(schedule),
         )
         with open(args.cache_file, "wb") as fp:
             pickle.dump((G, shapePaths), fp)

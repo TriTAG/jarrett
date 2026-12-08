@@ -8,21 +8,13 @@ import pyproj
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import linemerge, substring
 
-from .gtfs import get_parent_stations, get_route_stops, get_stop_bounding_box
-from .util import fullEdge
+from .gtfs import get_parent_stations, get_route_stops
+from .util import fullEdge, utm_projector_for_schedule as make_utm_projector
 
 _STATION_DIR_RE = re.compile(
     r"\s*[-–]\s*(?:northbound|southbound|eastbound|westbound|inbound|outbound)\s*$",
     re.IGNORECASE,
 )
-
-
-def make_utm_projector(schedule):
-    """Build a WGS84 UTM projector centered on *schedule*'s stop bounding box."""
-    bb = get_stop_bounding_box(schedule)
-    longitude = (bb[1] + bb[3]) / 2.0
-    zone = (int((longitude + 180.0) / 6.0) % 60) + 1
-    return pyproj.Proj(proj="utm", zone=zone, ellps="WGS84")
 
 
 def normalize_station_name(name):
