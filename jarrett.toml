@@ -1,0 +1,76 @@
+# Region of Waterloo / Grand River Transit (GRT) map configuration.
+# Relative paths are resolved relative to this file's directory.
+
+[inputs]
+feeds = [
+    "https://webapps.regionofwaterloo.ca/api/grt-routes/api/staticfeeds/1",
+    "https://webapps.regionofwaterloo.ca/api/grt-routes/api/staticfeeds/2",
+]
+exclude_shapes = []
+roads = "Roads.geojson.json"
+
+[inputs.roundabouts]
+include = [
+    { Roundabout = "Yes" },
+    { CartoClass = "Roundabout" },
+]
+exclude = [
+    { LifeStatus = "Retired" },
+]
+
+[output]
+geojson = "test.geojson"
+
+[cache]
+topology_file = "jarret.pickle"
+gtfs_dir = ".gtfs_cache"
+
+[topology]
+thickness = 8.0
+min_inner_perimeter = 150.0
+turn_threshold = 10.0
+scope = 35.0
+merge_gap = 20.0
+increment = 50.0
+
+[graph]
+# Connect ION light rail (301) and ION bus (302) where their termini meet.
+manual_interlines = [["301", "302"]]
+
+[stations]
+routes = ["301", "302"]
+extra = [
+    "The Boardwalk Station",
+    "Conestoga College Doon",
+    "Sunrise Centre",
+    "Stanley Park",
+    "King/University",
+]
+circular = ["Central Station", "King/University"]
+along_route = ["University Of Waterloo Station"]
+# Optional regex stripped from stop names when grouping stops into stations:
+# directional_suffix_pattern = '\s*[-–]\s*(?:northbound|southbound|eastbound|westbound|inbound|outbound)\s*$'
+
+[style]
+thickness = 3.0
+spacing = 1.0
+min_radius = 10.0
+max_angle = 20.0
+zoom = 15
+fallback_color = "666666"
+
+[style.station_marker]
+stroke_color = "#1e293b"
+stroke_width = 2.0
+stroke_opacity = 1.0
+fill_color = "#ffffff"
+fill_opacity = 1.0
+
+# Cascading Route Style Rules (evaluated in order; last matching rule wins per property).
+# Supported predicates:
+#   - routes: exact route_short_name / route_id values or inclusive numeric ranges (e.g. "200-299")
+#   - route_types: GTFS route_type integers; see https://gtfs.org/documentation/schedule/reference/#routestxt
+# Supported properties: width (px) OR width_multiplier, and optional color (hex).
+[[style.route_rules]]
+routes = ["7", "200-299", "301", "302"]
+width_multiplier = 2.0

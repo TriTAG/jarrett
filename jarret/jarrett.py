@@ -3,30 +3,47 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import os
 import pickle
 from pathlib import Path
+import sys
 
 import network_topology as nt
 from shapely.geometry import LineString, Point
 
+from .config import (
+    ConfigError,
+    DEFAULT_CONFIG_FILENAME,
+    JarrettConfig,
+    RoundaboutFilter,
+    load_config,
+)
 from .graph import TransitGraph
-from .gtfs import DEFAULT_CACHE_DIR, DEFAULT_FEED_URLS, get_shape_points, load_feeds
+from .gtfs import DEFAULT_CACHE_DIR, get_shape_points, load_feeds
 from .topology import normalize_topology, pruneShapeEndDefects
 from .transitmap import SimpleMap
-from .util import utm_projector_for_lon, utm_projector_for_schedule
+from .util import utm_projector_for_schedule
 
 
 def getScheduleAndShapes(
-    feeds=DEFAULT_FEED_URLS,
-    roadsPath="Roads.geojson.json",
+    feeds,
+    roadsPath=None,
+    roundaboutFilter: RoundaboutFilter | None = None,
     cacheDir=DEFAULT_CACHE_DIR,
     refresh=False,
+    downloadTimeout=60,
 ):
     """Load GTFS feeds, project shapes to UTM, and extract terminals and roundabouts."""
     print("Loading GTFS...")
-    schedule = load_feeds(feeds, dist_units="m", cache_dir=cacheDir, refresh=refresh)
+    schedule = load_feeds(
+        feeds,
+        dist_units="m",
+        cache_dir=cacheDir,
+        refresh=refresh,
+        timeout=downloadTimeout,
+    )
     utm = utm_projector_for_schedule(schedule)
 
     linestrings = {}
@@ -46,15 +63,14 @@ def getScheduleAndShapes(
     terminals = [Point(p) for p in set(terminals)]
 
     roundabouts = []
+    rb_filter = roundaboutFilter if roundaboutFilter is not None else RoundaboutFilter()
     if roadsPath and Path(roadsPath).exists():
         print("Processing roundabouts...")
         with open(roadsPath, encoding="utf-8") as fp:
             roads = json.load(fp)
         for road in roads["features"]:
             props = road.get("properties") or {}
-            if props.get("LifeStatus") == "Retired":
-                continue
-            if props.get("Roundabout") == "Yes" or props.get("CartoClass") == "Roundabout":
+            if rb_filter.matches(props):
                 geom = road.get("geometry")
                 if not geom or not geom.get("coordinates"):
                     continue
@@ -81,9 +97,13 @@ def getTopologyAndRoutes(
     turnThreshold=10.0,
     scope=35,
     mergeGap=0.0,
+    increment=50.0,
     utm=None,
 ):
     """Compute simplified road topology and map-match transit shapes onto it."""
+    if debugFolder and utm is None:
+        raise ValueError("utm projector is required when debugFolder is set")
+
     print("Calculating topology...")
     ls = list(routeLines.values()) + supplementaryLines
     G = nt.getNetworkTopology(
@@ -95,14 +115,13 @@ def getTopologyAndRoutes(
         mergeGap=mergeGap,
     )
     if debugFolder:
-        debug_utm = utm if utm is not None else utm_projector_for_lon(-80.5)
         os.makedirs(debugFolder, exist_ok=True)
         with open(os.path.join(debugFolder, "topology.pickle"), "wb") as fp:
             pickle.dump({"G": G, "linestrings": routeLines}, fp)
         features = []
         for u, v, i, data in G.edges(data=True, keys=True):
             coord_list = [
-                list(debug_utm(x, y, inverse=True))
+                list(utm(x, y, inverse=True))
                 for x, y in data["geom"].coords
             ]
             features.append(
@@ -125,10 +144,9 @@ def getTopologyAndRoutes(
 
     selectedRoutes = routeLines
     print("Calculating paths...")
-    paths = nt.getMatchedRoutes(selectedRoutes, G, increment=50, scope=scope)
+    paths = nt.getMatchedRoutes(selectedRoutes, G, increment=increment, scope=scope)
 
     if debugFolder:
-        debug_utm = utm if utm is not None else utm_projector_for_lon(-80.5)
         with open(os.path.join(debugFolder, "paths.pickle"), "wb") as fp:
             pickle.dump(paths, fp)
         for shape_id, path in paths.items():
@@ -139,7 +157,7 @@ def getTopologyAndRoutes(
                 "geometry": {
                     "type": "LineString",
                     "coordinates": [
-                        list(debug_utm(x, y, inverse=True))
+                        list(utm(x, y, inverse=True))
                         for x, y in ls.coords
                     ],
                 },
@@ -153,7 +171,7 @@ def getTopologyAndRoutes(
                         "geometry": {
                             "type": "LineString",
                             "coordinates": [
-                                list(debug_utm(x, y, inverse=True))
+                                list(utm(x, y, inverse=True))
                                 for x, y in G[u][v][i]["geom"].coords
                             ],
                         },
@@ -175,30 +193,35 @@ def parse_args(argv=None):
         description="Generate a simplified frequent transit network map."
     )
     parser.add_argument(
+        "--config",
+        default=None,
+        help=f"Path to a TOML config file (auto-loads ./{DEFAULT_CONFIG_FILENAME} if present).",
+    )
+    parser.add_argument(
         "--feeds",
         nargs="+",
-        default=list(DEFAULT_FEED_URLS),
-        help="GTFS zip/directory paths or URLs (defaults to Region of Waterloo feeds 1 & 2).",
+        default=None,
+        help="Override GTFS zip/directory paths or URLs from config.",
     )
     parser.add_argument(
         "--roads",
-        default="Roads.geojson.json",
-        help="Optional roads GeoJSON path for roundabout extraction.",
+        default=None,
+        help="Override optional roads GeoJSON path for roundabout extraction.",
     )
     parser.add_argument(
         "--output",
-        default="test.geojson",
-        help="Output GeoJSON path.",
+        default=None,
+        help="Override output GeoJSON path.",
     )
     parser.add_argument(
         "--cache-file",
-        default="jarret.pickle",
-        help="Pickle file path for caching topology and matched paths.",
+        default=None,
+        help="Override pickle file path for caching topology and matched paths.",
     )
     parser.add_argument(
         "--gtfs-cache",
-        default=str(DEFAULT_CACHE_DIR),
-        help="Directory for caching downloaded GTFS zip archives.",
+        default=None,
+        help="Override directory for caching downloaded GTFS zip archives.",
     )
     parser.add_argument(
         "--refresh",
@@ -208,99 +231,75 @@ def parse_args(argv=None):
     parser.add_argument(
         "--full-run",
         action="store_true",
-        help="Recompute topology and matched routes instead of reading --cache-file.",
+        help="Recompute topology and matched routes instead of reading the cache file.",
     )
     parser.add_argument(
         "--debug-dir",
         default=None,
         help="Optional directory for writing intermediate debug GeoJSON/pickle files.",
     )
-    parser.add_argument(
-        "--exclude-shapes",
-        nargs="*",
-        default=[],
-        help="Optional GTFS shape_id values to exclude before building topology.",
-    )
-    parser.add_argument(
-        "--thickness",
-        type=float,
-        default=8.0,
-        help="Corridor buffer thickness (m) for network_topology.",
-    )
-    parser.add_argument(
-        "--min-inner-perimeter",
-        type=float,
-        default=150.0,
-        help="Minimum island perimeter (m) preserved by network_topology.",
-    )
-    parser.add_argument(
-        "--turn-threshold",
-        type=float,
-        default=10.0,
-        help="Minimum bend angle (degrees) preserved during simplification.",
-    )
-    parser.add_argument(
-        "--scope",
-        type=float,
-        default=35.0,
-        help="Candidate search radius (m) for map matching.",
-    )
-    parser.add_argument(
-        "--merge-gap",
-        type=float,
-        default=20.0,
-        help="Merge side-by-side corridors separated by a narrow gap up to this "
-        "width (m) into one edge; 0 disables.",
-    )
-    parser.add_argument(
-        "--station-routes",
-        nargs="*",
-        default=["301", "302"],
-        help="GTFS route_id values whose stops are rendered as station markers "
-        "(default: 301 302; pass --station-routes with no values to disable).",
-    )
-    parser.add_argument(
-        "--extra-stations",
-        nargs="*",
-        default=[
-            "The Boardwalk Station",
-            "Conestoga College Doon",
-            "Sunrise Centre",
-            "Stanley Park",
-            "King/University",
-        ],
-        help="Additional GTFS parent station names or IDs rendered as station markers "
-        "(default: The Boardwalk Station, Conestoga College Doon, Sunrise Centre, "
-        "Stanley Park, King/University; pass --extra-stations with no values to disable).",
-    )
-    parser.add_argument(
-        "--circular-stations",
-        nargs="*",
-        default=["Central Station", "King/University"],
-        help="Station names rendered as circular interchange hubs encompassing "
-        "their intersection (default: 'Central Station', 'King/University').",
-    )
-    parser.add_argument(
-        "--along-route-stations",
-        nargs="*",
-        default=["University Of Waterloo Station"],
-        help="Station names rendered as pills along the station route across "
-        "perpendicular connecting bus routes (default: 'University Of Waterloo Station').",
-    )
     return parser.parse_args(argv)
+
+
+def resolve_runtime_config(
+    args: argparse.Namespace,
+    cwd: Path | None = None,
+) -> JarrettConfig:
+    """Load config (explicit --config or auto-discovered ./jarrett.toml) and apply CLI overrides."""
+    work_dir = cwd if cwd is not None else Path.cwd()
+    if args.config is not None:
+        cfg = load_config(args.config)
+    else:
+        default_cfg = work_dir / DEFAULT_CONFIG_FILENAME
+        if default_cfg.exists():
+            cfg = load_config(default_cfg)
+        else:
+            cfg = JarrettConfig()
+
+    inputs = cfg.inputs
+    if args.feeds is not None:
+        inputs = replace(inputs, feeds=tuple(args.feeds))
+    if args.roads is not None:
+        inputs = replace(inputs, roads=args.roads)
+
+    output = cfg.output
+    if args.output is not None:
+        output = replace(output, geojson=args.output)
+
+    cache = cfg.cache
+    if args.cache_file is not None:
+        cache = replace(cache, topology_file=args.cache_file)
+    if args.gtfs_cache is not None:
+        cache = replace(cache, gtfs_dir=args.gtfs_cache)
+
+    cfg = replace(cfg, inputs=inputs, output=output, cache=cache)
+    if not cfg.inputs.feeds:
+        raise ConfigError(
+            f"No GTFS feeds configured. Pass --config <file>, create ./{DEFAULT_CONFIG_FILENAME}, "
+            "or pass --feeds <url-or-path>."
+        )
+    return cfg
 
 
 def main(argv=None):
     """Run the GTFS -> topology -> SimpleMap GeoJSON generation pipeline."""
     args = parse_args(argv)
+    try:
+        cfg = resolve_runtime_config(args)
+    except ConfigError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+
     schedule, linestrings, terminals, roundabouts = getScheduleAndShapes(
-        feeds=args.feeds,
-        roadsPath=args.roads,
-        cacheDir=args.gtfs_cache,
+        feeds=cfg.inputs.feeds,
+        roadsPath=cfg.inputs.roads,
+        roundaboutFilter=cfg.inputs.roundabouts,
+        cacheDir=cfg.cache.gtfs_dir,
         refresh=args.refresh,
+        downloadTimeout=cfg.inputs.download_timeout,
     )
-    if args.exclude_shapes:
-        excluded = set(args.exclude_shapes)
+    if cfg.inputs.exclude_shapes:
+        excluded = set(cfg.inputs.exclude_shapes)
         linestrings = {k: v for k, v in linestrings.items() if k not in excluded}
 
     raw_linestrings = linestrings
@@ -314,23 +313,24 @@ def main(argv=None):
         }
     ]
 
-    if args.full_run or not os.path.exists(args.cache_file):
+    if args.full_run or not os.path.exists(cfg.cache.topology_file):
         G, shapePaths = getTopologyAndRoutes(
             linestrings,
             terminals,
             roundabouts,
             args.debug_dir,
-            thickness=args.thickness,
-            minInnerPerimeter=args.min_inner_perimeter,
-            turnThreshold=args.turn_threshold,
-            scope=args.scope,
-            mergeGap=args.merge_gap,
+            thickness=cfg.topology.thickness,
+            minInnerPerimeter=cfg.topology.min_inner_perimeter,
+            turnThreshold=cfg.topology.turn_threshold,
+            scope=cfg.topology.scope,
+            mergeGap=cfg.topology.merge_gap,
+            increment=cfg.topology.increment,
             utm=utm_projector_for_schedule(schedule),
         )
-        with open(args.cache_file, "wb") as fp:
+        with open(cfg.cache.topology_file, "wb") as fp:
             pickle.dump((G, shapePaths), fp)
     else:
-        with open(args.cache_file, "rb") as fp:
+        with open(cfg.cache.topology_file, "rb") as fp:
             G, shapePaths = pickle.load(fp)
 
     G, shapePaths = normalize_topology(
@@ -341,15 +341,22 @@ def main(argv=None):
         clean_linestrings=linestrings,
         roundabouts=roundabouts,
     )
-    TG = TransitGraph(G, shapePaths, schedule)
+    TG = TransitGraph(
+        G,
+        shapePaths,
+        schedule,
+        manual_interlines=cfg.graph.manual_interlines,
+    )
     M = SimpleMap(
         TG,
-        stationRoutes=args.station_routes,
-        circularStations=args.circular_stations,
-        alongRouteStations=args.along_route_stations,
-        extraStations=args.extra_stations,
+        style=cfg.style,
+        stationRoutes=cfg.stations.routes,
+        circularStations=cfg.stations.circular,
+        alongRouteStations=cfg.stations.along_route,
+        extraStations=cfg.stations.extra,
+        directionalSuffixPattern=cfg.stations.directional_suffix_pattern,
     )
-    M.renderAsJson(args.output)
+    M.renderAsJson(cfg.output.geojson)
 
 
 if __name__ == "__main__":

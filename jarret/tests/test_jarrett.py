@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import networkx as nx
+import pytest
 from shapely.geometry import LineString
 
-from ..jarrett import parse_args
+from ..config import ConfigError
+from ..jarrett import parse_args, resolve_runtime_config
 from ..topology import (
     collapseMultiPortalTerminals,
     collapseParallelTransitBypasses,
@@ -56,9 +58,43 @@ def test_prune_spurious_reversals_keeps_real_turnaround():
     assert cleaned["s1"] == [(1, 2, 0), (2, 3, 0), (3, 6, 0), (6, 3, 0)]
 
 
-def test_parse_args_exclude_shapes():
-    args = parse_args(["--exclude-shapes", "260006", "123"])
-    assert args.exclude_shapes == ["260006", "123"]
+def test_resolve_runtime_config_auto_discovery_and_cli_overrides(tmp_path):
+    cfg_file = tmp_path / "jarrett.toml"
+    cfg_file.write_text(
+        """
+[inputs]
+feeds = ["https://example.com/feed1.zip"]
+roads = "roads.geojson"
+exclude_shapes = ["260006", "123"]
+
+[output]
+geojson = "from_config.geojson"
+
+[cache]
+topology_file = "topo.pickle"
+gtfs_dir = "gtfs_cache"
+""",
+        encoding="utf-8",
+    )
+
+    # Auto-discovers ./jarrett.toml in cwd and applies CLI overrides on top.
+    args = parse_args(["--output", "override.geojson", "--feeds", "https://example.com/cli.zip"])
+    cfg = resolve_runtime_config(args, cwd=tmp_path)
+    assert cfg.inputs.feeds == ("https://example.com/cli.zip",)
+    assert cfg.inputs.exclude_shapes == ("260006", "123")
+    assert cfg.output.geojson == "override.geojson"
+    assert cfg.inputs.roads == str(tmp_path / "roads.geojson")
+
+    # Without config file and without --feeds, raises ConfigError.
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    with pytest.raises(ConfigError, match="No GTFS feeds configured"):
+        resolve_runtime_config(parse_args([]), cwd=empty_dir)
+
+    # CLI-only run with --feeds works without any config file.
+    cli_only = resolve_runtime_config(parse_args(["--feeds", "local.zip"]), cwd=empty_dir)
+    assert cli_only.inputs.feeds == ("local.zip",)
+    assert cli_only.inputs.roads is None
 
 
 def test_merge_colinear_passthroughs_merges_gentle_stub_and_keeps_corners():

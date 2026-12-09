@@ -121,3 +121,16 @@ def test_strict_validation_rejects_unknown_keys_and_bad_values():
 
     with pytest.raises(ConfigError, match="2-element list"):
         parse_config({"graph": {"manual_interlines": [["301"]]}})
+
+
+def test_checked_in_grt_jarrett_toml_loads_cleanly():
+    repo_root = Path(__file__).resolve().parents[2]
+    cfg = load_config(repo_root / "jarrett.toml")
+    assert len(cfg.inputs.feeds) == 2
+    assert cfg.graph.manual_interlines == (("301", "302"),)
+    assert cfg.stations.routes == ("301", "302")
+    assert len(cfg.style.route_rules) == 1
+    assert cfg.style.route_rules[0].matches(["7"])
+    assert cfg.style.route_rules[0].matches(["204"])
+    assert cfg.style.route_rules[0].matches(["301"])
+    assert not cfg.style.route_rules[0].matches(["6"])
