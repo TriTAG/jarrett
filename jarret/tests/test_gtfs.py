@@ -7,12 +7,15 @@ import pandas as pd
 
 from ..gtfs import (
     get_route_colors,
+    get_route_metadata,
     get_route_stops,
     get_shape_points,
     get_stop_bounding_box,
     get_trip_start_times,
     load_feeds,
+    resolve_route_ids,
 )
+from ..util import utm_projector_for_lon
 
 
 def _make_sample_feed(
@@ -132,3 +135,27 @@ def test_get_route_stops_filters_by_route_ids():
     assert all(s["routes"] == ["301"] for s in stops)
     assert get_route_stops(feed, ["999"]) == []
     assert get_route_stops(feed, []) == []
+
+
+def test_resolve_route_ids_matches_short_name_and_route_id():
+    feed = _make_sample_feed(route_id="opaque_66210", trip_id="t1", stop_id="st1")
+    feed.routes["route_short_name"] = ["301"]
+    assert resolve_route_ids(feed, ["301"]) == ["opaque_66210"]
+    assert resolve_route_ids(feed, ["opaque_66210"]) == ["opaque_66210"]
+    assert resolve_route_ids(feed, ["301", "opaque_66210"]) == ["opaque_66210"]
+    assert resolve_route_ids(feed, ["missing"]) == ["missing"]
+
+    meta = get_route_metadata(feed)
+    assert meta["opaque_66210"]["route_short_name"] == "301"
+    assert meta["opaque_66210"]["route_type"] == 3
+
+
+def test_utm_projector_handles_southern_hemisphere():
+    # Sydney, Australia (-33.8688, 151.2093) -> UTM zone 56S, positive northing (~6.25M m).
+    proj_south = utm_projector_for_lon(151.2093, -33.8688)
+    x, y = proj_south(151.2093, -33.8688)
+    assert 300_000 < x < 400_000
+    assert 6_000_000 < y < 7_000_000
+    lon, lat = proj_south(x, y, inverse=True)
+    assert abs(lon - 151.2093) < 1e-5
+    assert abs(lat - (-33.8688)) < 1e-5

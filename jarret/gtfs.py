@@ -11,10 +11,6 @@ import gtfs_kit as gk
 import pandas as pd
 import requests
 
-DEFAULT_FEED_URLS: tuple[str, ...] = (
-    "https://webapps.regionofwaterloo.ca/api/grt-routes/api/staticfeeds/1",
-    "https://webapps.regionofwaterloo.ca/api/grt-routes/api/staticfeeds/2",
-)
 DEFAULT_CACHE_DIR = Path(".gtfs_cache")
 
 
@@ -62,10 +58,11 @@ def _feeds_share_ids(feeds: Sequence[gk.Feed]) -> bool:
 
 
 def load_feeds(
-    sources: Sequence[str | Path] = DEFAULT_FEED_URLS,
+    sources: Sequence[str | Path],
     dist_units: str = "m",
     cache_dir: str | Path = DEFAULT_CACHE_DIR,
     refresh: bool = False,
+    timeout: int = 60,
 ) -> gk.Feed:
     """Load one or more GTFS URLs or local paths into a single ``gtfs_kit.Feed``."""
     if not sources:
@@ -75,7 +72,9 @@ def load_feeds(
     for source in sources:
         source_str = str(source)
         if source_str.startswith(("http://", "https://")):
-            path = download_feed(source_str, cache_dir=cache_dir, refresh=refresh)
+            path = download_feed(
+                source_str, cache_dir=cache_dir, refresh=refresh, timeout=timeout
+            )
         else:
             path = Path(source)
         feeds.append(gk.read_feed(path, dist_units=dist_units))
@@ -107,6 +106,76 @@ def get_stop_bounding_box(feed: gk.Feed) -> tuple[float, float, float, float]:
     lats = feed.stops["stop_lat"].astype(float)
     lons = feed.stops["stop_lon"].astype(float)
     return float(lats.min()), float(lons.min()), float(lats.max()), float(lons.max())
+
+
+def get_route_metadata(feed: gk.Feed) -> dict[str, dict[str, object]]:
+    """Return ``{route_id: {'route_id', 'route_short_name', 'route_type', 'route_color'}}``."""
+    routes_df = getattr(feed, "routes", None)
+    if routes_df is None or routes_df.empty:
+        return {}
+    has_short = "route_short_name" in routes_df.columns
+    has_type = "route_type" in routes_df.columns
+    has_color = "route_color" in routes_df.columns
+    meta: dict[str, dict[str, object]] = {}
+    for _, row in routes_df.iterrows():
+        route_id = str(row["route_id"])
+        raw_short = row["route_short_name"] if has_short else None
+        short_name = (
+            None
+            if raw_short is None or pd.isna(raw_short) or str(raw_short).strip() == ""
+            else str(raw_short).strip()
+        )
+        raw_type = row["route_type"] if has_type else None
+        route_type: int | None = None
+        if raw_type is not None and not pd.isna(raw_type):
+            try:
+                route_type = int(raw_type)
+            except (TypeError, ValueError):
+                route_type = None
+        raw_color = row["route_color"] if has_color else None
+        color = (
+            None
+            if raw_color is None or pd.isna(raw_color) or str(raw_color).strip() == ""
+            else str(raw_color).strip().lstrip("#")
+        )
+        meta[route_id] = {
+            "route_id": route_id,
+            "route_short_name": short_name,
+            "route_type": route_type,
+            "route_color": color,
+        }
+    return meta
+
+
+def resolve_route_ids(feed: gk.Feed, route_refs: Sequence[str]) -> list[str]:
+    """Resolve config route references (matching ``route_short_name`` or ``route_id``) to GTFS ``route_id``s."""
+    if not route_refs:
+        return []
+    meta = get_route_metadata(feed)
+    by_short: dict[str, list[str]] = {}
+    for rid, info in meta.items():
+        short = info["route_short_name"]
+        if short is not None:
+            by_short.setdefault(short, []).append(rid)
+
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for ref in route_refs:
+        ref_str = str(ref).strip()
+        if not ref_str:
+            continue
+        matches: list[str] = []
+        if ref_str in by_short:
+            matches.extend(by_short[ref_str])
+        if ref_str in meta and ref_str not in matches:
+            matches.append(ref_str)
+        if not matches:
+            matches = [ref_str]
+        for rid in matches:
+            if rid not in seen:
+                seen.add(rid)
+                resolved.append(rid)
+    return resolved
 
 
 def get_route_colors(
