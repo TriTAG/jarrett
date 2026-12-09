@@ -3,17 +3,18 @@ import networkx as nx
 import math
 from itertools import combinations, cycle
 import pandas as pd
-from .gtfs import get_trip_start_times
+from .gtfs import get_trip_start_times, resolve_route_ids
 from .util import edgeKey, firstNode, fullEdge, getDirection
 
 
 class TransitGraph():
     """Representation of transit routes to help facilitate mapping."""
 
-    def __init__(self, graph, paths, schedule):
+    def __init__(self, graph, paths, schedule, manual_interlines=()):
         """Construct graph from topology, matched routes, and schedule."""
         self.graph = nx.Graph()
         self.schedule = schedule
+        self.manual_interlines = tuple(manual_interlines)
         print('build graph')
         self._buildGraph(graph)
         print('map trips to graph')
@@ -94,7 +95,7 @@ class TransitGraph():
                 lastNode = (v, (a, b, i))
         self._linkBlocks(paths)
         self._linkInterlines(paths)
-        self._linkRapidTransitExtensions()
+        self._linkManualInterlines(self.manual_interlines)
         self._linkHeadToTailEnds()
 
     @staticmethod
@@ -414,52 +415,43 @@ class TransitGraph():
                 used.add((r1, end1))
                 used.add((r2, end2))
 
-    def _linkRapidTransitExtensions(self):
-        """Link rail routes with matching-brand rapid bus extensions meeting at the same node."""
-        routes_df = getattr(self.schedule, 'routes', None)
-        if routes_df is None or routes_df.empty:
-            return
-        if 'route_type' not in routes_df.columns or 'route_long_name' not in routes_df.columns:
+    def _linkManualInterlines(self, manual_interlines):
+        """Link configured route pairs whose dangling ends meet at the same node."""
+        if not manual_interlines:
             return
 
-        rail_prefix: dict[str, str] = {}
-        bus_prefix: dict[str, str] = {}
-        for row in routes_df[['route_id', 'route_type', 'route_long_name']].dropna().itertuples(index=False):
-            rid = str(row.route_id)
-            name = str(row.route_long_name).strip()
-            if not name:
-                continue
-            prefix = name.split()[0].lower()
-            try:
-                rtype = int(row.route_type)
-            except (TypeError, ValueError):
-                continue
-            if rtype in (0, 1, 2):
-                rail_prefix[rid] = prefix
-            elif rtype == 3:
-                bus_prefix[rid] = prefix
+        resolved_pairs: set[tuple[str, str]] = set()
+        for ref_a, ref_b in manual_interlines:
+            ids_a = resolve_route_ids(self.schedule, [ref_a])
+            ids_b = resolve_route_ids(self.schedule, [ref_b])
+            for ra in ids_a:
+                for rb in ids_b:
+                    if ra != rb:
+                        pair = (ra, rb) if ra < rb else (rb, ra)
+                        resolved_pairs.add(pair)
 
-        if not rail_prefix:
+        if not resolved_pairs:
             return
 
+        target_routes = {r for pair in resolved_pairs for r in pair}
         dangling_by_node: dict[int, list[tuple[str, tuple]]] = {}
         for edge in self.graph.edges:
             if self.graph.edges[edge]['junction']:
                 continue
             for end in edge:
                 for r in self.graph.edges[edge]['routes']:
-                    if (r in rail_prefix or r in bus_prefix) and self._is_dangling_end(r, end):
+                    if r in target_routes and self._is_dangling_end(r, end):
                         dangling_by_node.setdefault(end[0], []).append((r, end))
 
-        for node_id, items in dangling_by_node.items():
-            rails = [(r, end) for r, end in items if r in rail_prefix]
-            buses = [(r, end) for r, end in items if r in bus_prefix]
-            for r_rail, end_rail in rails:
-                pref = rail_prefix[r_rail]
-                for r_bus, end_bus in buses:
-                    if bus_prefix[r_bus] == pref and end_rail[1] != end_bus[1]:
-                        if self._is_dangling_end(r_rail, end_rail) and self._is_dangling_end(r_bus, end_bus):
-                            self._add_interline(end_rail, r_rail, end_bus, r_bus, count=100)
+        for _, items in dangling_by_node.items():
+            for ra, rb in sorted(resolved_pairs):
+                ends_a = [end for r, end in items if r == ra]
+                ends_b = [end for r, end in items if r == rb]
+                for end_a in ends_a:
+                    for end_b in ends_b:
+                        if end_a[1] != end_b[1]:
+                            if self._is_dangling_end(ra, end_a) and self._is_dangling_end(rb, end_b):
+                                self._add_interline(end_a, ra, end_b, rb, count=100)
 
     def _linkBlocks(self, paths):
         if self.schedule.trips is None or self.schedule.trips.empty:

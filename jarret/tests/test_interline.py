@@ -282,8 +282,8 @@ def test_interline_gap_bridges_short_unserved_segment():
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 
 
-def test_rapid_transit_extension_links_rail_and_matching_brand_bus():
-    """A light rail route and matching-brand bus extension meeting at a hub node are linked."""
+def test_manual_interlines_links_configured_route_pairs_by_short_name_or_id():
+    """Configured manual_interlines link two routes meeting at a hub node (matching short name or route_id)."""
     utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
     ox, oy = utm17(-80.4415, 43.4225)
     coords = {
@@ -301,12 +301,12 @@ def test_rapid_transit_extension_links_rail_and_matching_brand_bus():
         ox,
         oy,
         routes=[
-            {"route_id": "301", "route_color": "E11D48", "route_long_name": "ION light rail", "route_type": 0},
-            {"route_id": "302", "route_color": "16A34A", "route_long_name": "ION bus", "route_type": 3},
+            {"route_id": "ion_lrt", "route_short_name": "301", "route_color": "E11D48", "route_long_name": "ION light rail", "route_type": 0},
+            {"route_id": "ion_bus", "route_short_name": "302", "route_color": "16A34A", "route_long_name": "ION bus", "route_type": 3},
         ],
         trips=[
-            {"route_id": "301", "trip_id": "t301", "shape_id": "s301", "block_id": "b_rail"},
-            {"route_id": "302", "trip_id": "t302", "shape_id": "s302", "block_id": "b_bus"},
+            {"route_id": "ion_lrt", "trip_id": "t301", "shape_id": "s301", "block_id": "b_rail"},
+            {"route_id": "ion_bus", "trip_id": "t302", "shape_id": "s302", "block_id": "b_bus"},
         ],
         stop_times=[
             {"trip_id": "t301", "arrival_time": "08:00:00", "departure_time": "08:00:00"},
@@ -314,9 +314,14 @@ def test_rapid_transit_extension_links_rail_and_matching_brand_bus():
         ],
     )
 
-    tg = TransitGraph(g, paths, schedule)
+    # Without manual_interlines, no synthetic link is created.
+    tg_none = TransitGraph(g, paths, schedule)
+    assert not tg_none.graph.edges[(2, (1, 2, 0)), (2, (2, 3, 0))].get("interlines")
+
+    # With manual_interlines referencing short names, the pair is linked at node 2.
+    tg = TransitGraph(g, paths, schedule, manual_interlines=[("301", "302")])
     junc = tg.graph.edges[(2, (1, 2, 0)), (2, (2, 3, 0))]
-    assert junc.get("interlines"), "Expected 301 <-> 302 rapid transit extension link at node 2"
+    assert junc.get("interlines"), "Expected 301 <-> 302 manual interline link at node 2"
 
 
 def test_head_to_tail_bridges_short_same_route_gap():

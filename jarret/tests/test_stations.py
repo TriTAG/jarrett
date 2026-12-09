@@ -10,6 +10,7 @@ import pandas as pd
 import pyproj
 from shapely.geometry import LineString
 
+from ..config import RouteStyleRule, StyleConfig, load_config
 from ..graph import TransitGraph
 from ..gtfs import get_parent_stations
 from ..jarrett import parse_args
@@ -247,7 +248,10 @@ def test_single_route_station_renders_circular_marker():
     )
 
     tg = TransitGraph(G, paths, feed)
-    scene = SimpleMap(tg, stationRoutes=["301"]).build_scene()
+    grt_style = StyleConfig(
+        route_rules=(RouteStyleRule(routes=("301",), width_multiplier=2.0),)
+    )
+    scene = SimpleMap(tg, stationRoutes=["301"], style=grt_style).build_scene()
     assert len(scene.stations) == 1
     minx, miny, maxx, maxy = scene.stations[0].polygon.bounds
     # Single-line station should be circular (x-span ~= y-span)
@@ -377,7 +381,10 @@ def test_single_route_spur_promotes_to_adjacent_corridor_at_corner():
     )
 
     tg = TransitGraph(G, paths, feed)
-    scene = SimpleMap(tg, stationRoutes=["301"]).build_scene()
+    grt_style = StyleConfig(
+        route_rules=(RouteStyleRule(routes=("301",), width_multiplier=2.0),)
+    )
+    scene = SimpleMap(tg, stationRoutes=["301"], style=grt_style).build_scene()
     assert len(scene.stations) == 1
     st = scene.stations[0]
     assert set(st.routes) == {"16", "301", "7"}
@@ -463,7 +470,10 @@ def test_same_name_gtfs_bus_stops_bridge_separated_bus_corridor():
     )
 
     tg = TransitGraph(G, paths, feed)
-    scene = SimpleMap(tg, stationRoutes=["301"]).build_scene()
+    grt_style = StyleConfig(
+        route_rules=(RouteStyleRule(routes=("301",), width_multiplier=2.0),)
+    )
+    scene = SimpleMap(tg, stationRoutes=["301"], style=grt_style).build_scene()
     assert len(scene.stations) == 1
     st = scene.stations[0]
     assert set(st.routes) == {"301", "9", "91"}
@@ -560,7 +570,10 @@ def test_dangling_route_overshoot_past_station_is_clipped_into_pill():
     )
 
     tg = TransitGraph(G, paths, feed)
-    scene = SimpleMap(tg, stationRoutes=["301"]).build_scene()
+    grt_style = StyleConfig(
+        route_rules=(RouteStyleRule(routes=("301",), width_multiplier=2.0),)
+    )
+    scene = SimpleMap(tg, stationRoutes=["301"], style=grt_style).build_scene()
 
     assert len(scene.stations) == 1
     poly = scene.stations[0].polygon
@@ -745,7 +758,10 @@ def test_clip_station_overshoots_shifts_nearby_interline_into_pill():
     feed.stop_times.loc[feed.stop_times["trip_id"] == "t_4", "departure_time"] = "08:10:00"
 
     tg = TransitGraph(G, paths, feed)
-    scene = SimpleMap(tg, stationRoutes=["301"]).build_scene()
+    grt_style = StyleConfig(
+        route_rules=(RouteStyleRule(routes=("301",), width_multiplier=2.0),)
+    )
+    scene = SimpleMap(tg, stationRoutes=["301"], style=grt_style).build_scene()
 
     assert len(scene.stations) == 1
     assert "4" in scene.stations[0].routes
@@ -828,29 +844,25 @@ def test_circular_station_shifts_nearby_interline_handoff_into_hub():
     assert min(ls.distance(poly) for ls in r8_lines) == 0.0
 
 
-def test_parse_args_station_routes_default_and_override():
-    args_default = parse_args([])
-    assert args_default.station_routes == ["301", "302"]
-    assert args_default.extra_stations == [
-        "The Boardwalk Station",
-        "Conestoga College Doon",
-        "Sunrise Centre",
-        "Stanley Park",
-        "King/University",
-    ]
-    assert args_default.circular_stations == ["Central Station", "King/University"]
-    assert args_default.along_route_stations == ["University Of Waterloo Station"]
+def test_station_config_from_toml_and_custom_directional_suffix(tmp_path):
+    cfg_file = tmp_path / "custom.toml"
+    cfg_file.write_text(
+        r"""
+[inputs]
+feeds = ["feed.zip"]
 
-    args_custom = parse_args([
-        "--station-routes", "7", "201",
-        "--extra-stations", "place_TBW",
-        "--circular-stations", "Fairway Station",
-    ])
-    assert args_custom.station_routes == ["7", "201"]
-    assert args_custom.extra_stations == ["place_TBW"]
-    assert args_custom.circular_stations == ["Fairway Station"]
-
-    args_empty = parse_args(["--station-routes", "--extra-stations", "--circular-stations"])
-    assert args_empty.station_routes == []
-    assert args_empty.extra_stations == []
-    assert args_empty.circular_stations == []
+[stations]
+routes = ["301", "302"]
+extra = ["The Boardwalk Station", "King/University"]
+circular = ["Central Station", "King/University"]
+along_route = ["University Of Waterloo Station"]
+directional_suffix_pattern = '\s*\((?:nord|sud)\)\s*$'
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_file)
+    assert cfg.stations.routes == ("301", "302")
+    assert cfg.stations.extra == ("The Boardwalk Station", "King/University")
+    assert cfg.stations.circular == ("Central Station", "King/University")
+    assert cfg.stations.along_route == ("University Of Waterloo Station",)
+    assert normalize_station_name("Gare Centrale (Nord)", cfg.stations.directional_suffix_pattern) == "Gare Centrale"

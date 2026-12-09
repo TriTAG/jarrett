@@ -10,32 +10,51 @@ from typing import Sequence
 import networkx as nx
 import numpy as np
 
-from .gtfs import get_parent_stations, get_route_stops, index_stop_routes
+from .config import DEFAULT_STATION_DIR_PATTERN
+from .gtfs import get_parent_stations, get_route_stops, index_stop_routes, resolve_route_ids
 
-_STATION_DIR_RE = re.compile(
-    r"\s*[-–]\s*(?:northbound|southbound|eastbound|westbound|inbound|outbound)\s*$",
-    re.IGNORECASE,
-)
+_STATION_DIR_RE = re.compile(DEFAULT_STATION_DIR_PATTERN, re.IGNORECASE)
 
 
-def normalize_station_name(name: str) -> str:
+def _compile_dir_regex(pattern: str | re.Pattern[str] | None) -> re.Pattern[str]:
+    if pattern is None:
+        return _STATION_DIR_RE
+    if isinstance(pattern, re.Pattern):
+        return pattern
+    return re.compile(pattern, re.IGNORECASE)
+
+
+def normalize_station_name(
+    name: str,
+    directional_suffix_pattern: str | re.Pattern[str] | None = None,
+) -> str:
     """Strip trailing directional qualifiers (e.g. ' - Northbound') from a stop name."""
-    cleaned = _STATION_DIR_RE.sub("", str(name).strip()).strip()
+    regex = _compile_dir_regex(directional_suffix_pattern)
+    cleaned = regex.sub("", str(name).strip()).strip()
     return cleaned or str(name).strip()
 
 
-def canonical_station_key(name: str) -> str:
+def canonical_station_key(
+    name: str,
+    directional_suffix_pattern: str | re.Pattern[str] | None = None,
+) -> str:
     """Case-insensitive canonical key normalizing '&' and 'and' for station matching."""
-    norm = normalize_station_name(name).lower()
+    norm = normalize_station_name(name, directional_suffix_pattern).lower()
     norm = re.sub(r"\s*&\s*", " and ", norm)
     return re.sub(r"\s+", " ", norm).strip()
 
 
-def group_station_stops(raw_stops, utm_proj, max_cluster_dist: float = 250.0) -> list[dict[str, object]]:
+def group_station_stops(
+    raw_stops,
+    utm_proj,
+    max_cluster_dist: float = 250.0,
+    directional_suffix_pattern: str | re.Pattern[str] | None = None,
+) -> list[dict[str, object]]:
     """Group directional/platform GTFS stops into distinct physical stations."""
     if not raw_stops:
         return []
 
+    dir_re = _compile_dir_regex(directional_suffix_pattern)
     projected = []
     for stop in raw_stops:
         x, y = utm_proj(stop["stop_lon"], stop["stop_lat"])
@@ -44,7 +63,7 @@ def group_station_stops(raw_stops, utm_proj, max_cluster_dist: float = 250.0) ->
                 **stop,
                 "x": float(x),
                 "y": float(y),
-                "norm_name": normalize_station_name(stop["stop_name"]),
+                "norm_name": normalize_station_name(stop["stop_name"], dir_re),
             }
         )
 
@@ -107,17 +126,20 @@ class StationCatalog:
         utm_proj,
         station_routes: Sequence[str] = (),
         extra_stations: Sequence[str] = (),
+        directional_suffix_pattern: str | re.Pattern[str] | None = None,
     ) -> StationCatalog:
         """Scan *schedule* once to resolve configured stations and index all stops by canonical name."""
         if not station_routes and not extra_stations:
             return cls(stations=(), _stops_by_key={})
 
+        dir_re = _compile_dir_regex(directional_suffix_pattern)
         stop_routes = index_stop_routes(schedule, None)
         records: list[StationRecord] = []
 
         if station_routes:
-            raw_stops = get_route_stops(schedule, station_routes, stop_routes=stop_routes)
-            for st in group_station_stops(raw_stops, utm_proj):
+            resolved_routes = resolve_route_ids(schedule, station_routes)
+            raw_stops = get_route_stops(schedule, resolved_routes, stop_routes=stop_routes)
+            for st in group_station_stops(raw_stops, utm_proj, directional_suffix_pattern=dir_re):
                 records.append(
                     StationRecord(
                         name=st["name"],
@@ -130,10 +152,10 @@ class StationCatalog:
                 )
 
         if extra_stations:
-            existing_keys = {canonical_station_key(st.name) for st in records}
+            existing_keys = {canonical_station_key(st.name, dir_re) for st in records}
             for pst in get_parent_stations(schedule, extra_stations, stop_routes=stop_routes):
                 x, y = utm_proj(pst["stop_lon"], pst["stop_lat"])
-                key = canonical_station_key(pst["stop_name"])
+                key = canonical_station_key(pst["stop_name"], dir_re)
                 if key in existing_keys:
                     continue
                 if any(
