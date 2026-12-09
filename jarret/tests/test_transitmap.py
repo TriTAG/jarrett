@@ -12,7 +12,8 @@ import pyproj
 from shapely.geometry import LineString, Point
 
 from ..audit import audit_geojson_data
-from ..corridors import LayoutConfig, separate_parallel_corridors
+from ..config import RouteStyleRule, StyleConfig
+from ..corridors import LayoutConfig, resolve_route_styles, separate_parallel_corridors
 from ..graph import TransitGraph
 from ..topology import mergeColinearPassthroughs, pruneSpuriousReversals
 from ..junctions import (
@@ -315,7 +316,10 @@ def test_branch_convergence_straight_and_right_turn_does_not_self_cross():
         stop_times=pd.DataFrame(),
     )
 
-    geojson = SimpleMap(TransitGraph(G, paths, schedule)).build_scene().to_geojson()
+    style = StyleConfig(
+        route_rules=(RouteStyleRule(routes=("7", "200-299", "301"), width_multiplier=2.0),)
+    )
+    geojson = SimpleMap(TransitGraph(G, paths, schedule), style=style).build_scene().to_geojson()
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 
@@ -394,7 +398,10 @@ def test_branch_convergence_straight_and_wide_turning_bundle_does_not_self_cross
         stop_times=pd.DataFrame(),
     )
 
-    geojson = SimpleMap(TransitGraph(G, paths, schedule)).build_scene().to_geojson()
+    style = StyleConfig(
+        route_rules=(RouteStyleRule(routes=("7", "200-299", "301"), width_multiplier=2.0),)
+    )
+    geojson = SimpleMap(TransitGraph(G, paths, schedule), style=style).build_scene().to_geojson()
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 
@@ -408,16 +415,38 @@ def test_branch_convergence_straight_and_wide_turning_bundle_does_not_self_cross
         assert not l1.crosses(l2), "Route 91 branches crossed each other"
 
 
-def test_thick_route_thickness_includes_all_200_series_route_7_and_ion():
-    cfg = LayoutConfig(thickness=3, spacing=1, pixel_size=2.0)
+def test_route_style_rules_cascading_widths_and_colors():
+    meta = {
+        "7": {"route_id": "7", "route_short_name": "7", "route_type": 3, "route_color": "009900"},
+        "201": {"route_id": "201", "route_short_name": "201", "route_type": 3, "route_color": None},
+        "opaque_ion": {"route_id": "opaque_ion", "route_short_name": "301", "route_type": 0, "route_color": "E11D48"},
+        "6": {"route_id": "6", "route_short_name": "6", "route_type": 3, "route_color": "112233"},
+    }
+    style = StyleConfig(
+        thickness=3.0,
+        spacing=1.0,
+        fallback_color="666666",
+        route_rules=(
+            RouteStyleRule(route_types=(0, 1, 2), width_multiplier=2.5, color="ff0000"),
+            RouteStyleRule(routes=("7", "200-299", "301"), width_multiplier=2.0),
+            RouteStyleRule(routes=("7",), width=7.5),
+        ),
+    )
+    widths, colors = resolve_route_styles(meta, style)
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=2.0, route_widths=widths)
 
-    for route in ("7", "200", "201", "204", "205", "206", "299", "301", "302"):
-        assert cfg.route_line_thickness(route) == 6
-        assert cfg.route_total_thickness(route) == (2 * 3 + 1) * 2.0
+    assert cfg.route_line_thickness("7") == 7.5
+    assert cfg.route_line_thickness("201") == 6.0
+    assert cfg.route_total_thickness("201") == (6.0 + 1.0) * 2.0
+    assert cfg.route_line_thickness("opaque_ion") == 6.0
+    assert cfg.route_line_thickness("6") == 3.0
+    assert cfg.route_total_thickness("6") == cfg.total_thickness
 
-    for route in ("6", "20", "29", "303", "91"):
-        assert cfg.route_line_thickness(route) == 3
-        assert cfg.route_total_thickness(route) == cfg.total_thickness
+    # Color cascaded from rule 1 for opaque_ion, GTFS for 7 and 6, fallback for 201.
+    assert colors["opaque_ion"] == "ff0000"
+    assert colors["7"] == "009900"
+    assert colors["201"] == "666666"
+    assert colors["6"] == "112233"
 
 
 def test_obtuse_bend_with_offset_shift_does_not_overtrim_one_leg():
@@ -518,7 +547,10 @@ def test_obtuse_crossing_maintains_clearance_around_turning_corner():
         stop_times=pd.DataFrame(),
     )
 
-    geojson = SimpleMap(TransitGraph(G, paths, schedule)).build_scene().to_geojson()
+    style = StyleConfig(
+        route_rules=(RouteStyleRule(routes=("7", "200-299", "301"), width_multiplier=2.0),)
+    )
+    geojson = SimpleMap(TransitGraph(G, paths, schedule), style=style).build_scene().to_geojson()
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 
@@ -607,7 +639,10 @@ def test_pinched_middle_route_widens_smaller_turning_corner():
         stop_times=pd.DataFrame(),
     )
 
-    geojson = SimpleMap(TransitGraph(G, paths, schedule)).build_scene().to_geojson()
+    style = StyleConfig(
+        route_rules=(RouteStyleRule(routes=("7", "200-299", "301"), width_multiplier=2.0),)
+    )
+    geojson = SimpleMap(TransitGraph(G, paths, schedule), style=style).build_scene().to_geojson()
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 
@@ -687,7 +722,10 @@ def test_opposite_turning_corners_widen_smaller_bundle_without_middle_route():
         stop_times=pd.DataFrame(),
     )
 
-    geojson = SimpleMap(TransitGraph(G, paths, schedule)).build_scene().to_geojson()
+    style = StyleConfig(
+        route_rules=(RouteStyleRule(routes=("7", "200-299", "301"), width_multiplier=2.0),)
+    )
+    geojson = SimpleMap(TransitGraph(G, paths, schedule), style=style).build_scene().to_geojson()
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 

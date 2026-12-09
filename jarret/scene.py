@@ -6,6 +6,7 @@ import pyproj
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import linemerge, substring
 
+from .config import StationMarkerStyle
 from .stations import StationCatalog, StationRecord
 from .util import fullEdge, utm_projector_for_schedule as make_utm_projector
 
@@ -417,6 +418,7 @@ def _build_along_route_station(
     total_thickness,
     route_colors,
     line_thickness_fn,
+    marker_style: StationMarkerStyle | None = None,
 ):
     """Build a station pill running along the station's route across perpendicular buses."""
     r_parts = [
@@ -663,12 +665,13 @@ def _build_along_route_station(
                 shifted_interlines.add(il_key)
                 hit_routes.add(r_far)
 
-    marker = StationMarker(
+    marker = _make_station_marker(
         name=station.name,
         polygon=poly,
         stop_ids=station.stop_ids,
         station_routes=station.station_routes,
         routes=sorted(hit_routes),
+        style=marker_style or StationMarkerStyle(),
     )
     return marker, removed_indices
 
@@ -741,7 +744,12 @@ def _shift_nearby_interlines_to_stations(
 
 
 def _clip_station_dangling_overshoots(
-    line_items, stations, route_colors, line_thickness_fn, max_overshoot=120.0
+    line_items,
+    stations,
+    route_colors,
+    line_thickness_fn,
+    max_overshoot=120.0,
+    fallback_color="666666",
 ):
     """Clip short dead-end route tips past a station pill, or shift nearby interline handoffs into the pill."""
     if not line_items or not stations:
@@ -816,7 +824,7 @@ def _clip_station_dangling_overshoots(
                             RouteStroke(
                                 route=r_other,
                                 geometry=handoff_stub,
-                                stroke_color="#" + route_colors.get(r_other, "666666"),
+                                stroke_color="#" + route_colors.get(r_other, fallback_color),
                                 stroke_width=line_thickness_fn(None, r_other),
                                 stroke_opacity=1,
                             )
@@ -830,6 +838,29 @@ def _clip_station_dangling_overshoots(
                     line_items[idx].geometry = clipped
                     segs[pos_i] = (idx, new_pts, clipped)
                     break
+
+
+def _make_station_marker(
+    *,
+    name,
+    polygon,
+    stop_ids,
+    station_routes,
+    routes,
+    style: StationMarkerStyle,
+) -> StationMarker:
+    return StationMarker(
+        name=name,
+        polygon=polygon,
+        stop_ids=stop_ids,
+        station_routes=station_routes,
+        routes=routes,
+        stroke_color=style.stroke_color,
+        stroke_width=style.stroke_width,
+        stroke_opacity=style.stroke_opacity,
+        fill_color=style.fill_color,
+        fill_opacity=style.fill_opacity,
+    )
 
 
 def assemble_scene(
@@ -852,9 +883,12 @@ def assemble_scene(
     circular_stations=frozenset(),
     along_route_stations=frozenset(),
     station_catalog: StationCatalog | None = None,
+    station_marker_style: StationMarkerStyle | None = None,
+    fallback_color: str = "666666",
     max_snap_dist=500.0,
 ):
     """Place Station Markers, shift nearby interlines, and clip dangling overshoots in UTM."""
+    marker_style = station_marker_style or StationMarkerStyle()
     line_items = list(strokes) + list(junctions)
     station_markers = []
 
@@ -932,6 +966,7 @@ def assemble_scene(
                     total_thickness,
                     route_colors,
                     line_thickness_fn,
+                    marker_style=marker_style,
                 )
                 if along_marker is not None:
                     if removed:
@@ -1027,12 +1062,13 @@ def assemble_scene(
                     connected_routes = sorted(set(seq) | sroutes)
 
                 station_markers.append(
-                    StationMarker(
+                    _make_station_marker(
                         name=station.name,
                         polygon=poly,
                         stop_ids=station.stop_ids,
                         station_routes=station.station_routes,
                         routes=connected_routes,
+                        style=marker_style,
                     )
                 )
                 continue
@@ -1233,12 +1269,13 @@ def assemble_scene(
                 )
 
             station_markers.append(
-                StationMarker(
+                _make_station_marker(
                     name=station.name,
                     polygon=poly,
                     stop_ids=station.stop_ids,
                     station_routes=station.station_routes,
                     routes=connected_routes,
+                    style=marker_style,
                 )
             )
 
@@ -1246,7 +1283,11 @@ def assemble_scene(
             line_items, station_markers, route_colors, line_thickness_fn
         )
         _clip_station_dangling_overshoots(
-            line_items, station_markers, route_colors, line_thickness_fn
+            line_items,
+            station_markers,
+            route_colors,
+            line_thickness_fn,
+            fallback_color=fallback_color,
         )
 
     final_strokes = [item for item in line_items if isinstance(item, RouteStroke)]

@@ -4,10 +4,13 @@ import json
 import numpy as np
 from shapely.geometry import Point, LineString
 import networkx as nx
-from .corridors import LayoutConfig, layout_corridors
+from .config import StyleConfig
+from .corridors import LayoutConfig, layout_corridors, resolve_route_styles
 from .gtfs import (
     get_route_colors,
+    get_route_metadata,
     get_stop_bounding_box,
+    resolve_route_ids,
 )
 from .scene import (
     JunctionCurve,
@@ -32,10 +35,24 @@ from .util import fullEdge, getDirection
 class SimpleMap():
     def __init__(self, transitGraph, thickness=3, spacing=1, minRadius=10,
                  zoom=15, maxAngle=20., stationRoutes=None, circularStations=None,
-                 alongRouteStations=None, extraStations=None):
+                 alongRouteStations=None, extraStations=None, style=None,
+                 directionalSuffixPattern=None):
         self.graph = transitGraph.clone_graph()
         self.schedule = transitGraph.schedule
-        self.stationRoutes = tuple(str(r) for r in stationRoutes) if stationRoutes else ()
+        if style is None:
+            style = StyleConfig(
+                thickness=thickness,
+                spacing=spacing,
+                min_radius=minRadius,
+                max_angle=maxAngle,
+                zoom=zoom,
+            )
+        self.style = style
+        self.stationRoutes = (
+            tuple(resolve_route_ids(self.schedule, [str(r) for r in stationRoutes]))
+            if stationRoutes
+            else ()
+        )
         self.extraStations = (
             tuple(str(s).strip() for s in extraStations if str(s).strip())
             if extraStations
@@ -51,29 +68,32 @@ class SimpleMap():
             if alongRouteStations
             else set()
         )
-        self.route_colors = get_route_colors(self.schedule)
+        route_meta = get_route_metadata(self.schedule)
+        route_widths, self.route_colors = resolve_route_styles(route_meta, style)
         self.utm = make_utm_projector(self.schedule)
         self.station_catalog = StationCatalog.from_schedule(
             self.schedule,
             self.utm,
             station_routes=self.stationRoutes,
             extra_stations=self.extraStations,
+            directional_suffix_pattern=directionalSuffixPattern,
         )
         bb = get_stop_bounding_box(self.schedule)
         latitude = (bb[0] + bb[2]) / 2.
         self.pixelSize = (156543.03392 * math.cos(latitude * math.pi / 180.) /
-                          (2. ** zoom))
-        self.thickness = thickness
-        self.spacing = spacing
-        self.totalThickness = (thickness + spacing) * self.pixelSize
-        self.minRadius = minRadius
-        self.maxAngle = np.deg2rad(maxAngle)
+                          (2. ** style.zoom))
+        self.thickness = style.thickness
+        self.spacing = style.spacing
+        self.totalThickness = (style.thickness + style.spacing) * self.pixelSize
+        self.minRadius = style.min_radius
+        self.maxAngle = np.deg2rad(style.max_angle)
         self.config = LayoutConfig(
-            thickness=thickness,
-            spacing=spacing,
+            thickness=style.thickness,
+            spacing=style.spacing,
             pixel_size=self.pixelSize,
-            min_radius=minRadius,
+            min_radius=style.min_radius,
             max_angle=float(self.maxAngle),
+            route_widths=route_widths,
         )
 
         for edge in self.graph.edges:
@@ -324,7 +344,7 @@ class SimpleMap():
                 node_dirs[A] = self.graph.nodes[A]["dir"]
                 node_dirs[B] = self.graph.nodes[B]["dir"]
                 for route in currentEdge["sequence"]:
-                    route_color = self.route_colors.get(route, "666666")
+                    route_color = self.route_colors.get(route, self.style.fallback_color)
                     offset = currentEdge["offsets"][route]
                     geom = _oriented_offset_curve(centreGeom, offset)
                     self.graph.nodes[A]["points"][route] = geom.coords[0]
@@ -349,8 +369,8 @@ class SimpleMap():
             valid_pts = [pt for pt in info["pts"] if pt[0] < 1e29]
             if len(valid_pts) < 2:
                 continue
-            colorA = self.route_colors.get(rA, "666666")
-            colorB = self.route_colors.get(rB, "666666")
+            colorA = self.route_colors.get(rA, self.style.fallback_color)
+            colorB = self.route_colors.get(rB, self.style.fallback_color)
             thickA = self.config.route_line_thickness(rA)
             thickB = self.config.route_line_thickness(rB)
             interline = (rA, rB) if info["is_interline"] else None
@@ -405,6 +425,8 @@ class SimpleMap():
             circular_stations=self.circularStations,
             along_route_stations=self.alongRouteStations,
             station_catalog=self.station_catalog,
+            station_marker_style=self.style.station_marker,
+            fallback_color=self.style.fallback_color,
         )
 
     def renderAsJson(self, filename):

@@ -1,5 +1,6 @@
 """Corridor layout: route ordering (ILP), transverse offsets, and parallel corridor separation."""
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from itertools import combinations, count, product
 import math
 import networkx as nx
@@ -7,7 +8,47 @@ import numpy as np
 from pulp import LpProblem, LpVariable, PULP_CBC_CMD, lpSum, value as lpvalue
 from shapely.geometry import LineString, Point
 
+from .config import RouteStyleRule, StyleConfig
 from .util import firstNode, fullEdge, getDirection
+
+
+def resolve_route_styles(
+    route_metadata: Mapping[str, Mapping[str, object]],
+    style: StyleConfig,
+) -> tuple[dict[str, float], dict[str, str]]:
+    """Evaluate cascading Route Style Rules for every route in *route_metadata*.
+
+    Returns ``(route_widths, route_colors)`` keyed by ``route_id`` (colors without leading ``#``).
+    Rules are applied in order on top of base defaults (last-match-wins per property).
+    """
+    widths: dict[str, float] = {}
+    colors: dict[str, str] = {}
+    for route_id, info in route_metadata.items():
+        identifiers: list[str] = []
+        short_name = info.get("route_short_name")
+        if short_name is not None:
+            identifiers.append(str(short_name))
+        if route_id not in identifiers:
+            identifiers.append(route_id)
+        route_type = info.get("route_type")
+        route_type_int = route_type if isinstance(route_type, int) else None
+
+        width = float(style.thickness)
+        gtfs_color = info.get("route_color")
+        color = str(gtfs_color) if gtfs_color else style.fallback_color
+
+        for rule in style.route_rules:
+            if rule.matches(identifiers, route_type=route_type_int):
+                if rule.width is not None:
+                    width = float(rule.width)
+                elif rule.width_multiplier is not None:
+                    width = float(style.thickness) * float(rule.width_multiplier)
+                if rule.color is not None:
+                    color = rule.color
+
+        widths[route_id] = width
+        colors[route_id] = color
+    return widths, colors
 
 
 @dataclass(frozen=True)
@@ -19,27 +60,17 @@ class LayoutConfig:
     pixel_size: float = 1.0
     min_radius: float = 10
     max_angle: float = math.radians(20.0)
+    route_widths: Mapping[str, float] = field(default_factory=dict)
 
     @property
     def total_thickness(self) -> float:
         return (self.thickness + self.spacing) * self.pixel_size
 
-    @staticmethod
-    def is_thick_route(route) -> bool:
-        route_str = str(route)
-        if route_str in {"7", "301", "302"}:
-            return True
-        return route_str.isdigit() and 200 <= int(route_str) < 300
+    def route_line_thickness(self, route) -> float:
+        return self.route_widths.get(str(route), self.thickness)
 
     def route_total_thickness(self, route) -> float:
-        if self.is_thick_route(route):
-            return (2 * self.thickness + self.spacing) * self.pixel_size
-        return self.total_thickness
-
-    def route_line_thickness(self, route) -> float:
-        if self.is_thick_route(route):
-            return self.thickness * 2
-        return self.thickness
+        return (self.route_line_thickness(route) + self.spacing) * self.pixel_size
 
 
 def junction_route_pairs(junc_edge, nodeA, nodeB):
