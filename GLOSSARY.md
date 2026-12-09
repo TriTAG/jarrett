@@ -25,8 +25,16 @@ A single offset polyline for one transit route along a street corridor segment i
 _Avoid_: Segment feature, route line, edge geometry
 
 **Junction Curve**:
-A connecting polyline in a **Map Scene** that bridges two corridor endpoints for a continuing route turn or an interline handoff between routes.
+A connecting polyline in a **Map Scene** that bridges two corridor endpoints for a continuing route turn or an **Interline** handoff between routes.
 _Avoid_: Connector, filler curve, turn feature
+
+**Interline**:
+A continuous handoff connecting two different transit routes at a shared terminus via a **Junction Curve**, either inferred from a shared vehicle block or configured manually.
+_Avoid_: Route link, extension link, block transfer
+
+**Route Style Rule**:
+A declarative rule that matches transit routes by characteristics or identifiers to determine the visual styling of their **Route Strokes** and **Junction Curves**.
+_Avoid_: Thick route, style override, route tier
 
 **Station Marker**:
 A planar polygon (pill or circular hub) in a **Map Scene** that marks a configured transit station and spans its served and connecting routes.
