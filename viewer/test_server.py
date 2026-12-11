@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 VIEWER_DIR = Path(__file__).resolve().parent
 if str(VIEWER_DIR) not in sys.path:
@@ -40,19 +40,38 @@ SAMPLE_GEOJSON = {
 
 
 class GeoJSONViewerServerTests(unittest.TestCase):
-    def _start_server(self, geojson_path: Path, carto_api_key: str | None = None):
-        httpd = viewer_server.create_server(
-            geojson_path,
-            host="127.0.0.1",
-            port=0,
-            carto_api_key=carto_api_key,
-        )
+    def _start_server(
+        self,
+        geojson_path: Path,
+        carto_api_key: str | None = None,
+        config_path: Path | None = None,
+        issues_dir: Path | None = None,
+    ):
+        kwargs = {
+            "host": "127.0.0.1",
+            "port": 0,
+            "carto_api_key": carto_api_key,
+            "config_path": config_path,
+        }
+        if issues_dir is not None:
+            kwargs["issues_dir"] = issues_dir
+        httpd = viewer_server.create_server(geojson_path, **kwargs)
         port = httpd.server_address[1]
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
         return f"http://127.0.0.1:{port}"
+
+    def _json_request(self, url: str, method: str = "GET", payload: dict | None = None):
+        data = None
+        headers = {}
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = Request(url, data=data, headers=headers, method=method)
+        with urlopen(req) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
 
     def test_serves_index_and_static_assets(self) -> None:
         base_url = self._start_server(Path("/nonexistent/test.geojson"))
@@ -64,6 +83,9 @@ class GeoJSONViewerServerTests(unittest.TestCase):
             self.assertIn("leaflet.js", body)
             self.assertIn("/static/app.js", body)
             self.assertIn("legacy-junction-colors-checkbox", body)
+            self.assertIn("flag-issue-btn", body)
+            self.assertIn("show-issues-checkbox", body)
+            self.assertIn("issue-status-filter", body)
 
         with urlopen(f"{base_url}/static/app.js") as resp:
             self.assertEqual(resp.status, 200)
@@ -120,9 +142,43 @@ class GeoJSONViewerServerTests(unittest.TestCase):
     def test_default_cli_path_is_test_geojson(self) -> None:
         args = viewer_server.parse_args([])
         self.assertEqual(args.file, str(VIEWER_DIR.parent / "test.geojson"))
+        self.assertIsNone(args.config)
         self.assertEqual(args.host, "127.0.0.1")
         self.assertEqual(args.port, 8000)
         self.assertIsNone(args.carto_key_file)
+
+    def test_config_cli_option_and_resolution(self) -> None:
+        args = viewer_server.parse_args(["--config", "examples/metrolinx.toml"])
+        self.assertEqual(args.config, "examples/metrolinx.toml")
+        self.assertIsNone(args.file)
+
+        with self.assertRaises(SystemExit):
+            viewer_server.parse_args(["test.geojson", "--config", "examples/metrolinx.toml"])
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_dir = Path(td) / "examples"
+            cfg_dir.mkdir()
+            cfg = cfg_dir / "sample.toml"
+            cfg.write_text('[output]\ngeojson = "sample.geojson"\n', encoding="utf-8")
+            self.assertEqual(
+                viewer_server.resolve_geojson_from_config(cfg),
+                (cfg_dir / "sample.geojson").resolve(),
+            )
+
+            default_cfg = cfg_dir / "default.toml"
+            default_cfg.write_text("[inputs]\nfeeds = []\n", encoding="utf-8")
+            self.assertEqual(
+                viewer_server.resolve_geojson_from_config(default_cfg),
+                (cfg_dir / "test.geojson").resolve(),
+            )
+
+            bad_cfg = cfg_dir / "bad.toml"
+            bad_cfg.write_text("[output\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                viewer_server.resolve_geojson_from_config(bad_cfg)
+
+            with self.assertRaises(FileNotFoundError):
+                viewer_server.resolve_geojson_from_config(cfg_dir / "missing.toml")
 
     def test_resolve_carto_key_precedence(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -192,6 +248,183 @@ class GeoJSONViewerServerTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as ctx:
             urlopen(f"{base_url}/api/tiles/carto/positron/notanumber/1/1.png")
         self.assertEqual(ctx.exception.code, 400)
+
+    def test_issues_crud_and_filtering(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            geo_path = root / "sample.geojson"
+            geo_path.write_text(json.dumps(SAMPLE_GEOJSON), encoding="utf-8")
+            cfg_path = root / "sample.toml"
+            cfg_path.write_text('[output]\ngeojson = "sample.geojson"\n', encoding="utf-8")
+            issues_dir = root / "map_issues"
+
+            base_url = self._start_server(
+                geo_path,
+                config_path=cfg_path,
+                issues_dir=issues_dir,
+            )
+
+            # Meta exposes config and issue statuses
+            status, meta = self._json_request(f"{base_url}/api/meta")
+            self.assertEqual(status, 200)
+            self.assertEqual(meta["config"], str(cfg_path.resolve()))
+            self.assertEqual(meta["map_id"], str(cfg_path.resolve()))
+            self.assertEqual(
+                meta["issue_statuses"],
+                ["new", "classified", "in-progress", "in review", "accepted"],
+            )
+
+            # Initially empty
+            status, listed = self._json_request(f"{base_url}/api/issues")
+            self.assertEqual(status, 200)
+            self.assertEqual(listed["issues"], [])
+            self.assertEqual(listed["total"], 0)
+
+            # Create first issue with defaults (status=new, classification=null, github_issue=null)
+            status, created = self._json_request(
+                f"{base_url}/api/issues",
+                method="POST",
+                payload={
+                    "description": "Sharp kink on Route 13 curve",
+                    "bbox": [-80.58, 43.47, -80.59, 43.46],  # intentionally reversed to test normalization
+                    "comments": "Visible near King St",
+                },
+            )
+            self.assertEqual(status, 201)
+            issue_id = created["id"]
+            self.assertEqual(created["map"], str(cfg_path.resolve()))
+            self.assertEqual(created["description"], "Sharp kink on Route 13 curve")
+            self.assertEqual(created["bbox"], [-80.59, 43.46, -80.58, 43.47])
+            self.assertEqual(len(created["comments"]), 1)
+            self.assertEqual(created["comments"][0]["text"], "Visible near King St")
+            self.assertIsNone(created["classification"])
+            self.assertIsNone(created["github_issue"])
+            self.assertEqual(created["status"], "new")
+
+            # Persisted as a JSON file in issues_dir
+            issue_file = issues_dir / f"{issue_id}.json"
+            self.assertTrue(issue_file.is_file())
+            on_disk = json.loads(issue_file.read_text(encoding="utf-8"))
+            self.assertEqual(on_disk["id"], issue_id)
+
+            # Create second issue on another map
+            status, second = self._json_request(
+                f"{base_url}/api/issues",
+                method="POST",
+                payload={
+                    "map": "examples/metrolinx.toml",
+                    "description": "Missing station marker",
+                    "bbox": [-79.4, 43.6, -79.35, 43.65],
+                },
+            )
+            self.assertEqual(status, 201)
+
+            # Update first issue: classify, link GitHub issue, move status, add comment
+            status, updated = self._json_request(
+                f"{base_url}/api/issues/{issue_id}",
+                method="PATCH",
+                payload={
+                    "status": "in review",
+                    "classification": "junction-geometry",
+                    "github_issue": "#42",
+                    "add_comment": "Fix PR opened",
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(updated["status"], "in review")
+            self.assertEqual(updated["classification"], "junction-geometry")
+            self.assertEqual(updated["github_issue"], "#42")
+            self.assertEqual(len(updated["comments"]), 2)
+            self.assertEqual(updated["comments"][1]["text"], "Fix PR opened")
+
+            # GET single issue
+            status, fetched = self._json_request(f"{base_url}/api/issues/{issue_id}")
+            self.assertEqual(status, 200)
+            self.assertEqual(fetched["github_issue"], "#42")
+
+            # Filter by status
+            _, res = self._json_request(f"{base_url}/api/issues?status=in%20review")
+            self.assertEqual([i["id"] for i in res["issues"]], [issue_id])
+
+            # Filter by unclassified (__null__)
+            _, res = self._json_request(f"{base_url}/api/issues?classification=__null__")
+            self.assertEqual([i["id"] for i in res["issues"]], [second["id"]])
+
+            # Filter by classification
+            _, res = self._json_request(f"{base_url}/api/issues?classification=junction-geometry")
+            self.assertEqual([i["id"] for i in res["issues"]], [issue_id])
+
+            # Filter by map
+            _, res = self._json_request(f"{base_url}/api/issues?map=examples/metrolinx.toml")
+            self.assertEqual([i["id"] for i in res["issues"]], [second["id"]])
+
+            # Filter by GitHub issue link presence
+            _, res = self._json_request(f"{base_url}/api/issues?has_github_issue=linked")
+            self.assertEqual([i["id"] for i in res["issues"]], [issue_id])
+            _, res = self._json_request(f"{base_url}/api/issues?has_github_issue=unlinked")
+            self.assertEqual([i["id"] for i in res["issues"]], [second["id"]])
+
+            # Filter by text query (matches comment text)
+            _, res = self._json_request(f"{base_url}/api/issues?q=PR%20opened")
+            self.assertEqual([i["id"] for i in res["issues"]], [issue_id])
+
+            # Delete second issue
+            status, deleted = self._json_request(
+                f"{base_url}/api/issues/{second['id']}",
+                method="DELETE",
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(deleted["deleted"], second["id"])
+            self.assertFalse((issues_dir / f"{second['id']}.json").exists())
+
+    def test_issues_validation_and_security(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            issues_dir = Path(td) / "map_issues"
+            base_url = self._start_server(
+                Path("/nonexistent/test.geojson"),
+                issues_dir=issues_dir,
+            )
+
+            # Missing description -> 400
+            with self.assertRaises(HTTPError) as ctx:
+                self._json_request(
+                    f"{base_url}/api/issues",
+                    method="POST",
+                    payload={"bbox": [-80.5, 43.4, -80.4, 43.5]},
+                )
+            self.assertEqual(ctx.exception.code, 400)
+
+            # Invalid bbox -> 400
+            with self.assertRaises(HTTPError) as ctx:
+                self._json_request(
+                    f"{base_url}/api/issues",
+                    method="POST",
+                    payload={"description": "Bad bbox", "bbox": [1, 2, 3]},
+                )
+            self.assertEqual(ctx.exception.code, 400)
+
+            # Invalid status -> 400
+            with self.assertRaises(HTTPError) as ctx:
+                self._json_request(
+                    f"{base_url}/api/issues",
+                    method="POST",
+                    payload={
+                        "description": "Bad status",
+                        "bbox": [-80.5, 43.4, -80.4, 43.5],
+                        "status": "closed",
+                    },
+                )
+            self.assertEqual(ctx.exception.code, 400)
+
+            # Path traversal in issue ID -> 400
+            with self.assertRaises(HTTPError) as ctx:
+                self._json_request(f"{base_url}/api/issues/..%2Fserver")
+            self.assertEqual(ctx.exception.code, 400)
+
+            # Nonexistent issue -> 404
+            with self.assertRaises(HTTPError) as ctx:
+                self._json_request(f"{base_url}/api/issues/does-not-exist")
+            self.assertEqual(ctx.exception.code, 404)
 
 
 if __name__ == "__main__":

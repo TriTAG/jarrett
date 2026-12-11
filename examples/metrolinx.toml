@@ -1,0 +1,60 @@
+# Metrolinx (GO Transit & UP Express) regional transit map configuration.
+# Relative paths are resolved relative to this file's directory.
+#
+# Feeds from https://www.gotransit.com/en/partner-with-us/software-developers
+
+[inputs]
+feeds = [
+    "https://assets.metrolinx.com/raw/upload/Documents/Metrolinx/Open%20Data/GO-GTFS.zip",
+    "https://assets.metrolinx.com/raw/upload/Documents/Metrolinx/Open%20Data/UP-GTFS.zip",
+]
+exclude_shapes = []
+
+[output]
+geojson = "metrolinx.geojson"
+
+[cache]
+topology_file = "metrolinx.pickle"
+gtfs_dir = ".gtfs_cache"
+
+# Scaled for the ~215 km x 160 km Greater Golden Horseshoe rail & highway network
+# so divided highways and parallel tracks merge cleanly and junctions remain
+# large enough to support noticeable rounded curves at a 20 km screen width.
+[topology]
+thickness = 50.0
+min_inner_perimeter = 1200.0
+turn_threshold = 15.0
+scope = 200.0
+merge_gap = 120.0
+increment = 250.0
+
+[graph]
+manual_interlines = []
+
+# Show all GO Train and UP Express rail stations.
+[stations]
+routes = ["BR", "KI", "LE", "LW", "MI", "RH", "ST", "UP"]
+circular = ["Union Station GO"]
+
+# Zoom 13 (~13.8 m/px at 43.7° N) frames ~20 km across a typical ~1440 px screen.
+# A 120 m minimum curve radius renders at ~8.7 px (~17 px diameter), keeping
+# rounded turns clearly visible at regional scale.
+[style]
+thickness = 3.0
+spacing = 1.0
+min_radius = 120.0
+max_angle = 20.0
+zoom = 13
+fallback_color = "666666"
+
+[style.station_marker]
+stroke_color = "#1e293b"
+stroke_width = 2.0
+stroke_opacity = 1.0
+fill_color = "#ffffff"
+fill_opacity = 1.0
+
+# Emphasize rail lines (GTFS route_type = 2: GO Trains & UP Express) over bus routes.
+[[style.route_rules]]
+route_types = [2]
+width_multiplier = 2.0

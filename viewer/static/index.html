@@ -28,6 +28,7 @@
       <div class="toolbar">
         <button id="fit-btn" class="btn btn-primary" type="button">Fit Bounds</button>
         <button id="reload-btn" class="btn" type="button">Reload</button>
+        <button id="flag-issue-btn" class="btn btn-flag toolbar-full" type="button">+ Flag Map Issue</button>
       </div>
 
       <label class="checkbox-row compact">
@@ -40,6 +41,16 @@
         <button id="reset-server-file-btn" class="link-btn" type="button">Back to server file</button>
       </div>
 
+      <div class="sidebar-tabs" role="tablist" aria-label="Sidebar sections">
+        <button id="tab-btn-map" class="tab-btn active" type="button" role="tab" aria-selected="true" aria-controls="tab-map">
+          Map
+        </button>
+        <button id="tab-btn-issues" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-issues">
+          Issues <span id="issues-tab-count" class="badge">0</span>
+        </button>
+      </div>
+
+      <div id="tab-map" class="tab-content" role="tabpanel" aria-labelledby="tab-btn-map">
       <section class="panel">
         <h2>Display</h2>
 
@@ -113,6 +124,62 @@
 
         <div id="route-list" class="route-list" role="list"></div>
       </section>
+      </div>
+
+      <div id="tab-issues" class="tab-content hidden" role="tabpanel" aria-labelledby="tab-btn-issues">
+        <section class="panel issues-panel">
+          <div class="panel-header">
+            <label class="checkbox-row">
+              <input id="show-issues-checkbox" type="checkbox" checked />
+              <span>Show issues on map</span>
+            </label>
+            <button id="refresh-issues-btn" class="link-btn" type="button" title="Reload issues from disk">Refresh</button>
+          </div>
+
+          <div class="issue-filters">
+            <input
+              id="issue-search-input"
+              type="search"
+              placeholder="Search description, comments, ID…"
+              aria-label="Search issues"
+            />
+
+            <div class="filter-grid">
+              <select id="issue-status-filter" aria-label="Filter by status">
+                <option value="">All statuses</option>
+                <option value="new">new</option>
+                <option value="classified">classified</option>
+                <option value="in-progress">in-progress</option>
+                <option value="in review">in review</option>
+                <option value="accepted">accepted</option>
+              </select>
+
+              <select id="issue-map-filter" aria-label="Filter by map or config">
+                <option value="">All maps</option>
+                <option value="__current__">Current map</option>
+              </select>
+
+              <select id="issue-classification-filter" aria-label="Filter by classification">
+                <option value="">All classifications</option>
+                <option value="__null__">Unclassified (null)</option>
+              </select>
+
+              <select id="issue-github-filter" aria-label="Filter by GitHub issue">
+                <option value="">Any GitHub issue</option>
+                <option value="linked">Has GitHub issue</option>
+                <option value="unlinked">No GitHub issue</option>
+              </select>
+            </div>
+
+            <div class="filter-meta">
+              <span id="issue-filter-summary" class="muted">0 issues</span>
+              <button id="clear-issue-filters-btn" class="link-btn hidden" type="button">Clear filters</button>
+            </div>
+          </div>
+
+          <div id="issue-list" class="issue-list" role="list"></div>
+        </section>
+      </div>
 
       <div class="sidebar-footer muted">
         Tip: Click a feature to inspect properties, or drag &amp; drop any <code>.geojson</code> file onto the map.
@@ -127,6 +194,116 @@
       <div id="map"></div>
 
       <div id="status-toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <div id="draw-bbox-banner" class="draw-banner hidden" role="status" aria-live="polite">
+        <span>Drag on the map to draw an issue bounding box</span>
+        <div class="draw-banner-actions">
+          <button id="draw-use-view-btn" class="btn btn-sm" type="button">Use Current View</button>
+          <button id="draw-cancel-btn" class="btn btn-sm" type="button">Cancel</button>
+        </div>
+      </div>
+
+      <section id="issue-form-panel" class="issue-drawer hidden" aria-label="Flag map issue">
+        <div class="inspector-header">
+          <h3>Flag Map Issue</h3>
+          <button id="close-issue-form-btn" class="icon-btn" title="Cancel" aria-label="Cancel">&times;</button>
+        </div>
+        <form id="issue-create-form" class="issue-drawer-body">
+          <label class="field">
+            <span>Map / Config</span>
+            <input id="issue-form-map" type="text" required />
+          </label>
+
+          <div class="field">
+            <div class="range-label">
+              <span>Bounding Box [W, S, E, N]</span>
+              <span class="inline-actions">
+                <button id="issue-form-redraw-btn" class="link-btn" type="button">Redraw</button>
+                <button id="issue-form-use-view-btn" class="link-btn" type="button">Use View</button>
+              </span>
+            </div>
+            <div id="issue-form-bbox" class="bbox-readout">Not selected</div>
+          </div>
+
+          <label class="field">
+            <span>Description *</span>
+            <textarea id="issue-form-description" rows="3" required placeholder="Describe the map issue…"></textarea>
+          </label>
+
+          <label class="field">
+            <span>Comments</span>
+            <textarea id="issue-form-comments" rows="2" placeholder="Optional notes or context…"></textarea>
+          </label>
+
+          <div class="muted">
+            Initial status: <strong>new</strong> · classification: <strong>null</strong> · GitHub issue: <strong>null</strong>
+          </div>
+
+          <div class="drawer-actions">
+            <button id="issue-form-cancel-btn" class="btn" type="button">Cancel</button>
+            <button id="issue-form-submit-btn" class="btn btn-primary" type="submit">Save Issue</button>
+          </div>
+        </form>
+      </section>
+
+      <section id="issue-detail-panel" class="issue-drawer hidden" aria-label="Issue details">
+        <div class="inspector-header">
+          <h3 id="detail-title">Issue</h3>
+          <div class="inline-actions">
+            <button id="detail-zoom-btn" class="btn btn-sm" type="button" title="Zoom to issue bounding box">Zoom</button>
+            <button id="close-detail-btn" class="icon-btn" title="Close" aria-label="Close issue details">&times;</button>
+          </div>
+        </div>
+        <div class="issue-drawer-body">
+          <div id="detail-meta" class="muted"></div>
+          <div id="detail-bbox" class="bbox-readout"></div>
+
+          <label class="field">
+            <span>Description</span>
+            <textarea id="detail-description" rows="2"></textarea>
+          </label>
+
+          <div class="filter-grid">
+            <label class="field">
+              <span>Status</span>
+              <select id="detail-status">
+                <option value="new">new</option>
+                <option value="classified">classified</option>
+                <option value="in-progress">in-progress</option>
+                <option value="in review">in review</option>
+                <option value="accepted">accepted</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>Classification</span>
+              <input id="detail-classification" type="text" placeholder="null (unclassified)" />
+            </label>
+          </div>
+
+          <label class="field">
+            <span>Associated GitHub Issue</span>
+            <input id="detail-github-issue" type="text" placeholder="null (e.g. #42 or URL)" />
+          </label>
+
+          <div class="drawer-actions">
+            <button id="detail-delete-btn" class="btn btn-danger-outline" type="button">Delete</button>
+            <button id="detail-save-btn" class="btn btn-primary" type="button">Save Changes</button>
+          </div>
+
+          <div class="detail-comments-section">
+            <div class="range-label">
+              <strong>Comments</strong>
+              <span id="detail-comments-count" class="badge">0</span>
+            </div>
+            <div id="detail-comments-list" class="comments-list"></div>
+            <div class="comment-add-row">
+              <textarea id="detail-new-comment" rows="2" placeholder="Add a comment…"></textarea>
+              <button id="detail-add-comment-btn" class="btn btn-sm" type="button">Add Comment</button>
+            </div>
+          </div>
+        </div>
+      </section>
 
       <section id="inspector" class="inspector hidden" aria-label="Feature inspector">
         <div class="inspector-header">

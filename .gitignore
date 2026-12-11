@@ -13,3 +13,4 @@ crossings.lp
 .env
 .env.*
 !.env.example
+map_issues/
