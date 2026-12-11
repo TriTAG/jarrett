@@ -13,7 +13,7 @@ Then open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser (or pas
 ## Options
 
 ```bash
-python3 viewer/server.py [FILE] [--host 127.0.0.1] [--port 8000] [--carto-key-file PATH] [--open]
+python3 viewer/server.py [FILE | --config PATH] [--host 127.0.0.1] [--port 8000] [--carto-key-file PATH] [--issues-dir PATH] [--open]
 ```
 
 Examples:
@@ -21,6 +21,9 @@ Examples:
 ```bash
 # Default: serves test.geojson on http://127.0.0.1:8000
 python3 viewer/server.py
+
+# Serve the GeoJSON output configured in a jarrett TOML file
+python3 viewer/server.py --config examples/metrolinx.toml
 
 # Serve externally on a remote server
 python3 viewer/server.py --host 0.0.0.0 --port 8000
@@ -62,3 +65,4 @@ Supply the key using any of these methods (checked in priority order):
 - **Route Filtering**: Search routes, toggle individual routes or junction/unlabelled segments, or click `only` to isolate a single route.
 - **Feature Inspector**: Click any line/point to highlight it and inspect all properties and vertex count.
 - **Live Reload & Drag-and-Drop**: Reload the GeoJSON file on demand, enable 2-second auto-reload polling on file modification, or drag and drop any local `.geojson` file onto the map.
+- **Map Issue Flagging & Triage**: Click **+ Flag Map Issue** to draw a bounding box on the map (or capture the current viewport) and save a JSON record into the git-ignored `map_issues/` folder (override with `--issues-dir`). Each record stores the affected map/config, description, bounding box, comments, `classification` (initially `null`), `github_issue` (initially `null`), and `status` (`new`, `classified`, `in-progress`, `in review`, `accepted`). Browse issues in the **Issues** sidebar tab, toggle displaying their bounding boxes on the map, filter by text, status, map/config, classification, or GitHub link, and edit status/classification/GitHub links or add comments in-place.
