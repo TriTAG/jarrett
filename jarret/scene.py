@@ -6,12 +6,19 @@ import pyproj
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import linemerge, substring
 
-from .config import StationMarkerStyle
+from .config import StationMarkerStyle, StationsConfig
 from .corridors import LayoutConfig
+from .junctions import (
+    build_junction_curves,
+    oriented_offset_curve,
+    resolve_branch_crossings,
+    split_polyline_midpoint,
+)
 from .stations import StationCatalog, StationRecord
 from .util import (
     cubic_bezier_points as _cubic_bezier_points,
     fullEdge,
+    getDirection,
     tangent_at_dist as _tangent_at_dist,
     utm_projector_for_schedule as make_utm_projector,
 )
@@ -832,36 +839,106 @@ def _make_station_marker(
     )
 
 
-def assemble_scene(
-    *,
-    strokes,
-    junctions,
+def build_scene(
     graph,
-    schedule,
-    utm,
-    edge_centres,
-    seg_geoms,
-    junc_curves,
     config: LayoutConfig,
-    station_routes=(),
-    extra_stations=(),
-    circular_stations=frozenset(),
-    along_route_stations=frozenset(),
+    utm,
+    *,
     station_catalog: StationCatalog | None = None,
-    max_snap_dist=500.0,
-):
-    """Place Station Markers, shift nearby interlines, and clip dangling overshoots in UTM."""
+    stations: StationsConfig | None = None,
+    max_snap_dist: float = 500.0,
+) -> MapScene:
+    """Build a planar (UTM) MapScene from a laid-out graph: strokes, junctions, and stations."""
+    strokes: list[RouteStroke] = []
+    junctions: list[JunctionCurve] = []
+    seg_geoms = {}
+    edge_centres = {}
+    node_points = {}
+    node_dirs = {}
+
+    for edge in graph.edges:
+        if graph.edges[edge]["junction"]:
+            continue
+        A, B = fullEdge(edge[0])
+        current_edge = graph.edges[edge]
+        node_points[A] = {}
+        node_points[B] = {}
+        centre_geom = current_edge["geom"].simplify(config.total_thickness / 2.0)
+        edge_centres[fullEdge(A)] = centre_geom
+        _, node_dirs[A] = getDirection(centre_geom, True)
+        _, node_dirs[B] = getDirection(centre_geom, False)
+        for route in current_edge["sequence"]:
+            offset = current_edge["offsets"][route]
+            geom = oriented_offset_curve(centre_geom, offset)
+            node_points[A][route] = geom.coords[0]
+            node_points[B][route] = geom.coords[-1]
+            seg_geoms[(fullEdge(A), route)] = geom
+            strokes.append(
+                RouteStroke(
+                    route=route,
+                    geometry=geom,
+                    stroke_color=config.route_hex_color(route),
+                    stroke_width=config.route_line_thickness(route),
+                    stroke_opacity=1,
+                )
+            )
+
+    junc_curves = build_junction_curves(graph, node_points, node_dirs, config)
+    resolve_branch_crossings(graph, junc_curves, seg_geoms, config)
+
+    for info in junc_curves.values():
+        rA, rB = info["routeA"], info["routeB"]
+        filler = "bezier" if info["used_fallback"] else ""
+        valid_pts = [pt for pt in info["pts"] if pt[0] < 1e29]
+        if len(valid_pts) < 2:
+            continue
+        colorA = config.route_hex_color(rA)
+        colorB = config.route_hex_color(rB)
+        thickA = config.route_line_thickness(rA)
+        thickB = config.route_line_thickness(rB)
+        interline = (rA, rB) if info["is_interline"] else None
+        if not info["is_interline"] or rA == rB:
+            junctions.append(
+                JunctionCurve(
+                    route=rA,
+                    geometry=LineString(valid_pts),
+                    stroke_color=colorA,
+                    stroke_width=min(thickA, thickB),
+                    stroke_opacity=1,
+                    angles=filler,
+                    interline=interline,
+                )
+            )
+        else:
+            ptsA, ptsB = split_polyline_midpoint(valid_pts)
+            for half_pts, col, thick, route in (
+                (ptsA, colorA, thickA, rA),
+                (ptsB, colorB, thickB, rB),
+            ):
+                if len(half_pts) < 2:
+                    continue
+                junctions.append(
+                    JunctionCurve(
+                        route=route,
+                        geometry=LineString(half_pts),
+                        stroke_color=col,
+                        stroke_width=thick,
+                        stroke_opacity=1,
+                        angles=filler,
+                        interline=interline,
+                    )
+                )
+
+    stations_cfg = stations or StationsConfig()
+    circular_stations = {name.strip().lower() for name in stations_cfg.circular if name.strip()}
+    along_route_stations = {name.strip().lower() for name in stations_cfg.along_route if name.strip()}
+
     marker_style = config.station_marker
     pixel_size = config.pixel_size
     spacing = config.spacing
     total_thickness = config.total_thickness
     line_items = list(strokes) + list(junctions)
     station_markers = []
-
-    if station_catalog is None and (station_routes or extra_stations):
-        station_catalog = StationCatalog.from_schedule(
-            schedule, utm, station_routes=station_routes, extra_stations=extra_stations
-        )
 
     if station_catalog is not None and station_catalog.stations:
         max_adjacent_gap = 1.5 * total_thickness

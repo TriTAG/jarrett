@@ -350,11 +350,7 @@ def main(argv=None):
     M = SimpleMap(
         TG,
         style=cfg.style,
-        stationRoutes=cfg.stations.routes,
-        circularStations=cfg.stations.circular,
-        alongRouteStations=cfg.stations.along_route,
-        extraStations=cfg.stations.extra,
-        directionalSuffixPattern=cfg.stations.directional_suffix_pattern,
+        stations=cfg.stations,
     )
     M.renderAsJson(cfg.output.geojson)
 

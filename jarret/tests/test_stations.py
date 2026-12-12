@@ -10,11 +10,13 @@ import pandas as pd
 import pyproj
 from shapely.geometry import LineString
 
-from ..config import RouteStyleRule, StyleConfig, load_config
+from ..config import RouteStyleRule, StationsConfig, StyleConfig, load_config
+from ..corridors import LayoutConfig
 from ..graph import TransitGraph
 from ..gtfs import get_parent_stations
 from ..jarrett import parse_args
-from ..stations import StationCatalog, group_station_stops, normalize_station_name
+from ..scene import build_scene
+from ..stations import StationCatalog, StationRecord, group_station_stops, normalize_station_name
 from ..transitmap import SimpleMap
 
 _UTM17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
@@ -886,3 +888,49 @@ directional_suffix_pattern = '\s*\((?:nord|sud)\)\s*$'
     assert len(catalog.stations) == 1
     assert catalog.stations[0].name == "Gare Centrale"
     assert catalog.connecting_routes_for(catalog.stations[0]) == {"301", "7"}
+
+
+def test_build_scene_directly_from_laid_out_graph():
+    """MapScene can be built directly from a laid-out graph, LayoutConfig, and StationCatalog."""
+    e = (0, 1, 0)
+    n0, n1 = (0, e), (1, e)
+    g = nx.Graph()
+    g.add_node(n0, order=[])
+    g.add_node(n1, order=[])
+    g.add_edge(
+        n0,
+        n1,
+        junction=False,
+        geom=LineString([(540000.0, 4810000.0), (540200.0, 4810000.0)]),
+        sequence=["301"],
+        offsets={"301": 0.0},
+        width=10.0,
+    )
+    cfg = LayoutConfig(
+        thickness=3.0,
+        spacing=1.0,
+        pixel_size=2.0,
+        route_widths={"301": 6.0},
+        route_colors={"301": "006BB7"},
+    )
+    catalog = StationCatalog(
+        stations=(
+            StationRecord(
+                name="Direct Station",
+                stop_ids=["s1"],
+                station_routes=["301"],
+                x=540100.0,
+                y=4810000.0,
+            ),
+        ),
+        _stops_by_key={},
+    )
+    scene = build_scene(g, cfg, _UTM17, station_catalog=catalog, stations=StationsConfig())
+    assert len(scene.strokes) == 1
+    assert scene.strokes[0].stroke_color == "#006BB7"
+    assert scene.strokes[0].stroke_width == 6.0
+    assert len(scene.stations) == 1
+    assert scene.stations[0].name == "Direct Station"
+    # build_scene must not mutate graph node attributes.
+    assert "points" not in g.nodes[n0]
+    assert "dir" not in g.nodes[n0]

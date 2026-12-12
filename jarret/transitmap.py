@@ -4,10 +4,9 @@ import json
 import numpy as np
 from shapely.geometry import Point, LineString
 import networkx as nx
-from .config import StyleConfig
+from .config import DEFAULT_STATION_DIR_PATTERN, StationsConfig, StyleConfig
 from .corridors import LayoutConfig, layout_corridors
 from .gtfs import (
-    get_route_colors,
     get_route_metadata,
     get_stop_bounding_box,
     resolve_route_ids,
@@ -18,16 +17,10 @@ from .scene import (
     RouteStroke,
     StationMarker,
     _continuing_routes_at_node as _scene_continuing_routes_at_node,
-    assemble_scene,
+    build_scene,
     make_utm_projector,
 )
 from .stations import StationCatalog
-from .junctions import (
-    build_junction_curves,
-    oriented_offset_curve as _oriented_offset_curve,
-    resolve_branch_crossings,
-    split_polyline_midpoint as _split_polyline_midpoint,
-)
 from .trimming import trim_and_collapse_edges
 from .util import fullEdge, getDirection
 
@@ -36,7 +29,7 @@ class SimpleMap():
     def __init__(self, transitGraph, thickness=3, spacing=1, minRadius=10,
                  zoom=15, maxAngle=20., stationRoutes=None, circularStations=None,
                  alongRouteStations=None, extraStations=None, style=None,
-                 directionalSuffixPattern=None):
+                 directionalSuffixPattern=None, stations: StationsConfig | None = None):
         self.graph = transitGraph.clone_graph()
         self.schedule = transitGraph.schedule
         if style is None:
@@ -48,34 +41,45 @@ class SimpleMap():
                 zoom=zoom,
             )
         self.style = style
+        if stations is None:
+            stations = StationsConfig(
+                routes=tuple(str(r) for r in stationRoutes) if stationRoutes else (),
+                extra=(
+                    tuple(str(s).strip() for s in extraStations if str(s).strip())
+                    if extraStations
+                    else ()
+                ),
+                circular=(
+                    tuple(str(name).strip() for name in circularStations if str(name).strip())
+                    if circularStations
+                    else ()
+                ),
+                along_route=(
+                    tuple(str(name).strip() for name in alongRouteStations if str(name).strip())
+                    if alongRouteStations
+                    else ()
+                ),
+                directional_suffix_pattern=(
+                    directionalSuffixPattern
+                    if directionalSuffixPattern is not None
+                    else DEFAULT_STATION_DIR_PATTERN
+                ),
+            )
+        self.stations = stations
         self.stationRoutes = (
-            tuple(resolve_route_ids(self.schedule, [str(r) for r in stationRoutes]))
-            if stationRoutes
+            tuple(resolve_route_ids(self.schedule, list(stations.routes)))
+            if stations.routes
             else ()
         )
-        self.extraStations = (
-            tuple(str(s).strip() for s in extraStations if str(s).strip())
-            if extraStations
-            else ()
-        )
-        self.circularStations = (
-            {str(name).strip().lower() for name in circularStations}
-            if circularStations
-            else set()
-        )
-        self.alongRouteStations = (
-            {str(name).strip().lower() for name in alongRouteStations}
-            if alongRouteStations
-            else set()
-        )
+        self.extraStations = stations.extra
+        self.circularStations = {name.strip().lower() for name in stations.circular if name.strip()}
+        self.alongRouteStations = {name.strip().lower() for name in stations.along_route if name.strip()}
         route_meta = get_route_metadata(self.schedule)
         self.utm = make_utm_projector(self.schedule)
-        self.station_catalog = StationCatalog.from_schedule(
+        self.station_catalog = StationCatalog.from_config(
             self.schedule,
             self.utm,
-            station_routes=self.stationRoutes,
-            extra_stations=self.extraStations,
-            directional_suffix_pattern=directionalSuffixPattern,
+            self.stations,
         )
         bb = get_stop_bounding_box(self.schedule)
         latitude = (bb[0] + bb[2]) / 2.0
@@ -314,104 +318,12 @@ class SimpleMap():
 
     def build_scene(self) -> MapScene:
         """Build the planar (UTM) MapScene containing Route Strokes, Junction Curves, and Station Markers."""
-        strokes = []
-        junctions = []
-        seg_geoms = {}
-        edge_centres = {}
-        node_points = {}
-        node_dirs = {}
-
-        for edge in self.graph.edges:
-            if not self.graph.edges[edge]["junction"]:
-                A, B = fullEdge(edge[0])
-                currentEdge = self.graph.edges[edge]
-                self.graph.nodes[A]["points"] = {}
-                self.graph.nodes[B]["points"] = {}
-                node_points[A] = self.graph.nodes[A]["points"]
-                node_points[B] = self.graph.nodes[B]["points"]
-                centreGeom = currentEdge["geom"].simplify(self.config.total_thickness / 2.0)
-                edge_centres[fullEdge(A)] = centreGeom
-                __, self.graph.nodes[A]["dir"] = getDirection(centreGeom, True)
-                __, self.graph.nodes[B]["dir"] = getDirection(centreGeom, False)
-                node_dirs[A] = self.graph.nodes[A]["dir"]
-                node_dirs[B] = self.graph.nodes[B]["dir"]
-                for route in currentEdge["sequence"]:
-                    offset = currentEdge["offsets"][route]
-                    geom = _oriented_offset_curve(centreGeom, offset)
-                    self.graph.nodes[A]["points"][route] = geom.coords[0]
-                    self.graph.nodes[B]["points"][route] = geom.coords[-1]
-                    seg_geoms[(fullEdge(A), route)] = geom
-                    strokes.append(
-                        RouteStroke(
-                            route=route,
-                            geometry=geom,
-                            stroke_color=self.config.route_hex_color(route),
-                            stroke_width=self.config.route_line_thickness(route),
-                            stroke_opacity=1,
-                        )
-                    )
-
-        junc_curves = build_junction_curves(self.graph, node_points, node_dirs, self.config)
-        resolve_branch_crossings(self.graph, junc_curves, seg_geoms, self.config)
-
-        for _, info in junc_curves.items():
-            rA, rB = info["routeA"], info["routeB"]
-            filler = "bezier" if info["used_fallback"] else ""
-            valid_pts = [pt for pt in info["pts"] if pt[0] < 1e29]
-            if len(valid_pts) < 2:
-                continue
-            colorA = self.config.route_hex_color(rA)
-            colorB = self.config.route_hex_color(rB)
-            thickA = self.config.route_line_thickness(rA)
-            thickB = self.config.route_line_thickness(rB)
-            interline = (rA, rB) if info["is_interline"] else None
-            if not info["is_interline"] or rA == rB:
-                junctions.append(
-                    JunctionCurve(
-                        route=rA,
-                        geometry=LineString(valid_pts),
-                        stroke_color=colorA,
-                        stroke_width=min(thickA, thickB),
-                        stroke_opacity=1,
-                        angles=filler,
-                        interline=interline,
-                    )
-                )
-            else:
-                ptsA, ptsB = _split_polyline_midpoint(valid_pts)
-                for half_pts, col, thick, route in (
-                    (ptsA, colorA, thickA, rA),
-                    (ptsB, colorB, thickB, rB),
-                ):
-                    if len(half_pts) < 2:
-                        continue
-                    junctions.append(
-                        JunctionCurve(
-                            route=route,
-                            geometry=LineString(half_pts),
-                            stroke_color=col,
-                            stroke_width=thick,
-                            stroke_opacity=1,
-                            angles=filler,
-                            interline=interline,
-                        )
-                    )
-
-        return assemble_scene(
-            strokes=strokes,
-            junctions=junctions,
-            graph=self.graph,
-            schedule=self.schedule,
-            utm=self.utm,
-            edge_centres=edge_centres,
-            seg_geoms=seg_geoms,
-            junc_curves=junc_curves,
-            config=self.config,
-            station_routes=self.stationRoutes,
-            extra_stations=self.extraStations,
-            circular_stations=self.circularStations,
-            along_route_stations=self.alongRouteStations,
+        return build_scene(
+            self.graph,
+            self.config,
+            self.utm,
             station_catalog=self.station_catalog,
+            stations=self.stations,
         )
 
     def renderAsJson(self, filename):
