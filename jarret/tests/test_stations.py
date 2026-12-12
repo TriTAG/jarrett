@@ -934,3 +934,102 @@ def test_build_scene_directly_from_laid_out_graph():
     # build_scene must not mutate graph node attributes.
     assert "points" not in g.nodes[n0]
     assert "dir" not in g.nodes[n0]
+
+
+def test_station_catalog_matches_go_bus_terminal_up_express_and_parenthesized_stops():
+    lat_un, lon_un = _to_wgs84(630606.0, 4833741.0)
+    lat_un_up, lon_un_up = _to_wgs84(630370.0, 4833630.0)  # ~260m
+    lat_un_bus, lon_un_bus = _to_wgs84(630900.0, 4833870.0)  # ~321m
+    lat_pa, lon_pa = _to_wgs84(611796.0, 4837565.0)
+    lat_pa_bus, lon_pa_bus = _to_wgs84(611850.0, 4837595.0)  # ~62m
+    lat_br, lon_br = _to_wgs84(599707.0, 4837843.0)
+    lat_mr, lon_mr = _to_wgs84(639580.0, 4860311.0)
+    lat_mr_bus, lon_mr_bus = _to_wgs84(639620.0, 4860336.0)  # ~47m
+    lat_bm, lon_bm = _to_wgs84(605653.0, 4839640.0)
+    lat_bm_bus, lon_bm_bus = _to_wgs84(605750.0, 4839670.0)  # ~101m
+    lat_et, lon_et = _to_wgs84(615737.0, 4840241.0)
+    lat_et_pass, lon_et_pass = _to_wgs84(615800.0, 4840280.0)  # ~74m, no station tag
+
+    stops_rows = [
+        {"stop_id": "0_UN", "stop_name": "Union Station GO", "stop_lat": lat_un, "stop_lon": lon_un, "location_type": 0, "parent_station": ""},
+        {"stop_id": "1_UN", "stop_name": "UP Express Union Station", "stop_lat": lat_un_up, "stop_lon": lon_un_up, "location_type": 0, "parent_station": ""},
+        {"stop_id": "0_UNB", "stop_name": "Union Station Bus Terminal", "stop_lat": lat_un_bus, "stop_lon": lon_un_bus, "location_type": 0, "parent_station": ""},
+        {"stop_id": "1_PA", "stop_name": "UP Express Pearson Airport", "stop_lat": lat_pa, "stop_lon": lon_pa, "location_type": 0, "parent_station": ""},
+        {"stop_id": "0_PA", "stop_name": "Pearson Airport Terminal 1", "stop_lat": lat_pa_bus, "stop_lon": lon_pa_bus, "location_type": 0, "parent_station": ""},
+        {"stop_id": "0_BR", "stop_name": "Brampton Innovation District GO", "stop_lat": lat_br, "stop_lon": lon_br, "location_type": 0, "parent_station": ""},
+        {"stop_id": "0_BRB", "stop_name": "Brampton Bus Terminal", "stop_lat": lat_br, "stop_lon": lon_br, "location_type": 0, "parent_station": ""},
+        {"stop_id": "0_MR", "stop_name": "Markham GO", "stop_lat": lat_mr, "stop_lon": lon_mr, "location_type": 0, "parent_station": ""},
+        {"stop_id": "0_MRB", "stop_name": "Main St. N. @ Station St. (Markham GO)", "stop_lat": lat_mr_bus, "stop_lon": lon_mr_bus, "location_type": 0, "parent_station": ""},
+        {"stop_id": "0_BE", "stop_name": "Bramalea GO", "stop_lat": lat_bm, "stop_lon": lon_bm, "location_type": 0, "parent_station": ""},
+        {"stop_id": "0_BEB", "stop_name": "Bramalea GO Bus", "stop_lat": lat_bm_bus, "stop_lon": lon_bm_bus, "location_type": 0, "parent_station": ""},
+        {"stop_id": "0_ET", "stop_name": "Etobicoke North GO", "stop_lat": lat_et, "stop_lon": lon_et, "location_type": 0, "parent_station": ""},
+        {"stop_id": "0_ET_PASS", "stop_name": "Hwy 27 @ Belfield Rd.", "stop_lat": lat_et_pass, "stop_lon": lon_et_pass, "location_type": 0, "parent_station": ""},
+    ]
+    feed = _make_feed(
+        stops_rows=stops_rows,
+        route_ids=["LW", "GT", "ST", "UP", "21", "94", "33", "71", "36", "19"],
+        trip_stops={
+            "LW": ["0_UN"],
+            "GT": ["0_BR", "0_BE", "0_ET"],
+            "ST": ["0_MR"],
+            "UP": ["1_UN", "1_PA"],
+            "21": ["0_UNB"],
+            "94": ["0_PA"],
+            "33": ["0_BRB"],
+            "71": ["0_MRB"],
+            "36": ["0_BEB"],
+            "19": ["0_ET_PASS"],
+        },
+        shapes_by_route={
+            rid: [(600000.0, 4830000.0), (600100.0, 4830000.0)]
+            for rid in ["LW", "GT", "ST", "UP", "21", "94", "33", "71", "36", "19"]
+        },
+    )
+
+    catalog = StationCatalog.from_schedule(
+        feed,
+        _UTM17,
+        station_routes=["LW", "GT", "ST", "UP"],
+    )
+    by_name = {st.name: st for st in catalog.stations}
+
+    assert catalog.connecting_routes_for(by_name["Union Station GO"], max_dist=360.0) == {"LW", "UP", "21"}
+    assert catalog.connecting_routes_for(by_name["UP Express Pearson Airport"], max_dist=250.0) == {"UP", "94"}
+    assert catalog.connecting_routes_for(by_name["Brampton Innovation District GO"], max_dist=250.0) == {"GT", "33"}
+    assert catalog.connecting_routes_for(by_name["Markham GO"], max_dist=250.0) == {"ST", "71"}
+    assert catalog.connecting_routes_for(by_name["Bramalea GO"], max_dist=250.0) == {"GT", "36"}
+    # Passing highway bus route near Etobicoke North GO without a station stop must NOT match.
+    assert catalog.connecting_routes_for(by_name["Etobicoke North GO"], max_dist=360.0) == {"GT"}
+
+
+def test_custom_connecting_bus_suffix_pattern_from_toml(tmp_path):
+    cfg_file = tmp_path / "bus_suffix.toml"
+    cfg_file.write_text(
+        r"""
+[inputs]
+feeds = ["feed.zip"]
+
+[stations]
+routes = ["301"]
+connecting_bus_suffix_pattern = '\s+(?:Shuttle|Coach)\s*$'
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_file)
+    lat_a, lon_a = _to_wgs84(540000.0, 4810000.0)
+    lat_b, lon_b = _to_wgs84(540030.0, 4810000.0)
+    feed = _make_feed(
+        stops_rows=[
+            {"stop_id": "s_rail", "stop_name": "Harbour Station", "stop_lat": lat_a, "stop_lon": lon_a, "location_type": 0, "parent_station": ""},
+            {"stop_id": "s_bus", "stop_name": "Harbour Station Shuttle", "stop_lat": lat_b, "stop_lon": lon_b, "location_type": 0, "parent_station": ""},
+        ],
+        route_ids=["301", "8"],
+        trip_stops={"301": ["s_rail"], "8": ["s_bus"]},
+        shapes_by_route={
+            "301": [(539900.0, 4810000.0), (540100.0, 4810000.0)],
+            "8": [(539900.0, 4810000.0), (540100.0, 4810000.0)],
+        },
+    )
+    catalog = StationCatalog.from_config(feed, _UTM17, cfg.stations)
+    assert len(catalog.stations) == 1
+    assert catalog.connecting_routes_for(catalog.stations[0]) == {"301", "8"}

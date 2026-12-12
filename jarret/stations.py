@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import re
 from typing import Sequence
@@ -10,18 +10,33 @@ from typing import Sequence
 import networkx as nx
 import numpy as np
 
-from .config import DEFAULT_STATION_DIR_PATTERN, StationsConfig
+from .config import (
+    DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN,
+    DEFAULT_STATION_DIR_PATTERN,
+    StationsConfig,
+)
 from .gtfs import get_parent_stations, get_route_stops, index_stop_routes, resolve_route_ids
 
 _STATION_DIR_RE = re.compile(DEFAULT_STATION_DIR_PATTERN, re.IGNORECASE)
+_STATION_BUS_RE = re.compile(DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN, re.IGNORECASE)
+_STATION_PREFIX_RE = re.compile(r"^\s*UP\s+Express\s+", re.IGNORECASE)
+_RAIL_ONLY_SUFFIX_RE = re.compile(r"^\s*(?:[-–]\s*)?GO(?:/UP)?\s*$", re.IGNORECASE)
+_PAREN_SEGMENT_RE = re.compile(r"\(([^()]+)\)")
 
 
-def _compile_dir_regex(pattern: str | re.Pattern[str] | None) -> re.Pattern[str]:
+def _compile_regex(
+    pattern: str | re.Pattern[str] | None,
+    default: re.Pattern[str],
+) -> re.Pattern[str]:
     if pattern is None:
-        return _STATION_DIR_RE
+        return default
     if isinstance(pattern, re.Pattern):
         return pattern
     return re.compile(pattern, re.IGNORECASE)
+
+
+def _compile_dir_regex(pattern: str | re.Pattern[str] | None) -> re.Pattern[str]:
+    return _compile_regex(pattern, _STATION_DIR_RE)
 
 
 def normalize_station_name(
@@ -34,14 +49,60 @@ def normalize_station_name(
     return cleaned or str(name).strip()
 
 
+def _canonical_key(text: str) -> str:
+    norm = re.sub(r"\s*&\s*", " and ", str(text).strip().lower())
+    return re.sub(r"\s+", " ", norm).strip()
+
+
 def canonical_station_key(
     name: str,
     directional_suffix_pattern: str | re.Pattern[str] | None = None,
 ) -> str:
     """Case-insensitive canonical key normalizing '&' and 'and' for station matching."""
-    norm = normalize_station_name(name, directional_suffix_pattern).lower()
-    norm = re.sub(r"\s*&\s*", " and ", norm)
-    return re.sub(r"\s+", " ", norm).strip()
+    return _canonical_key(normalize_station_name(name, directional_suffix_pattern))
+
+
+def _strip_connecting_qualifiers(
+    text: str,
+    dir_re: re.Pattern[str],
+    bus_re: re.Pattern[str],
+) -> tuple[str, bool]:
+    """Strip directional, transit-brand prefix, and bus/terminal suffixes; report if a bus suffix matched."""
+    cleaned = normalize_station_name(text, dir_re)
+    cleaned = _STATION_PREFIX_RE.sub("", cleaned).strip()
+    match = bus_re.search(cleaned)
+    is_bus_suffix = False
+    if match is not None:
+        matched_text = match.group(0)
+        is_bus_suffix = bool(matched_text.strip()) and not bool(
+            _RAIL_ONLY_SUFFIX_RE.match(matched_text)
+        )
+        cleaned = (cleaned[: match.start()] + cleaned[match.end() :]).strip()
+    return _canonical_key(cleaned), is_bus_suffix
+
+
+def _connecting_keys_for_stop(
+    name: str,
+    dir_re: re.Pattern[str],
+    bus_re: re.Pattern[str],
+) -> list[tuple[str, bool]]:
+    """Return ``(canonical_key, is_bus_suffix)`` entries for a stop name and any parenthesized station tag."""
+    base = normalize_station_name(name, dir_re)
+    entries: list[tuple[str, bool]] = []
+    seen: set[tuple[str, bool]] = set()
+    primary_key, is_bus = _strip_connecting_qualifiers(base, dir_re, bus_re)
+    if primary_key:
+        entry = (primary_key, is_bus)
+        seen.add(entry)
+        entries.append(entry)
+    for inner in _PAREN_SEGMENT_RE.findall(base):
+        inner_key, inner_is_bus = _strip_connecting_qualifiers(inner, dir_re, bus_re)
+        if inner_key:
+            entry = (inner_key, inner_is_bus)
+            if entry not in seen:
+                seen.add(entry)
+                entries.append(entry)
+    return entries
 
 
 def group_station_stops(
@@ -119,6 +180,10 @@ class StationCatalog:
     stations: tuple[StationRecord, ...]
     _stops_by_key: dict[str, tuple[tuple[float, float, tuple[str, ...]], ...]]
     _dir_re: re.Pattern[str] = _STATION_DIR_RE
+    _bus_re: re.Pattern[str] = _STATION_BUS_RE
+    _connecting_stops_by_key: dict[
+        str, tuple[tuple[float, float, tuple[str, ...], bool], ...]
+    ] = field(default_factory=dict)
 
     @classmethod
     def from_config(
@@ -134,6 +199,7 @@ class StationCatalog:
             station_routes=stations.routes,
             extra_stations=stations.extra,
             directional_suffix_pattern=stations.directional_suffix_pattern,
+            connecting_bus_suffix_pattern=stations.connecting_bus_suffix_pattern,
         )
 
     @classmethod
@@ -144,11 +210,19 @@ class StationCatalog:
         station_routes: Sequence[str] = (),
         extra_stations: Sequence[str] = (),
         directional_suffix_pattern: str | re.Pattern[str] | None = None,
+        connecting_bus_suffix_pattern: str | re.Pattern[str] | None = None,
     ) -> StationCatalog:
         """Scan *schedule* once to resolve configured stations and index all stops by canonical name."""
         dir_re = _compile_dir_regex(directional_suffix_pattern)
+        bus_re = _compile_regex(connecting_bus_suffix_pattern, _STATION_BUS_RE)
         if not station_routes and not extra_stations:
-            return cls(stations=(), _stops_by_key={}, _dir_re=dir_re)
+            return cls(
+                stations=(),
+                _stops_by_key={},
+                _dir_re=dir_re,
+                _bus_re=bus_re,
+                _connecting_stops_by_key={},
+            )
 
         stop_routes = index_stop_routes(schedule, None)
         records: list[StationRecord] = []
@@ -197,20 +271,51 @@ class StationCatalog:
         )
 
         by_key: dict[str, list[tuple[float, float, tuple[str, ...]]]] = {}
+        conn_by_key: dict[str, list[tuple[float, float, tuple[str, ...], bool]]] = {}
         for stop in get_route_stops(schedule, None, stop_routes=stop_routes):
             sx, sy = utm_proj(stop["stop_lon"], stop["stop_lat"])
+            fx, fy = float(sx), float(sy)
+            rts = tuple(stop["routes"])
             key = canonical_station_key(stop["stop_name"], dir_re)
-            by_key.setdefault(key, []).append(
-                (float(sx), float(sy), tuple(stop["routes"]))
-            )
+            by_key.setdefault(key, []).append((fx, fy, rts))
+            for c_key, is_bus in _connecting_keys_for_stop(
+                stop["stop_name"], dir_re, bus_re
+            ):
+                conn_by_key.setdefault(c_key, []).append((fx, fy, rts, is_bus))
         frozen_by_key = {k: tuple(v) for k, v in by_key.items()}
-        return cls(stations=tuple(records), _stops_by_key=frozen_by_key, _dir_re=dir_re)
+        frozen_conn_by_key = {k: tuple(v) for k, v in conn_by_key.items()}
+        return cls(
+            stations=tuple(records),
+            _stops_by_key=frozen_by_key,
+            _dir_re=dir_re,
+            _bus_re=bus_re,
+            _connecting_stops_by_key=frozen_conn_by_key,
+        )
 
     def connecting_routes_for(self, station: StationRecord, max_dist: float = 250.0) -> set[str]:
-        """Return all GTFS routes serving same-name stops within *max_dist* metres of *station*."""
-        key = canonical_station_key(station.name, self._dir_re)
+        """Return all GTFS routes serving matching station or bus-terminal stops within *max_dist* metres."""
         found: set[str] = set()
+        key = canonical_station_key(station.name, self._dir_re)
         for sx, sy, srts in self._stops_by_key.get(key, ()):
             if math.hypot(sx - station.x, sy - station.y) <= max_dist:
                 found.update(srts)
+
+        station_key, _ = _strip_connecting_qualifiers(
+            station.name, self._dir_re, self._bus_re
+        )
+        if station_key and self._connecting_stops_by_key:
+            for sx, sy, srts, _ in self._connecting_stops_by_key.get(station_key, ()):
+                if math.hypot(sx - station.x, sy - station.y) <= max_dist:
+                    found.update(srts)
+
+            # Match bus terminal stems that form a word-prefix of an extended station name
+            # (e.g. 'Brampton Bus Terminal' -> 'Brampton' for 'Brampton Innovation District GO').
+            words = station_key.split()
+            for count in range(1, len(words)):
+                prefix = " ".join(words[:count])
+                if len(prefix) < 4:
+                    continue
+                for sx, sy, srts, is_bus in self._connecting_stops_by_key.get(prefix, ()):
+                    if is_bus and math.hypot(sx - station.x, sy - station.y) <= max_dist:
+                        found.update(srts)
         return found
