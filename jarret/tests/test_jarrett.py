@@ -123,6 +123,108 @@ def test_merge_colinear_passthroughs_merges_gentle_stub_and_keeps_corners():
     assert merged_paths["s1"] == [(1, 3, 0), (3, 4, 0)]
 
 
+def test_merge_colinear_passthroughs_merges_voronoi_stairstep_jog():
+    """Short Voronoi stair-step degree-2 chains with small chord deviation collapse into one edge."""
+    g = nx.MultiDiGraph()
+    # Mirror Exhibition GO 4-edge Voronoi stair-step (total ~280.5m, chord ~259.1m, max_perp ~34.7m)
+    # where intermediate turn angles (46 deg, 70 deg, 34 deg) exceed maxTurnDeg=30 deg.
+    pts = {
+        10: (200.0, 50.0),      # east stem
+        1: (0.0, 0.0),          # branch start (63392)
+        2: (-14.3, -35.7),      # 38.5m
+        3: (-120.3, -77.9),     # 114.1m
+        4: (-119.5, -97.7),     # 19.8m
+        5: (-176.9, -189.2),    # branch end (62820), 108.1m
+        20: (-350.0, -240.0),   # west stem
+        11: (-150.0, 50.0),     # parallel corridor from 1
+        21: (-50.0, -220.0),    # side branch from 5
+    }
+    for nid, (x, y) in pts.items():
+        g.add_node(nid, x=x, y=y, terminal=False)
+    for u, v in [(10, 1), (1, 11), (1, 2), (2, 3), (3, 4), (4, 5), (5, 20), (5, 21)]:
+        ls = LineString([pts[u], pts[v]])
+        g.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g.add_edge(v, u, key=0, geom=LineString([pts[v], pts[u]]), length=ls.length, terminal=False)
+
+    paths = {
+        "lw_wb": [(10, 1, 0), (1, 2, 0), (2, 3, 0), (3, 4, 0), (4, 5, 0), (5, 20, 0)],
+        "lw_eb": [(20, 5, 0), (5, 4, 0), (4, 3, 0), (3, 2, 0), (2, 1, 0), (1, 10, 0)],
+        "other": [(10, 1, 0), (1, 11, 0)],
+        "bus": [(21, 5, 0), (5, 20, 0)],
+    }
+    merged_g, merged_paths = mergeColinearPassthroughs(g, paths)
+
+    for mid in (2, 3, 4):
+        assert mid not in merged_g
+    assert merged_g.has_edge(1, 5)
+    assert merged_g.has_edge(5, 1)
+    assert merged_paths["lw_wb"] == [(10, 1, 0), (1, 5, 0), (5, 20, 0)]
+    assert merged_paths["lw_eb"] == [(20, 5, 0), (5, 1, 0), (1, 10, 0)]
+
+
+def test_merge_colinear_passthroughs_preserves_long_curve_and_real_bend():
+    """Long curves and high-deviation street bends stay intact while adjacent short stair-steps collapse."""
+    import math
+
+    # 1. Long curve of 8 x 100m segments (800m > max_total_len) with 35 deg alternating/curved turns (> maxTurnDeg):
+    # must NOT be flattened into a single chord.
+    g_curve = nx.MultiDiGraph()
+    curve_pts = {0: (0.0, 0.0)}
+    x, y = 0.0, 0.0
+    for i in range(1, 9):
+        ang = math.radians(35.0 if i % 2 == 1 else 0.0)
+        x += 100.0 * math.cos(ang)
+        y += 100.0 * math.sin(ang)
+        curve_pts[i] = (x, y)
+    for nid, (px, py) in curve_pts.items():
+        g_curve.add_node(nid, x=px, y=py, terminal=False)
+    for u in range(8):
+        v = u + 1
+        ls = LineString([curve_pts[u], curve_pts[v]])
+        g_curve.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g_curve.add_edge(v, u, key=0, geom=LineString([curve_pts[v], curve_pts[u]]), length=ls.length, terminal=False)
+    curve_paths = {"s": [(u, u + 1, 0) for u in range(8)]}
+    mg_curve, mp_curve = mergeColinearPassthroughs(g_curve, curve_paths)
+    assert len(mp_curve["s"]) == 8
+    for nid in range(1, 8):
+        assert nid in mg_curve
+
+    # 2. Short high-deviation street jog (0,0)->(0,80)->(80,80)->(80,160): real offset > 0.18 * chord -> kept.
+    g_jog = nx.MultiDiGraph()
+    jog_pts = {1: (0.0, 0.0), 2: (0.0, 80.0), 3: (80.0, 80.0), 4: (80.0, 160.0)}
+    for nid, (px, py) in jog_pts.items():
+        g_jog.add_node(nid, x=px, y=py, terminal=False)
+    for u, v in ((1, 2), (2, 3), (3, 4)):
+        ls = LineString([jog_pts[u], jog_pts[v]])
+        g_jog.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g_jog.add_edge(v, u, key=0, geom=LineString([jog_pts[v], jog_pts[u]]), length=ls.length, terminal=False)
+    jog_paths = {"s": [(1, 2, 0), (2, 3, 0), (3, 4, 0)]}
+    mg_jog, mp_jog = mergeColinearPassthroughs(g_jog, jog_paths)
+    assert 2 in mg_jog and 3 in mg_jog
+    assert mp_jog["s"] == jog_paths["s"]
+
+    # 3. Long 500m segment followed by a 3-edge Voronoi stair-step subchain -> collapses only the stair-step.
+    g_sub = nx.MultiDiGraph()
+    sub_pts = {
+        1: (0.0, 0.0),
+        2: (500.0, 0.0),
+        3: (525.0, 15.0),   # >30 deg kink
+        4: (555.0, -5.0),   # >30 deg kink
+        5: (590.0, 0.0),
+    }
+    for nid, (px, py) in sub_pts.items():
+        g_sub.add_node(nid, x=px, y=py, terminal=False)
+    for u, v in ((1, 2), (2, 3), (3, 4), (4, 5)):
+        ls = LineString([sub_pts[u], sub_pts[v]])
+        g_sub.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g_sub.add_edge(v, u, key=0, geom=LineString([sub_pts[v], sub_pts[u]]), length=ls.length, terminal=False)
+    sub_paths = {"s": [(1, 2, 0), (2, 3, 0), (3, 4, 0), (4, 5, 0)]}
+    mg_sub, mp_sub = mergeColinearPassthroughs(g_sub, sub_paths)
+    assert 3 not in mg_sub and 4 not in mg_sub
+    assert mp_sub["s"] == [(1, 2, 0), (2, 5, 0)]
+    assert 1 in mg_sub and 2 in mg_sub and 5 in mg_sub
+
+
 def test_unpinch_parallel_corridor_bridges_smooths_divided_highway_pinch():
     """A short bridge pinching two parallel one-way highway carriageways is removed cleanly."""
     g = nx.MultiDiGraph()

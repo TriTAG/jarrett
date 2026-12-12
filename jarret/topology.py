@@ -607,12 +607,206 @@ def collapseParallelTransitBypasses(
     return G, cleaned_paths
 
 
+def _index_path_nodes(paths):
+    """Build *(pinned, used_nodes, node_to_sids)* index structures for pass-through merging."""
+    pinned = set()
+    used_nodes = set()
+    node_to_sids = {}
+    for sid, p in paths.items():
+        if not p:
+            continue
+        pinned.add(p[0][0])
+        pinned.add(p[-1][1])
+        for u, v, _ in p:
+            used_nodes.add(u)
+            used_nodes.add(v)
+            node_to_sids.setdefault(u, set()).add(sid)
+            node_to_sids.setdefault(v, set()).add(sid)
+        for (u1, v1, _), (u2, v2, _) in zip(p[:-1], p[1:]):
+            if v1 != u2 or u1 == v2:
+                pinned.add(v1)
+    return pinned, used_nodes, node_to_sids
+
+
+def _deg2_neighbors(G, w):
+    """Return *(n1, n2)* if *w* is a simple bidirectional degree-2 node, else *None*."""
+    nbrs = set(G.successors(w)) | set(G.predecessors(w))
+    if len(nbrs) != 2 or w in nbrs:
+        return None
+    n1, n2 = tuple(nbrs)
+    if (
+        len(G[n1].get(w, {})) != 1
+        or len(G[w].get(n2, {})) != 1
+        or len(G[n2].get(w, {})) != 1
+        or len(G[w].get(n1, {})) != 1
+    ):
+        return None
+    return n1, n2
+
+
+def _replace_chain_in_paths(cleaned_paths, node_to_sids, chain):
+    """Replace forward and reverse traversals of *chain* with a direct edge in *cleaned_paths*."""
+    n0, nm = chain[0], chain[-1]
+    m = len(chain) - 1
+    fwd_pairs = list(zip(chain[:-1], chain[1:]))
+    rev_pairs = list(zip(reversed(chain[1:]), reversed(chain[:-1])))
+    affected = list(node_to_sids.get(chain[1], ()))
+    for sid in affected:
+        p = cleaned_paths[sid]
+        new_p = []
+        idx = 0
+        plen = len(p)
+        while idx < plen:
+            if idx + m <= plen:
+                sub = [(e[0], e[1]) for e in p[idx : idx + m]]
+                if sub == fwd_pairs:
+                    new_p.append((n0, nm, 0))
+                    idx += m
+                    continue
+                if sub == rev_pairs:
+                    new_p.append((nm, n0, 0))
+                    idx += m
+                    continue
+            new_p.append(p[idx])
+            idx += 1
+        cleaned_paths[sid] = new_p
+
+
+def _merge_stairstep_chains(
+    G,
+    cleaned_paths,
+    pinned,
+    used_nodes,
+    node_to_sids,
+    *,
+    max_total_len=450.0,
+    max_seg_len=150.0,
+    max_perp_dev=40.0,
+    max_dev_ratio=0.18,
+    max_length_ratio=1.25,
+    cos_span=math.cos(math.radians(45.0)),
+):
+    """Merge short Voronoi stair-step degree-2 chains with small chord deviation."""
+    free = {
+        w
+        for w in G.nodes()
+        if w not in pinned and w in used_nodes and _deg2_neighbors(G, w) is not None
+    }
+    if not free:
+        return False
+
+    visited_chains = set()
+    candidates = []
+    for u in list(G.nodes()):
+        if u in free:
+            continue
+        for v in set(G.successors(u)):
+            if v not in free:
+                continue
+            full_chain = [u, v]
+            prev, cur = u, v
+            while cur in free:
+                nbrs = [n for n in _deg2_neighbors(G, cur) if n != prev]
+                if len(nbrs) != 1 or nbrs[0] in full_chain:
+                    break
+                nxt = nbrs[0]
+                full_chain.append(nxt)
+                prev, cur = cur, nxt
+            if len(full_chain) < 3 or full_chain[-1] in free:
+                continue
+            key = (
+                tuple(full_chain)
+                if full_chain[0] <= full_chain[-1]
+                else tuple(reversed(full_chain))
+            )
+            if key in visited_chains:
+                continue
+            visited_chains.add(key)
+
+            # Split at long segments (> max_seg_len) so short stair-step subchains are isolated
+            # without collapsing genuine long curves or street corners.
+            run_start = 0
+            for idx in range(len(full_chain) - 1):
+                a, b = full_chain[idx], full_chain[idx + 1]
+                seg_len = G[a][b][next(iter(G[a][b]))]["geom"].length
+                if seg_len > max_seg_len:
+                    if idx - run_start >= 2:
+                        candidates.append(full_chain[run_start : idx + 1])
+                    run_start = idx + 1
+            if (len(full_chain) - 1) - run_start >= 2:
+                candidates.append(full_chain[run_start:])
+
+    merged_any = False
+    for chain in candidates:
+        n0, nm = chain[0], chain[-1]
+        if n0 == nm or n0 not in G or nm not in G:
+            continue
+        if any(mid not in G for mid in chain[1:-1]):
+            continue
+        if G.has_edge(n0, nm) or G.has_edge(nm, n0):
+            continue
+
+        total_len = 0.0
+        coords = []
+        geoms = []
+        valid = True
+        for a, b in zip(chain[:-1], chain[1:]):
+            if not G.has_edge(a, b) or not G.has_edge(b, a) or len(G[a][b]) != 1 or len(G[b][a]) != 1:
+                valid = False
+                break
+            g = G[a][b][next(iter(G[a][b]))]["geom"]
+            geoms.append(g)
+            total_len += g.length
+            coords.extend(list(g.coords) if not coords else list(g.coords)[1:])
+        if not valid or total_len > max_total_len:
+            continue
+
+        p0 = np.array(coords[0], dtype=float)
+        p1 = np.array(coords[-1], dtype=float)
+        chord = p1 - p0
+        chord_len = float(np.linalg.norm(chord))
+        if chord_len <= 1e-6 or total_len > max_length_ratio * chord_len:
+            continue
+
+        u_chord = chord / chord_len
+        max_perp = max(
+            float(
+                np.linalg.norm(
+                    (np.array(pt, dtype=float) - p0)
+                    - float(np.dot(np.array(pt, dtype=float) - p0, u_chord)) * u_chord
+                )
+            )
+            for pt in coords[1:-1]
+        )
+        if max_perp > max_perp_dev or (max_perp / chord_len) > max_dev_ratio:
+            continue
+
+        _, d_start = getDirection(geoms[0], True)
+        _, d_end = getDirection(geoms[-1], False)
+        if float(np.dot(d_start, -d_end)) < cos_span:
+            continue
+
+        ls_fwd = LineString(coords)
+        ls_rev = LineString(list(reversed(coords)))
+        G.add_edge(n0, nm, key=0, geom=ls_fwd, length=ls_fwd.length, terminal=False)
+        G.add_edge(nm, n0, key=0, geom=ls_rev, length=ls_rev.length, terminal=False)
+        _replace_chain_in_paths(cleaned_paths, node_to_sids, chain)
+        for mid in chain[1:-1]:
+            G.remove_node(mid)
+            used_nodes.discard(mid)
+            node_to_sids.pop(mid, None)
+        merged_any = True
+
+    return merged_any
+
+
 def mergeColinearPassthroughs(G, paths, maxTurnDeg=30.0, maxSpanDeg=45.0):
     """Strip unused terminal stubs and merge gentle degree-2 pass-through nodes.
 
     Nodes where any matched path starts, ends, branches, or reverses are kept
     intact, as are street corners exceeding *maxTurnDeg* locally or *maxSpanDeg*
-    end-to-end across the merged edge.
+    end-to-end across the merged edge, while short Voronoi stair-step chains
+    with small lateral chord deviation are collapsed into a single edge.
     """
     G = G.copy()
     term_edges = [
@@ -626,87 +820,54 @@ def mergeColinearPassthroughs(G, paths, maxTurnDeg=30.0, maxSpanDeg=45.0):
     cleaned_paths = {sid: list(p) for sid, p in paths.items()}
     cos_turn = math.cos(math.radians(maxTurnDeg))
     cos_span = math.cos(math.radians(maxSpanDeg))
+    pinned, used_nodes, node_to_sids = _index_path_nodes(cleaned_paths)
 
-    changed = True
-    while changed:
-        changed = False
-        pinned = set()
-        used_nodes = set()
-        for p in cleaned_paths.values():
-            if not p:
-                continue
-            pinned.add(p[0][0])
-            pinned.add(p[-1][1])
-            for e in p:
-                used_nodes.add(e[0])
-                used_nodes.add(e[1])
-            for (u1, v1, _), (u2, v2, _) in zip(p[:-1], p[1:]):
-                if v1 != u2 or u1 == v2:
-                    pinned.add(v1)
+    def _merge_colinear_pass():
+        changed = True
+        while changed:
+            changed = False
+            for w in list(G.nodes()):
+                if w not in G or w in pinned or w not in used_nodes:
+                    continue
+                nbrs = _deg2_neighbors(G, w)
+                if nbrs is None:
+                    continue
+                n1, n2 = nbrs
+                if G.has_edge(n1, n2) or G.has_edge(n2, n1):
+                    continue
 
-        for w in list(G.nodes()):
-            if w in pinned or w not in used_nodes:
-                continue
-            nbrs = set(G.successors(w)) | set(G.predecessors(w))
-            if len(nbrs) != 2 or w in nbrs:
-                continue
-            n1, n2 = tuple(nbrs)
-            if (
-                len(G[n1].get(w, {})) != 1
-                or len(G[w].get(n2, {})) != 1
-                or len(G[n2].get(w, {})) != 1
-                or len(G[w].get(n1, {})) != 1
-            ):
-                continue
-            if G.has_edge(n1, n2) or G.has_edge(n2, n1):
-                continue
+                g1 = G[n1][w][next(iter(G[n1][w]))]["geom"]
+                g2 = G[w][n2][next(iter(G[w][n2]))]["geom"]
+                _, d1_in = getDirection(g1, False)
+                _, d2_in = getDirection(g2, True)
+                if float(np.dot(-d1_in, d2_in)) < cos_turn:
+                    continue
+                _, d1_start = getDirection(g1, True)
+                _, d2_end = getDirection(g2, False)
+                if float(np.dot(d1_start, -d2_end)) < cos_span:
+                    continue
 
-            g1 = G[n1][w][next(iter(G[n1][w]))]["geom"]
-            g2 = G[w][n2][next(iter(G[w][n2]))]["geom"]
-            _, d1_in = getDirection(g1, False)
-            _, d2_in = getDirection(g2, True)
-            if float(np.dot(-d1_in, d2_in)) < cos_turn:
-                continue
-            _, d1_start = getDirection(g1, True)
-            _, d2_end = getDirection(g2, False)
-            if float(np.dot(d1_start, -d2_end)) < cos_span:
-                continue
+                coords_12 = list(g1.coords) + list(g2.coords)[1:]
+                ls_12 = LineString(coords_12)
+                ls_21 = LineString(list(reversed(coords_12)))
+                G.add_edge(n1, n2, key=0, geom=ls_12, length=ls_12.length, terminal=False)
+                G.add_edge(n2, n1, key=0, geom=ls_21, length=ls_21.length, terminal=False)
+                _replace_chain_in_paths(cleaned_paths, node_to_sids, [n1, w, n2])
+                G.remove_node(w)
+                used_nodes.discard(w)
+                node_to_sids.pop(w, None)
+                changed = True
 
-            coords_12 = list(g1.coords) + list(g2.coords)[1:]
-            ls_12 = LineString(coords_12)
-            ls_21 = LineString(list(reversed(coords_12)))
-            G.add_edge(n1, n2, key=0, geom=ls_12, length=ls_12.length, terminal=False)
-            G.add_edge(n2, n1, key=0, geom=ls_21, length=ls_21.length, terminal=False)
-            G.remove_node(w)
-
-            for sid, p in cleaned_paths.items():
-                new_p = []
-                idx = 0
-                while idx < len(p):
-                    if (
-                        idx + 1 < len(p)
-                        and p[idx][0] == n1
-                        and p[idx][1] == w
-                        and p[idx + 1][0] == w
-                        and p[idx + 1][1] == n2
-                    ):
-                        new_p.append((n1, n2, 0))
-                        idx += 2
-                    elif (
-                        idx + 1 < len(p)
-                        and p[idx][0] == n2
-                        and p[idx][1] == w
-                        and p[idx + 1][0] == w
-                        and p[idx + 1][1] == n1
-                    ):
-                        new_p.append((n2, n1, 0))
-                        idx += 2
-                    else:
-                        new_p.append(p[idx])
-                        idx += 1
-                cleaned_paths[sid] = new_p
-            changed = True
-            break
+    _merge_colinear_pass()
+    if _merge_stairstep_chains(
+        G,
+        cleaned_paths,
+        pinned,
+        used_nodes,
+        node_to_sids,
+        cos_span=cos_span,
+    ):
+        _merge_colinear_pass()
 
     return G, cleaned_paths
 
