@@ -130,14 +130,134 @@ def _densify_coords(coords, max_seg=25.0):
     return out
 
 
-def sort_routes(graph, config: LayoutConfig, time_limit=30):
-    """Order routes on every corridor edge via ILP to minimize junction crossings."""
-    def edge_string(edge):
-        (a, (a, b, i)), (b, (a, b, i)) = edge
-        return "{}_{}_{}".format(a, b, i)
+@dataclass(frozen=True)
+class _CorridorChain:
+    """Contracted maximal degree-2 chain (or cycle) of corridor edges with identical routes."""
 
+    edges: tuple[tuple[tuple, bool], ...]
+    routes: tuple[str, ...]
+    start_end: object | None
+    end_end: object | None
+    is_cycle: bool = False
+
+
+def _is_contractible_deg2_junction(graph, end1, end2, rsets):
+    """Return True if *(end1, end2)* is a pure degree-2 passthrough preserving all routes identically."""
+    e1 = fullEdge(end1)
+    e2 = fullEdge(end2)
+    if e1 == e2 or e1 not in rsets or e2 not in rsets:
+        return False
+    if graph.nodes[end1].get("order") != [end2] or graph.nodes[end2].get("order") != [end1]:
+        return False
+    if (end1, end2) not in graph.edges:
+        return False
+    rs = rsets[e1]
+    if rsets[e2] != rs:
+        return False
+    pairs = {
+        (rA, rB)
+        for rA, rB, _ in junction_route_pairs(graph.edges[end1, end2], end1, end2)
+        if rA in rs and rB in rs
+    }
+    return pairs == {(r, r) for r in rs}
+
+
+def _contract_degree2_chains(graph, edge_routes):
+    """Contract maximal degree-2 chains of edges sharing identical route sets.
+
+    Returns ``(chains, edge_to_chain, end_is_start)`` where each edge entry
+    ``(edge, flip)`` indicates whether *edge*'s canonical orientation is reversed
+    relative to the chain walk direction.
+    """
+    rsets = {e: frozenset(rs) for e, rs in edge_routes.items()}
+    link = {}
+    for e in edge_routes:
+        for end in e:
+            order = graph.nodes[end].get("order", ())
+            if len(order) == 1 and _is_contractible_deg2_junction(graph, end, order[0], rsets):
+                link[end] = order[0]
+
+    visited = set()
+    chains: list[_CorridorChain] = []
+    edge_to_chain = {}
+    end_is_start = {}
+
+    def _walk_chain(start_edge, start_entry):
+        chain_edges = []
+        cur_edge = start_edge
+        cur_entry = start_entry
+        while True:
+            visited.add(cur_edge)
+            flip = cur_entry != cur_edge[0]
+            cur_exit = cur_edge[0] if flip else cur_edge[1]
+            chain_edges.append((cur_edge, flip))
+            nxt_entry = link.get(cur_exit)
+            if nxt_entry is None:
+                return tuple(chain_edges), start_entry, cur_exit, False
+            nxt_edge = fullEdge(nxt_entry)
+            if nxt_edge == start_edge:
+                start_flip = start_entry != start_edge[0]
+                same_first_node = firstNode(cur_exit) == firstNode(start_entry)
+                parity_ok = nxt_entry == start_entry and (not same_first_node) == (flip == start_flip)
+                if parity_ok:
+                    return tuple(chain_edges), None, None, True
+                return tuple(chain_edges), start_entry, cur_exit, False
+            if nxt_edge in visited:
+                return tuple(chain_edges), start_entry, cur_exit, False
+            cur_edge = nxt_edge
+            cur_entry = nxt_entry
+
+    def _record_chain(start_edge, start_entry):
+        ce, se, ee, is_cyc = _walk_chain(start_edge, start_entry)
+        cid = len(chains)
+        chains.append(
+            _CorridorChain(
+                edges=ce,
+                routes=tuple(edge_routes[start_edge]),
+                start_end=se,
+                end_end=ee,
+                is_cycle=is_cyc,
+            )
+        )
+        for orig_e, _ in ce:
+            edge_to_chain[orig_e] = cid
+        if not is_cyc:
+            end_is_start[se] = True
+            end_is_start[ee] = False
+
+    # Walk open linear chains from uncontracted endpoints first so cycles stay isolated.
+    for e in edge_routes:
+        if e in visited:
+            continue
+        c0 = e[0] in link
+        c1 = e[1] in link
+        if not (c0 and c1):
+            _record_chain(e, e[0] if not c0 else e[1])
+
+    for e in edge_routes:
+        if e not in visited:
+            _record_chain(e, e[0])
+
+    return chains, edge_to_chain, end_is_start
+
+
+def _add_lop_chain_vars(problem, cid, routes):
+    """Create pairwise binary LOP ordering variables and 3-cycle transitivity constraints."""
+    p_map = {}
+    for (i1, r1), (i2, r2) in combinations(enumerate(routes), 2):
+        p_map[r1, r2] = LpVariable(f"p_{cid}_{i1}_{i2}", cat="Binary")
+    for a, b, c in combinations(routes, 3):
+        p_ab = p_map[a, b]
+        p_bc = p_map[b, c]
+        p_ac = p_map[a, c]
+        problem += p_ab + p_bc - p_ac <= 1, ""
+        problem += p_ac - p_ab - p_bc <= 0, ""
+    return p_map
+
+
+def sort_routes(graph, config: LayoutConfig, time_limit=30):
+    """Order routes on every corridor edge via LOP ILP to minimize junction crossings."""
     edge_routes = {}
-    comp_graph = nx.Graph()
     for edge in graph.edges:
         current_edge = graph.edges[edge]
         if not current_edge["junction"]:
@@ -148,28 +268,37 @@ def sort_routes(graph, config: LayoutConfig, time_limit=30):
             ]
             if len(routes) <= 1:
                 for r in routes:
-                    current_edge["sequence"].append(r)
-                    current_edge["width"] += config.route_total_thickness(r)
+                    current_edge.setdefault("sequence", []).append(r)
+                    current_edge["width"] = current_edge.get("width", 0.0) + config.route_total_thickness(r)
             else:
                 edge_routes[canon] = routes
-                comp_graph.add_node(canon)
 
-    for edge, routes in edge_routes.items():
-        rset = set(routes)
-        for end in edge:
+    chains, edge_to_chain, end_is_start = _contract_degree2_chains(graph, edge_routes)
+    rsets = {e: frozenset(rs) for e, rs in edge_routes.items()}
+
+    comp_graph = nx.Graph()
+    for cid, ch in enumerate(chains):
+        comp_graph.add_node(cid)
+        if ch.is_cycle:
+            continue
+        rset = frozenset(ch.routes)
+        ends = (ch.start_end,) if ch.start_end == ch.end_end else (ch.start_end, ch.end_end)
+        for end in ends:
             for other in graph.nodes[end]["order"]:
-                other_edge = fullEdge(other)
-                if other_edge in edge_routes:
-                    other_rset = set(edge_routes[other_edge])
-                    j_pairs = [
-                        (rA, rB)
-                        for rA, rB, _ in junction_route_pairs(
-                            graph.edges[end, other], end, other
-                        )
-                        if rA in rset and rB in other_rset
-                    ]
-                    if len(j_pairs) >= 2:
-                        comp_graph.add_edge(edge, other_edge)
+                other_e = fullEdge(other)
+                other_cid = edge_to_chain.get(other_e)
+                if other_cid is None or other_cid == cid:
+                    continue
+                other_rset = rsets[other_e]
+                j_pairs = [
+                    (rA, rB)
+                    for rA, rB, _ in junction_route_pairs(
+                        graph.edges[end, other], end, other
+                    )
+                    if rA in rset and rB in other_rset
+                ]
+                if len(j_pairs) >= 2:
+                    comp_graph.add_edge(cid, other_cid)
 
     total_obj = 0.0
     for comp_idx, comp in enumerate(
@@ -178,49 +307,45 @@ def sort_routes(graph, config: LayoutConfig, time_limit=30):
         problem = LpProblem(f"route_crossings_{comp_idx}")
         problem += 0, "Minimize crossings"
         crossings = []
-        seq_vars = {}
         pre_vars = {}
 
-        for edge in comp:
-            routes = edge_routes[edge]
-            n_routes = len(routes)
-            estr = "edge_" + edge_string(edge) + "_{}"
-            s = {
-                r: LpVariable(estr.format(r), 0, n_routes - 1, cat="Integer")
-                for r in routes
-            }
-            seq_vars[edge] = s
-            estr += "_{}"
-            pre_vars[edge] = {}
-            for r1, r2 in combinations(routes, 2):
-                pre = LpVariable(estr.format(r1, r2), cat="Binary")
-                pre_vars[edge][r1, r2] = pre
-                problem += s[r1] + 1 <= s[r2] + n_routes * (1 - pre), ""
-                problem += s[r2] + 1 <= s[r1] + n_routes * pre, ""
+        for cid in comp:
+            ch = chains[cid]
+            if not ch.is_cycle:
+                pre_vars[cid] = _add_lop_chain_vars(problem, cid, ch.routes)
 
         c_ctr = count()
         junc_ind = {}
-        for edge in comp:
-            routes = edge_routes[edge]
-            rset = set(routes)
-            p_edge = pre_vars[edge]
-            for end in edge:
+        for cid in comp:
+            ch = chains[cid]
+            if ch.is_cycle:
+                continue
+            rset = frozenset(ch.routes)
+            p_edge = pre_vars[cid]
+            ends = (ch.start_end,) if ch.start_end == ch.end_end else (ch.start_end, ch.end_end)
+            for end in ends:
                 current_node = graph.nodes[end]
                 is_deg2 = len(current_node["order"]) == 1
-                _, d_end = getDirection(graph.edges[edge]["geom"], firstNode(end))
+                _, d_end = getDirection(graph.edges[fullEdge(end)]["geom"], firstNode(end))
+                end_start = end_is_start[end]
+
                 for other in current_node["order"]:
-                    other_edge = fullEdge(other)
-                    if other_edge not in pre_vars:
+                    # Constrain each unordered junction pair {end, other} exactly once.
+                    if end >= other or other not in end_is_start:
+                        continue
+                    other_e = fullEdge(other)
+                    other_cid = edge_to_chain[other_e]
+                    if other_cid not in pre_vars:
                         continue
                     if is_deg2:
-                        w_junc = 2.0
+                        w_junc = 4.0
                     else:
                         _, d_oth = getDirection(
-                            graph.edges[other_edge]["geom"], firstNode(other)
+                            graph.edges[other_e]["geom"], firstNode(other)
                         )
-                        w_junc = 1.5 if float(np.dot(d_end, d_oth)) < -0.85 else 1.0
-                    p_other = pre_vars[other_edge]
-                    other_rset = set(edge_routes[other_edge])
+                        w_junc = 3.0 if float(np.dot(d_end, d_oth)) < -0.85 else 2.0
+                    p_other = pre_vars[other_cid]
+                    other_rset = rsets[other_e]
                     j_pairs = [
                         (rA, rB)
                         for rA, rB, _ in junction_route_pairs(
@@ -228,42 +353,26 @@ def sort_routes(graph, config: LayoutConfig, time_limit=30):
                         )
                         if rA in rset and rB in other_rset
                     ]
-                    y = None
-                    if len(j_pairs) >= 2:
-                        jk = (end, other) if end <= other else (other, end)
-                        if jk not in junc_ind:
-                            y = LpVariable(f"y_{len(junc_ind)}", 0, 1, cat="Continuous")
-                            junc_ind[jk] = y
-                            crossings.append(0.25 * y)
-                        y = junc_ind[jk]
+                    jk = (end, other)
+                    y = junc_ind.get(jk)
+                    oth_start = end_is_start[other]
                     for (r1_a, r1_b), (r2_a, r2_b) in combinations(j_pairs, 2):
                         if r1_a == r2_a or r1_b == r2_b:
                             continue
-                        if r1_a < r2_a:
-                            if (r1_a, r2_a) not in p_edge:
-                                continue
-                            pa = p_edge[r1_a, r2_a]
-                        else:
-                            if (r2_a, r1_a) not in p_edge:
-                                continue
-                            pa = 1 - p_edge[r2_a, r1_a]
-                        if r1_b < r2_b:
-                            if (r1_b, r2_b) not in p_other:
-                                continue
-                            pb = p_other[r1_b, r2_b]
-                        else:
-                            if (r2_b, r1_b) not in p_other:
-                                continue
-                            pb = 1 - p_other[r2_b, r1_b]
-                        c = LpVariable("c_{}".format(next(c_ctr)), 0, 1, cat="Continuous")
-                        if firstNode(end) == firstNode(other):
+                        pa = p_edge[r1_a, r2_a] if r1_a < r2_a else 1 - p_edge[r2_a, r1_a]
+                        pb = p_other[r1_b, r2_b] if r1_b < r2_b else 1 - p_other[r2_b, r1_b]
+                        if y is None:
+                            y = LpVariable(f"y_{len(junc_ind)}", 0, 1, cat="Continuous")
+                            junc_ind[jk] = y
+                            crossings.append(0.25 * y)
+                        c = LpVariable(f"c_{next(c_ctr)}", 0, 1, cat="Continuous")
+                        if end_start == oth_start:
                             problem += pa + pb - 1 <= c, ""
                             problem += 1 - pa - pb <= c, ""
                         else:
                             problem += pa - pb <= c, ""
                             problem += pb - pa <= c, ""
-                        if y is not None:
-                            problem += c <= y, ""
+                        problem += c <= y, ""
                         crossings.append(w_junc * c)
 
                 order = current_node["order"]
@@ -307,7 +416,7 @@ def sort_routes(graph, config: LayoutConfig, time_limit=30):
                             ix > i2 for ix in arm_nbr_indices.get(o1, {}).get(r1_o, ())
                         )
                         w_branch = 0.05 if already_crosses else 0.5
-                        reverse = not firstNode(end)
+                        reverse = not end_start
                         if r1 > r2:
                             p = p_edge[r2, r1]
                             reverse = not reverse
@@ -322,14 +431,26 @@ def sort_routes(graph, config: LayoutConfig, time_limit=30):
             if obj is not None:
                 total_obj += obj
 
-        for edge, s_vars in seq_vars.items():
-            current_edge = graph.edges[edge]
-            ordered = sorted(
-                [(0.0 if s.value() is None else s.value(), r) for (r, s) in s_vars.items()]
-            )
-            for _, r in ordered:
-                current_edge["sequence"].append(r)
-                current_edge["width"] += config.route_total_thickness(r)
+        for cid in comp:
+            ch = chains[cid]
+            routes = ch.routes
+            if cid in pre_vars and crossings:
+                pos = {r: 0.0 for r in routes}
+                for (r1, r2), var in pre_vars[cid].items():
+                    v = var.value()
+                    val = 1.0 if v is None else float(v)
+                    pos[r2] += val
+                    pos[r1] += 1.0 - val
+                chain_seq = [r for _, r in sorted((pos[r], r) for r in routes)]
+            else:
+                chain_seq = list(routes)
+            for orig_e, flip in ch.edges:
+                seq = list(reversed(chain_seq)) if flip else list(chain_seq)
+                current_edge = graph.edges[orig_e]
+                current_edge.setdefault("sequence", []).extend(seq)
+                current_edge["width"] = current_edge.get("width", 0.0) + sum(
+                    config.route_total_thickness(r) for r in seq
+                )
     print("total crossings objective:", total_obj)
     return total_obj
 

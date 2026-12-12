@@ -1,0 +1,333 @@
+"""Unit tests for corridor route sorting (chain contraction, LOP ordering, junction deduplication)."""
+
+from __future__ import annotations
+
+import math
+from types import SimpleNamespace
+
+import networkx as nx
+import pandas as pd
+import pytest
+from shapely.geometry import LineString
+
+from ..corridors import LayoutConfig, _contract_degree2_chains, sort_routes
+from ..graph import TransitGraph, junction_route_pairs
+from ..util import edgeKey, firstNode, fullEdge
+
+
+def _make_config(routes: list[str]) -> LayoutConfig:
+    return LayoutConfig(
+        thickness=3.0,
+        spacing=1.0,
+        pixel_size=1.0,
+        min_radius=10.0,
+        max_angle=math.radians(20.0),
+        route_colors={r: "336699" for r in routes},
+    )
+
+
+def _junction_crossing_count(graph, end1, end2) -> int:
+    """Count pairwise inversions across junction *(end1, end2)*."""
+    e1, e2 = fullEdge(end1), fullEdge(end2)
+    s1 = list(graph.edges[e1]["sequence"])
+    s2 = list(graph.edges[e2]["sequence"])
+    in1 = s1 if not firstNode(end1) else list(reversed(s1))
+    out2 = s2 if firstNode(end2) else list(reversed(s2))
+    idx1 = {r: i for i, r in enumerate(in1)}
+    idx2 = {r: i for i, r in enumerate(out2)}
+    pairs = [
+        (rA, rB)
+        for rA, rB, _ in junction_route_pairs(graph.edges[end1, end2], end1, end2)
+        if rA in idx1 and rB in idx2
+    ]
+    crosses = 0
+    for i, (r1a, r1b) in enumerate(pairs):
+        for r2a, r2b in pairs[i + 1 :]:
+            if r1a == r2a or r1b == r2b:
+                continue
+            if (idx1[r1a] < idx1[r2a]) != (idx2[r1b] < idx2[r2b]):
+                crosses += 1
+    return crosses
+
+
+def test_contract_degree2_chains_orientation_reversal_and_projection():
+    """Degree-2 chains with alternating node-ID orientations contract to 1 chain and project back crossing-free."""
+    coords = {
+        10: (0.0, 0.0),
+        2: (100.0, 0.0),
+        5: (200.0, 0.0),
+        1: (300.0, 0.0),
+        8: (400.0, 0.0),
+        20: (400.0, 100.0),
+        30: (400.0, -100.0),
+        21: (0.0, 100.0),
+        31: (0.0, -100.0),
+    }
+    G = nx.MultiDiGraph()
+    for nid, (x, y) in coords.items():
+        G.add_node(nid, x=x, y=y)
+    for u, v in ((10, 2), (2, 5), (5, 1), (1, 8), (8, 20), (8, 30), (10, 21), (10, 31)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        G.add_edge(v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False)
+
+    chain_edges = [(10, 2, 0), (2, 5, 0), (5, 1, 0), (1, 8, 0)]
+    paths = {
+        "sA": [(21, 10, 0), *chain_edges, (8, 20, 0)],
+        "sB": [*chain_edges],
+        "sC": [(31, 10, 0), *chain_edges, (8, 30, 0)],
+    }
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in ("A", "B", "C")]),
+        trips=pd.DataFrame([
+            {"route_id": "A", "trip_id": "tA", "shape_id": "sA"},
+            {"route_id": "B", "trip_id": "tB", "shape_id": "sB"},
+            {"route_id": "C", "trip_id": "tC", "shape_id": "sC"},
+        ]),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    tg = TransitGraph(G, paths, schedule)
+    cfg = _make_config(["A", "B", "C"])
+
+    edge_routes = {
+        fullEdge((u, edgeKey(u, v, 0))): ["A", "B", "C"]
+        for u, v, _ in chain_edges
+    }
+    chains, _, _ = _contract_degree2_chains(tg.graph, edge_routes)
+    assert len(chains) == 1
+    assert len(chains[0].edges) == 4
+    flips = [flip for _, flip in chains[0].edges]
+    assert len(set(flips)) == 2
+
+    obj = sort_routes(tg.graph, cfg)
+    assert obj == pytest.approx(0.0)
+
+    for bend_node, ek1, ek2 in (
+        (2, edgeKey(10, 2, 0), edgeKey(2, 5, 0)),
+        (5, edgeKey(2, 5, 0), edgeKey(5, 1, 0)),
+        (1, edgeKey(5, 1, 0), edgeKey(1, 8, 0)),
+    ):
+        assert _junction_crossing_count(tg.graph, (bend_node, ek1), (bend_node, ek2)) == 0
+    assert tg.graph.edges[fullEdge((2, edgeKey(2, 5, 0)))]["sequence"] == ["C", "B", "A"]
+    assert tg.graph.edges[fullEdge((2, edgeKey(10, 2, 0)))]["sequence"] == ["A", "B", "C"]
+
+
+def test_contract_degree2_chains_skips_interline_swap_and_terminating_route():
+    """Degree-2 nodes with interline swaps or non-continuing routes must not be contracted."""
+    # Closed 3-edge cycle 1--2--3--1 where node 2 has only A continuing (B terminates),
+    # node 3 has an interline swap A<->B, and node 1 has normal parallel A, B.
+    coords = {1: (0.0, 0.0), 2: (100.0, 0.0), 3: (50.0, 80.0)}
+    G = nx.MultiDiGraph()
+    for nid, (x, y) in coords.items():
+        G.add_node(nid, x=x, y=y)
+    for u, v in ((1, 2), (2, 3), (3, 1)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        G.add_edge(v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False)
+
+    paths = {"cyc": [(1, 2, 0), (2, 3, 0), (3, 1, 0)]}
+    routes = ["A", "B"]
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in routes]),
+        trips=pd.DataFrame([
+            {"route_id": r, "trip_id": f"t{r}", "shape_id": "cyc"} for r in routes
+        ]),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    tg = TransitGraph(G, paths, schedule)
+    e12 = fullEdge((1, (1, 2, 0)))
+    e23 = fullEdge((2, (2, 3, 0)))
+    e13 = fullEdge((3, (1, 3, 0)))
+
+    # Node 2: B terminates (dropped from junction); Node 3: interline swap A<->B.
+    tg.graph.edges[(2, (1, 2, 0)), (2, (2, 3, 0))]["routes"].pop("B", None)
+    tg.graph.edges[(3, (2, 3, 0)), (3, (1, 3, 0))]["routes"].clear()
+    tg._add_interline((3, (2, 3, 0)), "A", (3, (1, 3, 0)), "B")
+    tg._add_interline((3, (2, 3, 0)), "B", (3, (1, 3, 0)), "A")
+
+    edge_routes = {e12: ["A", "B"], e23: ["A", "B"], e13: ["A", "B"]}
+    chains, _, _ = _contract_degree2_chains(tg.graph, edge_routes)
+    # Only node 1 is contractible (merges e12 and e13), leaving 2 chains instead of 1 cycle.
+    assert len(chains) == 2
+
+    cfg = _make_config(routes)
+    obj = sort_routes(tg.graph, cfg)
+    # Interline swap at deg-2 node 3 is resolved for free because node 2 only carries 1 pair (A->A) across the junction!
+    assert obj == pytest.approx(0.0)
+
+    # Restore B at node 2 so all 3 junctions couple A and B: now interline swap at node 3 forces 1 deg-2 crossing (4.25).
+    tg2 = TransitGraph(G, paths, schedule)
+    tg2.graph.edges[(3, (2, 3, 0)), (3, (1, 3, 0))]["routes"].clear()
+    tg2._add_interline((3, (2, 3, 0)), "A", (3, (1, 3, 0)), "B")
+    tg2._add_interline((3, (2, 3, 0)), "B", (3, (1, 3, 0)), "A")
+    chains2, _, _ = _contract_degree2_chains(tg2.graph, edge_routes)
+    assert len(chains2) == 1
+    assert not chains2[0].is_cycle
+    obj2 = sort_routes(tg2.graph, cfg)
+    assert obj2 == pytest.approx(4.25)
+
+
+def test_contract_degree2_chains_pure_cycle():
+    """A pure degree-2 closed cycle contracts into a single cycle chain with zero crossings."""
+    coords = {1: (0.0, 0.0), 4: (100.0, 0.0), 2: (100.0, 100.0), 3: (0.0, 100.0)}
+    G = nx.MultiDiGraph()
+    for nid, (x, y) in coords.items():
+        G.add_node(nid, x=x, y=y)
+    cycle_edges = [(1, 4), (4, 2), (2, 3), (3, 1)]
+    for u, v in cycle_edges:
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        G.add_edge(v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False)
+
+    paths = {"loop": [(1, 4, 0), (4, 2, 0), (2, 3, 0), (3, 1, 0)]}
+    routes = ["R1", "R2", "R3"]
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in routes]),
+        trips=pd.DataFrame([{"route_id": r, "trip_id": f"t_{r}", "shape_id": "loop"} for r in routes]),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    tg = TransitGraph(G, paths, schedule)
+    cfg = _make_config(routes)
+    edge_routes = {fullEdge((u, edgeKey(u, v, 0))): list(routes) for u, v in cycle_edges}
+
+    chains, _, _ = _contract_degree2_chains(tg.graph, edge_routes)
+    assert len(chains) == 1
+    assert chains[0].is_cycle
+    assert len(chains[0].edges) == 4
+
+    obj = sort_routes(tg.graph, cfg)
+    assert obj == pytest.approx(0.0)
+    for u, v in cycle_edges:
+        ek1 = edgeKey(u, v, 0)
+        v_node = (v, ek1)
+        other = tg.graph.nodes[v_node]["order"][0]
+        assert _junction_crossing_count(tg.graph, v_node, other) == 0
+
+
+def test_sort_routes_lop_transitivity_enforces_acyclic_order_for_condorcet_cycle():
+    """LOP 3-cycle transitivity forbids cyclic pairwise preferences across 3 routes."""
+    coords = {
+        1: (0.0, 0.0),
+        2: (100.0, 0.0),
+        3: (200.0, 0.0),
+        4: (300.0, 0.0),
+        10: (-50.0, 80.0),
+        11: (-50.0, -80.0),
+        20: (100.0, 80.0),
+        21: (100.0, -80.0),
+        30: (200.0, 80.0),
+        31: (200.0, -80.0),
+        40: (400.0, 0.0),
+    }
+    G = nx.MultiDiGraph()
+    for nid, (x, y) in coords.items():
+        G.add_node(nid, x=x, y=y)
+    for u, v in ((1, 2), (2, 3), (3, 4), (4, 40), (1, 10), (1, 11), (2, 20), (2, 21), (3, 30), (3, 31)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        G.add_edge(v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False)
+
+    paths = {
+        "pA": [(10, 1, 0), (1, 2, 0), (2, 3, 0), (3, 31, 0)],
+        "pB": [(11, 1, 0), (1, 2, 0), (2, 20, 0)],
+        "pC": [(21, 2, 0), (2, 3, 0), (3, 30, 0)],
+        "pA2": [(1, 2, 0), (2, 3, 0), (3, 4, 0), (4, 40, 0)],
+        "pB2": [(1, 2, 0), (2, 3, 0), (3, 4, 0), (4, 40, 0)],
+        "pC2": [(1, 2, 0), (2, 3, 0), (3, 4, 0), (4, 40, 0)],
+    }
+    routes = ["A", "B", "C"]
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in routes]),
+        trips=pd.DataFrame([
+            {"route_id": "A", "trip_id": "tA1", "shape_id": "pA"},
+            {"route_id": "B", "trip_id": "tB1", "shape_id": "pB"},
+            {"route_id": "C", "trip_id": "tC1", "shape_id": "pC"},
+            {"route_id": "A", "trip_id": "tA2", "shape_id": "pA2"},
+            {"route_id": "B", "trip_id": "tB2", "shape_id": "pB2"},
+            {"route_id": "C", "trip_id": "tC2", "shape_id": "pC2"},
+        ]),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    tg = TransitGraph(G, paths, schedule)
+    cfg = _make_config(routes)
+    obj = sort_routes(tg.graph, cfg)
+
+    e12 = fullEdge((1, (1, 2, 0)))
+    seq12 = tg.graph.edges[e12]["sequence"]
+    assert set(seq12) == {"A", "B", "C"}
+    assert len(seq12) == 3
+    # Conflicting branch preferences force >= 1 crossing; LOP keeps total order acyclic.
+    assert obj == pytest.approx(1.5)
+
+
+def test_sort_routes_junction_deduplication_and_calibrated_weights():
+    """Junction penalties use calibrated 2x deduplicated weights (angled=2.25 vs straight=3.25)."""
+    # Lollipop loop 1--2, 2--3--4--2: stem (1,2) meets straight arm (2,3) at 180 deg and angled arm (2,4) at 90 deg.
+    coords = {1: (0.0, 0.0), 2: (100.0, 0.0), 3: (200.0, 0.0), 4: (100.0, 100.0)}
+    G = nx.MultiDiGraph()
+    for nid, (x, y) in coords.items():
+        G.add_node(nid, x=x, y=y)
+    for u, v in ((1, 2), (2, 3), (3, 4), (4, 2)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        G.add_edge(v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False)
+
+    paths = {
+        "in_s": [(1, 2, 0), (2, 3, 0), (3, 4, 0)],
+        "out_s": [(4, 2, 0), (2, 1, 0)],
+    }
+    routes = ["A", "B"]
+    trips_rows, st_rows = [], []
+    for r in routes:
+        trips_rows.append({"route_id": r, "trip_id": f"{r}_in", "shape_id": "in_s", "block_id": f"b_{r}"})
+        trips_rows.append({"route_id": r, "trip_id": f"{r}_out", "shape_id": "out_s", "block_id": f"b_{r}"})
+        st_rows.append({"trip_id": f"{r}_in", "arrival_time": "08:00:00", "departure_time": "08:00:00"})
+        st_rows.append({"trip_id": f"{r}_out", "arrival_time": "08:15:00", "departure_time": "08:15:00"})
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in routes]),
+        trips=pd.DataFrame(trips_rows),
+        stop_times=pd.DataFrame(st_rows),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    tg = TransitGraph(G, paths, schedule)
+    n12 = (2, (1, 2, 0))
+    n23 = (2, (2, 3, 0))
+    n24 = (2, (2, 4, 0))
+
+    cfg = _make_config(routes)
+    obj = sort_routes(tg.graph, cfg)
+
+    # Crossing must land on the 90-deg junction n12<->n24 (cost 2.0 + 0.25 = 2.25) plus 0.5 branch term.
+    assert _junction_crossing_count(tg.graph, n12, n23) == 0
+    assert _junction_crossing_count(tg.graph, n12, n24) == 1
+    assert obj == pytest.approx(2.75)
+
+
+def test_sort_routes_single_route_edges_bypass_milp():
+    """Single-route edges get populated directly without creating MILP chain variables."""
+    coords = {1: (0.0, 0.0), 2: (100.0, 0.0), 3: (200.0, 0.0)}
+    G = nx.MultiDiGraph()
+    for nid, (x, y) in coords.items():
+        G.add_node(nid, x=x, y=y)
+    for u, v in ((1, 2), (2, 3)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        G.add_edge(v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False)
+
+    paths = {"sA": [(1, 2, 0), (2, 3, 0)]}
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": "A", "route_color": "336699"}]),
+        trips=pd.DataFrame([{"route_id": "A", "trip_id": "tA", "shape_id": "sA"}]),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    tg = TransitGraph(G, paths, schedule)
+    cfg = _make_config(["A"])
+    obj = sort_routes(tg.graph, cfg)
+    assert obj == 0.0
+    assert tg.graph.edges[fullEdge((1, (1, 2, 0)))]["sequence"] == ["A"]
+    assert tg.graph.edges[fullEdge((2, (2, 3, 0)))]["sequence"] == ["A"]
