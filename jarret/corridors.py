@@ -9,7 +9,7 @@ from pulp import LpProblem, LpVariable, PULP_CBC_CMD, lpSum, value as lpvalue
 from shapely.geometry import LineString, Point
 
 from .config import RouteStyleRule, StyleConfig
-from .util import firstNode, fullEdge, getDirection
+from .util import firstNode, fullEdge, getDirection, tangent_at_dist as _tangent_at_dist
 
 
 def resolve_route_styles(
@@ -98,20 +98,6 @@ def _densify_coords(coords, max_seg=25.0):
         else:
             out.append(b)
     return out
-
-
-def _tangent_at_dist(geom, dist):
-    """Return unit tangent vector of *geom* at arc-length *dist*."""
-    eps = min(2.0, geom.length * 0.1)
-    d0 = max(0.0, dist - eps)
-    d1 = min(geom.length, dist + eps)
-    if d1 - d0 < 1e-6:
-        return np.array([1.0, 0.0])
-    p0 = np.array(geom.interpolate(d0).coords[0])
-    p1 = np.array(geom.interpolate(d1).coords[0])
-    v = p1 - p0
-    n = float(np.linalg.norm(v))
-    return v / n if n > 1e-9 else np.array([1.0, 0.0])
 
 
 def sort_routes(graph, route_colors, config: LayoutConfig, time_limit=30):

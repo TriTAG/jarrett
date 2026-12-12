@@ -8,37 +8,12 @@ from shapely.ops import linemerge, substring
 
 from .config import StationMarkerStyle
 from .stations import StationCatalog, StationRecord
-from .util import fullEdge, utm_projector_for_schedule as make_utm_projector
-
-
-def _cubic_bezier_points(p0, p1, p2, p3, steps=10):
-    """Sample a cubic Bezier curve from p0 to p3 with control points p1, p2."""
-    p0 = np.asarray(p0, dtype=float)
-    p1 = np.asarray(p1, dtype=float)
-    p2 = np.asarray(p2, dtype=float)
-    p3 = np.asarray(p3, dtype=float)
-    ts = np.linspace(0.0, 1.0, steps + 1)
-    return [
-        ((1 - t) ** 3) * p0
-        + 3 * ((1 - t) ** 2) * t * p1
-        + 3 * (1 - t) * (t ** 2) * p2
-        + (t ** 3) * p3
-        for t in ts
-    ]
-
-
-def _tangent_at_dist(geom, dist):
-    """Return unit tangent vector of *geom* at arc-length *dist*."""
-    eps = min(2.0, geom.length * 0.1)
-    d0 = max(0.0, dist - eps)
-    d1 = min(geom.length, dist + eps)
-    if d1 - d0 < 1e-6:
-        return np.array([1.0, 0.0])
-    p0 = np.array(geom.interpolate(d0).coords[0])
-    p1 = np.array(geom.interpolate(d1).coords[0])
-    v = p1 - p0
-    n = float(np.linalg.norm(v))
-    return v / n if n > 1e-9 else np.array([1.0, 0.0])
+from .util import (
+    cubic_bezier_points as _cubic_bezier_points,
+    fullEdge,
+    tangent_at_dist as _tangent_at_dist,
+    utm_projector_for_schedule as make_utm_projector,
+)
 
 
 def _transect_signed_distance(transect, geom, p0, n):

@@ -6,7 +6,7 @@ import shapely
 from shapely.geometry import LineString
 
 from .corridors import LayoutConfig, junction_route_pairs
-from .util import firstNode, fullEdge, intersection
+from .util import cubic_bezier_points, firstNode, fullEdge, intersection
 
 
 def _cross2d(a, b):
@@ -34,21 +34,6 @@ def split_polyline_midpoint(pts):
             return first, second
         acc += slen
     return arr, arr
-
-
-def cubic_bezier_points(p0, p1, p2, p3, steps=10):
-    """Sample a cubic Bézier curve from *p0* to *p3* with control points *p1*, *p2*."""
-    ts = np.linspace(0.0, 1.0, steps + 1)
-    pts = []
-    for t in ts:
-        u = 1.0 - t
-        pts.append(
-            (u ** 3) * p0
-            + 3.0 * (u ** 2) * t * p1
-            + 3.0 * u * (t ** 2) * p2
-            + (t ** 3) * p3
-        )
-    return pts
 
 
 def build_junction_points(ptA, dA, ptB, dB, radius, right, angle, max_angle):
