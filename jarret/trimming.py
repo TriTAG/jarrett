@@ -160,6 +160,46 @@ def apply_edge_collapses(graph, to_kill):
         touched.update([A, B, *orderA, *orderB])
 
 
+def _pair_radii_for_junction(graph, node_a, node_b, junc_edge, sin_ab, raw_pairs, base_r):
+    """Return per-pair concentric corner radii ``{(rA, rB): radius}``, falling back to *base_r*."""
+    edge_a = graph.edges[fullEdge(node_a)]
+    edge_b = graph.edges[fullEdge(node_b)]
+    seq_a = list(edge_a.get("sequence") or ())
+    seq_b = list(edge_b.get("sequence") or ())
+    if not seq_a or not seq_b or abs(sin_ab) <= 1e-12:
+        return {pair: base_r for pair in raw_pairs}
+    if firstNode(node_a) == firstNode(node_b):
+        seq_b.reverse()
+    right = sin_ab > 0
+    if right and firstNode(node_a) or not right and not firstNode(node_a):
+        seq_a.reverse()
+        seq_b.reverse()
+    ra_set = {rA for rA, _ in raw_pairs}
+    rb_set = {rB for _, rB in raw_pairs}
+    routes_a = [r for r in seq_a if r in ra_set]
+    routes_b = [r for r in seq_b if r in rb_set]
+    if not routes_a or not routes_b:
+        return {pair: base_r for pair in raw_pairs}
+    offsets_a = edge_a.get("offsets", {})
+    offsets_b = edge_b.get("offsets", {})
+    if routes_a[0] not in offsets_a or routes_b[0] not in offsets_b:
+        return {pair: base_r for pair in raw_pairs}
+    offset_a0 = offsets_a[routes_a[0]]
+    offset_b0 = offsets_b[routes_b[0]]
+    idx_a = {r: i for i, r in enumerate(routes_a)}
+    idx_b = {r: i for i, r in enumerate(routes_b)}
+    return {
+        (rA, rB): (
+            junction_curve_radius(
+                edge_a, edge_b, offset_a0, offset_b0, idx_a, idx_b, raw_pairs, rA, rB, base_r
+            )
+            if rA in idx_a and rB in idx_b
+            else base_r
+        )
+        for rA, rB in raw_pairs
+    }
+
+
 def calc_edge_trim(graph, A, current_edge, config: LayoutConfig):
     """Compute the required setback trim at corridor endpoint *A*."""
     T = np.array([[0, 1], [-1, 0]])
@@ -168,32 +208,42 @@ def calc_edge_trim(graph, A, current_edge, config: LayoutConfig):
     graph.nodes[A]["dir"] = dA
     for other in graph.nodes[A]["order"]:
         if (A, other) in graph.edges:
+            junc_edge = graph.edges[A, other]
             other_edge = graph.edges[fullEdge(other)]
-            for rA, rO, _ in junction_route_pairs(graph.edges[A, other], A, other):
-                if rA not in current_edge["offsets"] or rO not in other_edge["offsets"]:
-                    continue
+            raw_pairs = [
+                (rA, rO)
+                for rA, rO, _ in junction_route_pairs(junc_edge, A, other)
+                if rA in current_edge["offsets"] and rO in other_edge["offsets"]
+            ]
+            if not raw_pairs:
+                continue
+            endO, dO = getDirection(other_edge["geom"], firstNode(other))
+            cosAO = np.dot(dA, dO)
+            sinAO = _cross2d(dA, dO)
+            angle = np.arctan2(abs(sinAO), cosAO)
+            junc_edge["angle"] = angle
+            base_r = config.min_radius + junc_edge.get("extra_radius", 0.0)
+            pair_radii = _pair_radii_for_junction(
+                graph, A, other, junc_edge, sinAO, raw_pairs, base_r
+            )
+            for rA, rO in raw_pairs:
                 offsetA = (
                     current_edge["offsets"][rA]
                     if firstNode(A)
                     else -current_edge["offsets"][rA]
                 )
                 pA = endA + offsetA * np.dot(dA, T)
-
-                endO, dO = getDirection(other_edge["geom"], firstNode(other))
                 offsetO = (
                     other_edge["offsets"][rO]
                     if firstNode(other)
                     else -other_edge["offsets"][rO]
                 )
                 pO = endO + offsetO * np.dot(dO, T)
-                cosAO = np.dot(dA, dO)
-                sinAO = _cross2d(dA, dO)
-                angle = np.arctan2(abs(sinAO), cosAO)
-                graph.edges[A, other]["angle"] = angle
                 use_straight_trim = np.sin(config.max_angle) > np.sin(angle)
                 if not use_straight_trim:
                     tAO2 = abs(sinAO) / max(1 + cosAO, 1e-300)
-                    setback = config.min_radius / tAO2
+                    radius = pair_radii[(rA, rO)]
+                    setback = radius / tAO2
                     adjustment = _cross2d(pO - pA, dO) / sinAO
                     other_adjustment = _cross2d(pO - pA, dA) / sinAO
                     if cosAO < -0.85 and (
@@ -481,7 +531,8 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
                 continue
             cur_extra_r = graph.edges[junc_edge].get("extra_radius", 0.0)
             delta_r = deficit / apex_factor
-            target_extra_r = min(60.0, cur_extra_r + delta_r)
+            max_extra_r = max(60.0, 2.0 * config.min_radius)
+            target_extra_r = min(max_extra_r, cur_extra_r + delta_r)
 
             tan_half = math.tan(angle / 2.0)
             for w, opp in ((u, v), (v, u)):
@@ -632,7 +683,8 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
 
 def resolve_corner_overshoots(graph, config: LayoutConfig):
     """Increase trims when post-trim simplification sharpens a corner and causes inner routes to overshoot."""
-    for _ in range(2):
+    max_overshoot = max(50.0, 2.0 * config.min_radius)
+    for _ in range(4):
         node_points, node_dirs, _ = _trimmed_offset_snapshot(graph, config)
         extra_trims = {}
         for edge in graph.edges:
@@ -655,14 +707,6 @@ def resolve_corner_overshoots(graph, config: LayoutConfig):
             if abs(tan_half) <= 1e-9:
                 continue
 
-            seqA = list(edgeA["sequence"])
-            seqB = list(edgeB["sequence"])
-            if firstNode(A) == firstNode(B):
-                seqB.reverse()
-            right = sinAB > 0
-            if right and firstNode(A) or not right and not firstNode(A):
-                seqA.reverse()
-                seqB.reverse()
             raw_pairs = [
                 (rA, rB)
                 for rA, rB, _ in junction_route_pairs(current_edge, A, B)
@@ -673,21 +717,12 @@ def resolve_corner_overshoots(graph, config: LayoutConfig):
             ]
             if not raw_pairs:
                 continue
-            rA_set = {rA for rA, _ in raw_pairs}
-            rB_set = {rB for _, rB in raw_pairs}
-            routesA = [r for r in seqA if r in rA_set]
-            routesB = [r for r in seqB if r in rB_set]
-            if not routesA or not routesB:
-                continue
-            offsetA0 = edgeA["offsets"][routesA[0]]
-            offsetB0 = edgeB["offsets"][routesB[0]]
             base_r = config.min_radius + current_edge.get("extra_radius", 0.0)
-            idxA = {r: i for i, r in enumerate(routesA)}
-            idxB = {r: i for i, r in enumerate(routesB)}
+            pair_radii = _pair_radii_for_junction(
+                graph, A, B, current_edge, sinAB, raw_pairs, base_r
+            )
             for rA, rB in raw_pairs:
-                radius = junction_curve_radius(
-                    edgeA, edgeB, offsetA0, offsetB0, idxA, idxB, raw_pairs, rA, rB, base_r
-                )
+                radius = pair_radii[(rA, rB)]
                 setback = radius / tan_half
                 if abs(setback - radius) / radius > 1.0:
                     continue
@@ -702,9 +737,9 @@ def resolve_corner_overshoots(graph, config: LayoutConfig):
                 overB = float(np.dot(endB - ptB, dB))
                 if cosAB < -0.85 and min(overA, overB) < -config.min_radius:
                     continue
-                if 0.5 < overA <= 50.0:
+                if 0.5 < overA <= max_overshoot:
                     extra_trims[A] = max(extra_trims.get(A, 0.0), overA + 1.0)
-                if 0.5 < overB <= 50.0:
+                if 0.5 < overB <= max_overshoot:
                     extra_trims[B] = max(extra_trims.get(B, 0.0), overB + 1.0)
 
         if not extra_trims:
@@ -776,7 +811,8 @@ def balance_t_stub_radii(graph, config: LayoutConfig):
             else (j_end, small_leg)
         )
         cur_extra_r = graph.edges[junc_edge].get("extra_radius", 0.0)
-        target_extra_r = min(50.0, max(cur_extra_r, 0.7 * width_diff))
+        max_extra_r = max(50.0, 2.0 * config.min_radius)
+        target_extra_r = min(max_extra_r, max(cur_extra_r, 0.7 * width_diff))
         if target_extra_r <= cur_extra_r + 1.0:
             continue
 
