@@ -5,7 +5,7 @@ import numpy as np
 from shapely.geometry import Point, LineString
 import networkx as nx
 from .config import StyleConfig
-from .corridors import LayoutConfig, layout_corridors, resolve_route_styles
+from .corridors import LayoutConfig, layout_corridors
 from .gtfs import (
     get_route_colors,
     get_route_metadata,
@@ -69,7 +69,6 @@ class SimpleMap():
             else set()
         )
         route_meta = get_route_metadata(self.schedule)
-        route_widths, self.route_colors = resolve_route_styles(route_meta, style)
         self.utm = make_utm_projector(self.schedule)
         self.station_catalog = StationCatalog.from_schedule(
             self.schedule,
@@ -79,30 +78,23 @@ class SimpleMap():
             directional_suffix_pattern=directionalSuffixPattern,
         )
         bb = get_stop_bounding_box(self.schedule)
-        latitude = (bb[0] + bb[2]) / 2.
-        self.pixelSize = (156543.03392 * math.cos(latitude * math.pi / 180.) /
-                          (2. ** style.zoom))
-        self.thickness = style.thickness
-        self.spacing = style.spacing
-        self.totalThickness = (style.thickness + style.spacing) * self.pixelSize
-        self.minRadius = style.min_radius
-        self.maxAngle = np.deg2rad(style.max_angle)
-        self.config = LayoutConfig(
-            thickness=style.thickness,
-            spacing=style.spacing,
-            pixel_size=self.pixelSize,
-            min_radius=style.min_radius,
-            max_angle=float(self.maxAngle),
-            route_widths=route_widths,
-        )
+        latitude = (bb[0] + bb[2]) / 2.0
+        self.config = LayoutConfig.from_style(style, route_meta, latitude)
+        self.route_colors = self.config.route_colors
+        self.pixelSize = self.config.pixel_size
+        self.thickness = self.config.thickness
+        self.spacing = self.config.spacing
+        self.totalThickness = self.config.total_thickness
+        self.minRadius = self.config.min_radius
+        self.maxAngle = self.config.max_angle
 
         for edge in self.graph.edges:
             if not self.graph.edges[edge]['junction']:
                 self.graph.edges[edge]['sequence'] = []
                 self.graph.edges[edge]['width'] = 0
-                self.graph.edges[edge]['geom'] = self.graph.edges[edge]['geom'].simplify(self.totalThickness / 2.)
+                self.graph.edges[edge]['geom'] = self.graph.edges[edge]['geom'].simplify(self.config.total_thickness / 2.)
         self._align_along_route_station_terminals()
-        layout_corridors(self.graph, self.route_colors, self.config)
+        layout_corridors(self.graph, self.config)
         trim_and_collapse_edges(self.graph, self.config)
 
     def _align_along_route_station_terminals(self):
@@ -337,14 +329,13 @@ class SimpleMap():
                 self.graph.nodes[B]["points"] = {}
                 node_points[A] = self.graph.nodes[A]["points"]
                 node_points[B] = self.graph.nodes[B]["points"]
-                centreGeom = currentEdge["geom"].simplify(self.totalThickness / 2.0)
+                centreGeom = currentEdge["geom"].simplify(self.config.total_thickness / 2.0)
                 edge_centres[fullEdge(A)] = centreGeom
                 __, self.graph.nodes[A]["dir"] = getDirection(centreGeom, True)
                 __, self.graph.nodes[B]["dir"] = getDirection(centreGeom, False)
                 node_dirs[A] = self.graph.nodes[A]["dir"]
                 node_dirs[B] = self.graph.nodes[B]["dir"]
                 for route in currentEdge["sequence"]:
-                    route_color = self.route_colors.get(route, self.style.fallback_color)
                     offset = currentEdge["offsets"][route]
                     geom = _oriented_offset_curve(centreGeom, offset)
                     self.graph.nodes[A]["points"][route] = geom.coords[0]
@@ -354,7 +345,7 @@ class SimpleMap():
                         RouteStroke(
                             route=route,
                             geometry=geom,
-                            stroke_color="#" + route_color,
+                            stroke_color=self.config.route_hex_color(route),
                             stroke_width=self.config.route_line_thickness(route),
                             stroke_opacity=1,
                         )
@@ -369,8 +360,8 @@ class SimpleMap():
             valid_pts = [pt for pt in info["pts"] if pt[0] < 1e29]
             if len(valid_pts) < 2:
                 continue
-            colorA = self.route_colors.get(rA, self.style.fallback_color)
-            colorB = self.route_colors.get(rB, self.style.fallback_color)
+            colorA = self.config.route_hex_color(rA)
+            colorB = self.config.route_hex_color(rB)
             thickA = self.config.route_line_thickness(rA)
             thickB = self.config.route_line_thickness(rB)
             interline = (rA, rB) if info["is_interline"] else None
@@ -379,7 +370,7 @@ class SimpleMap():
                     JunctionCurve(
                         route=rA,
                         geometry=LineString(valid_pts),
-                        stroke_color="#" + colorA,
+                        stroke_color=colorA,
                         stroke_width=min(thickA, thickB),
                         stroke_opacity=1,
                         angles=filler,
@@ -398,7 +389,7 @@ class SimpleMap():
                         JunctionCurve(
                             route=route,
                             geometry=LineString(half_pts),
-                            stroke_color="#" + col,
+                            stroke_color=col,
                             stroke_width=thick,
                             stroke_opacity=1,
                             angles=filler,
@@ -415,18 +406,12 @@ class SimpleMap():
             edge_centres=edge_centres,
             seg_geoms=seg_geoms,
             junc_curves=junc_curves,
-            route_colors=self.route_colors,
-            line_thickness_fn=lambda _edge, r: self.config.route_line_thickness(r),
-            pixel_size=self.pixelSize,
-            spacing=self.spacing,
-            total_thickness=self.totalThickness,
+            config=self.config,
             station_routes=self.stationRoutes,
             extra_stations=self.extraStations,
             circular_stations=self.circularStations,
             along_route_stations=self.alongRouteStations,
             station_catalog=self.station_catalog,
-            station_marker_style=self.style.station_marker,
-            fallback_color=self.style.fallback_color,
         )
 
     def renderAsJson(self, filename):

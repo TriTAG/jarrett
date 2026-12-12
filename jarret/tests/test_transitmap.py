@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from types import SimpleNamespace
 
 import network_topology as nt
@@ -13,7 +14,7 @@ from shapely.geometry import LineString, Point
 
 from ..audit import audit_geojson_data
 from ..config import RouteStyleRule, StyleConfig
-from ..corridors import LayoutConfig, resolve_route_styles, separate_parallel_corridors
+from ..corridors import LayoutConfig, pixel_size_for_zoom, resolve_route_styles, separate_parallel_corridors
 from ..graph import TransitGraph
 from ..topology import mergeColinearPassthroughs, pruneSpuriousReversals
 from ..junctions import (
@@ -447,6 +448,17 @@ def test_route_style_rules_cascading_widths_and_colors():
     assert colors["7"] == "009900"
     assert colors["201"] == "666666"
     assert colors["6"] == "112233"
+
+    resolved = LayoutConfig.from_style(style, meta, latitude=43.45)
+    assert math.isclose(resolved.pixel_size, pixel_size_for_zoom(43.45, style.zoom))
+    assert math.isclose(resolved.max_angle, math.radians(style.max_angle))
+    assert resolved.route_line_thickness("7") == 7.5
+    assert resolved.route_hex_color("opaque_ion") == "#ff0000"
+    assert resolved.route_hex_color("unknown_route") == "#666666"
+    assert resolved.station_marker == style.station_marker
+
+    zoomed_out = LayoutConfig.from_style(style, meta, latitude=43.45, reference_zoom=13)
+    assert math.isclose(zoomed_out.pixel_size, resolved.pixel_size * 4.0)
 
 
 def test_obtuse_bend_with_offset_shift_does_not_overtrim_one_leg():

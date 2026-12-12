@@ -7,6 +7,7 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import linemerge, substring
 
 from .config import StationMarkerStyle
+from .corridors import LayoutConfig
 from .stations import StationCatalog, StationRecord
 from .util import (
     cubic_bezier_points as _cubic_bezier_points,
@@ -275,7 +276,7 @@ def _trim_dead_end_tail_at_station(line_items, route, tip_pt, poly):
 
 
 def _shift_interline_handoff_to_station(
-    line_items, r_near, r_far, handoff_pt, poly, r_line, route_colors, line_thickness_fn
+    line_items, r_near, r_far, handoff_pt, poly, r_line, config: LayoutConfig
 ):
     """Shift an interline handoff ``r_near <-> r_far`` to meet right inside *poly*."""
     r_indices = [idx for idx, item in enumerate(line_items) if item.route == r_near]
@@ -331,8 +332,8 @@ def _shift_interline_handoff_to_station(
     if split_info is None:
         return False
 
-    far_color = "#" + route_colors.get(r_far, "666666")
-    far_thick = line_thickness_fn(None, r_far)
+    far_color = config.route_hex_color(r_far)
+    far_thick = config.route_line_thickness(r_far)
 
     for idx in chain:
         item = line_items[idx]
@@ -390,10 +391,7 @@ def _build_along_route_station(
     station_catalog: StationCatalog,
     seg_geoms,
     line_items,
-    total_thickness,
-    route_colors,
-    line_thickness_fn,
-    marker_style: StationMarkerStyle | None = None,
+    config: LayoutConfig,
 ):
     """Build a station pill running along the station's route across perpendicular buses."""
     r_parts = [
@@ -503,9 +501,9 @@ def _build_along_route_station(
         s_min_cur, s_max_cur = min(crossings_s), max(crossings_s)
         mean_s = float(np.mean([r_line.project(Point(t[2])) for t in tips_list]))
         if mean_s <= 0.5 * (s_min_cur + s_max_cur):
-            s_tgt = max(0.0, s_min_cur - total_thickness)
+            s_tgt = max(0.0, s_min_cur - config.total_thickness)
         else:
-            s_tgt = min(r_line.length, s_max_cur + total_thickness)
+            s_tgt = min(r_line.length, s_max_cur + config.total_thickness)
         p_tgt = np.array(r_line.interpolate(s_tgt).coords[0], dtype=float)
         t_r = _tangent_at_dist(r_line, s_tgt)
         t_in = np.array([-t_r[1], t_r[0]], dtype=float)
@@ -634,8 +632,7 @@ def _build_along_route_station(
                 handoff_pt,
                 poly,
                 r_line,
-                route_colors,
-                line_thickness_fn,
+                config,
             ):
                 shifted_interlines.add(il_key)
                 hit_routes.add(r_far)
@@ -646,13 +643,13 @@ def _build_along_route_station(
         stop_ids=station.stop_ids,
         station_routes=station.station_routes,
         routes=sorted(hit_routes),
-        style=marker_style or StationMarkerStyle(),
+        style=config.station_marker,
     )
     return marker, removed_indices
 
 
 def _shift_nearby_interlines_to_stations(
-    line_items, stations, route_colors, line_thickness_fn, max_dist=150.0
+    line_items, stations, config: LayoutConfig, max_dist=150.0
 ):
     """Shift nearby interline handoffs into a station pill when one route hits the pill and the other belongs to it."""
     if not line_items or not stations:
@@ -711,8 +708,7 @@ def _shift_nearby_interlines_to_stations(
                     handoff_pt,
                     poly,
                     None,
-                    route_colors,
-                    line_thickness_fn,
+                    config,
                 ):
                     shifted_global.add(il_key)
                     hit_routes.add(r_far)
@@ -721,10 +717,8 @@ def _shift_nearby_interlines_to_stations(
 def _clip_station_dangling_overshoots(
     line_items,
     stations,
-    route_colors,
-    line_thickness_fn,
+    config: LayoutConfig,
     max_overshoot=120.0,
-    fallback_color="666666",
 ):
     """Clip short dead-end route tips past a station pill, or shift nearby interline handoffs into the pill."""
     if not line_items or not stations:
@@ -799,8 +793,8 @@ def _clip_station_dangling_overshoots(
                             RouteStroke(
                                 route=r_other,
                                 geometry=handoff_stub,
-                                stroke_color="#" + route_colors.get(r_other, fallback_color),
-                                stroke_width=line_thickness_fn(None, r_other),
+                                stroke_color=config.route_hex_color(r_other),
+                                stroke_width=config.route_line_thickness(r_other),
                                 stroke_opacity=1,
                             )
                         )
@@ -848,22 +842,19 @@ def assemble_scene(
     edge_centres,
     seg_geoms,
     junc_curves,
-    route_colors,
-    line_thickness_fn,
-    pixel_size,
-    spacing,
-    total_thickness,
+    config: LayoutConfig,
     station_routes=(),
     extra_stations=(),
     circular_stations=frozenset(),
     along_route_stations=frozenset(),
     station_catalog: StationCatalog | None = None,
-    station_marker_style: StationMarkerStyle | None = None,
-    fallback_color: str = "666666",
     max_snap_dist=500.0,
 ):
     """Place Station Markers, shift nearby interlines, and clip dangling overshoots in UTM."""
-    marker_style = station_marker_style or StationMarkerStyle()
+    marker_style = config.station_marker
+    pixel_size = config.pixel_size
+    spacing = config.spacing
+    total_thickness = config.total_thickness
     line_items = list(strokes) + list(junctions)
     station_markers = []
 
@@ -925,7 +916,7 @@ def assemble_scene(
                     seq = ed["sequence"]
                     proj_s = centre_geom.project(cpt)
 
-            max_thick_anchor = max(line_thickness_fn(fe_anchor, r) for r in seq)
+            max_thick_anchor = max(config.route_line_thickness(r) for r in seq)
             base_cap_radius = (max_thick_anchor / 2.0 + spacing) * pixel_size
 
             if station.name.lower() in along_route_stations:
@@ -938,10 +929,7 @@ def assemble_scene(
                     station_catalog,
                     seg_geoms,
                     line_items,
-                    total_thickness,
-                    route_colors,
-                    line_thickness_fn,
-                    marker_style=marker_style,
+                    config,
                 )
                 if along_marker is not None:
                     if removed:
@@ -1089,7 +1077,7 @@ def assemble_scene(
                             continue
                         pt = np.array(g.coords[0 if is_start else -1], dtype=float)
                         signed_d = float(np.dot(pt - p0, n))
-                        thick_px = line_thickness_fn(fe_cur, r)
+                        thick_px = config.route_line_thickness(r)
                         hw = 0.5 * thick_px * pixel_size
                         connected.append((signed_d, hw, thick_px, r))
                 search_radius = max(
@@ -1113,7 +1101,7 @@ def assemble_scene(
                 transect = LineString([p0 - search_radius * n, p0 + search_radius * n])
 
                 for r in seq:
-                    thick_px = line_thickness_fn(fe_anchor, r)
+                    thick_px = config.route_line_thickness(r)
                     hw = 0.5 * thick_px * pixel_size
                     expected_d = float(ed["offsets"][r])
                     g = seg_geoms.get((fe_anchor, r))
@@ -1140,7 +1128,7 @@ def assemble_scene(
                 t2 = _tangent_at_dist(g2, s2)
                 if abs(float(np.dot(t, t2))) < 0.7:
                     continue
-                thick2 = line_thickness_fn(fe2, r2)
+                thick2 = config.route_line_thickness(r2)
                 hw2 = 0.5 * thick2 * pixel_size
                 candidates.append((signed_d, hw2, thick2, r2))
 
@@ -1206,7 +1194,7 @@ def assemble_scene(
                         n_sh = np.array([-t_sh[1], t_sh[0]], dtype=float)
                         offs_sh = [float(ed_sh["offsets"][r]) for r in seq_sh]
                         max_thick = max(
-                            line_thickness_fn(fe_sh, r) for r in seq_sh
+                            config.route_line_thickness(r) for r in seq_sh
                         )
                         cap_radius = (max_thick / 2.0 + spacing) * pixel_size
                         p_start = p_sh + min(offs_sh) * n_sh
@@ -1255,14 +1243,12 @@ def assemble_scene(
             )
 
         _shift_nearby_interlines_to_stations(
-            line_items, station_markers, route_colors, line_thickness_fn
+            line_items, station_markers, config
         )
         _clip_station_dangling_overshoots(
             line_items,
             station_markers,
-            route_colors,
-            line_thickness_fn,
-            fallback_color=fallback_color,
+            config,
         )
 
     final_strokes = [item for item in line_items if isinstance(item, RouteStroke)]

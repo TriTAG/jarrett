@@ -8,7 +8,7 @@ import numpy as np
 from pulp import LpProblem, LpVariable, PULP_CBC_CMD, lpSum, value as lpvalue
 from shapely.geometry import LineString, Point
 
-from .config import RouteStyleRule, StyleConfig
+from .config import RouteStyleRule, StationMarkerStyle, StyleConfig
 from .util import firstNode, fullEdge, getDirection, tangent_at_dist as _tangent_at_dist
 
 
@@ -51,9 +51,14 @@ def resolve_route_styles(
     return widths, colors
 
 
+def pixel_size_for_zoom(latitude: float, reference_zoom: float) -> float:
+    """Return ground metres per 512 px tile pixel at *latitude* and *reference_zoom*."""
+    return 156543.03392 * math.cos(math.radians(latitude)) / (2.0 ** reference_zoom)
+
+
 @dataclass(frozen=True)
 class LayoutConfig:
-    """Visual and geometric parameters shared across the layout stages."""
+    """Resolved visual and geometric parameters shared across all layout and scene stages."""
 
     thickness: float = 3
     spacing: float = 1
@@ -61,6 +66,33 @@ class LayoutConfig:
     min_radius: float = 10
     max_angle: float = math.radians(20.0)
     route_widths: Mapping[str, float] = field(default_factory=dict)
+    route_colors: Mapping[str, str] = field(default_factory=dict)
+    fallback_color: str = "666666"
+    station_marker: StationMarkerStyle = field(default_factory=StationMarkerStyle)
+
+    @classmethod
+    def from_style(
+        cls,
+        style: StyleConfig,
+        route_metadata: Mapping[str, Mapping[str, object]],
+        latitude: float,
+        *,
+        reference_zoom: float | None = None,
+    ) -> "LayoutConfig":
+        """Resolve *style* and *route_metadata* into ground-metre layout parameters."""
+        zoom = style.zoom if reference_zoom is None else reference_zoom
+        route_widths, route_colors = resolve_route_styles(route_metadata, style)
+        return cls(
+            thickness=style.thickness,
+            spacing=style.spacing,
+            pixel_size=pixel_size_for_zoom(latitude, zoom),
+            min_radius=style.min_radius,
+            max_angle=math.radians(style.max_angle),
+            route_widths=route_widths,
+            route_colors=route_colors,
+            fallback_color=style.fallback_color,
+            station_marker=style.station_marker,
+        )
 
     @property
     def total_thickness(self) -> float:
@@ -71,6 +103,14 @@ class LayoutConfig:
 
     def route_total_thickness(self, route) -> float:
         return (self.route_line_thickness(route) + self.spacing) * self.pixel_size
+
+    def route_color(self, route) -> str:
+        """Return resolved hex color (without leading ``#``) for *route*."""
+        return self.route_colors.get(str(route), self.fallback_color)
+
+    def route_hex_color(self, route) -> str:
+        """Return resolved CSS hex color (with leading ``#``) for *route*."""
+        return "#" + self.route_color(route)
 
 
 def junction_route_pairs(junc_edge, nodeA, nodeB):
@@ -100,7 +140,7 @@ def _densify_coords(coords, max_seg=25.0):
     return out
 
 
-def sort_routes(graph, route_colors, config: LayoutConfig, time_limit=30):
+def sort_routes(graph, config: LayoutConfig, time_limit=30):
     """Order routes on every corridor edge via ILP to minimize junction crossings."""
     def edge_string(edge):
         (a, (a, b, i)), (b, (a, b, i)) = edge
@@ -114,7 +154,7 @@ def sort_routes(graph, route_colors, config: LayoutConfig, time_limit=30):
             canon = fullEdge(edge[0])
             routes = [
                 r for r in sorted(current_edge["routes"])
-                if route_colors.get(r, "") != ""
+                if config.route_colors.get(r, "") != ""
             ]
             if len(routes) <= 1:
                 for r in routes:
@@ -535,8 +575,8 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
         )
 
 
-def layout_corridors(graph, route_colors, config: LayoutConfig, time_limit=30):
+def layout_corridors(graph, config: LayoutConfig, time_limit=30):
     """Run full corridor layout: route ordering, transverse offsets, and parallel separation."""
-    sort_routes(graph, route_colors, config, time_limit=time_limit)
+    sort_routes(graph, config, time_limit=time_limit)
     find_offsets(graph, config)
     separate_parallel_corridors(graph, config)
