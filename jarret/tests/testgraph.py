@@ -10,7 +10,15 @@ import pandas as pd
 import pyproj
 from shapely.geometry import LineString
 
-from ..graph import TransitGraph
+from ..graph import (
+    TransitGraph,
+    build_topology_projection,
+    continuing_routes_at_node,
+    interline_key,
+    is_dangling_end,
+    junction_route_pairs,
+    remove_route_from_edge,
+)
 from ..transitmap import SimpleMap
 from ..util import getDirection
 
@@ -75,6 +83,39 @@ class SideTestCase(unittest.TestCase):
             self.assertNotIn('offsets', TG.graph.edges[e])
         self.assertEqual(len(scene1.strokes), len(scene2.strokes))
         self.assertEqual(len(scene1.junctions), len(scene2.junctions))
+
+    def test_half_edge_graph_primitives(self):
+        e1 = (0, 1, 0)
+        e2 = (1, 2, 0)
+        n0, n1a = (0, e1), (1, e1)
+        n1b, n2 = (1, e2), (2, e2)
+        g = nx.Graph()
+        g.add_node(n0, order=[])
+        g.add_node(n1a, order=[n1b])
+        g.add_node(n1b, order=[n1a])
+        g.add_node(n2, order=[])
+        g.add_edge(n0, n1a, junction=False, routes={'7': [('t1', 1)], '8': [('t2', 1)]},
+                   geom=LineString([(0.0, 0.0), (100.0, 0.0)]))
+        g.add_edge(n1b, n2, junction=False, routes={'7': [('t1', 1)], '12': [('t3', 1)]},
+                   geom=LineString([(100.0, 0.0), (200.0, 0.0)]))
+        il_k = interline_key(n1a, '8', n1b, '12')
+        self.assertEqual(il_k, interline_key(n1b, '12', n1a, '8'))
+        g.add_edge(n1a, n1b, junction=True, routes={'7': [('t1', 1)]}, interlines={il_k: 1})
+
+        pairs = list(junction_route_pairs(g.edges[n1a, n1b], n1a, n1b))
+        self.assertIn(('7', '7', False), pairs)
+        self.assertIn(('8', '12', True), pairs)
+        self.assertEqual(continuing_routes_at_node(g, n1a, ['7', '8']), {'7', '8'})
+        self.assertTrue(is_dangling_end(g, '7', n0))
+        self.assertFalse(is_dangling_end(g, '8', n1a))
+
+        topo_g, pos = build_topology_projection(g)
+        self.assertEqual(set(topo_g.nodes), {0, 1, 2})
+        self.assertEqual(pos[1], (100.0, 0.0))
+
+        remove_route_from_edge(g, '7', (n0, n1a))
+        self.assertNotIn('7', g.edges[n0, n1a]['routes'])
+        self.assertNotIn('7', g.edges[n1a, n1b]['routes'])
 
     def test_Render(self):
         TG = TransitGraph(self.G, self.paths, self.schedule)

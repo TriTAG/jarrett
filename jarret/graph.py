@@ -1,7 +1,8 @@
 import copy
-import networkx as nx
 import math
 from itertools import combinations, cycle
+import networkx as nx
+import numpy as np
 import pandas as pd
 from .gtfs import get_trip_start_times, resolve_route_ids
 from .util import edgeKey, firstNode, fullEdge, getDirection
@@ -665,3 +666,199 @@ class TransitGraph():
 
                 used.add(end_arr)
                 used.add(end_dep)
+
+
+def align_along_route_station_terminals(graph, station_catalog, along_route_stations):
+    """Align nearby bus terminals/interlines to the crossing hub of along-route stations.
+
+    Running this before route ordering and offset calculation keeps the bus
+    corridor width constant (preventing stair-step jogs) when a terminating bus
+    route overshoots (e.g. route 30), stops short (e.g. route 9), or hands off
+    an interline down the road (e.g. 19<->13 along Transit Plaza Road at UW).
+    """
+    if not along_route_stations or station_catalog is None or not station_catalog.stations:
+        return
+
+    along_names = {str(name).strip().lower() for name in along_route_stations if str(name).strip()}
+    if not along_names:
+        return
+
+    target_stations = [
+        st
+        for st in station_catalog.stations
+        if st.from_station_routes and st.name.lower() in along_names
+    ]
+    if not target_stations:
+        return
+
+    topo_g, raw_pos = build_topology_projection(graph)
+    pos = {u: np.array(pt, dtype=float) for u, pt in raw_pos.items()}
+
+    def _sp_edges(sp):
+        edges = []
+        for a, b in zip(sp[:-1], sp[1:]):
+            best_k = min(topo_g[a][b], key=lambda k: topo_g[a][b][k]["length"])
+            edges.append(topo_g[a][b][best_k]["fe"])
+        return edges
+
+    def _node_on(fe, topo_id):
+        return fe[0] if fe[0][0] == topo_id else fe[1]
+
+    for station in target_stations:
+        st_pt = np.array([station.x, station.y], dtype=float)
+        sroutes = set(station.station_routes)
+        gtfs_connecting = station_catalog.connecting_routes_for(station, max_dist=250.0)
+        connecting_bus = gtfs_connecting - sroutes
+        if not connecting_bus:
+            continue
+
+        # Find closest topology node incident to both a station route and a connecting bus route.
+        hub_topo = None
+        hub_dist = 100.0
+        for u, p_u in pos.items():
+            d = float(np.linalg.norm(p_u - st_pt))
+            if d >= hub_dist:
+                continue
+            inc_routes = set()
+            for _, _, edata in topo_g.edges(u, data=True):
+                inc_routes.update(graph.edges[edata["fe"]]["routes"].keys())
+            if (inc_routes & sroutes) and (inc_routes & connecting_bus):
+                hub_topo = u
+                hub_dist = d
+        if hub_topo is None:
+            continue
+
+        # 1. Align dangling terminals of connecting_bus routes to hub_topo.
+        dangling = []
+        for edge in list(graph.edges):
+            if graph.edges[edge]["junction"]:
+                continue
+            fe = fullEdge(edge[0])
+            rts = list(graph.edges[fe]["routes"].keys())
+            for node in fe:
+                u = node[0]
+                if u == hub_topo or u not in pos:
+                    continue
+                if float(np.linalg.norm(pos[u] - pos[hub_topo])) > 250.0:
+                    continue
+                cont = continuing_routes_at_node(graph, node, rts)
+                for r in set(rts) - cont:
+                    if r in connecting_bus:
+                        dangling.append((r, u, fe))
+
+        for r, d_topo, fe_d in dangling:
+            if r not in graph.edges[fe_d]["routes"]:
+                continue
+            try:
+                sp = nx.shortest_path(topo_g, d_topo, hub_topo, weight="length")
+                sp_len = nx.shortest_path_length(topo_g, d_topo, hub_topo, weight="length")
+            except nx.NetworkXNoPath:
+                continue
+            if sp_len > 250.0 or len(sp) < 2:
+                continue
+            edges_sp = _sp_edges(sp)
+
+            if fe_d == edges_sp[0]:
+                # Overshoot tail: r runs along all edges_sp from hub_topo to d_topo.
+                if not all(r in graph.edges[fe]["routes"] for fe in edges_sp):
+                    continue
+                # Ensure r doesn't branch off at intermediate nodes.
+                branched = False
+                for idx_m in range(1, len(sp) - 1):
+                    vm = sp[idx_m]
+                    n_prev = _node_on(edges_sp[idx_m - 1], vm)
+                    n_next = _node_on(edges_sp[idx_m], vm)
+                    for n_cur, n_keep in ((n_prev, n_next), (n_next, n_prev)):
+                        for nbr in graph.nodes[n_cur].get("order", ()):
+                            if nbr != n_keep and (n_cur, nbr) in graph.edges:
+                                if r in graph.edges[n_cur, nbr]["routes"]:
+                                    branched = True
+                if branched:
+                    continue
+                for fe in edges_sp:
+                    remove_route_from_edge(graph, r, fe)
+            else:
+                # Short-stop: r does not yet run on any edge in edges_sp.
+                if any(r in graph.edges[fe]["routes"] for fe in edges_sp):
+                    continue
+                synth = f"align_{r}_{hub_topo}"
+                prev_node = _node_on(fe_d, d_topo)
+                for idx_e, fe in enumerate(edges_sp):
+                    u_a, u_b = sp[idx_e], sp[idx_e + 1]
+                    n_in = _node_on(fe, u_a)
+                    n_out = _node_on(fe, u_b)
+                    direction = 1 if n_in == fe[0] else -1
+                    graph.edges[fe]["routes"].setdefault(r, []).append((synth, direction))
+                    if (prev_node, n_in) in graph.edges:
+                        jdir = 1 if prev_node[1] < n_in[1] else -1
+                        graph.edges[prev_node, n_in]["routes"].setdefault(r, []).append(
+                            (synth, jdir)
+                        )
+                    prev_node = n_out
+
+        # 2. Shift nearby interline handoffs (e.g. 19<->13) along the corridor to hub_topo.
+        handoffs = []
+        for edge in list(graph.edges):
+            jdata = graph.edges[edge]
+            if not jdata.get("junction") or not jdata.get("interlines"):
+                continue
+            h_topo = edge[0][0]
+            if h_topo == hub_topo or h_topo not in pos:
+                continue
+            if float(np.linalg.norm(pos[h_topo] - pos[hub_topo])) > 250.0:
+                continue
+            for il_key, cnt in list(jdata["interlines"].items()):
+                (n1, r1), (n2, r2) = il_key
+                if r1 in connecting_bus and r2 in connecting_bus and r1 != r2:
+                    handoffs.append((h_topo, edge, il_key, n1, r1, n2, r2, cnt))
+
+        for h_topo, j_edge, il_key, n1, r1, n2, r2, cnt in handoffs:
+            try:
+                sp = nx.shortest_path(topo_g, h_topo, hub_topo, weight="length")
+                sp_len = nx.shortest_path_length(topo_g, h_topo, hub_topo, weight="length")
+            except nx.NetworkXNoPath:
+                continue
+            if sp_len > 250.0 or len(sp) < 2:
+                continue
+            edges_sp = _sp_edges(sp)
+            fe_first = edges_sp[0]
+            if fullEdge(n1) == fe_first:
+                r_near, n_near, r_far, n_far = r1, n1, r2, n2
+            elif fullEdge(n2) == fe_first:
+                r_near, n_near, r_far, n_far = r2, n2, r1, n1
+            else:
+                continue
+            if not all(r_near in graph.edges[fe]["routes"] for fe in edges_sp):
+                continue
+            if any(r_far in graph.edges[fe]["routes"] for fe in edges_sp):
+                continue
+
+            # Replace old interline at h_topo with continuous r_far junction.
+            graph.edges[j_edge]["interlines"].pop(il_key, None)
+            jdir = 1 if n_far[1] < n_near[1] else -1
+            graph.edges[j_edge]["routes"].setdefault(r_far, []).append(
+                (f"align_il_{r_far}_{r_near}", jdir)
+            )
+
+            # Move r_near -> r_far along edges_sp and their intermediate junctions.
+            for idx_e, fe in enumerate(edges_sp):
+                trips = graph.edges[fe]["routes"].pop(r_near, [])
+                graph.edges[fe]["routes"].setdefault(r_far, []).extend(trips)
+                if idx_e + 1 < len(edges_sp):
+                    vm = sp[idx_e + 1]
+                    na = _node_on(fe, vm)
+                    nb = _node_on(edges_sp[idx_e + 1], vm)
+                    if (na, nb) in graph.edges:
+                        jtrips = graph.edges[na, nb]["routes"].pop(r_near, [])
+                        graph.edges[na, nb]["routes"].setdefault(r_far, []).extend(jtrips)
+
+            # At hub_topo, convert r_near's through-junction into an r_far<->r_near interline.
+            hub_in = _node_on(edges_sp[-1], hub_topo)
+            for nbr in graph.nodes[hub_in].get("order", ()):
+                if (hub_in, nbr) not in graph.edges:
+                    continue
+                junc_h = graph.edges[hub_in, nbr]
+                if r_near in junc_h["routes"]:
+                    junc_h["routes"].pop(r_near, None)
+                    il_new = interline_key(hub_in, r_far, nbr, r_near)
+                    junc_h.setdefault("interlines", {})[il_new] = cnt
