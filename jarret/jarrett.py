@@ -281,6 +281,27 @@ def resolve_runtime_config(
     return cfg
 
 
+class _LegacyTopologyUnpickler(pickle.Unpickler):
+    """Unpickler that aliases removed network_topology cache classes."""
+
+    def find_class(self, module: str, name: str):
+        try:
+            return super().find_class(module, name)
+        except (AttributeError, ModuleNotFoundError):
+            if module == "network_topology.match" and name == "SequenceCache":
+                return dict
+            raise
+
+
+def _load_topology_cache(path: str | os.PathLike[str]):
+    """Load cached `(G, shapePaths)` and drop stale matcher caches if present."""
+    with open(path, "rb") as fp:
+        G, shape_paths = _LegacyTopologyUnpickler(fp).load()
+    if hasattr(G, "graph") and isinstance(G.graph, dict):
+        G.graph.pop("path_cache", None)
+    return G, shape_paths
+
+
 def main(argv=None):
     """Run the GTFS -> topology -> SimpleMap GeoJSON generation pipeline."""
     args = parse_args(argv)
@@ -330,8 +351,7 @@ def main(argv=None):
         with open(cfg.cache.topology_file, "wb") as fp:
             pickle.dump((G, shapePaths), fp)
     else:
-        with open(cfg.cache.topology_file, "rb") as fp:
-            G, shapePaths = pickle.load(fp)
+        G, shapePaths = _load_topology_cache(cfg.cache.topology_file)
 
     G, shapePaths = normalize_topology(
         G,
