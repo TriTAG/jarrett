@@ -755,6 +755,10 @@
       const data = await geoRes.json();
       state.lastMtime = meta.mtime;
       applyLoadedGeoJSON(data, meta.name, meta.size_bytes, fitBounds);
+      if (state.issues.length) {
+        renderIssueList();
+        renderIssuesLayer();
+      }
 
       if (!silent) {
         showToast(`Loaded ${meta.name} (${data.features.length.toLocaleString()} features)`);
@@ -1127,11 +1131,21 @@
     }
   }
 
+  function issueMatchesCurrentMap(issue) {
+    const currentKeys = new Set(
+      [state.currentMapId, state.currentConfig, state.currentGeojson].filter(Boolean)
+    );
+    if (!currentKeys.size) return true;
+    const issueKeys = [issue.map, issue.config, issue.geojson].filter(Boolean);
+    return issueKeys.some((k) => currentKeys.has(k));
+  }
+
   function hasActiveIssueFilters() {
     return Boolean(
       els.issueSearchInput.value.trim() ||
       els.issueStatusFilter.value ||
-      els.issueMapFilter.value ||
+      (els.issueMapFilter.value && els.issueMapFilter.value !== "__current__") ||
+      els.issueMapFilter.value === "" ||
       els.issueClassificationFilter.value ||
       els.issueGithubFilter.value
     );
@@ -1149,7 +1163,7 @@
         return false;
       }
       if (mapFilter === "__current__") {
-        if (state.currentMapId && issue.map !== state.currentMapId) return false;
+        if (!issueMatchesCurrentMap(issue)) return false;
       } else if (mapFilter && issue.map !== mapFilter) {
         return false;
       }
@@ -1190,13 +1204,13 @@
     ).sort(naturalSort);
 
     els.issueMapFilter.innerHTML = "";
-    const optAllMaps = document.createElement("option");
-    optAllMaps.value = "";
-    optAllMaps.textContent = "All maps";
     const optCurrentMap = document.createElement("option");
     optCurrentMap.value = "__current__";
     optCurrentMap.textContent = "Current map";
-    els.issueMapFilter.append(optAllMaps, optCurrentMap);
+    const optAllMaps = document.createElement("option");
+    optAllMaps.value = "";
+    optAllMaps.textContent = "All maps";
+    els.issueMapFilter.append(optCurrentMap, optAllMaps);
 
     for (const m of mapValues) {
       const opt = document.createElement("option");
@@ -1206,6 +1220,8 @@
     }
     if ([...els.issueMapFilter.options].some((o) => o.value === prevMap)) {
       els.issueMapFilter.value = prevMap;
+    } else {
+      els.issueMapFilter.value = "__current__";
     }
 
     const prevCls = els.issueClassificationFilter.value;
@@ -1280,7 +1296,7 @@
   function renderIssueList() {
     const filtered = getFilteredIssues();
     const total = state.issues.length;
-    els.issuesTabCount.textContent = String(total);
+    els.issuesTabCount.textContent = String(filtered.length);
     els.issueFilterSummary.textContent =
       filtered.length === total
         ? `${total} ${total === 1 ? "issue" : "issues"}`
@@ -1532,7 +1548,7 @@
   els.clearIssueFiltersBtn.addEventListener("click", () => {
     els.issueSearchInput.value = "";
     els.issueStatusFilter.value = "";
-    els.issueMapFilter.value = "";
+    els.issueMapFilter.value = "__current__";
     els.issueClassificationFilter.value = "";
     els.issueGithubFilter.value = "";
     onIssueFilterChange();
