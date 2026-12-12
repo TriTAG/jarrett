@@ -43,3 +43,11 @@ _Avoid_: Station feature, station badge, stop polygon
 **Station Catalog**:
 The resolved set of configured transit stations and their nearby connecting-route stops in planar UTM, derived from a GTFS schedule.
 _Avoid_: Stop index, station list, stop cache
+
+**Zoom Band**:
+A contiguous MapLibre zoom range rendered from a single **Map Scene** laid out at its **Reference Zoom**.
+_Avoid_: Zoom tier, zoom bucket, LOD level, scale level
+
+**Reference Zoom**:
+The per-band nominal MapLibre 512 px zoom level used to convert pixel stroke widths and lane spacing into ground metres when laying out a **Zoom Band**'s **Map Scene**.
+_Avoid_: Base zoom, layout zoom, target zoom, nominal zoom
