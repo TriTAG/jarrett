@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from ..config import (
+    DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN,
     ConfigError,
     JarrettConfig,
     RoundaboutFilter,
@@ -118,6 +119,25 @@ def test_strict_validation_rejects_unknown_keys_and_bad_values():
 
     with pytest.raises(ConfigError, match="Invalid regex"):
         parse_config({"stations": {"directional_suffix_pattern": "["}})
+
+    with pytest.raises(ConfigError, match="Invalid regex"):
+        parse_config({"stations": {"connecting_bus_suffix_pattern": "["}})
+
+    with pytest.raises(ConfigError, match="Expected a string"):
+        parse_config({"stations": {"connecting_bus_suffix_pattern": 123}})
+
+
+def test_connecting_bus_suffix_pattern_default_and_override():
+    default_cfg = parse_config({})
+    assert (
+        default_cfg.stations.connecting_bus_suffix_pattern
+        == DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN
+    )
+
+    custom_cfg = parse_config(
+        {"stations": {"connecting_bus_suffix_pattern": r"\s+Shuttle\s*$"}}
+    )
+    assert custom_cfg.stations.connecting_bus_suffix_pattern == r"\s+Shuttle\s*$"
 
     with pytest.raises(ConfigError, match="2-element list"):
         parse_config({"graph": {"manual_interlines": [["301"]]}})

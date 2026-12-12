@@ -149,6 +149,7 @@ Controls which transit stations are discovered in the GTFS feed (the **Station C
 | `circular` | `list[str]` | `[]` | Station names (case-insensitive) rendered as a **circular hub** polygon instead of an elongated pill. |
 | `along_route` | `list[str]` | `[]` | Station names (case-insensitive) whose pill is oriented **along** the station's primary route spine across perpendicular connecting bus routes, rather than perpendicular to the corridor. |
 | `directional_suffix_pattern` | `str` | `'\s*[-–]\s*(?:northbound\|southbound\|eastbound\|westbound\|inbound\|outbound)\s*$'` | Case-insensitive regex stripped from GTFS `stop_name` values when grouping directional platforms into a single station. Must be a valid Python regular expression. |
+| `connecting_bus_suffix_pattern` | `str` | `'\s*(?:\(\s*bus\s*\)\|[-–]?\s*(?:GO(?:/UP)?(?:\s+Bus(?:\s+Terminal)?)?\|Bus\s+Terminal\|Terminal(?:\s+\d+)?\|Bus\|GO(?:/UP)?))\s*$'` | Case-insensitive regex stripped from GTFS `stop_name` values when matching nearby connecting bus/terminal/express stops to a station. Must be a valid Python regular expression. |
 
 ```toml
 [stations]

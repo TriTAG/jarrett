@@ -13,6 +13,10 @@ DEFAULT_CONFIG_FILENAME = "jarrett.toml"
 DEFAULT_STATION_DIR_PATTERN = (
     r"\s*[-–]\s*(?:northbound|southbound|eastbound|westbound|inbound|outbound)\s*$"
 )
+DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN = (
+    r"\s*(?:\(\s*bus\s*\)|[-–]?\s*(?:GO(?:/UP)?(?:\s+Bus(?:\s+Terminal)?)?"
+    r"|Bus\s+Terminal|Terminal(?:\s+\d+)?|Bus|GO(?:/UP)?))\s*$"
+)
 _NUMERIC_RANGE_RE = re.compile(r"^(\d+)-(\d+)$")
 _HEX_COLOR_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
 
@@ -164,6 +168,7 @@ class StationsConfig:
     circular: tuple[str, ...] = ()
     along_route: tuple[str, ...] = ()
     directional_suffix_pattern: str = DEFAULT_STATION_DIR_PATTERN
+    connecting_bus_suffix_pattern: str = DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN
 
 
 @dataclass(frozen=True)
@@ -373,22 +378,34 @@ def _parse_graph(raw: Mapping[str, object]) -> GraphConfig:
     return GraphConfig(manual_interlines=tuple(pairs))
 
 
-def _parse_stations(raw: Mapping[str, object]) -> StationsConfig:
-    _check_keys(
-        raw,
-        {"routes", "extra", "circular", "along_route", "directional_suffix_pattern"},
-        "[stations]",
-    )
-    pattern = _expect_str(
-        raw.get("directional_suffix_pattern", DEFAULT_STATION_DIR_PATTERN),
-        "stations.directional_suffix_pattern",
-    )
+def _expect_station_regex(raw: Mapping[str, object], key: str, default: str) -> str:
+    pattern = _expect_str(raw.get(key, default), f"stations.{key}")
     try:
         re.compile(pattern, re.IGNORECASE)
     except re.error as exc:
-        raise ConfigError(
-            f"Invalid regex in stations.directional_suffix_pattern: {exc}"
-        ) from exc
+        raise ConfigError(f"Invalid regex in stations.{key}: {exc}") from exc
+    return pattern
+
+
+def _parse_stations(raw: Mapping[str, object]) -> StationsConfig:
+    _check_keys(
+        raw,
+        {
+            "routes",
+            "extra",
+            "circular",
+            "along_route",
+            "directional_suffix_pattern",
+            "connecting_bus_suffix_pattern",
+        },
+        "[stations]",
+    )
+    dir_pattern = _expect_station_regex(
+        raw, "directional_suffix_pattern", DEFAULT_STATION_DIR_PATTERN
+    )
+    bus_pattern = _expect_station_regex(
+        raw, "connecting_bus_suffix_pattern", DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN
+    )
     return StationsConfig(
         routes=_expect_str_tuple(raw.get("routes", []), "stations.routes"),
         extra=_expect_str_tuple(raw.get("extra", []), "stations.extra"),
@@ -396,7 +413,8 @@ def _parse_stations(raw: Mapping[str, object]) -> StationsConfig:
         along_route=_expect_str_tuple(
             raw.get("along_route", []), "stations.along_route"
         ),
-        directional_suffix_pattern=pattern,
+        directional_suffix_pattern=dir_pattern,
+        connecting_bus_suffix_pattern=bus_pattern,
     )
 
 
