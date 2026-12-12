@@ -22,10 +22,10 @@ gtfs_dir = ".gtfs_cache"
 # large enough to support noticeable rounded curves at a 20 km screen width.
 [topology]
 thickness = 50.0
-min_inner_perimeter = 1200.0
+min_inner_perimeter = 1800.0
 turn_threshold = 15.0
 scope = 200.0
-merge_gap = 120.0
+merge_gap = 220.0
 increment = 250.0
 
 [graph]
