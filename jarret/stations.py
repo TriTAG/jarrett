@@ -10,7 +10,7 @@ from typing import Sequence
 import networkx as nx
 import numpy as np
 
-from .config import DEFAULT_STATION_DIR_PATTERN
+from .config import DEFAULT_STATION_DIR_PATTERN, StationsConfig
 from .gtfs import get_parent_stations, get_route_stops, index_stop_routes, resolve_route_ids
 
 _STATION_DIR_RE = re.compile(DEFAULT_STATION_DIR_PATTERN, re.IGNORECASE)
@@ -118,6 +118,23 @@ class StationCatalog:
 
     stations: tuple[StationRecord, ...]
     _stops_by_key: dict[str, tuple[tuple[float, float, tuple[str, ...]], ...]]
+    _dir_re: re.Pattern[str] = _STATION_DIR_RE
+
+    @classmethod
+    def from_config(
+        cls,
+        schedule,
+        utm_proj,
+        stations: StationsConfig,
+    ) -> StationCatalog:
+        """Build a StationCatalog directly from a ``StationsConfig``."""
+        return cls.from_schedule(
+            schedule,
+            utm_proj,
+            station_routes=stations.routes,
+            extra_stations=stations.extra,
+            directional_suffix_pattern=stations.directional_suffix_pattern,
+        )
 
     @classmethod
     def from_schedule(
@@ -129,10 +146,10 @@ class StationCatalog:
         directional_suffix_pattern: str | re.Pattern[str] | None = None,
     ) -> StationCatalog:
         """Scan *schedule* once to resolve configured stations and index all stops by canonical name."""
-        if not station_routes and not extra_stations:
-            return cls(stations=(), _stops_by_key={})
-
         dir_re = _compile_dir_regex(directional_suffix_pattern)
+        if not station_routes and not extra_stations:
+            return cls(stations=(), _stops_by_key={}, _dir_re=dir_re)
+
         stop_routes = index_stop_routes(schedule, None)
         records: list[StationRecord] = []
 
@@ -182,16 +199,16 @@ class StationCatalog:
         by_key: dict[str, list[tuple[float, float, tuple[str, ...]]]] = {}
         for stop in get_route_stops(schedule, None, stop_routes=stop_routes):
             sx, sy = utm_proj(stop["stop_lon"], stop["stop_lat"])
-            key = canonical_station_key(stop["stop_name"])
+            key = canonical_station_key(stop["stop_name"], dir_re)
             by_key.setdefault(key, []).append(
                 (float(sx), float(sy), tuple(stop["routes"]))
             )
         frozen_by_key = {k: tuple(v) for k, v in by_key.items()}
-        return cls(stations=tuple(records), _stops_by_key=frozen_by_key)
+        return cls(stations=tuple(records), _stops_by_key=frozen_by_key, _dir_re=dir_re)
 
     def connecting_routes_for(self, station: StationRecord, max_dist: float = 250.0) -> set[str]:
         """Return all GTFS routes serving same-name stops within *max_dist* metres of *station*."""
-        key = canonical_station_key(station.name)
+        key = canonical_station_key(station.name, self._dir_re)
         found: set[str] = set()
         for sx, sy, srts in self._stops_by_key.get(key, ()):
             if math.hypot(sx - station.x, sy - station.y) <= max_dist:

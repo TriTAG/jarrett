@@ -866,3 +866,23 @@ directional_suffix_pattern = '\s*\((?:nord|sud)\)\s*$'
     assert cfg.stations.circular == ("Central Station", "King/University")
     assert cfg.stations.along_route == ("University Of Waterloo Station",)
     assert normalize_station_name("Gare Centrale (Nord)", cfg.stations.directional_suffix_pattern) == "Gare Centrale"
+
+    # Custom directional suffix pattern must also be preserved for connecting_routes_for lookup.
+    lat_a, lon_a = _to_wgs84(540000.0, 4810000.0)
+    lat_b, lon_b = _to_wgs84(540020.0, 4810000.0)
+    feed = _make_feed(
+        stops_rows=[
+            {"stop_id": "s_rail", "stop_name": "Gare Centrale (Nord)", "stop_lat": lat_a, "stop_lon": lon_a, "location_type": 0, "parent_station": ""},
+            {"stop_id": "s_bus", "stop_name": "Gare Centrale (Sud)", "stop_lat": lat_b, "stop_lon": lon_b, "location_type": 0, "parent_station": ""},
+        ],
+        route_ids=["301", "7"],
+        trip_stops={"301": ["s_rail"], "7": ["s_bus"]},
+        shapes_by_route={
+            "301": [(539900.0, 4810000.0), (540100.0, 4810000.0)],
+            "7": [(539900.0, 4810000.0), (540100.0, 4810000.0)],
+        },
+    )
+    catalog = StationCatalog.from_config(feed, _UTM17, cfg.stations)
+    assert len(catalog.stations) == 1
+    assert catalog.stations[0].name == "Gare Centrale"
+    assert catalog.connecting_routes_for(catalog.stations[0]) == {"301", "7"}
