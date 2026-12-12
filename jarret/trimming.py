@@ -6,7 +6,8 @@ import numpy as np
 from scipy.interpolate import interp1d
 from shapely.geometry import LineString, Point
 
-from .corridors import LayoutConfig, junction_route_pairs
+from .corridors import LayoutConfig
+from .graph import continuing_routes_at_node, interline_key, junction_route_pairs
 from .junctions import (
     _cross2d,
     are_non_crossing_at_node,
@@ -16,7 +17,6 @@ from .junctions import (
     oriented_offset_curve,
     target_curve_spacing,
 )
-from .scene import _continuing_routes_at_node
 from .util import firstNode, fullEdge, getDirection, intersection
 
 
@@ -122,11 +122,7 @@ def apply_edge_collapses(graph, to_kill):
             for r_endA, r_ab1 in pairsA:
                 for r_ab2, r_endB in pairsB:
                     if r_ab1 == r_ab2 and r_endA != r_endB:
-                        key = (
-                            ((endA, r_endA), (endB, r_endB))
-                            if endA <= endB
-                            else ((endB, r_endB), (endA, r_endA))
-                        )
+                        key = interline_key(endA, r_endA, endB, r_endB)
                         interlines[key] = interlines.get(key, 0) + 1
             if (endA, endB) not in graph.edges:
                 graph.add_edge(
@@ -239,8 +235,8 @@ def run_trim_collapses(graph, config: LayoutConfig):
                 length = current_edge["geom"].length
                 if trimA + trimB > length:
                     ab_routes = set(current_edge["routes"])
-                    contA = _continuing_routes_at_node(graph, A, ab_routes)
-                    contB = _continuing_routes_at_node(graph, B, ab_routes)
+                    contA = continuing_routes_at_node(graph, A, ab_routes)
+                    contB = continuing_routes_at_node(graph, B, ab_routes)
                     termA = ab_routes - contA
                     termB = ab_routes - contB
                     min_keep = min(2.0, 0.1 * length)
@@ -256,8 +252,8 @@ def run_trim_collapses(graph, config: LayoutConfig):
                     ordB = graph.nodes[B].get("order", ())
                     if ordA and ordB and (len(ordA) == 1 or len(ordB) == 1):
                         ab_routes = set(current_edge["routes"])
-                        contA = _continuing_routes_at_node(graph, A, ab_routes)
-                        contB = _continuing_routes_at_node(graph, B, ab_routes)
+                        contA = continuing_routes_at_node(graph, A, ab_routes)
+                        contB = continuing_routes_at_node(graph, B, ab_routes)
                         if ab_routes <= contA and ab_routes <= contB:
                             to_kill.append(edge)
         if not to_kill:

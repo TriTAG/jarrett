@@ -5,7 +5,8 @@ import numpy as np
 import shapely
 from shapely.geometry import LineString
 
-from .corridors import LayoutConfig, junction_route_pairs
+from .corridors import LayoutConfig
+from .graph import junction_route_pairs
 from .util import cubic_bezier_points, firstNode, fullEdge, intersection
 
 

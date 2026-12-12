@@ -9,6 +9,7 @@ from pulp import LpProblem, LpVariable, PULP_CBC_CMD, lpSum, value as lpvalue
 from shapely.geometry import LineString, Point
 
 from .config import RouteStyleRule, StationMarkerStyle, StyleConfig
+from .graph import junction_route_pairs
 from .util import firstNode, fullEdge, getDirection, tangent_at_dist as _tangent_at_dist
 
 
@@ -111,17 +112,6 @@ class LayoutConfig:
     def route_hex_color(self, route) -> str:
         """Return resolved CSS hex color (with leading ``#``) for *route*."""
         return "#" + self.route_color(route)
-
-
-def junction_route_pairs(junc_edge, nodeA, nodeB):
-    """Yield ``(route_on_A, route_on_B, is_interline)`` for a junction edge."""
-    for r in junc_edge.get("routes", ()):
-        yield r, r, False
-    for (n1, r1), (n2, r2) in junc_edge.get("interlines", {}):
-        if n1 == nodeA and n2 == nodeB:
-            yield r1, r2, True
-        elif n1 == nodeB and n2 == nodeA:
-            yield r2, r1, True
 
 
 def _densify_coords(coords, max_seg=25.0):

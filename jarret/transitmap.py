@@ -6,6 +6,7 @@ from shapely.geometry import Point, LineString
 import networkx as nx
 from .config import DEFAULT_STATION_DIR_PATTERN, StationsConfig, StyleConfig
 from .corridors import LayoutConfig, layout_corridors
+from .graph import continuing_routes_at_node
 from .gtfs import (
     get_route_metadata,
     get_stop_bounding_box,
@@ -16,7 +17,6 @@ from .scene import (
     MapScene,
     RouteStroke,
     StationMarker,
-    _continuing_routes_at_node as _scene_continuing_routes_at_node,
     build_scene,
     make_utm_projector,
 )
@@ -314,7 +314,7 @@ class SimpleMap():
 
     def _continuing_routes_at_node(self, node, routes):
         """Return subset of *routes* that continue through any junction incident to *node*."""
-        return _scene_continuing_routes_at_node(self.graph, node, routes)
+        return continuing_routes_at_node(self.graph, node, routes)
 
     def build_scene(self) -> MapScene:
         """Build the planar (UTM) MapScene containing Route Strokes, Junction Curves, and Station Markers."""

@@ -8,6 +8,7 @@ from shapely.ops import linemerge, substring
 
 from .config import StationMarkerStyle, StationsConfig
 from .corridors import LayoutConfig
+from .graph import continuing_routes_at_node
 from .junctions import (
     build_junction_curves,
     oriented_offset_curve,
@@ -41,26 +42,9 @@ def _transect_signed_distance(transect, geom, p0, n):
     return float(np.dot(best_pt - p0, n)), best_pt
 
 
-def _continuing_routes_at_node(graph, node, routes):
-    """Return subset of *routes* that continue through any junction incident to *node*."""
-    rset = set(routes)
-    cont = set()
-    for nbr in graph.nodes[node].get("order", ()):
-        if (node, nbr) not in graph.edges:
-            continue
-        junc = graph.edges[node, nbr]
-        cont.update(rset & set(junc.get("routes", ())))
-        for (n1, r1), (n2, r2) in junc.get("interlines", {}):
-            if n1 == node and r1 in rset:
-                cont.add(r1)
-            elif n2 == node and r2 in rset:
-                cont.add(r2)
-    return cont
-
-
 def _is_dead_end_node(graph, node, routes):
     """Return True if none of *routes* continue through any junction incident to *node*."""
-    return len(_continuing_routes_at_node(graph, node, routes)) == 0
+    return len(continuing_routes_at_node(graph, node, routes)) == 0
 
 
 def _find_head_to_head_hub(
@@ -83,8 +67,8 @@ def _find_head_to_head_hub(
         seq_b = graph.edges[fe_opp]["sequence"]
         if not seq_b:
             continue
-        term_a = set(seq_a) - _continuing_routes_at_node(graph, node, seq_a)
-        term_b = set(seq_b) - _continuing_routes_at_node(graph, nb, seq_b)
+        term_a = set(seq_a) - continuing_routes_at_node(graph, node, seq_a)
+        term_b = set(seq_b) - continuing_routes_at_node(graph, nb, seq_b)
         if not ((term_a & sroutes) or (term_b & sroutes) or (term_a and term_b)):
             continue
 
@@ -443,7 +427,7 @@ def _build_along_route_station(
         fe = fullEdge(edge[0])
         seq = graph.edges[fe]["sequence"]
         for end_idx, node in enumerate(fe):
-            cont = _continuing_routes_at_node(graph, node, seq)
+            cont = continuing_routes_at_node(graph, node, seq)
             for r in set(seq) - cont:
                 if r not in connecting_bus:
                     continue

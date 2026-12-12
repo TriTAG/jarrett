@@ -7,6 +7,76 @@ from .gtfs import get_trip_start_times, resolve_route_ids
 from .util import edgeKey, firstNode, fullEdge, getDirection
 
 
+def interline_key(nodeA, rA, nodeB, rB):
+    """Canonical undirected key for an Interline connection between *(nodeA, rA)* and *(nodeB, rB)*."""
+    if nodeA <= nodeB:
+        return ((nodeA, rA), (nodeB, rB))
+    return ((nodeB, rB), (nodeA, rA))
+
+
+def junction_route_pairs(junc_edge, nodeA, nodeB):
+    """Yield ``(route_on_A, route_on_B, is_interline)`` for a junction edge."""
+    for r in junc_edge.get("routes", ()):
+        yield r, r, False
+    for (n1, r1), (n2, r2) in junc_edge.get("interlines", {}):
+        if n1 == nodeA and n2 == nodeB:
+            yield r1, r2, True
+        elif n1 == nodeB and n2 == nodeA:
+            yield r2, r1, True
+
+
+def continuing_routes_at_node(graph, node, routes):
+    """Return subset of *routes* that continue through any junction incident to *node*."""
+    rset = set(routes)
+    cont = set()
+    for nbr in graph.nodes[node].get("order", ()):
+        if (node, nbr) not in graph.edges:
+            continue
+        junc = graph.edges[node, nbr]
+        cont.update(rset & set(junc.get("routes", ())))
+        for (n1, r1), (n2, r2) in junc.get("interlines", {}):
+            if n1 == node and r1 in rset:
+                cont.add(r1)
+            elif n2 == node and r2 in rset:
+                cont.add(r2)
+    return cont
+
+
+def is_dangling_end(graph, route, end):
+    """Return True if *route* runs on *fullEdge(end)* and has no junction connection at *end*."""
+    fe = fullEdge(end)
+    if route not in graph.edges[fe]["routes"]:
+        return False
+    return route not in continuing_routes_at_node(graph, end, (route,))
+
+
+def remove_route_from_edge(graph, route, fe):
+    """Remove *route* from corridor half-edge pair *fe* and all junctions incident to its endpoints."""
+    A, B = fe
+    graph.edges[A, B]["routes"].pop(route, None)
+    for end in (A, B):
+        for nbr in graph.nodes[end].get("order", ()):
+            if (end, nbr) in graph.edges:
+                graph.edges[end, nbr]["routes"].pop(route, None)
+
+
+def build_topology_projection(graph):
+    """Project non-junction corridor edges into an undirected MultiGraph and endpoint coordinates."""
+    topo_g = nx.MultiGraph()
+    pos = {}
+    for edge in graph.edges:
+        if graph.edges[edge]["junction"]:
+            continue
+        A, B = fullEdge(edge[0])
+        u, ek = A
+        v, _ = B
+        geom = graph.edges[A, B]["geom"]
+        pos[u] = geom.coords[0]
+        pos[v] = geom.coords[-1]
+        topo_g.add_edge(u, v, key=ek[2], ek=ek, fe=(A, B), length=float(geom.length))
+    return topo_g, pos
+
+
 class TransitGraph():
     """Representation of transit routes to help facilitate mapping."""
 
@@ -101,9 +171,7 @@ class TransitGraph():
     @staticmethod
     def _interline_key(nodeA, rA, nodeB, rB):
         """Canonical undirected key for an interline connection between *(nodeA, rA)* and *(nodeB, rB)*."""
-        if nodeA <= nodeB:
-            return ((nodeA, rA), (nodeB, rB))
-        return ((nodeB, rB), (nodeA, rA))
+        return interline_key(nodeA, rA, nodeB, rB)
 
     def _add_interline(self, nodeA, rA, nodeB, rB, count=1):
         """Record an interline link between *(nodeA, rA)* and *(nodeB, rB)* on junction *(nodeA, nodeB)*."""
@@ -113,33 +181,16 @@ class TransitGraph():
         if not junc.get('junction'):
             return
         interlines = junc.setdefault('interlines', {})
-        key = self._interline_key(nodeA, rA, nodeB, rB)
+        key = interline_key(nodeA, rA, nodeB, rB)
         interlines[key] = interlines.get(key, 0) + count
 
     def _is_dangling_end(self, route, end):
         """Return True if *route* runs on *fullEdge(end)* and has no junction connection at *end*."""
-        fe = fullEdge(end)
-        if route not in self.graph.edges[fe]['routes']:
-            return False
-        for nbr in self.graph.nodes[end]['order']:
-            if (end, nbr) not in self.graph.edges:
-                continue
-            junc = self.graph.edges[end, nbr]
-            if route in junc['routes']:
-                return False
-            for (n1, r1), (n2, r2) in junc.get('interlines', {}):
-                if (n1 == end and r1 == route) or (n2 == end and r2 == route):
-                    return False
-        return True
+        return is_dangling_end(self.graph, route, end)
 
     def _remove_route_from_edge(self, route, ek):
         """Remove *route* from topology edge *ek* and all junctions incident to its endpoints."""
-        A, B = (ek[0], ek), (ek[1], ek)
-        self.graph.edges[A, B]['routes'].pop(route, None)
-        for end in (A, B):
-            for nbr in self.graph.nodes[end]['order']:
-                if (end, nbr) in self.graph.edges:
-                    self.graph.edges[end, nbr]['routes'].pop(route, None)
+        remove_route_from_edge(self.graph, route, ((ek[0], ek), (ek[1], ek)))
 
     def _linkInterlines(self, paths, max_dist=120.0, max_gap=80.0):
         """Detect interlined routes with nearby dangling ends and connect them cleanly.
@@ -157,18 +208,7 @@ class TransitGraph():
             return
 
         # Build lightweight undirected topology graph and node coordinates from self.graph.
-        topo_g = nx.MultiGraph()
-        pos = {}
-        for edge in self.graph.edges:
-            if self.graph.edges[edge]['junction']:
-                continue
-            A, B = fullEdge(edge[0])
-            u, ek = A
-            v, _ = B
-            geom = self.graph.edges[A, B]['geom']
-            pos[u] = geom.coords[0]
-            pos[v] = geom.coords[-1]
-            topo_g.add_edge(u, v, key=ek[2], ek=ek, length=geom.length)
+        topo_g, pos = build_topology_projection(self.graph)
 
         # Collect cross-route block transitions and their handoff locations.
         start_times = get_trip_start_times(self.schedule)
@@ -549,14 +589,7 @@ class TransitGraph():
         if not cand_routes:
             return
 
-        topo_g = nx.MultiGraph()
-        for edge in self.graph.edges:
-            if self.graph.edges[edge]['junction']:
-                continue
-            A, B = fullEdge(edge[0])
-            u, ek = A
-            v, _ = B
-            topo_g.add_edge(u, v, key=ek[2], ek=ek, length=self.graph.edges[A, B]['geom'].length)
+        topo_g, _ = build_topology_projection(self.graph)
 
         for r in cand_routes:
             candidates = []
