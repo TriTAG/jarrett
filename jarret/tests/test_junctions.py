@@ -461,3 +461,51 @@ def test_resolve_branch_crossings_bramalea_end_to_end_clearance():
     assert branch_info["ls"].is_simple
     assert _min_polyline_dot(branch_info["pts"]) >= 0.2
     assert branch_info["ls"].distance(main_curves["48"]["ls"]) >= 35.0
+
+
+def test_expand_tortuous_bundle_preserves_nominal_radius_for_sibling_fillet():
+    """Tortuosity expansion must preserve nominal radius so Pass-1 sibling fillets stay compact."""
+    e_s = (1, 2, 0)
+    e_n = (1, 3, 0)
+    e_e = (1, 4, 0)
+    n_s, n_n, n_e = (1, e_s), (1, e_n), (1, e_e)
+    g = nx.Graph()
+    for n in (n_s, n_n, n_e, (2, e_s), (3, e_n), (4, e_e)):
+        g.add_node(n, order=[])
+    g.nodes[n_s]["order"] = [n_e, n_n]
+    g.nodes[n_n]["order"] = [n_s, n_e]
+    g.nodes[n_e]["order"] = [n_n, n_s]
+
+    g.add_edge(n_s, (2, e_s), junction=False, sequence=["10"], offsets={"10": 0.0})
+    g.add_edge(n_n, (3, e_n), junction=False, sequence=["10"], offsets={"10": 0.0})
+    g.add_edge(n_e, (4, e_e), junction=False, sequence=["10"], offsets={"10": 0.0})
+    g.add_edge(n_s, n_n, junction=True, routes={"10": [("t1", 1)]})
+    g.add_edge(n_n, n_e, junction=True, routes={"10": [("t2", 1)]})
+
+    # NNE (+69.4 deg) and ENE (+11.8 deg) form a 57.6 deg interior angle (122.4 deg turn)
+    # with unequal leg setbacks (as from corridor lane offsets), so the N-E curve runs along
+    # the straight S-N sibling before turning and triggers Pass-1 sibling filleting.
+    d_s = np.array([math.cos(math.radians(-110.6)), math.sin(math.radians(-110.6))])
+    d_n = np.array([math.cos(math.radians(69.4)), math.sin(math.radians(69.4))])
+    d_e = np.array([math.cos(math.radians(11.8)), math.sin(math.radians(11.8))])
+
+    node_points = {
+        n_s: {"10": tuple(100.0 * d_s + np.array([2.0, 0.0]))},
+        n_n: {"10": tuple(130.0 * d_n)},
+        n_e: {"10": tuple(100.0 * d_e)},
+    }
+    node_dirs = {n_s: d_s, n_n: d_n, n_e: d_e}
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=3.5, min_radius=10.0, max_angle=math.radians(20.0)
+    )
+
+    curves = build_junction_curves(g, node_points, node_dirs, cfg)
+    turn_key = next(k for k in curves if set(k[0]) == {n_n, n_e})
+    assert abs(curves[turn_key]["radius"] - 10.0) < 1e-6
+
+    resolve_branch_crossings(g, curves, {}, cfg)
+    # After Pass-1 filleting off the straight S-N sibling, the fillet arc should stay compact (~10m)
+    # near the origin rather than inheriting the tortuosity-expanded radius (~55m).
+    pts = [np.asarray(p) for p in curves[turn_key]["pts"]]
+    arc_mid = pts[len(pts) // 2]
+    assert np.linalg.norm(arc_mid) < 25.0

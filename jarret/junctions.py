@@ -425,7 +425,9 @@ def _expand_tortuous_bundle(built, dA, dB, angle, right, max_angle):
         pts, fb = build_junction_points(ptA, dA, ptB, dB, new_r, right, angle, max_angle)
         if pts is None or fb:
             return built
-        expanded.append((rA, rB, is_il, new_r, ptA, ptB, pts, fb))
+        # Keep the nominal concentric radius so Pass-1 sibling filleting does
+        # not inherit the tortuosity-expanded radius when peeling off a straight branch.
+        expanded.append((rA, rB, is_il, radius, ptA, ptB, pts, fb))
     new_max_ratio = max(
         LineString(pts).length / float(np.linalg.norm(ptB - ptA))
         for _, _, _, _, ptA, ptB, pts, _ in expanded
