@@ -557,12 +557,9 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
             if k_a in trial_curves and k_b in trial_curves:
                 ls_a, ls_b = trial_curves[k_a]["ls"], trial_curves[k_b]["ls"]
                 new_gap = ls_a.distance(ls_b)
-                if new_gap > cur_gap + 0.5 and not ls_a.crosses(ls_b):
-                    return True
-                # For non-touching anti-parallel pinches (e.g. opposite-approach turns on a
-                # shared arm that must cross), widening can resolve a long graze into a clean crossing.
-                if cur_gap > 1e-3 and ls_a.crosses(ls_b):
-                    return True
+                # Accept if widening either strictly opens the gap or converts a non-crossing
+                # anti-parallel graze/overlap into a clean transverse crossing.
+                return (new_gap > cur_gap + 0.5) or ls_a.crosses(ls_b)
             return False
 
         for k_widen in candidates:
