@@ -4,7 +4,7 @@ import math
 import numpy as np
 import pyproj
 from shapely.geometry import LineString, Point, Polygon
-from shapely.ops import linemerge, substring
+from shapely.ops import linemerge, nearest_points, substring
 
 from .config import StationMarkerStyle, StationsConfig
 from .corridors import LayoutConfig
@@ -204,27 +204,16 @@ def _line_pts(item):
     return [np.array(c, dtype=float) for c in item.geometry.coords]
 
 
-def _trim_dead_end_tail_at_station(line_items, route, tip_pt, poly):
-    """Trim a route's dead-end tail past *poly* starting from dangling tip *tip_pt*."""
-    r_indices = [idx for idx, item in enumerate(line_items) if item.route == route]
-    if not r_indices:
-        return set()
-
-    pts_by_idx = {idx: _line_pts(line_items[idx]) for idx in r_indices}
-
-    best_start = None
-    for idx, pts in pts_by_idx.items():
-        for end_i, p in ((0, pts[0]), (-1, pts[-1])):
-            d = float(np.linalg.norm(p - tip_pt))
-            if best_start is None or d < best_start[0]:
-                best_start = (d, idx, end_i)
-    if best_start is None or best_start[0] > 5.0:
-        return set()
-
+def _walk_route_chain_to_poly(
+    pts_by_idx, line_items, start_idx, start_end, poly, max_path_len=None
+):
+    """Walk degree-1 segments of one route from *(start_idx, start_end)* back toward *poly*."""
     to_remove = set()
-    cur_idx = best_start[1]
-    cur_tip_end = best_start[2]
+    cur_idx = start_idx
+    cur_tip_end = start_end
     reached_poly = False
+    hit_info = None
+    walked_len = 0.0
 
     while cur_idx is not None:
         pts = pts_by_idx[cur_idx]
@@ -238,9 +227,14 @@ def _trim_dead_end_tail_at_station(line_items, route, tip_pt, poly):
 
         if ls.intersects(poly):
             reached_poly = True
+            hit_info = (cur_idx, cur_tip_end)
             if poly.contains(Point(other_pt)):
                 to_remove.add(cur_idx)
             break
+
+        walked_len += float(ls.length)
+        if max_path_len is not None and walked_len > max_path_len:
+            return set(), None, False
 
         to_remove.add(cur_idx)
 
@@ -261,6 +255,31 @@ def _trim_dead_end_tail_at_station(line_items, route, tip_pt, poly):
             break
         cur_idx, cur_tip_end = nbrs[0]
 
+    return to_remove, hit_info, reached_poly
+
+
+def _trim_dead_end_tail_at_station(line_items, route, tip_pt, poly):
+    """Trim a route's dead-end tail past *poly* starting from dangling tip *tip_pt*."""
+    r_indices = [
+        idx for idx, item in enumerate(line_items) if item is not None and item.route == route
+    ]
+    if not r_indices:
+        return set()
+
+    pts_by_idx = {idx: _line_pts(line_items[idx]) for idx in r_indices}
+
+    best_start = None
+    for idx, pts in pts_by_idx.items():
+        for end_i, p in ((0, pts[0]), (-1, pts[-1])):
+            d = float(np.linalg.norm(p - tip_pt))
+            if best_start is None or d < best_start[0]:
+                best_start = (d, idx, end_i)
+    if best_start is None or best_start[0] > 5.0:
+        return set()
+
+    to_remove, _, reached_poly = _walk_route_chain_to_poly(
+        pts_by_idx, line_items, best_start[1], best_start[2], poly
+    )
     if not reached_poly or len(to_remove) >= len(r_indices):
         return set()
     return to_remove
@@ -385,10 +404,14 @@ def _build_along_route_station(
     config: LayoutConfig,
 ):
     """Build a station pill running along the station's route across perpendicular buses."""
+    scale_dist = max(150.0, 7.0 * config.total_thickness)
+    conn_dist = max(250.0, 7.0 * config.total_thickness)
+    curve_tip_dist = max(80.0, 3.0 * config.total_thickness)
+
     r_parts = [
         item.geometry
         for item in line_items
-        if item.route in sroutes and item.geometry.distance(cpt) <= 150.0
+        if item.route in sroutes and item.geometry.distance(cpt) <= scale_dist
     ]
     if not r_parts:
         return None, set()
@@ -399,7 +422,7 @@ def _build_along_route_station(
     else:
         r_line = merged
 
-    gtfs_connecting = station_catalog.connecting_routes_for(station, max_dist=250.0)
+    gtfs_connecting = station_catalog.connecting_routes_for(station, max_dist=conn_dist)
     connecting_bus = gtfs_connecting - sroutes
 
     crossings_s = []
@@ -409,7 +432,7 @@ def _build_along_route_station(
         if r not in connecting_bus:
             continue
         ls = item.geometry
-        if ls.distance(cpt) > 150.0 or not ls.intersects(r_line):
+        if ls.distance(cpt) > scale_dist or not ls.intersects(r_line):
             continue
         inter = ls.intersection(r_line)
         if inter.geom_type == "Point":
@@ -435,7 +458,7 @@ def _build_along_route_station(
                 if g is None:
                     continue
                 tip = np.array(g.coords[0 if end_idx == 0 else -1], dtype=float)
-                if float(np.linalg.norm(tip - np.array([cpt.x, cpt.y]))) <= 250.0:
+                if float(np.linalg.norm(tip - np.array([cpt.x, cpt.y]))) <= conn_dist:
                     dangling_tips.append((r, fe, end_idx, tip, g))
 
     extended_routes = set()
@@ -453,7 +476,7 @@ def _build_along_route_station(
         if d_len < 1e-6:
             continue
         d_out = d_vec / d_len
-        ray = LineString([tip, tip + 150.0 * d_out])
+        ray = LineString([tip, tip + scale_dist * d_out])
         pt_hit = None
         if ray.intersects(r_line):
             inter = ray.intersection(r_line)
@@ -465,7 +488,7 @@ def _build_along_route_station(
                     key=lambda q: float(np.linalg.norm(q - tip)),
                 )
         if pt_hit is None:
-            if r_line.distance(Point(tip)) <= 80.0:
+            if r_line.distance(Point(tip)) <= curve_tip_dist:
                 curved_dangling.setdefault(r, []).append((fe, end_idx, tip, d_out, g))
             continue
 
@@ -578,22 +601,55 @@ def _build_along_route_station(
         removed_indices.update(cand)
 
     shifted_interlines = set()
+    _shift_matching_interlines_for_poly(
+        line_items,
+        poly,
+        r_line,
+        connecting_bus,
+        hit_routes,
+        shifted_interlines,
+        cpt,
+        scale_dist,
+        config,
+    )
+
+    marker = _make_station_marker(
+        name=station.name,
+        polygon=poly,
+        stop_ids=station.stop_ids,
+        station_routes=station.station_routes,
+        routes=sorted(hit_routes),
+        style=config.station_marker,
+    )
+    return marker, removed_indices
+
+
+def _shift_matching_interlines_for_poly(
+    line_items,
+    poly,
+    r_line,
+    target_routes,
+    hit_routes,
+    shifted_global,
+    dist_ref,
+    max_dist: float,
+    config: LayoutConfig,
+) -> None:
+    """Shift interline handoffs near *dist_ref* into *poly* for matching *target_routes*."""
     for item in list(line_items):
         if not isinstance(item, JunctionCurve) or item.interline is None:
             continue
         r1, r2 = item.interline
         il_key = tuple(sorted((r1, r2)))
-        if il_key in shifted_interlines:
+        if il_key in shifted_global:
             continue
-        if r1 in hit_routes and r2 in connecting_bus and r2 not in hit_routes:
+        if r1 in hit_routes and r2 in target_routes and r2 not in hit_routes:
             r_near, r_far = r1, r2
-        elif r2 in hit_routes and r1 in connecting_bus and r1 not in hit_routes:
+        elif r2 in hit_routes and r1 in target_routes and r1 not in hit_routes:
             r_near, r_far = r2, r1
         else:
             continue
-        if item.geometry.distance(cpt) > 150.0:
-            continue
-        if item.route != r_near:
+        if item.route != r_near or item.geometry.distance(dist_ref) > max_dist:
             continue
         f_pts = _line_pts(item)
         handoff_pt = None
@@ -615,28 +671,17 @@ def _build_along_route_station(
                     break
             if handoff_pt is not None:
                 break
-        if handoff_pt is not None:
-            if _shift_interline_handoff_to_station(
-                line_items,
-                r_near,
-                r_far,
-                handoff_pt,
-                poly,
-                r_line,
-                config,
-            ):
-                shifted_interlines.add(il_key)
-                hit_routes.add(r_far)
-
-    marker = _make_station_marker(
-        name=station.name,
-        polygon=poly,
-        stop_ids=station.stop_ids,
-        station_routes=station.station_routes,
-        routes=sorted(hit_routes),
-        style=config.station_marker,
-    )
-    return marker, removed_indices
+        if handoff_pt is not None and _shift_interline_handoff_to_station(
+            line_items,
+            r_near,
+            r_far,
+            handoff_pt,
+            poly,
+            r_line,
+            config,
+        ):
+            shifted_global.add(il_key)
+            hit_routes.add(r_far)
 
 
 def _shift_nearby_interlines_to_stations(
@@ -653,56 +698,195 @@ def _shift_nearby_interlines_to_stations(
         hit_routes = {
             item.route for item in line_items if item.geometry.intersects(poly)
         }
+        _shift_matching_interlines_for_poly(
+            line_items,
+            poly,
+            None,
+            st_routes,
+            hit_routes,
+            shifted_global,
+            poly,
+            max_dist,
+            config,
+        )
 
-        for item in list(line_items):
-            if not isinstance(item, JunctionCurve) or item.interline is None:
+
+def _outward_tip_dir(pts, end_i):
+    """Return unit tangent pointing outward from *pts* at *end_i* (0 or -1), or None."""
+    seq = pts if end_i == 0 else list(reversed(pts))
+    p_tip = seq[0]
+    for p_prev in seq[1:]:
+        d = p_tip - p_prev
+        n = float(np.linalg.norm(d))
+        if n > 1e-6:
+            return d / n
+    return None
+
+
+def _clip_segment_at_poly(ls, poly, end_i):
+    """Split *ls* at its intersection centroid with *poly*, returning ``(clipped, stub)``."""
+    inter = ls.intersection(poly)
+    if inter.is_empty:
+        return None, None
+    s_mid = float(ls.project(inter.centroid))
+    if end_i == 0 and s_mid < ls.length - 1e-3:
+        clipped = substring(ls, s_mid, ls.length)
+        stub = substring(ls, 0.0, s_mid) if s_mid > 1e-3 else None
+        return clipped, stub
+    if end_i == -1 and s_mid > 1e-3:
+        clipped = substring(ls, 0.0, s_mid)
+        stub = substring(ls, s_mid, ls.length) if s_mid < ls.length - 1e-3 else None
+        return clipped, stub
+    return None, None
+
+
+def _dangling_tip_other_hits(by_route, route, idx, p_tip, removed_indices=()):
+    """Return ``(is_dangling_in_route, other_hits)`` for segment endpoint *p_tip*."""
+    segs = by_route.get(route, ())
+    for idx2, pts2, _ in segs:
+        if idx2 != idx and idx2 not in removed_indices and (
+            float(np.linalg.norm(pts2[0] - p_tip)) <= 1.0
+            or float(np.linalg.norm(pts2[-1] - p_tip)) <= 1.0
+        ):
+            return False, []
+    other_hits = [
+        (r2, idx2)
+        for r2, segs2 in by_route.items()
+        if r2 != route
+        for idx2, pts2, _ in segs2
+        if idx2 not in removed_indices
+        and (
+            float(np.linalg.norm(pts2[0] - p_tip)) <= 1.0
+            or float(np.linalg.norm(pts2[-1] - p_tip)) <= 1.0
+        )
+    ]
+    return True, other_hits
+
+
+def _adjacent_terminating_bus_lines(
+    graph, edge_centres, seg_geoms, exclude_edges, adj_bus_routes, center_pt, max_dist
+):
+    """Return ``(route, geom)`` pairs for *adj_bus_routes* whose tip ends near *center_pt*."""
+    if not adj_bus_routes:
+        return []
+    hits = []
+    seen = set()
+    for edge in graph.edges:
+        if graph.edges[edge]["junction"]:
+            continue
+        fe_adj = fullEdge(edge[0])
+        if fe_adj in exclude_edges or fe_adj in seen:
+            continue
+        seen.add(fe_adj)
+        seq_adj = graph.edges[fe_adj]["sequence"]
+        cand_routes = set(seq_adj) & adj_bus_routes
+        if not cand_routes:
+            continue
+        cg_adj = edge_centres.get(fe_adj)
+        if cg_adj is None:
+            continue
+        for end_idx, node_adj in enumerate(fe_adj):
+            term_routes = cand_routes - continuing_routes_at_node(
+                graph, node_adj, seq_adj
+            )
+            if not term_routes:
                 continue
-            r1, r2 = item.interline
-            il_key = tuple(sorted((r1, r2)))
-            if il_key in shifted_global:
+            tip_pt = Point(cg_adj.coords[0 if end_idx == 0 else -1])
+            if tip_pt.distance(center_pt) <= max_dist:
+                for r in term_routes:
+                    g_adj = seg_geoms.get((fe_adj, r))
+                    if g_adj is not None:
+                        hits.append((r, g_adj))
+    return hits
+
+
+def _snap_station_dangling_tips(
+    line_items,
+    stations,
+    gtfs_connecting_by_station,
+    config: LayoutConfig,
+    max_snap_gap: float,
+):
+    """Extend short-stopping GTFS-connected dangling bus tips cleanly into their station pill."""
+    if not line_items or not stations:
+        return
+
+    by_route = {}
+    for idx, item in enumerate(line_items):
+        pts = _line_pts(item)
+        if len(pts) < 2:
+            continue
+        by_route.setdefault(item.route, []).append((idx, pts, item.geometry))
+
+    for st in stations:
+        poly = st.polygon
+        wanted = gtfs_connecting_by_station.get(st.name, set()) | set(st.station_routes)
+        if not wanted:
+            continue
+        cap_radius = (config.thickness / 2.0 + config.spacing) * config.pixel_size
+        cen = np.array([poly.centroid.x, poly.centroid.y], dtype=float)
+
+        for r in sorted(wanted):
+            segs = by_route.get(r, ())
+            if not segs or any(ls.intersects(poly) for _, _, ls in segs):
                 continue
-            if r1 in hit_routes and r2 in st_routes and r2 not in hit_routes:
-                r_near, r_far = r1, r2
-            elif r2 in hit_routes and r1 in st_routes and r1 not in hit_routes:
-                r_near, r_far = r2, r1
+
+            best = None
+            for pos_i, (idx, pts, ls) in enumerate(segs):
+                for end_i, p_tip in ((0, pts[0]), (-1, pts[-1])):
+                    if poly.contains(Point(p_tip)):
+                        continue
+                    is_dangling, other_hits = _dangling_tip_other_hits(
+                        by_route, r, idx, p_tip
+                    )
+                    # Never pull an interline handoff endpoint into a station pill.
+                    if not is_dangling or other_hits:
+                        continue
+                    d_poly = float(poly.distance(Point(p_tip)))
+                    if 0.0 < d_poly <= max_snap_gap:
+                        if best is None or d_poly < best[0]:
+                            best = (d_poly, pos_i, idx, pts, end_i, p_tip)
+
+            if best is None:
+                continue
+
+            _, pos_i, idx, pts, end_i, p_tip = best
+            edge_geom = nearest_points(poly.boundary, Point(p_tip))[0]
+            p_edge = np.array([edge_geom.x, edge_geom.y], dtype=float)
+            in_vec = cen - p_edge
+            in_len = float(np.linalg.norm(in_vec))
+            penetration = min(0.5 * in_len, max(2.0, 0.25 * cap_radius))
+            p_target = (
+                p_edge + (penetration / in_len) * in_vec if in_len > 1e-6 else p_edge
+            )
+
+            delta = p_target - p_tip
+            chord = float(np.linalg.norm(delta))
+            if chord <= 1e-3:
+                continue
+            dir_to_target = delta / chord
+            d_out = _outward_tip_dir(pts, end_i)
+            if d_out is not None and float(np.dot(d_out, dir_to_target)) < 0.90:
+                h = 0.35 * chord
+                bez = _cubic_bezier_points(
+                    p_tip,
+                    p_tip + h * d_out,
+                    p_target - h * dir_to_target,
+                    p_target,
+                    steps=12,
+                )
+                ext_pts = bez[1:]
             else:
-                continue
-            if item.route != r_near:
-                continue
-            if item.geometry.distance(poly) > max_dist:
-                continue
-            f_pts = _line_pts(item)
-            handoff_pt = None
-            for item2 in line_items:
-                if (
-                    item2 is item
-                    or not isinstance(item2, JunctionCurve)
-                    or item2.interline != item.interline
-                    or item2.route != r_far
-                ):
-                    continue
-                f2_pts = _line_pts(item2)
-                for p_a in (f_pts[0], f_pts[-1]):
-                    for p_b in (f2_pts[0], f2_pts[-1]):
-                        if float(np.linalg.norm(p_a - p_b)) <= 1.0:
-                            handoff_pt = p_a
-                            break
-                    if handoff_pt is not None:
-                        break
-                if handoff_pt is not None:
-                    break
-            if handoff_pt is not None:
-                if _shift_interline_handoff_to_station(
-                    line_items,
-                    r_near,
-                    r_far,
-                    handoff_pt,
-                    poly,
-                    None,
-                    config,
-                ):
-                    shifted_global.add(il_key)
-                    hit_routes.add(r_far)
+                ext_pts = [p_target]
+
+            if end_i == 0:
+                new_pts = list(reversed(ext_pts)) + pts
+            else:
+                new_pts = pts + ext_pts
+            new_ls = LineString([(float(p[0]), float(p[1])) for p in new_pts])
+            line_items[idx].geometry = new_ls
+            segs[pos_i] = (idx, new_pts, new_ls)
+            st.routes = sorted(set(st.routes) | {r})
 
 
 def _clip_station_dangling_overshoots(
@@ -722,82 +906,103 @@ def _clip_station_dangling_overshoots(
             continue
         by_route.setdefault(item.route, []).append((idx, pts, item.geometry))
 
+    removed_indices = set()
+
     for st in stations:
         poly = st.polygon
         for r in list(st.routes):
-            segs = by_route.get(r, ())
-            for pos_i, (idx, pts, ls) in enumerate(segs):
-                if not ls.intersects(poly):
+            segs = by_route.get(r, [])
+            pts_by_idx = {idx: pts for idx, pts, _ in segs if idx not in removed_indices}
+            pos_by_idx = {idx: pos_i for pos_i, (idx, _, _) in enumerate(segs)}
+
+            for pos_i, (idx, pts, ls) in enumerate(list(segs)):
+                if idx in removed_indices:
                     continue
                 for end_i, p_tip in ((0, pts[0]), (-1, pts[-1])):
                     if poly.contains(Point(p_tip)):
                         continue
-                    deg = sum(
-                        1
-                        for idx2, pts2, _ in segs
-                        if idx2 != idx
-                        and (
-                            float(np.linalg.norm(pts2[0] - p_tip)) <= 1.0
-                            or float(np.linalg.norm(pts2[-1] - p_tip)) <= 1.0
-                        )
+                    is_dangling, other_hits = _dangling_tip_other_hits(
+                        by_route, r, idx, p_tip, removed_indices
                     )
-                    if deg != 0:
+                    if not is_dangling:
                         continue
                     if poly.distance(Point(p_tip)) > max_overshoot:
                         continue
 
-                    other_hits = []
-                    for r2, segs2 in by_route.items():
-                        if r2 == r:
+                    if ls.intersects(poly):
+                        clipped, handoff_stub = _clip_segment_at_poly(ls, poly, end_i)
+                        if clipped is None:
                             continue
-                        for idx2, pts2, _ in segs2:
-                            if (
-                                float(np.linalg.norm(pts2[0] - p_tip)) <= 1.0
-                                or float(np.linalg.norm(pts2[-1] - p_tip)) <= 1.0
-                            ):
-                                other_hits.append((r2, idx2))
-                    inter = ls.intersection(poly)
-                    if inter.is_empty:
-                        continue
-                    s_mid = float(ls.project(inter.centroid))
-                    if end_i == 0 and s_mid < ls.length - 1e-3:
-                        clipped = substring(ls, s_mid, ls.length)
-                        handoff_stub = substring(ls, 0.0, s_mid) if s_mid > 1e-3 else None
-                    elif end_i == -1 and s_mid > 1e-3:
-                        clipped = substring(ls, 0.0, s_mid)
-                        handoff_stub = (
-                            substring(ls, s_mid, ls.length)
-                            if s_mid < ls.length - 1e-3
-                            else None
-                        )
-                    else:
-                        continue
+
+                        if other_hits:
+                            other_routes = {r2 for r2, _ in other_hits}
+                            if len(other_routes) != 1 or handoff_stub is None:
+                                continue
+                            r_other = next(iter(other_routes))
+                            stub_pts = [
+                                np.array(c, dtype=float) for c in handoff_stub.coords
+                            ]
+                            new_idx = len(line_items)
+                            line_items.append(
+                                RouteStroke(
+                                    route=r_other,
+                                    geometry=handoff_stub,
+                                    stroke_color=config.route_hex_color(r_other),
+                                    stroke_width=config.route_line_thickness(r_other),
+                                    stroke_opacity=1,
+                                )
+                            )
+                            by_route.setdefault(r_other, []).append(
+                                (new_idx, stub_pts, handoff_stub)
+                            )
+                            st.routes = sorted(set(st.routes) | {r_other})
+
+                        new_pts = [np.array(c, dtype=float) for c in clipped.coords]
+                        line_items[idx].geometry = clipped
+                        segs[pos_i] = (idx, new_pts, clipped)
+                        pts_by_idx[idx] = new_pts
+                        break
 
                     if other_hits:
-                        other_routes = {r2 for r2, _ in other_hits}
-                        if len(other_routes) != 1 or handoff_stub is None:
-                            continue
-                        r_other = next(iter(other_routes))
-                        stub_pts = [np.array(c, dtype=float) for c in handoff_stub.coords]
-                        new_idx = len(line_items)
-                        line_items.append(
-                            RouteStroke(
-                                route=r_other,
-                                geometry=handoff_stub,
-                                stroke_color=config.route_hex_color(r_other),
-                                stroke_width=config.route_line_thickness(r_other),
-                                stroke_opacity=1,
-                            )
-                        )
-                        by_route.setdefault(r_other, []).append(
-                            (new_idx, stub_pts, handoff_stub)
-                        )
-                        st.routes = sorted(set(st.routes) | {r_other})
+                        continue
 
-                    new_pts = [np.array(c, dtype=float) for c in clipped.coords]
-                    line_items[idx].geometry = clipped
-                    segs[pos_i] = (idx, new_pts, clipped)
+                    to_remove, hit_info, reached_poly = _walk_route_chain_to_poly(
+                        pts_by_idx,
+                        line_items,
+                        idx,
+                        end_i,
+                        poly,
+                        max_path_len=1.5 * max_overshoot,
+                    )
+                    if not reached_poly or len(to_remove) >= len(pts_by_idx):
+                        continue
+                    if any(
+                        st2 is not st and line_items[k].geometry.intersects(st2.polygon)
+                        for k in to_remove
+                        for st2 in stations
+                    ):
+                        continue
+
+                    removed_indices.update(to_remove)
+                    for k in to_remove:
+                        pts_by_idx.pop(k, None)
+
+                    if hit_info is not None and hit_info[0] not in to_remove:
+                        h_idx, h_end = hit_info
+                        h_ls = line_items[h_idx].geometry
+                        clipped, _ = _clip_segment_at_poly(h_ls, poly, h_end)
+                        if clipped is not None:
+                            new_pts = [np.array(c, dtype=float) for c in clipped.coords]
+                            line_items[h_idx].geometry = clipped
+                            h_pos = pos_by_idx[h_idx]
+                            segs[h_pos] = (h_idx, new_pts, clipped)
+                            pts_by_idx[h_idx] = new_pts
                     break
+
+    if removed_indices:
+        for idx_rm in sorted(removed_indices, reverse=True):
+            if idx_rm < len(line_items):
+                del line_items[idx_rm]
 
 
 def _make_station_marker(
@@ -926,10 +1131,22 @@ def build_scene(
 
     if station_catalog is not None and station_catalog.stations:
         max_adjacent_gap = 1.5 * total_thickness
+        station_search_dist = max(150.0, 6.5 * total_thickness)
+        parallel_bridge_dist = max(75.0, 6.5 * total_thickness)
+        gtfs_conn_dist = max(250.0, 6.5 * total_thickness)
+        overshoot_dist = max(120.0, 6.5 * total_thickness)
+        junc_snap_dist = max(100.0, 4.0 * total_thickness)
+        spur_promo_dist = max(25.0, 1.5 * total_thickness)
+        hub_gap_max = max(40.0, 2.0 * total_thickness)
+        gtfs_connecting_by_station = {}
 
         for station in station_catalog.stations:
             cpt = Point(station.x, station.y)
             sroutes = set(station.station_routes)
+            gtfs_connecting = station_catalog.connecting_routes_for(
+                station, max_dist=gtfs_conn_dist
+            )
+            gtfs_connecting_by_station[station.name] = gtfs_connecting
 
             best = None
             for fe, cgeom in edge_centres.items():
@@ -959,7 +1176,7 @@ def build_scene(
                 best_promo = None
                 for idx, node in enumerate(fe_anchor):
                     d_end = proj_s if idx == 0 else (centre_geom.length - proj_s)
-                    if d_end > 25.0:
+                    if d_end > spur_promo_dist:
                         continue
                     for nb in graph.nodes[node].get("order", ()):
                         fe_nb = fullEdge(nb)
@@ -1008,7 +1225,7 @@ def build_scene(
                         for nb in graph.nodes[node].get("order", ())
                         if fullEdge(nb) in edge_centres
                     ]
-                    if d_end <= 100.0 and len(nbrs) >= 2:
+                    if d_end <= junc_snap_dist and len(nbrs) >= 2:
                         if best_junc is None or d_end < best_junc[0]:
                             best_junc = (d_end, idx, node, nbrs)
 
@@ -1060,6 +1277,18 @@ def build_scene(
                                     inc_lines.append((info["routeB"], info["ls"]))
 
                     center_pt = Point(p_center)
+                    for r, g_adj in _adjacent_terminating_bus_lines(
+                        graph,
+                        edge_centres,
+                        seg_geoms,
+                        arm_edges,
+                        gtfs_connecting - all_arm_routes,
+                        center_pt,
+                        station_search_dist,
+                    ):
+                        inc_lines.append((r, g_adj))
+                        all_arm_routes.add(r)
+
                     route_min_dists = {}
                     for r, ls in inc_lines:
                         if r in all_arm_routes:
@@ -1073,17 +1302,50 @@ def build_scene(
                     )
                     poly = center_pt.buffer(circle_radius, quad_segs=32)
                     connected_routes = sorted(
-                        {r for r, ls in inc_lines if ls.intersects(poly)} | sroutes
+                        {r for r, ls in inc_lines if ls.intersects(poly)}
+                        | {
+                            item.route
+                            for item in line_items
+                            if item.route in gtfs_connecting
+                            and item.geometry.intersects(poly)
+                        }
+                        | sroutes
                     )
                 else:
                     p_center = np.array(
                         centre_geom.interpolate(proj_s).coords[0], dtype=float
                     )
-                    circle_radius = max(
-                        base_cap_radius, 0.5 * ed["width"] + 0.5 * base_cap_radius
+                    center_pt = Point(p_center)
+                    adj_lines = _adjacent_terminating_bus_lines(
+                        graph,
+                        edge_centres,
+                        seg_geoms,
+                        {fe_anchor},
+                        gtfs_connecting - set(seq),
+                        center_pt,
+                        station_search_dist,
                     )
-                    poly = Point(p_center).buffer(circle_radius, quad_segs=32)
-                    connected_routes = sorted(set(seq) | sroutes)
+                    max_adj_dist = max(
+                        (float(g_adj.distance(center_pt)) for _, g_adj in adj_lines),
+                        default=0.0,
+                    )
+
+                    circle_radius = max(
+                        base_cap_radius,
+                        0.5 * ed["width"] + 0.5 * base_cap_radius,
+                        max_adj_dist + 0.5 * base_cap_radius if max_adj_dist > 0 else 0.0,
+                    )
+                    poly = center_pt.buffer(circle_radius, quad_segs=32)
+                    connected_routes = sorted(
+                        set(seq)
+                        | {
+                            item.route
+                            for item in line_items
+                            if item.route in gtfs_connecting
+                            and item.geometry.intersects(poly)
+                        }
+                        | sroutes
+                    )
 
                 station_markers.append(
                     _make_station_marker(
@@ -1100,7 +1362,7 @@ def build_scene(
             margin = min(base_cap_radius, centre_geom.length / 2.0)
             dead_a = _is_dead_end_node(graph, fe_anchor[0], seq)
             dead_b = _is_dead_end_node(graph, fe_anchor[1], seq)
-            dead_snap_max = 150.0
+            dead_snap_max = station_search_dist
             hub = _find_head_to_head_hub(
                 graph,
                 fe_anchor,
@@ -1109,6 +1371,7 @@ def build_scene(
                 sroutes,
                 edge_centres,
                 max_dist=dead_snap_max,
+                max_gap=hub_gap_max,
             )
 
             connected = []
@@ -1158,6 +1421,38 @@ def build_scene(
                 t = _tangent_at_dist(centre_geom, s)
                 n = np.array([-t[1], t[0]], dtype=float)
 
+                # If a single-route continuing edge ends just short of a junction-centered
+                # station (e.g. Brampton), anchor p0 on the rail JunctionCurve at cpt.
+                anchored_on_junc = False
+                if (
+                    len(seq) == 1
+                    and not dead_a
+                    and not dead_b
+                    and ((proj_s <= 1e-3) or (centre_geom.length - proj_s <= 1e-3))
+                ):
+                    end_pt = Point(
+                        centre_geom.coords[0 if proj_s <= 1e-3 else -1]
+                    )
+                    d_anchor_cpt = float(centre_geom.distance(cpt))
+                    best_j_anchor = None
+                    for item in junctions:
+                        if item.route not in sroutes:
+                            continue
+                        d_j = float(item.geometry.distance(cpt))
+                        if (
+                            d_j + 5.0 < d_anchor_cpt
+                            and float(item.geometry.distance(end_pt)) <= 2.0 * total_thickness
+                        ):
+                            if best_j_anchor is None or d_j < best_j_anchor[0]:
+                                best_j_anchor = (d_j, item.geometry)
+                    if best_j_anchor is not None:
+                        _, j_geom = best_j_anchor
+                        s_j = float(j_geom.project(cpt))
+                        p0 = np.array(j_geom.interpolate(s_j).coords[0], dtype=float)
+                        t = _tangent_at_dist(j_geom, s_j)
+                        n = np.array([-t[1], t[0]], dtype=float)
+                        anchored_on_junc = True
+
                 search_radius = max(120.0, ed["width"] + 6.0 * total_thickness)
                 transect = LineString([p0 - search_radius * n, p0 + search_radius * n])
 
@@ -1173,6 +1468,8 @@ def build_scene(
                     )
                     if hit is not None and abs(hit[0] - expected_d) <= 2.0 * total_thickness:
                         signed_d = hit[0]
+                    elif anchored_on_junc:
+                        signed_d = 0.0
                     else:
                         signed_d = expected_d
                     connected.append((signed_d, hw, thick_px, r))
@@ -1224,10 +1521,11 @@ def build_scene(
             p_end = p0 + d_max * n
             connected_routes = sorted({item[3] for item in connected} | sroutes)
 
-            if set(connected_routes) <= sroutes:
-                gtfs_connecting = station_catalog.connecting_routes_for(station, max_dist=250.0)
-                missing_bus = gtfs_connecting - sroutes
-                if missing_bus:
+            missing_bus = gtfs_connecting - set(connected_routes)
+            spine_extra_pts = []
+            if missing_bus:
+                used_shared = False
+                if set(connected_routes) <= sroutes:
                     best_shared = None
                     for fe_sh, cg_sh in edge_centres.items():
                         seq_sh = graph.edges[fe_sh]["sequence"]
@@ -1235,11 +1533,12 @@ def build_scene(
                         if not (sh_set & sroutes) or not (missing_bus <= sh_set):
                             continue
                         d_sh = cg_sh.distance(cpt)
-                        if d_sh <= 150.0:
+                        if d_sh <= station_search_dist:
                             cand = (len(sh_set & missing_bus), -d_sh, fe_sh, cg_sh)
                             if best_shared is None or cand[:2] > best_shared[:2]:
                                 best_shared = cand
                     if best_shared is not None:
+                        used_shared = True
                         _, _, fe_sh, cg_sh = best_shared
                         ed_sh = graph.edges[fe_sh]
                         seq_sh = ed_sh["sequence"]
@@ -1261,36 +1560,173 @@ def build_scene(
                         p_start = p_sh + min(offs_sh) * n_sh
                         p_end = p_sh + max(offs_sh) * n_sh
                         connected_routes = sorted(set(seq_sh) | sroutes)
-                    else:
-                        p0_pt = Point(p0)
+
+                if not used_shared:
+                    bridge_dist = (
+                        station_search_dist
+                        if set(connected_routes) <= sroutes
+                        else parallel_bridge_dist
+                    )
+                    # 1. Bridge any parallel GTFS-connected bus corridors crossing the pill normal.
+                    transect_wide = LineString(
+                        [p0 + (d_min - bridge_dist) * n, p0 + (d_max + bridge_dist) * n]
+                    )
+                    transect_added = []
+                    for item in line_items:
+                        r_b = item.route
+                        if r_b not in missing_bus:
+                            continue
+                        g_b = item.geometry
+                        hit = _transect_signed_distance(transect_wide, g_b, p0, n)
+                        if hit is None:
+                            continue
+                        signed_d, ipt = hit
+                        if signed_d < d_min:
+                            gap_b = d_min - signed_d
+                        elif signed_d > d_max:
+                            gap_b = signed_d - d_max
+                        else:
+                            gap_b = 0.0
+                        if gap_b > bridge_dist:
+                            continue
+                        s_b = g_b.project(Point(ipt))
+                        t2 = _tangent_at_dist(g_b, s_b)
+                        if abs(float(np.dot(t, t2))) < 0.55:
+                            continue
+                        thick_b = config.route_line_thickness(r_b)
+                        hw_b = 0.5 * thick_b * pixel_size
+                        transect_added.append((signed_d, hw_b, thick_b, r_b, g_b))
+
+                    if transect_added:
+                        for signed_d, hw_b, thick_b, r_b, _ in transect_added:
+                            connected.append((signed_d, hw_b, thick_b, r_b))
+                        max_thick = max(item[2] for item in connected)
+                        cap_radius = (max_thick / 2.0 + spacing) * pixel_size
+                        d_min = min(item[0] for item in connected)
+                        d_max = max(item[0] for item in connected)
+                        p_start = p0 + d_min * n
+                        p_end = p0 + d_max * n
+                        connected_routes = sorted(
+                            {item[3] for item in connected} | sroutes
+                        )
+                        missing_bus = gtfs_connecting - set(connected_routes)
+
+                    # 2. Bridge remaining laterally offset parallel bus corridors beside the pill
+                    # (not head-on short-stopping tips or behind/ahead segments along t).
+                    if missing_bus:
+                        dangling_endpoints_by_route = {}
+                        for edge in graph.edges:
+                            if graph.edges[edge]["junction"]:
+                                continue
+                            fe_d = fullEdge(edge[0])
+                            seq_d = graph.edges[fe_d]["sequence"]
+                            for end_idx, node_d in enumerate(fe_d):
+                                cont_d = continuing_routes_at_node(graph, node_d, seq_d)
+                                for r_d in (set(seq_d) - cont_d) & missing_bus:
+                                    g_d = seg_geoms.get((fe_d, r_d))
+                                    if g_d is None:
+                                        continue
+                                    pts_d = _line_pts(RouteStroke(r_d, g_d, "", 1.0))
+                                    tip_d = pts_d[0 if end_idx == 0 else -1]
+                                    d_out = _outward_tip_dir(pts_d, 0 if end_idx == 0 else -1)
+                                    dangling_endpoints_by_route.setdefault(r_d, []).append(
+                                        (tip_d, d_out)
+                                    )
+
+                        pill_geom = (
+                            Point(p0)
+                            if float(np.linalg.norm(p_end - p_start)) < 1e-3
+                            else LineString([p_start, p_end])
+                        )
                         bus_hits = {}
-                        for (fe_b, r_b), g_b in seg_geoms.items():
+                        for item in line_items:
+                            r_b = item.route
                             if r_b not in missing_bus:
                                 continue
-                            d_b = g_b.distance(p0_pt)
-                            if d_b <= 150.0:
-                                pt_b = np.array(
-                                    g_b.interpolate(g_b.project(p0_pt)).coords[0],
-                                    dtype=float,
-                                )
-                                if r_b not in bus_hits or d_b < bus_hits[r_b][0]:
-                                    bus_hits[r_b] = (d_b, pt_b)
+                            g_b = item.geometry
+                            d_b = float(g_b.distance(pill_geom))
+                            if d_b > bridge_dist:
+                                continue
+                            p_ref_pt, pt_b_pt = nearest_points(pill_geom, g_b)
+                            s_b = float(g_b.project(pt_b_pt))
+                            t2 = _tangent_at_dist(g_b, s_b)
+                            if abs(float(np.dot(t, t2))) < 0.55:
+                                continue
+                            pt_b = np.array([pt_b_pt.x, pt_b_pt.y], dtype=float)
+                            p_ref = np.array([p_ref_pt.x, p_ref_pt.y], dtype=float)
+                            delta_b = pt_b - p_ref
+                            along_t = abs(float(np.dot(delta_b, t)))
+                            along_n = abs(float(np.dot(delta_b, n)))
+                            if along_n < along_t:
+                                continue
+                            is_head_on_tip = False
+                            for tip_d, d_out in dangling_endpoints_by_route.get(r_b, ()):
+                                if float(np.linalg.norm(tip_d - pt_b)) <= 10.0 and d_out is not None:
+                                    to_st = p_ref - tip_d
+                                    to_st_len = float(np.linalg.norm(to_st))
+                                    if (
+                                        to_st_len > 1e-6
+                                        and along_t > along_n
+                                        and float(np.dot(d_out, to_st / to_st_len)) > 0.2
+                                    ):
+                                        is_head_on_tip = True
+                                        break
+                            if is_head_on_tip:
+                                continue
+                            if r_b not in bus_hits or d_b < bus_hits[r_b][0]:
+                                bus_hits[r_b] = (d_b, pt_b)
+
                         if bus_hits:
                             _, far_pt = max(
                                 bus_hits.values(), key=lambda item: item[0]
                             )
-                            p_start = p0
-                            p_end = far_pt
+                            if float(np.linalg.norm(p_end - p_start)) < 1e-3:
+                                p_start = p0
+                                p_end = far_pt
+                            elif transect_added and len(connected) == 1 + len(transect_added):
+                                cand_poly = LineString([p0, far_pt]).buffer(
+                                    cap_radius, cap_style=1, quad_segs=32
+                                )
+                                if all(
+                                    g_t.intersects(cand_poly)
+                                    for _, _, _, _, g_t in transect_added
+                                ):
+                                    p_start = p0
+                                    p_end = far_pt
+                                else:
+                                    spine_extra_pts = [far_pt]
+                            else:
+                                spine_extra_pts = [far_pt]
                             connected_routes = sorted(
                                 set(connected_routes) | set(bus_hits)
                             )
 
-            if float(np.linalg.norm(p_end - p_start)) < 1e-3:
-                poly = Point(p_start).buffer(cap_radius, quad_segs=16)
+            if spine_extra_pts:
+                far_pt = spine_extra_pts[0]
+                if float(np.linalg.norm(far_pt - p_start)) < float(
+                    np.linalg.norm(far_pt - p_end)
+                ):
+                    spine_coords = [far_pt, p_start, p_end]
+                else:
+                    spine_coords = [p_start, p_end, far_pt]
+                poly = LineString(spine_coords).buffer(
+                    cap_radius, cap_style=1, quad_segs=32
+                ).convex_hull
+            elif float(np.linalg.norm(p_end - p_start)) < 1e-3:
+                poly = Point(p_start).buffer(cap_radius, quad_segs=32)
             else:
                 poly = LineString([p_start, p_end]).buffer(
-                    cap_radius, cap_style=1, quad_segs=16
+                    cap_radius, cap_style=1, quad_segs=32
                 )
+
+            connected_routes = sorted(
+                set(connected_routes)
+                | {
+                    item.route
+                    for item in line_items
+                    if item.route in gtfs_connecting and item.geometry.intersects(poly)
+                }
+            )
 
             station_markers.append(
                 _make_station_marker(
@@ -1304,12 +1740,20 @@ def build_scene(
             )
 
         _shift_nearby_interlines_to_stations(
-            line_items, station_markers, config
+            line_items, station_markers, config, max_dist=station_search_dist
+        )
+        _snap_station_dangling_tips(
+            line_items,
+            station_markers,
+            gtfs_connecting_by_station,
+            config,
+            max_snap_gap=overshoot_dist,
         )
         _clip_station_dangling_overshoots(
             line_items,
             station_markers,
             config,
+            max_overshoot=overshoot_dist,
         )
 
     final_strokes = [item for item in line_items if isinstance(item, RouteStroke)]

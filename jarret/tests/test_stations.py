@@ -1033,3 +1033,247 @@ connecting_bus_suffix_pattern = '\s+(?:Shuttle|Coach)\s*$'
     catalog = StationCatalog.from_config(feed, _UTM17, cfg.stations)
     assert len(catalog.stations) == 1
     assert catalog.connecting_routes_for(catalog.stations[0]) == {"301", "8"}
+
+
+def _make_direct_bus_station_catalog(
+    station_x: float,
+    station_y: float,
+    bus_stops: list[tuple[str, str, float, float]],
+    station_routes: list[str],
+    trip_stops: dict[str, list[str]],
+):
+    lat_s, lon_s = _to_wgs84(station_x, station_y)
+    stops_rows = [
+        {
+            "stop_id": "s_rail",
+            "stop_name": "Harbour Station GO",
+            "stop_lat": lat_s,
+            "stop_lon": lon_s,
+            "location_type": 0,
+            "parent_station": "",
+        }
+    ]
+    for sid, sname, x, y in bus_stops:
+        lat_b, lon_b = _to_wgs84(x, y)
+        stops_rows.append(
+            {
+                "stop_id": sid,
+                "stop_name": sname,
+                "stop_lat": lat_b,
+                "stop_lon": lon_b,
+                "location_type": 0,
+                "parent_station": "",
+            }
+        )
+    route_ids = list(trip_stops)
+    feed = _make_feed(
+        stops_rows=stops_rows,
+        route_ids=route_ids,
+        trip_stops=trip_stops,
+        shapes_by_route={
+            rid: [(station_x - 100.0, station_y), (station_x + 100.0, station_y)]
+            for rid in route_ids
+        },
+    )
+    return StationCatalog.from_schedule(feed, _UTM17, station_routes=station_routes)
+
+
+def test_wide_parallel_bus_corridor_bridged_when_anchor_has_other_routes_and_large_scale():
+    # total_thickness = 50m -> max_adjacent_gap = 75m, parallel_bridge_dist = 325m.
+    cfg = LayoutConfig(thickness=4.0, spacing=1.0, pixel_size=10.0)
+    g = nx.Graph()
+    for u, v, y0, seq, offs, width in (
+        (0, 1, 4830000.0, ["LW", "12"], {"LW": -25.0, "12": 25.0}, 100.0),
+        (2, 3, 4830240.0, ["18"], {"18": 0.0}, 50.0),
+        (4, 5, 4829600.0, ["99"], {"99": 0.0}, 50.0),
+    ):
+        e = (u, v, 0)
+        g.add_node((u, e), order=[])
+        g.add_node((v, e), order=[])
+        g.add_edge(
+            (u, e),
+            (v, e),
+            junction=False,
+            geom=LineString([(600000.0, y0), (600600.0, y0)]),
+            sequence=seq,
+            offsets=offs,
+            width=width,
+        )
+
+    catalog = _make_direct_bus_station_catalog(
+        600300.0,
+        4830000.0,
+        [("s_bus", "Harbour Station Bus Terminal", 600300.0, 4830200.0)],
+        station_routes=["LW"],
+        trip_stops={"LW": ["s_rail"], "12": ["s_bus"], "18": ["s_bus"], "99": ["s_bus"]},
+    )
+    scene = build_scene(g, cfg, _UTM17, station_catalog=catalog, stations=StationsConfig())
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    # Corridor A already includes "12" (so connected_routes is not <= {"LW"}),
+    # yet parallel "18" at 215m beyond "12" (<= 325m) is bridged while "99" at 375m is not.
+    assert set(st.routes) == {"12", "18", "LW"}
+    assert min(ls.distance(st.polygon) for ls in _scene_route_lines(scene, "18")) == 0.0
+    assert min(ls.distance(st.polygon) for ls in _scene_route_lines(scene, "99")) > 100.0
+
+
+def test_perpendicular_cross_street_not_bridged_past_station_pill():
+    # GRT scale (total_thickness = 14m). N-S rail station at (540200, 4810000);
+    # E-W passing bus route "67" passes perpendicularly 45m north past the stub end.
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=3.5)
+    g = nx.Graph()
+    for u, v, coords, seq, offs, width in (
+        (0, 1, [(540200.0, 4809800.0), (540200.0, 4810000.0)], ["302", "51"], {"302": -7.0, "51": 7.0}, 28.0),
+        (2, 3, [(539900.0, 4810045.0), (540500.0, 4810045.0)], ["67"], {"67": 0.0}, 14.0),
+    ):
+        e = (u, v, 0)
+        g.add_node((u, e), order=[])
+        g.add_node((v, e), order=[])
+        g.add_edge(
+            (u, e),
+            (v, e),
+            junction=False,
+            geom=LineString(coords),
+            sequence=seq,
+            offsets=offs,
+            width=width,
+        )
+
+    catalog = _make_direct_bus_station_catalog(
+        540200.0,
+        4810000.0,
+        [("s_bus", "Harbour Station GO Bus", 540200.0, 4810045.0)],
+        station_routes=["302"],
+        trip_stops={"302": ["s_rail"], "51": ["s_bus"], "67": ["s_bus"]},
+    )
+    scene = build_scene(g, cfg, _UTM17, station_catalog=catalog, stations=StationsConfig())
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    assert set(st.routes) == {"302", "51"}
+    assert "67" not in st.routes
+
+
+def test_circular_station_encompasses_adjacent_terminating_bus_bundle():
+    # 4-way intersection at (540000, 4810000) plus a nearby parallel dead-end bus spur
+    # terminating at (540000, 4810045) carrying GTFS-connected route "21".
+    G = nx.MultiDiGraph()
+    for u, v, p1, p2 in (
+        (1, 2, (539800.0, 4810000.0), (540000.0, 4810000.0)),
+        (2, 3, (540000.0, 4810000.0), (540200.0, 4810000.0)),
+        (4, 2, (540000.0, 4809800.0), (540000.0, 4810000.0)),
+        (2, 5, (540000.0, 4810000.0), (540000.0, 4810200.0)),
+        (6, 7, (539800.0, 4810045.0), (540000.0, 4810045.0)),
+    ):
+        G.add_edge(u, v, key=0, geom=LineString([p1, p2]))
+        G.add_edge(v, u, key=0, geom=LineString([p2, p1]))
+
+    paths = {
+        "s_301": [(1, 2, 0), (2, 3, 0)],
+        "s_7": [(1, 2, 0), (2, 3, 0)],
+        "s_20": [(4, 2, 0), (2, 5, 0)],
+        "s_21": [(6, 7, 0)],
+    }
+    lat_r, lon_r = _to_wgs84(539970.0, 4810000.0)
+    lat_b, lon_b = _to_wgs84(539995.0, 4810045.0)
+    feed = _make_feed(
+        stops_rows=[
+            {"stop_id": "s_rail", "stop_name": "Central Station - Northbound", "stop_lat": lat_r, "stop_lon": lon_r},
+            {"stop_id": "s_bus", "stop_name": "Central Station Bus Terminal", "stop_lat": lat_b, "stop_lon": lon_b},
+        ],
+        route_ids=["301", "7", "20", "21"],
+        trip_stops={"301": ["s_rail"], "7": ["s_rail"], "20": ["s_rail"], "21": ["s_bus"]},
+        shapes_by_route={
+            "301": [(539800.0, 4810000.0), (540200.0, 4810000.0)],
+            "7": [(539800.0, 4810000.0), (540200.0, 4810000.0)],
+            "20": [(540000.0, 4809800.0), (540000.0, 4810200.0)],
+            "21": [(539800.0, 4810045.0), (540000.0, 4810045.0)],
+        },
+    )
+    tg = TransitGraph(G, paths, feed)
+    scene = SimpleMap(tg, stationRoutes=["301"], circularStations=["Central Station"]).build_scene()
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    assert set(st.routes) == {"20", "21", "301", "7"}
+    minx, miny, maxx, maxy = st.polygon.bounds
+    assert abs((maxx - minx) - (maxy - miny)) < 1.0
+    assert min(ls.distance(st.polygon) for ls in _scene_route_lines(scene, "21")) == 0.0
+
+
+def test_short_stopping_dangling_bus_tip_snaps_into_station_pill():
+    # N-S rail at x=540000; GTFS-connected bus "38" stops 90m east head-on;
+    # non-GTFS bus "99" stops 90m west and must NOT be pulled into the station.
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=3.5)
+    g = nx.Graph()
+    for u, v, coords, seq, offs, width in (
+        (0, 1, [(540000.0, 4809800.0), (540000.0, 4810200.0)], ["301"], {"301": 0.0}, 14.0),
+        (2, 3, [(540300.0, 4810000.0), (540090.0, 4810000.0)], ["38"], {"38": 0.0}, 14.0),
+        (4, 5, [(539700.0, 4810000.0), (539910.0, 4810000.0)], ["99"], {"99": 0.0}, 14.0),
+    ):
+        e = (u, v, 0)
+        g.add_node((u, e), order=[])
+        g.add_node((v, e), order=[])
+        g.add_edge(
+            (u, e),
+            (v, e),
+            junction=False,
+            geom=LineString(coords),
+            sequence=seq,
+            offsets=offs,
+            width=width,
+        )
+
+    catalog = _make_direct_bus_station_catalog(
+        540000.0,
+        4810000.0,
+        [("s_bus", "Harbour Station GO Bus", 540050.0, 4810000.0)],
+        station_routes=["301"],
+        trip_stops={"301": ["s_rail"], "38": ["s_bus"]},
+    )
+    scene = build_scene(g, cfg, _UTM17, station_catalog=catalog, stations=StationsConfig())
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    assert set(st.routes) == {"301", "38"}
+    assert min(ls.distance(st.polygon) for ls in _scene_route_lines(scene, "38")) == 0.0
+    assert min(ls.distance(st.polygon) for ls in _scene_route_lines(scene, "99")) > 50.0
+
+
+def test_multi_segment_dead_end_overshoot_clipped_at_station_pill():
+    # Rail "301" and bus "21" share the south approach through the station at (540000, 4809980);
+    # bus "21" continues past node 2 along a 2-edge dead-end overshoot (edges 2->4 and 4->5)
+    # and should be trimmed back cleanly to the station pill boundary.
+    G = nx.MultiDiGraph()
+    for u, v, p1, p2 in (
+        (1, 2, (540000.0, 4809800.0), (540000.0, 4810000.0)),
+        (2, 3, (540000.0, 4810000.0), (540000.0, 4810200.0)),
+        (2, 4, (540000.0, 4810000.0), (540040.0, 4810000.0)),
+        (4, 5, (540040.0, 4810000.0), (540070.0, 4810030.0)),
+    ):
+        G.add_edge(u, v, key=0, geom=LineString([p1, p2]))
+        G.add_edge(v, u, key=0, geom=LineString([p2, p1]))
+
+    paths = {
+        "s_301": [(1, 2, 0), (2, 3, 0)],
+        "s_21": [(1, 2, 0), (2, 4, 0), (4, 5, 0)],
+    }
+    lat_r, lon_r = _to_wgs84(540000.0, 4809980.0)
+    feed = _make_feed(
+        stops_rows=[
+            {"stop_id": "s_st", "stop_name": "Harbour Station - Northbound", "stop_lat": lat_r, "stop_lon": lon_r},
+        ],
+        route_ids=["301", "21"],
+        trip_stops={"301": ["s_st"], "21": ["s_st"]},
+        shapes_by_route={
+            "301": [(540000.0, 4809800.0), (540000.0, 4810200.0)],
+            "21": [(540000.0, 4809800.0), (540000.0, 4810000.0), (540040.0, 4810000.0), (540070.0, 4810030.0)],
+        },
+    )
+    tg = TransitGraph(G, paths, feed)
+    scene = SimpleMap(tg, stationRoutes=["301"]).build_scene()
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    assert set(st.routes) == {"21", "301"}
+    r21_lines = _scene_route_lines(scene, "21")
+    assert r21_lines
+    assert min(ls.distance(st.polygon) for ls in r21_lines) == 0.0
+    max_x = max(max(x for x, _ in ls.coords) for ls in r21_lines)
+    assert max_x <= st.polygon.bounds[2] + 1e-6
