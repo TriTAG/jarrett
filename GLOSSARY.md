@@ -32,8 +32,12 @@ _Avoid_: Connector, filler curve, turn feature
 A continuous handoff connecting two different transit routes at a shared terminus via a **Junction Curve**, either inferred from a shared vehicle block or configured manually.
 _Avoid_: Route link, extension link, block transfer
 
+**Route Group**:
+A named, declarative set of transit routes matched by identifier or characteristic, optionally composed from other **Route Groups**; the built-in group `all` contains every route.
+_Avoid_: Route filter, route selector, route tier, route class
+
 **Route Style Rule**:
-A declarative rule that matches transit routes by characteristics or identifiers to determine the visual styling of their **Route Strokes** and **Junction Curves**.
+A declarative rule that applies visual styling to the **Route Strokes** and **Junction Curves** of the routes in one or more **Route Groups**.
 _Avoid_: Thick route, style override, route tier
 
 **Station Marker**:
