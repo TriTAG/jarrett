@@ -858,11 +858,16 @@ def resolve_branch_crossings(graph, junc_curves, seg_geoms, config: LayoutConfig
             if chord_len < 1.0:
                 continue
             tA, tB = -dA, dB
+            cur_min_dot = _min_polyline_dot(info["pts"])
+            min_allowed_dot = max(0.2, min(cur_min_dot - 0.015, 0.95))
             best = None
-            handles = (
-                0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50,
-                0.55, 0.65, 0.75, 0.85,
-            )
+            if float(np.dot(tA, tB)) > 0.7:
+                handles = (0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.65)
+            else:
+                handles = (
+                    0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50,
+                    0.55, 0.65, 0.75, 0.85,
+                )
             for f0 in handles:
                 p1 = ptA + (f0 * chord_len) * tA
                 for f1 in handles:
@@ -871,7 +876,7 @@ def resolve_branch_crossings(graph, junc_curves, seg_geoms, config: LayoutConfig
                     ls = LineString(pts)
                     if not ls.is_simple or ls.length / chord_len > 1.35:
                         continue
-                    if _min_polyline_dot(pts) < 0.2 or not _endpoints_forward(pts, tA, tB):
+                    if _min_polyline_dot(pts) < min_allowed_dot or not _endpoints_forward(pts, tA, tB):
                         continue
                     if any(curves_strictly_cross(ls, obs) for obs in sibling_obs):
                         continue

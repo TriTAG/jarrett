@@ -573,3 +573,68 @@ def test_parallel_straight_scurve_bundle_stays_smooth_and_nested():
     by_r = {info["routeA"]: info["ls"] for info in curves.values()}
     assert by_r["12"].distance(by_r["29"]) >= 11.5
     assert by_r["29"].distance(by_r["202"]) >= 15.5
+
+
+def test_resolve_branch_crossings_prevents_cusp_on_s_curve():
+    """Pass 3 spacing refinement must not introduce a sharp cusp into a straight-through S-curve."""
+    e_in = (1, 2, 0)
+    e_out = (2, 3, 0)
+    e_branch = (2, 4, 0)
+    n1, n2_in = (1, e_in), (2, e_in)
+    n2_out, n3 = (2, e_out), (3, e_out)
+    n2_br, n4 = (2, e_branch), (4, e_branch)
+
+    g = nx.Graph()
+    g.add_node(n1, order=[], trim=0.0)
+    g.add_node(n2_in, order=[n2_br, n2_out], trim=0.0)
+    g.add_node(n2_out, order=[n2_in, n2_br], trim=0.0)
+    g.add_node(n2_br, order=[n2_out, n2_in], trim=0.0)
+    g.add_node(n3, order=[], trim=0.0)
+    g.add_node(n4, order=[], trim=0.0)
+
+    # Mirror the 301/201 geometry where 301 continues NW with an S-offset while 201 turns SW.
+    g.add_edge(
+        n1, n2_in, junction=False,
+        geom=LineString([(200.0, -100.0), (54.0, 0.0)]),
+        sequence=["201", "301"], offsets={"201": -12.14, "301": 12.14},
+        routes={"201": [("t1", 1)], "301": [("t2", 1)]},
+    )
+    g.add_edge(
+        n2_out, n3, junction=False,
+        geom=LineString([(0.0, 17.4), (-160.0, 130.0)]),
+        sequence=["301"], offsets={"301": 0.0},
+        routes={"301": [("t2", 1)]},
+    )
+    g.add_edge(
+        n2_br, n4, junction=False,
+        geom=LineString([(4.0, -24.0), (-90.0, -135.0)]),
+        sequence=["201"], offsets={"201": 0.0},
+        routes={"201": [("t1", 1)]},
+    )
+    g.add_edge(n2_in, n2_out, junction=True, routes={"301": [("t2", 1)]})
+    g.add_edge(n2_in, n2_br, junction=True, routes={"201": [("t1", 1)]})
+
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=3.467, min_radius=10.0, max_angle=math.radians(20.0)
+    )
+    node_points, node_dirs, seg_geoms = {}, {}, {}
+    for u, v, data in g.edges(data=True):
+        if data["junction"]:
+            continue
+        geom = data["geom"]
+        node_points[u], node_points[v] = {}, {}
+        _, node_dirs[u] = getDirection(geom, True)
+        _, node_dirs[v] = getDirection(geom, False)
+        for r in data["sequence"]:
+            off_ls = oriented_offset_curve(geom, data["offsets"][r])
+            node_points[u][r] = off_ls.coords[0]
+            node_points[v][r] = off_ls.coords[-1]
+            seg_geoms[(u, r)] = off_ls
+            seg_geoms[(v, r)] = off_ls
+
+    curves = build_junction_curves(g, node_points, node_dirs, cfg)
+    resolve_branch_crossings(g, curves, seg_geoms, cfg)
+    c301 = next(info for info in curves.values() if info["routeA"] == "301")
+    assert _min_polyline_dot(c301["pts"]) >= 0.96, (
+        f"Expected cusp-free 301 curve (min_dot >= 0.96), got {_min_polyline_dot(c301['pts']):.4f}"
+    )
