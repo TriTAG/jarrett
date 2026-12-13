@@ -1262,6 +1262,7 @@ def build_scene(
                             centre_geom.coords[0 if j_idx == 0 else -1], dtype=float
                         )
                     ]
+                    arm_dirs = [node_dirs[j_node]]
                     all_arm_routes = set(seq)
                     junc_nodes = {j_node}
                     for nb in j_nbrs:
@@ -1275,18 +1276,28 @@ def build_scene(
                                 dtype=float,
                             )
                         )
+                        arm_dirs.append(node_dirs[nb])
                         all_arm_routes.update(graph.edges[fe_nb]["sequence"])
                     p_center = np.mean(arm_pts, axis=0)
 
-                    if len(arm_pts) == 4:
-                        ch1 = LineString([arm_pts[0], arm_pts[2]])
-                        ch2 = LineString([arm_pts[1], arm_pts[3]])
-                        if ch1.intersects(ch2):
-                            inter_ch = ch1.intersection(ch2)
-                            if inter_ch.geom_type == "Point":
-                                p_center = np.array(
-                                    [inter_ch.x, inter_ch.y], dtype=float
-                                )
+                    # Intersect incident arm centerlines in least squares so an
+                    # asymmetrically trimmed arm cannot drag the hub off-center.
+                    if len(arm_pts) >= 3:
+                        A_mat = np.zeros((2, 2), dtype=float)
+                        b_vec = np.zeros(2, dtype=float)
+                        for p_arm, d_arm in zip(arm_pts, arm_dirs):
+                            n_arm = np.array([-d_arm[1], d_arm[0]], dtype=float)
+                            A_mat += np.outer(n_arm, n_arm)
+                            b_vec += float(np.dot(n_arm, p_arm)) * n_arm
+                        if abs(float(np.linalg.det(A_mat))) > 1e-3:
+                            p_lsq = np.linalg.solve(A_mat, b_vec)
+                            max_arm_spread = max(
+                                float(np.linalg.norm(p - p_center)) for p in arm_pts
+                            )
+                            if float(np.linalg.norm(p_lsq - p_center)) <= max(
+                                max_arm_spread, base_cap_radius
+                            ):
+                                p_center = p_lsq
 
                     inc_lines = []
                     for fe_arm in arm_edges:

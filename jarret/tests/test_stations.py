@@ -1410,3 +1410,55 @@ def test_head_to_head_hub_snaps_across_wide_interline_gap():
     # Pill should be centered at the hub midpoint x = 545201, not back on the west edge at 545140.
     cx = 0.5 * (st.polygon.bounds[0] + st.polygon.bounds[2])
     assert 545190.0 <= cx <= 545212.0, f"Expected pill centered on hub (~545201), got cx={cx:.1f}"
+
+
+def test_circular_station_centers_on_arm_ray_intersection_despite_asymmetric_trim():
+    """A heavily trimmed arm at a 5-way circular hub must not pull the circle off the intersection."""
+    e_n = (1, 2, 0)
+    e_s = (1, 3, 0)
+    e_e = (1, 4, 0)
+    e_w = (1, 5, 0)
+    e_se = (1, 6, 0)
+    n_n, n_s, n_e, n_w, n_se = (1, e_n), (1, e_s), (1, e_e), (1, e_w), (1, e_se)
+
+    g = nx.Graph()
+    arms = [
+        (n_n, (2, e_n), LineString([(540000.0, 4810015.0), (540000.0, 4810150.0)]), ["302"]),
+        (n_s, (3, e_s), LineString([(540000.0, 4809985.0), (540000.0, 4809850.0)]), ["206"]),
+        (n_e, (4, e_e), LineString([(540015.0, 4810000.0), (540150.0, 4810000.0)]), ["302"]),
+        # West arm heavily trimmed back by 90m
+        (n_w, (5, e_w), LineString([(539910.0, 4810000.0), (539800.0, 4810000.0)]), ["206"]),
+        (n_se, (6, e_se), LineString([(540012.0, 4809988.0), (540100.0, 4809900.0)]), ["302"]),
+    ]
+    all_hub = [a[0] for a in arms]
+    for u, v, geom, seq in arms:
+        g.add_node(u, order=[x for x in all_hub if x != u], trim=0.0)
+        g.add_node(v, order=[], trim=0.0)
+        g.add_edge(
+            u, v, junction=False, geom=geom,
+            sequence=seq, offsets={r: 0.0 for r in seq},
+            width=24.3, routes={r: [("t", 1)] for r in seq},
+        )
+    g.add_edge(n_n, n_e, junction=True, routes={"302": [("t", 1)]})
+    g.add_edge(n_s, n_w, junction=True, routes={"206": [("t", 1)]})
+
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=3.467, min_radius=10.0,
+        route_colors={"206": "009933", "302": "006bb7"},
+    )
+    catalog = _make_direct_bus_station_catalog(
+        540000.0, 4810000.0,
+        [("s_sw", "Sportsworld Station", 540000.0, 4810000.0)],
+        station_routes=["302"],
+        trip_stops={"302": ["s_sw"], "206": ["s_sw"]},
+    )
+    scene = build_scene(
+        g, cfg, _UTM17, station_catalog=catalog,
+        stations=StationsConfig(circular=("Sportsworld Station",)),
+    )
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    cx = 0.5 * (st.polygon.bounds[0] + st.polygon.bounds[2])
+    cy = 0.5 * (st.polygon.bounds[1] + st.polygon.bounds[3])
+    # Arm-ray intersection stays right at (540000, 4810000) instead of being dragged west to ~539987.
+    assert abs(cx - 540000.0) <= 3.0 and abs(cy - 4810000.0) <= 3.0, f"Off-center hub: ({cx:.1f}, {cy:.1f})"
