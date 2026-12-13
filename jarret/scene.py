@@ -514,35 +514,45 @@ def _build_along_route_station(
             continue
         s_min_cur, s_max_cur = min(crossings_s), max(crossings_s)
         mean_s = float(np.mean([r_line.project(Point(t[2])) for t in tips_list]))
-        if mean_s <= 0.5 * (s_min_cur + s_max_cur):
-            s_tgt = max(0.0, s_min_cur - config.total_thickness)
-        else:
-            s_tgt = min(r_line.length, s_max_cur + config.total_thickness)
-        p_tgt = np.array(r_line.interpolate(s_tgt).coords[0], dtype=float)
-        t_r = _tangent_at_dist(r_line, s_tgt)
-        t_in = np.array([-t_r[1], t_r[0]], dtype=float)
         mean_tip = np.mean([t[2] for t in tips_list], axis=0)
-        if float(np.dot(t_in, p_tgt - mean_tip)) < 0:
-            t_in = -t_in
+        other_geoms = [
+            item.geometry
+            for item in line_items
+            if item.route != r
+            and item.route not in sroutes
+            and item.geometry.distance(cpt) <= scale_dist
+        ]
 
-        crossings_s.append(s_tgt)
-        hit_routes.add(r)
-        extended_routes.add(r)
-
+        matched_tips = []
         for fe, end_idx, tip, d_out, g in tips_list:
             for item in line_items:
                 if not isinstance(item, RouteStroke) or item.route != r:
                     continue
                 fpts = _line_pts(item)
                 if float(np.linalg.norm(fpts[0] - tip)) <= 1.0:
-                    at_start = True
-                elif float(np.linalg.norm(fpts[-1] - tip)) <= 1.0:
-                    at_start = False
-                else:
-                    continue
+                    matched_tips.append((item, True, fpts, tip, d_out))
+                    break
+                if float(np.linalg.norm(fpts[-1] - tip)) <= 1.0:
+                    matched_tips.append((item, False, fpts, tip, d_out))
+                    break
 
+        best_choice = None
+        for s_cand in (
+            max(0.0, s_min_cur - config.total_thickness),
+            min(r_line.length, s_max_cur + config.total_thickness),
+        ):
+            p_cand = np.array(r_line.interpolate(s_cand).coords[0], dtype=float)
+            t_r = _tangent_at_dist(r_line, s_cand)
+            t_in = np.array([-t_r[1], t_r[0]], dtype=float)
+            if float(np.dot(t_in, p_cand - mean_tip)) < 0:
+                t_in = -t_in
+
+            updates = []
+            n_cross = 0
+            total_bez_len = 0.0
+            for item, at_start, fpts, tip, d_out in matched_tips:
                 ls_f = item.geometry
-                along = float(np.dot(p_tgt - tip, d_out))
+                along = float(np.dot(p_cand - tip, d_out))
                 clip_back = max(0.0, 20.0 - along)
                 if clip_back > 1.0 and ls_f.length > clip_back + 10.0:
                     if at_start:
@@ -562,21 +572,36 @@ def _build_along_route_station(
                     p_curve_start = tip
                     d_start = d_out
 
-                chord = float(np.linalg.norm(p_tgt - p_curve_start))
+                chord = float(np.linalg.norm(p_cand - p_curve_start))
                 h = 0.45 * chord
                 bez = _cubic_bezier_points(
                     p_curve_start,
                     p_curve_start + h * d_start,
-                    p_tgt - h * t_in,
-                    p_tgt,
+                    p_cand - h * t_in,
+                    p_cand,
                     steps=16,
                 )
+                bez_ls = LineString([(float(p[0]), float(p[1])) for p in bez])
+                total_bez_len += bez_ls.length
+                n_cross += sum(1 for og in other_geoms if bez_ls.intersects(og))
                 if at_start:
                     new_pts = list(reversed(bez[1:])) + base_pts
                 else:
                     new_pts = base_pts + bez[1:]
-                item.geometry = LineString([(float(p[0]), float(p[1])) for p in new_pts])
-                break
+                updates.append((item, LineString([(float(p[0]), float(p[1])) for p in new_pts])))
+
+            score = (n_cross, total_bez_len, abs(s_cand - mean_s))
+            if best_choice is None or score < best_choice[0]:
+                best_choice = (score, s_cand, updates)
+
+        if best_choice is None:
+            continue
+        _, s_tgt, updates = best_choice
+        crossings_s.append(s_tgt)
+        hit_routes.add(r)
+        extended_routes.add(r)
+        for item, new_geom in updates:
+            item.geometry = new_geom
 
     if not crossings_s:
         return None, set()

@@ -1277,3 +1277,47 @@ def test_multi_segment_dead_end_overshoot_clipped_at_station_pill():
     assert min(ls.distance(st.polygon) for ls in r21_lines) == 0.0
     max_x = max(max(x for x, _ in ls.coords) for ls in r21_lines)
     assert max_x <= st.polygon.bounds[2] + 1e-6
+
+
+def test_along_route_station_curved_dangling_prefers_non_crossing_end():
+    """Curved dangling tips at an along-route station pick the end that avoids crossing other routes."""
+    G = nx.MultiDiGraph()
+    for u, v, p1, p2 in (
+        (1, 2, (540100.0, 4809850.0), (539900.0, 4810150.0)),
+        (3, 4, (539880.0, 4809970.0), (540120.0, 4810050.0)),
+        (5, 6, (539880.0, 4809950.0), (540120.0, 4810030.0)),
+        (7, 8, (540030.0, 4809800.0), (539955.0, 4809965.0)),
+    ):
+        G.add_edge(u, v, key=0, geom=LineString([p1, p2]))
+        G.add_edge(v, u, key=0, geom=LineString([p2, p1]))
+
+    paths = {
+        "s_301": [(1, 2, 0)],
+        "s_201": [(3, 4, 0)],
+        "s_31": [(5, 6, 0)],
+        "s_30": [(7, 8, 0)],
+    }
+    lat_uw, lon_uw = _to_wgs84(540000.0, 4810000.0)
+    feed = _make_feed(
+        stops_rows=[
+            {"stop_id": "s_uw_lrt", "stop_name": "University Of Waterloo Station - Northbound", "stop_lat": lat_uw, "stop_lon": lon_uw},
+            {"stop_id": "s_uw_bus", "stop_name": "University Of Waterloo Station", "stop_lat": lat_uw, "stop_lon": lon_uw},
+        ],
+        route_ids=["301", "201", "31", "30"],
+        trip_stops={"301": ["s_uw_lrt"], "201": ["s_uw_bus"], "31": ["s_uw_bus"], "30": ["s_uw_bus"]},
+        shapes_by_route={
+            "301": [(540100.0, 4809850.0), (539900.0, 4810150.0)],
+            "201": [(539880.0, 4809970.0), (540120.0, 4810050.0)],
+            "31": [(539880.0, 4809950.0), (540120.0, 4810030.0)],
+            "30": [(540030.0, 4809800.0), (539955.0, 4809965.0)],
+        },
+    )
+    tg = TransitGraph(G, paths, feed)
+    scene = SimpleMap(
+        tg, stationRoutes=["301"], alongRouteStations=["University Of Waterloo Station"]
+    ).build_scene()
+    assert len(scene.stations) == 1
+    r30_lines = _scene_route_lines(scene, "30")
+    other_lines = _scene_route_lines(scene, "201") + _scene_route_lines(scene, "31")
+    assert r30_lines
+    assert all(not r30.intersects(o) for r30 in r30_lines for o in other_lines)
