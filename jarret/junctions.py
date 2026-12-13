@@ -83,8 +83,14 @@ def build_junction_points(ptA, dA, ptB, dB, radius, right, angle, max_angle):
                 steps = int(abs(angleA - angleB) * 4)
                 angles = np.linspace(angleA, angleB, steps + 2)
                 pts = [centre + [radius * np.cos(a), radius * np.sin(a)] for a in angles]
-                pts.insert(0, ptA)
-                pts.append(ptB)
+                if np.linalg.norm(pts[0] - ptA) > 1e-3:
+                    pts.insert(0, ptA)
+                else:
+                    pts[0] = ptA
+                if np.linalg.norm(pts[-1] - ptB) > 1e-3:
+                    pts.append(ptB)
+                else:
+                    pts[-1] = ptB
                 return pts, False
 
     u_chord = chord / chord_len
@@ -116,26 +122,32 @@ def _min_polyline_dot(pts):
     return min_dot
 
 
+def _has_interior_intersection(geom, endpoints, endpoint_tol):
+    """Return True if *geom* contains any point further than *endpoint_tol* from *endpoints*."""
+    if geom.is_empty:
+        return False
+    gtype = geom.geom_type
+    if gtype == "Point":
+        return all(math.hypot(geom.x - ex, geom.y - ey) > endpoint_tol for ex, ey in endpoints)
+    if gtype == "LineString":
+        mid = geom.interpolate(0.5, normalized=True)
+        pts = list(geom.coords) + [(mid.x, mid.y)]
+        return any(
+            all(math.hypot(x - ex, y - ey) > endpoint_tol for ex, ey in endpoints)
+            for x, y in pts
+        )
+    if gtype in ("MultiPoint", "MultiLineString", "GeometryCollection"):
+        return any(_has_interior_intersection(sub, endpoints, endpoint_tol) for sub in geom.geoms)
+    return False
+
+
 def curves_strictly_cross(ls1, ls2, endpoint_tol=0.5):
     """Return True if *ls1* and *ls2* cross or intersect away from shared endpoints."""
-    if ls1.crosses(ls2):
-        return True
+    if not ls1.intersects(ls2):
+        return False
     inter = ls1.intersection(ls2)
-    if inter.is_empty:
-        return False
     endpoints = (ls1.coords[0], ls1.coords[-1], ls2.coords[0], ls2.coords[-1])
-    if inter.geom_type == "Point":
-        pts = ((inter.x, inter.y),)
-    elif inter.geom_type == "MultiPoint":
-        pts = tuple((p.x, p.y) for p in inter.geoms)
-    elif inter.geom_type in ("LineString", "MultiLineString"):
-        return True
-    else:
-        return False
-    for x, y in pts:
-        if all(math.hypot(x - ex, y - ey) > endpoint_tol for ex, ey in endpoints):
-            return True
-    return False
+    return _has_interior_intersection(inter, endpoints, endpoint_tol)
 
 
 def oriented_offset_curve(centre_geom, offset):
@@ -158,11 +170,10 @@ def oriented_offset_curve(centre_geom, offset):
     return geom
 
 
-def fit_fillet_off_sibling(str_pts, ptB, dB, radius):
-    """Build a *radius* circular fillet peeling off sibling curve *str_pts* onto ray *(ptB, dB)*.
+def _fit_fillet_with_radius(str_pts, ptB, dB, radius):
+    """Fit a *radius* circular fillet peeling off *str_pts* onto ray *(ptB, dB)*.
 
-    *str_pts* must be oriented starting at the shared endpoint ``ptA``.
-    Returns ``(pts, ls)`` or ``None`` if no valid fillet fits.
+    Returns ``(pts, ls, r_eff)`` or ``None`` if no valid fillet fits.
     """
     if len(str_pts) < 2:
         return None
@@ -277,7 +288,17 @@ def fit_fillet_off_sibling(str_pts, ptB, dB, radius):
     ls = LineString(pts)
     if not ls.is_simple:
         return None
-    return pts, ls
+    return pts, ls, float(r_eff)
+
+
+def fit_fillet_off_sibling(str_pts, ptB, dB, radius):
+    """Build a *radius* circular fillet peeling off sibling curve *str_pts* onto ray *(ptB, dB)*.
+
+    *str_pts* must be oriented starting at the shared endpoint ``ptA``.
+    Returns ``(pts, ls)`` or ``None`` if no valid fillet fits.
+    """
+    res = _fit_fillet_with_radius(str_pts, ptB, dB, radius)
+    return res[:2] if res is not None else None
 
 
 def _fit_non_crossing_bezier(ptA, dA, ptB, dB, obstacles):
@@ -371,6 +392,47 @@ def curves_topologically_cross(info1, info2):
     return (seqA.index(r1a) - seqA.index(r2a)) * (seqB.index(r1b) - seqB.index(r2b)) < 0
 
 
+def _expand_tortuous_bundle(built, dA, dB, angle, right, max_angle):
+    """Expand concentric arc radii uniformly into surplus leg setbacks when curves detour >1.45x."""
+    if not built or any(fb for _, _, _, _, _, _, _, fb in built):
+        return built
+    sin_angle = abs(np.sin(angle))
+    tan_half = np.tan(angle / 2.0)
+    if sin_angle < np.sin(max_angle) or abs(tan_half) <= 1e-9 or abs(_cross2d(dA, dB)) <= 1e-9:
+        return built
+    ratios = []
+    excesses = []
+    for _, _, _, radius, ptA, ptB, pts, _ in built:
+        chord = float(np.linalg.norm(ptB - ptA))
+        if chord < 1.0:
+            return built
+        ratios.append(LineString(pts).length / chord)
+        corner = intersection(ptA, dA, ptB, dB)
+        if corner is None or not np.isfinite(corner).all():
+            return built
+        setback = radius / tan_half
+        endA = corner + dA * setback
+        endB = corner + dB * setback
+        excesses.append(min(float(np.dot(endA - ptA, -dA)), float(np.dot(ptB - endB, dB))))
+    max_ratio = max(ratios)
+    min_excess = min(excesses)
+    if max_ratio <= 1.45 or min_excess <= 1.0:
+        return built
+    extra = min_excess * tan_half
+    expanded = []
+    for rA, rB, is_il, radius, ptA, ptB, _, _ in built:
+        new_r = radius + extra
+        pts, fb = build_junction_points(ptA, dA, ptB, dB, new_r, right, angle, max_angle)
+        if pts is None or fb:
+            return built
+        expanded.append((rA, rB, is_il, new_r, ptA, ptB, pts, fb))
+    new_max_ratio = max(
+        LineString(pts).length / float(np.linalg.norm(ptB - ptA))
+        for _, _, _, _, ptA, ptB, pts, _ in expanded
+    )
+    return expanded if new_max_ratio < max_ratio - 1e-3 else built
+
+
 def build_junction_curves(graph, node_points, node_dirs, config: LayoutConfig):
     """Build initial junction curves keyed by ``(edge, route_or_pair)``."""
     junc_curves = {}
@@ -415,6 +477,7 @@ def build_junction_curves(graph, node_points, node_dirs, config: LayoutConfig):
         idxA = {r: i for i, r in enumerate(routesA)}
         idxB = {r: i for i, r in enumerate(routesB)}
         pair_list = [(rA, rB) for rA, rB, _ in raw_pairs]
+        built = []
         for rA, rB, is_il in raw_pairs:
             if rA not in node_points[A] or rB not in node_points[B]:
                 continue
@@ -428,11 +491,15 @@ def build_junction_curves(graph, node_points, node_dirs, config: LayoutConfig):
             )
             if pts is None:
                 continue
+            built.append((rA, rB, is_il, radius, ptA, ptB, pts, used_fallback))
+        built = _expand_tortuous_bundle(built, dA, dB, angle, right, config.max_angle)
+        for rA, rB, is_il, radius, ptA, ptB, pts, used_fallback in built:
             curve_key = (edge, (rA, rB) if is_il else rA)
             junc_curves[curve_key] = {
                 "pts": pts,
                 "ls": LineString(pts),
                 "used_fallback": used_fallback,
+                "radius": float(radius),
                 "A": A,
                 "B": B,
                 "routeA": rA,
@@ -449,10 +516,122 @@ def build_junction_curves(graph, node_points, node_dirs, config: LayoutConfig):
     return junc_curves
 
 
+def _endpoints_forward(pts, tA, tB, min_dot=0.5):
+    """Return True if *pts* starts along *tA* and finishes along *tB* without kinks."""
+    if len(pts) < 2:
+        return False
+    v0 = np.asarray(pts[1], dtype=float) - np.asarray(pts[0], dtype=float)
+    v1 = np.asarray(pts[-1], dtype=float) - np.asarray(pts[-2], dtype=float)
+    n0, n1 = float(np.linalg.norm(v0)), float(np.linalg.norm(v1))
+    if n0 < 1e-9 or n1 < 1e-9:
+        return False
+    return float(np.dot(v0 / n0, tA)) > min_dot and float(np.dot(v1 / n1, tB)) > min_dot
+
+
+def _pair_target_spacing(graph, info1, info2, config: LayoutConfig):
+    """Return minimum nominal spacing expected between same-junction curves *info1* and *info2*."""
+    reqs = []
+    for node_k, route_k in (("A", "routeA"), ("B", "routeB")):
+        node = info1[node_k]
+        r1, r2 = info1[route_k], info2[route_k]
+        fe = fullEdge(node)
+        offsets = graph.edges[fe].get("offsets", {}) if graph.has_edge(*fe) else {}
+        if r1 != r2 and r1 in offsets and r2 in offsets:
+            reqs.append(target_curve_spacing(graph, node, r1, r2, config))
+    return min(reqs) if reqs else 0.0
+
+
+def _target_fillet_radius(graph, by_junc, junc_curves, k_adj, config: LayoutConfig):
+    """Return nominal corner radius for *k_adj*, inferring concentric offset if absent."""
+    info = junc_curves[k_adj]
+    if "radius" in info:
+        return float(info["radius"])
+    edge_adj = k_adj[0]
+    edgeA, edgeB = info["edgeA"], info["edgeB"]
+    base_r = config.min_radius + (
+        graph.edges[edge_adj].get("extra_radius", 0.0) if graph.has_edge(*edge_adj) else 0.0
+    )
+    peers = [junc_curves[k] for k in by_junc.get(edge_adj, ())]
+    seqA = list(edgeA.get("sequence", ()))
+    seqB = list(edgeB.get("sequence", ()))
+    if firstNode(info["A"]) == firstNode(info["B"]):
+        seqB.reverse()
+    right = _cross2d(info["dA"], info["dB"]) > 0
+    if right and firstNode(info["A"]) or not right and not firstNode(info["A"]):
+        seqA.reverse()
+        seqB.reverse()
+    pair_list = [(p["routeA"], p["routeB"]) for p in peers]
+    rA_set = {rA for rA, _ in pair_list}
+    rB_set = {rB for _, rB in pair_list}
+    routesA = [r for r in seqA if r in rA_set]
+    routesB = [r for r in seqB if r in rB_set]
+    if (
+        not routesA
+        or not routesB
+        or info["routeA"] not in edgeA.get("offsets", {})
+        or info["routeB"] not in edgeB.get("offsets", {})
+    ):
+        return float(base_r)
+    offsetA0 = edgeA["offsets"][routesA[0]]
+    offsetB0 = edgeB["offsets"][routesB[0]]
+    idxA = {r: i for i, r in enumerate(routesA)}
+    idxB = {r: i for i, r in enumerate(routesB)}
+    return float(
+        junction_curve_radius(
+            edgeA, edgeB, offsetA0, offsetB0, idxA, idxB, pair_list,
+            info["routeA"], info["routeB"], base_r,
+        )
+    )
+
+
+def _fillet_preserves_bundle(
+    graph, junc_curves, by_junc, by_node, k_adj, k_sib, shared_node, fillet_res, target_r, config
+):
+    """Validate candidate Pass-1 fillet against target radius, crossing invariants, and bundle clearance."""
+    fillet_pts, fillet_ls, r_eff = fillet_res
+    info = junc_curves[k_adj]
+    info_sib = junc_curves[k_sib]
+    edge_adj = k_adj[0]
+    if target_r > config.min_radius + 1e-3 and r_eff < target_r * 0.9:
+        return False
+
+    tail_pts = fillet_pts[1:] if shared_node == info["A"] else fillet_pts[:-1]
+    fillet_tail = LineString(tail_pts) if len(tail_pts) >= 2 else fillet_ls
+    if fillet_tail.crosses(info_sib["ls"]):
+        return False
+
+    for k_other in by_junc.get(edge_adj, ()):
+        if k_other == k_adj:
+            continue
+        other_info = junc_curves[k_other]
+        if curves_topologically_cross(info, other_info):
+            continue
+        other_ls = other_info["ls"]
+        if curves_strictly_cross(fillet_ls, other_ls):
+            return False
+        req = _pair_target_spacing(graph, info, other_info, config)
+        old_dist = info["ls"].distance(other_ls)
+        if req > 1e-6 and fillet_ls.distance(other_ls) < min(old_dist, req) * 0.9:
+            return False
+
+    same_junc_keys = set(by_junc.get(edge_adj, ()))
+    for end_node in (info["A"], info["B"]):
+        for k_node, _, _, _ in by_node.get(end_node, ()):
+            if k_node in (k_adj, k_sib) or k_node in same_junc_keys:
+                continue
+            other_ls = junc_curves[k_node]["ls"]
+            if not curves_strictly_cross(info["ls"], other_ls) and curves_strictly_cross(
+                fillet_ls, other_ls
+            ):
+                return False
+    return True
+
+
 def resolve_branch_crossings(graph, junc_curves, seg_geoms, config: LayoutConfig):
     """Adjust colliding sibling branch junctions so same-route branches diverge smoothly."""
     by_node_route = {}
     by_junc = {}
+    by_node = {}
     for key, info in junc_curves.items():
         edge = key[0]
         by_node_route.setdefault((info["A"], info["routeA"]), []).append(
@@ -462,6 +641,12 @@ def resolve_branch_crossings(graph, junc_curves, seg_geoms, config: LayoutConfig
             (key, info["A"], info["routeA"])
         )
         by_junc.setdefault(edge, []).append(key)
+        by_node.setdefault(info["A"], []).append(
+            (key, info["routeA"], info["B"], info["routeB"])
+        )
+        by_node.setdefault(info["B"], []).append(
+            (key, info["routeB"], info["A"], info["routeA"])
+        )
 
     filleted = set()
     fillet_hosts = set()
@@ -476,43 +661,42 @@ def resolve_branch_crossings(graph, junc_curves, seg_geoms, config: LayoutConfig
                 info_sib = junc_curves[k_other_pair]
                 if info["used_fallback"] or not info_sib["used_fallback"]:
                     continue
-                edge_adj = k_adj[0]
+                target_r = _target_fillet_radius(graph, by_junc, junc_curves, k_adj, config)
                 str_pts = (
                     info_sib["pts"]
                     if shared_node == info_sib["A"]
                     else list(reversed(info_sib["pts"]))
                 )
                 if shared_node == info["A"]:
-                    fillet = fit_fillet_off_sibling(
-                        str_pts, info["ptB"], info["dB"], config.min_radius
+                    fillet_res = _fit_fillet_with_radius(
+                        str_pts, info["ptB"], info["dB"], target_r
                     )
                 elif shared_node == info["B"]:
-                    fillet = fit_fillet_off_sibling(
-                        str_pts, info["ptA"], info["dA"], config.min_radius
+                    fillet_res = _fit_fillet_with_radius(
+                        str_pts, info["ptA"], info["dA"], target_r
                     )
-                    if fillet is not None:
-                        rev_pts = list(reversed(fillet[0]))
-                        fillet = (rev_pts, LineString(rev_pts))
+                    if fillet_res is not None:
+                        rev_pts = list(reversed(fillet_res[0]))
+                        fillet_res = (rev_pts, LineString(rev_pts), fillet_res[2])
                 else:
-                    fillet = None
-                if fillet is None:
+                    fillet_res = None
+                if fillet_res is None:
                     continue
-                obstacles = [info_sib["ls"]]
+                own_obstacles = []
                 for end_node, end_route in (
                     (info["A"], info["routeA"]),
                     (info["B"], info["routeB"]),
                 ):
                     own_seg = (fullEdge(end_node), end_route)
                     if own_seg in seg_geoms:
-                        obstacles.append(seg_geoms[own_seg])
-                for k_other in by_junc.get(edge_adj, ()):
-                    if k_other != k_adj and not curves_topologically_cross(
-                        info, junc_curves[k_other]
-                    ):
-                        obstacles.append(junc_curves[k_other]["ls"])
-                fillet_tail = LineString(fillet[0][1:]) if len(fillet[0]) >= 3 else fillet[1]
-                if not any(fillet_tail.crosses(obs) for obs in obstacles):
-                    info["pts"], info["ls"] = fillet
+                        own_obstacles.append(seg_geoms[own_seg])
+                if any(curves_strictly_cross(fillet_res[1], obs) for obs in own_obstacles):
+                    continue
+                if _fillet_preserves_bundle(
+                    graph, junc_curves, by_junc, by_node,
+                    k_adj, k_other_pair, shared_node, fillet_res, target_r, config,
+                ):
+                    info["pts"], info["ls"] = fillet_res[0], fillet_res[1]
                     info["used_fallback"] = False
                     filleted.add(k_adj)
                     fillet_hosts.add(k_other_pair)
@@ -563,14 +747,24 @@ def resolve_branch_crossings(graph, junc_curves, seg_geoms, config: LayoutConfig
                     info["used_fallback"] = True
                     break
 
-    by_node = {}
-    for key, info in junc_curves.items():
-        by_node.setdefault(info["A"], []).append(
-            (key, info["routeA"], info["B"], info["routeB"])
-        )
-        by_node.setdefault(info["B"], []).append(
-            (key, info["routeB"], info["A"], info["routeA"])
-        )
+    same_junc_guards = {}
+    for edge_adj, ks in by_junc.items():
+        for k_adj in ks:
+            info = junc_curves[k_adj]
+            guards = []
+            for k_other in ks:
+                if k_other == k_adj:
+                    continue
+                other_info = junc_curves[k_other]
+                if curves_strictly_cross(info["ls"], other_info["ls"]):
+                    continue
+                req = _pair_target_spacing(graph, info, other_info, config)
+                init_dist = info["ls"].distance(other_info["ls"])
+                min_keep = min(init_dist, req) * 0.75 if req > 1e-6 else init_dist * 0.75
+                if min_keep > 1e-6:
+                    guards.append((k_other, min_keep))
+            if guards:
+                same_junc_guards[k_adj] = guards
 
     for _ in range(3):
         moved = False
@@ -622,23 +816,37 @@ def resolve_branch_crossings(graph, junc_curves, seg_geoms, config: LayoutConfig
                 for k_sib, _, _ in by_node_route.get((end_node, end_route), ())
                 if k_sib != k_adj
             ]
+            guards = [
+                (junc_curves[k_other]["ls"], min_keep)
+                for k_other, min_keep in same_junc_guards.get(k_adj, ())
+                if k_other not in seen_refs
+            ]
             ptA, dA, ptB, dB = info["ptA"], info["dA"], info["ptB"], info["dB"]
             chord_len = float(np.linalg.norm(ptB - ptA))
             if chord_len < 1.0:
                 continue
             tA, tB = -dA, dB
             best = None
-            for f0 in (0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50):
+            handles = (
+                0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50,
+                0.55, 0.65, 0.75, 0.85,
+            )
+            for f0 in handles:
                 p1 = ptA + (f0 * chord_len) * tA
-                for f1 in (0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50):
+                for f1 in handles:
                     p2 = ptB - (f1 * chord_len) * tB
                     pts = cubic_bezier_points(ptA, p1, p2, ptB, steps=14)
                     ls = LineString(pts)
                     if not ls.is_simple or ls.length / chord_len > 1.35:
                         continue
-                    if _min_polyline_dot(pts) < 0.2:
+                    if _min_polyline_dot(pts) < 0.2 or not _endpoints_forward(pts, tA, tB):
                         continue
                     if any(curves_strictly_cross(ls, obs) for obs in sibling_obs):
+                        continue
+                    if any(
+                        curves_strictly_cross(ls, g_ls) or ls.distance(g_ls) < min_keep
+                        for g_ls, min_keep in guards
+                    ):
                         continue
                     min_ratio = min(
                         ls.distance(ref_ls) / sep for ref_ls, sep in refs if sep > 1e-6

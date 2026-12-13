@@ -10,16 +10,21 @@ from shapely.geometry import LineString
 
 from ..corridors import LayoutConfig
 from ..junctions import (
+    _min_polyline_dot,
     build_junction_curves,
+    build_junction_points,
+    curves_strictly_cross,
     oriented_offset_curve,
+    resolve_branch_crossings,
 )
 from ..trimming import (
     calc_edge_trim,
     resolve_corner_overshoots,
     resolve_pinched_corners,
     slice_edge_geom,
+    trim_and_collapse_edges,
 )
-from ..util import getDirection
+from ..util import cubic_bezier_points, getDirection
 
 
 def test_calc_edge_trim_outer_lanes_with_thick_intervening_route_on_one_leg():
@@ -203,3 +208,256 @@ def test_resolve_pinched_corners_scales_extra_radius_cap_with_min_radius():
     cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=15.0, min_radius=120.0, max_angle=math.radians(20.0))
     resolve_pinched_corners(g, cfg)
     assert g.edges[n_nw, n_ne].get("extra_radius", 0.0) > 60.0
+
+
+def test_build_junction_points_avoids_microsegment_and_endpoint_crossing_jitter():
+    """Circular arcs snap exact endpoints without 1e-9m micro-segments that falsely trigger crossing."""
+    ptA = np.array([100.0, 200.0])
+    dA = np.array([-1.0, 0.0])
+    ptB_corner = np.array([280.0, 380.0])
+    dB_corner = np.array([0.0, 1.0])
+    pts_arc, fb_arc = build_junction_points(
+        ptA, dA, ptB_corner, dB_corner, radius=180.0, right=False, angle=math.pi / 2.0, max_angle=math.radians(20.0)
+    )
+    assert not fb_arc
+    assert np.linalg.norm(np.array(pts_arc[1]) - np.array(pts_arc[0])) > 1e-3
+    assert np.linalg.norm(np.array(pts_arc[-1]) - np.array(pts_arc[-2])) > 1e-3
+
+    # Nearly straight sibling at exact same ptA slightly angled downward/upward with sub-micron endpoint touch.
+    ptB_str = np.array([360.0, 205.0])
+    dB_str = np.array([1.0, 0.02])
+    dB_str /= np.linalg.norm(dB_str)
+    pts_str, fb_str = build_junction_points(
+        ptA, dA, ptB_str, dB_str, radius=120.0, right=False, angle=math.radians(178.9), max_angle=math.radians(20.0)
+    )
+    assert fb_str
+    assert not curves_strictly_cross(LineString(pts_arc), LineString(pts_str))
+
+
+def test_resolve_branch_crossings_milton_derry_preserves_concentric_bundle():
+    """Fitting a straight branch around a multi-route concentric corner preserves all corner arcs cleanly."""
+    def _build_milton_bundle(shift_straight_y: float):
+        e_in = (1, 2, 0)
+        e_up = (2, 3, 0)
+        e_right = (2, 4, 0)
+        n_in, n_up, n_right = (2, e_in), (2, e_up), (2, e_right)
+
+        routes = ["48", "27", "21", "43"]
+        step = 55.28
+        offs_in = {r: -1.5 * step + i * step for i, r in enumerate(routes)}
+        offs_up = dict(offs_in)
+        edge_in = {"junction": False, "sequence": routes, "offsets": offs_in}
+        edge_up = {"junction": False, "sequence": routes, "offsets": offs_up}
+        edge_right = {"junction": False, "sequence": ["21"], "offsets": {"21": 0.0}}
+
+        g = nx.Graph()
+        g.add_node((1, e_in), order=[])
+        g.add_node(n_in, order=[n_up, n_right])
+        g.add_node(n_up, order=[n_right, n_in])
+        g.add_node(n_right, order=[n_in, n_up])
+        g.add_node((3, e_up), order=[])
+        g.add_node((4, e_right), order=[])
+        g.add_edge((1, e_in), n_in, **edge_in)
+        g.add_edge(n_up, (3, e_up), **edge_up)
+        g.add_edge(n_right, (4, e_right), **edge_right)
+        g.add_edge(n_in, n_up, junction=True, routes={r: [("t", 1)] for r in routes})
+        g.add_edge(n_in, n_right, junction=True, routes={"21": [("t2", 1)]})
+
+        dA = np.array([-1.0, 0.0])
+        dB_up = np.array([0.0, 1.0])
+        dB_right = np.array([1.0, -0.03])
+        dB_right /= np.linalg.norm(dB_right)
+
+        cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=13.82, min_radius=120.0, max_angle=math.radians(20.0))
+        junc_curves = {}
+        # Concentric circular arcs centered at (cx, cy) = (200, 400) turning East -> North.
+        cx, cy = 200.0, 400.0
+        for idx, r in enumerate(routes):
+            rad = 120.0 + idx * step
+            ptA = np.array([cx, cy - rad])
+            ptB = np.array([cx + rad, cy])
+            pts, fb = build_junction_points(ptA, dA, ptB, dB_up, rad, False, math.pi / 2.0, cfg.max_angle)
+            junc_curves[((n_in, n_up), r)] = {
+                "pts": pts,
+                "ls": LineString(pts),
+                "used_fallback": fb,
+                "radius": rad,
+                "A": n_in,
+                "B": n_up,
+                "routeA": r,
+                "routeB": r,
+                "is_interline": False,
+                "ptA": ptA,
+                "ptB": ptB,
+                "dA": dA,
+                "dB": dB_up,
+                "edgeA": edge_in,
+                "edgeB": edge_up,
+                "n_routes": len(routes),
+            }
+
+        ptA_21 = junc_curves[((n_in, n_up), "21")]["ptA"]
+        ptB_str = np.array([cx + 420.0, ptA_21[1] + shift_straight_y])
+        pts_str = cubic_bezier_points(ptA_21, ptA_21 + 120.0 * (-dA), ptB_str - 120.0 * dB_right, ptB_str)
+        junc_curves[((n_in, n_right), "21")] = {
+            "pts": pts_str,
+            "ls": LineString(pts_str),
+            "used_fallback": True,
+            "radius": 120.0,
+            "A": n_in,
+            "B": n_right,
+            "routeA": "21",
+            "routeB": "21",
+            "is_interline": False,
+            "ptA": ptA_21,
+            "ptB": ptB_str,
+            "dA": dA,
+            "dB": dB_right,
+            "edgeA": edge_in,
+            "edgeB": edge_right,
+            "n_routes": 1,
+        }
+        return g, junc_curves, cfg, routes, n_in, n_up
+
+    # Case A: straight branch leaves cleanly without crossing; corner 21 must not get filleted.
+    g_a, jc_a, cfg_a, routes, n_in, n_up = _build_milton_bundle(shift_straight_y=-5.0)
+    resolve_branch_crossings(g_a, jc_a, {}, cfg_a)
+    corner_keys = [((n_in, n_up), r) for r in routes]
+    for ck in corner_keys:
+        assert not jc_a[ck]["used_fallback"]
+
+    # Case B: straight branch bends upward across corner 21's arc; Pass 1 must reject any pinched fillet
+    # and Pass 2 must refit straight 21, keeping all 4 corner curves concentric circular arcs with full spacing.
+    g_b, jc_b, cfg_b, _, n_in_b, n_up_b = _build_milton_bundle(shift_straight_y=120.0)
+    str_key = next(k for k in jc_b if jc_b[k]["n_routes"] == 1)
+    k21 = ((n_in_b, n_up_b), "21")
+    assert curves_strictly_cross(jc_b[k21]["ls"], jc_b[str_key]["ls"])
+
+    resolve_branch_crossings(g_b, jc_b, {}, cfg_b)
+    for r in routes:
+        assert not jc_b[((n_in_b, n_up_b), r)]["used_fallback"], f"Corner route {r} unexpectedly fell back to Bezier"
+    assert not curves_strictly_cross(jc_b[k21]["ls"], jc_b[str_key]["ls"])
+    for r1, r2 in zip(routes[:-1], routes[1:]):
+        assert jc_b[((n_in_b, n_up_b), r1)]["ls"].distance(jc_b[((n_in_b, n_up_b), r2)]["ls"]) >= 50.0
+
+
+def test_build_junction_curves_expands_tortuous_sharp_bundle():
+    """Sharp corners with large surplus leg setbacks expand concentric radii so curves avoid tortuosity."""
+    eA = (1, 2, 0)
+    eB = (2, 3, 0)
+    n1, n2A = (1, eA), (2, eA)
+    n2B, n3 = (2, eB), (3, eB)
+    # Interior bend ~67 deg (113 deg deflection) with long trimmed legs (large excess setback).
+    ang = math.radians(113.0)
+    g = nx.Graph()
+    g.add_node(n1, order=[])
+    g.add_node(n2A, order=[n2B])
+    g.add_node(n2B, order=[n2A])
+    g.add_node(n3, order=[])
+
+    routes = ["36", "32"]
+    offs_a = {"36": -27.64, "32": 27.64}
+    offs_b = {"36": -27.64, "32": 27.64}
+    geom_a = LineString([(-1200.0, 0.0), (0.0, 0.0)])
+    geom_b = LineString([(0.0, 0.0), (1200.0 * math.cos(ang), 1200.0 * math.sin(ang))])
+    g.add_edge(n1, n2A, junction=False, geom=geom_a, sequence=routes, offsets=offs_a)
+    g.add_edge(n2B, n3, junction=False, geom=geom_b, sequence=routes, offsets=offs_b)
+    g.add_edge(n2A, n2B, junction=True, routes={"36": [("t1", 1)], "32": [("t2", 1)]})
+
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=13.82, min_radius=120.0, max_angle=math.radians(20.0))
+    trimmed_a = slice_edge_geom(geom_a, 0.0, 900.0)
+    trimmed_b = slice_edge_geom(geom_b, 900.0, 0.0)
+    node_points = {n2A: {}, n2B: {}}
+    node_dirs = {}
+    _, node_dirs[n2A] = getDirection(trimmed_a, False)
+    _, node_dirs[n2B] = getDirection(trimmed_b, True)
+    for r in routes:
+        node_points[n2A][r] = oriented_offset_curve(trimmed_a, offs_a[r]).coords[-1]
+        node_points[n2B][r] = oriented_offset_curve(trimmed_b, offs_b[r]).coords[0]
+
+    curves = build_junction_curves(g, node_points, node_dirs, cfg)
+    assert len(curves) == 2
+    for info in curves.values():
+        assert not info["used_fallback"]
+        chord = float(np.linalg.norm(info["ptB"] - info["ptA"]))
+        assert info["ls"].length / chord <= 1.45
+
+
+def test_resolve_branch_crossings_bramalea_end_to_end_clearance():
+    """End-to-end trim+collapse + curve synthesis keeps outer corner concentric and branches well-spaced."""
+    e_stem = (1, 2, 0)
+    e_stub = (2, 3, 0)
+    e_main = (3, 4, 0)
+    e_branch = (2, 5, 0)
+
+    n1, n2_s = (1, e_stem), (2, e_stem)
+    n2_st, n3_st = (2, e_stub), (3, e_stub)
+    n3_m, n4 = (3, e_main), (4, e_main)
+    n2_br, n5 = (2, e_branch), (5, e_branch)
+
+    routes_shared = ["27", "48", "30", "47", "56", "41", "36", "32"]
+    routes_main = ["32", "36", "41", "56", "47", "KI", "30", "48", "27"]
+    step = 55.28
+    offs_stem = {r: -3.5 * step + i * step for i, r in enumerate(routes_shared)}
+    offs_main = {
+        "32": -241.9, "36": -186.6, "41": -131.3, "56": -76.0, "47": -20.7,
+        "KI": 55.3, "30": 131.3, "48": 186.6, "27": 241.9,
+    }
+
+    theta = math.radians(52.0)
+    theta_br = math.radians(15.0)
+    p2 = (1400.0, 0.0)
+    p3 = (p2[0] + 60.0 * math.cos(theta * 0.5), 60.0 * math.sin(theta * 0.5))
+    p4 = (p3[0] + 1500.0 * math.cos(theta), p3[1] + 1500.0 * math.sin(theta))
+    p5 = (p2[0] + 1500.0 * math.cos(theta_br), p2[1] + 1500.0 * math.sin(theta_br))
+
+    g = nx.Graph()
+    g.add_node(n1, order=[], trim=0.0)
+    g.add_node(n2_s, order=[n2_br, n2_st], trim=0.0)
+    g.add_node(n2_st, order=[n2_s, n2_br], trim=0.0)
+    g.add_node(n2_br, order=[n2_st, n2_s], trim=0.0)
+    g.add_node(n3_st, order=[n3_m], trim=0.0)
+    g.add_node(n3_m, order=[n3_st], trim=0.0)
+    g.add_node(n4, order=[], trim=0.0)
+    g.add_node(n5, order=[], trim=0.0)
+
+    g.add_edge(n1, n2_s, junction=False, geom=LineString([(0.0, 0.0), p2]), sequence=routes_shared, offsets=offs_stem, routes={r: [("t", 1)] for r in routes_shared})
+    g.add_edge(n2_st, n3_st, junction=False, geom=LineString([p2, p3]), sequence=routes_shared, offsets=offs_stem, routes={r: [("t", 1)] for r in routes_shared})
+    g.add_edge(n3_m, n4, junction=False, geom=LineString([p3, p4]), sequence=routes_main, offsets=offs_main, routes={r: [("t", 1)] for r in routes_main})
+    g.add_edge(n2_br, n5, junction=False, geom=LineString([p2, p5]), sequence=["27"], offsets={"27": 0.0}, routes={"27": [("t_br", 1)]})
+
+    g.add_edge(n2_s, n2_st, junction=True, routes={r: [("t", 1)] for r in routes_shared})
+    g.add_edge(n3_st, n3_m, junction=True, routes={r: [("t", 1)] for r in routes_shared})
+    g.add_edge(n2_s, n2_br, junction=True, routes={"27": [("t_br", 1)]})
+    g.add_edge(n2_st, n2_br, junction=True, routes={})
+
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=13.82, min_radius=120.0, max_angle=math.radians(20.0))
+    trim_and_collapse_edges(g, cfg)
+
+    node_points, node_dirs, seg_geoms = {}, {}, {}
+    for u, v, data in g.edges(data=True):
+        if data["junction"]:
+            continue
+        geom = data["geom"].simplify(cfg.total_thickness / 2.0)
+        node_points[u], node_points[v] = {}, {}
+        _, node_dirs[u] = getDirection(geom, True)
+        _, node_dirs[v] = getDirection(geom, False)
+        for r in data["sequence"]:
+            off_ls = oriented_offset_curve(geom, data["offsets"][r])
+            node_points[u][r] = off_ls.coords[0]
+            node_points[v][r] = off_ls.coords[-1]
+            seg_geoms[(u, r)] = off_ls
+            seg_geoms[(v, r)] = off_ls
+
+    curves = build_junction_curves(g, node_points, node_dirs, cfg)
+    resolve_branch_crossings(g, curves, seg_geoms, cfg)
+
+    main_curves = {k[1]: info for k, info in curves.items() if len(routes_shared) == info["n_routes"]}
+    assert set(main_curves) == set(routes_shared)
+    for r, info in main_curves.items():
+        assert not info["used_fallback"], f"Corner curve {r} unexpectedly fell back to Bezier"
+
+    branch_info = next(info for info in curves.values() if info["n_routes"] == 1)
+    assert branch_info["ls"].is_simple
+    assert _min_polyline_dot(branch_info["pts"]) >= 0.2
+    assert branch_info["ls"].distance(main_curves["48"]["ls"]) >= 35.0
