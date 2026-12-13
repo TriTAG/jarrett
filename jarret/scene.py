@@ -1162,7 +1162,7 @@ def build_scene(
         overshoot_dist = max(120.0, 6.5 * total_thickness)
         junc_snap_dist = max(100.0, 4.0 * total_thickness)
         spur_promo_dist = max(25.0, 1.5 * total_thickness)
-        hub_gap_max = max(40.0, 2.0 * total_thickness)
+        hub_gap_max = max(65.0, 4.5 * total_thickness)
         gtfs_connecting_by_station = {}
 
         for station in station_catalog.stations:

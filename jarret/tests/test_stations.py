@@ -1355,3 +1355,58 @@ def test_station_pill_bridges_angled_bus_corridor_at_nearest_point():
     # Without the fix, the skewed rail normal shoots SW to y ~ 4809915;
     # bridging to the nearest point keeps min_y near 4809980.
     assert st.polygon.bounds[1] >= 4809970.0, f"Pill stretched too far south: {st.polygon.bounds}"
+
+
+def test_head_to_head_hub_snaps_across_wide_interline_gap():
+    """A head-to-head terminal hub trimmed to ~42m for an interline S-curve still centers the station pill."""
+    e_west = (1, 2, 0)
+    e_east = (2, 3, 0)
+    n1, n2w = (1, e_west), (2, e_west)
+    n2e, n3 = (2, e_east), (3, e_east)
+
+    g = nx.Graph()
+    g.add_node(n1, order=[], trim=0.0)
+    g.add_node(n2w, order=[n2e], trim=0.0)
+    g.add_node(n2e, order=[n2w], trim=0.0)
+    g.add_node(n3, order=[], trim=0.0)
+
+    # Gap between trimmed endpoints is 42m (> 40m old limit, < 65m new limit).
+    g.add_edge(
+        n1, n2w, junction=False,
+        geom=LineString([(545140.0, 4807820.0), (545180.0, 4807820.0)]),
+        sequence=["10", "28", "301"], offsets={"10": -20.0, "28": 0.0, "301": 20.0},
+        width=60.0, routes={"10": [("t0", 1)], "28": [("t1", 1)], "301": [("t2", 1)]},
+    )
+    g.add_edge(
+        n2e, n3, junction=False,
+        geom=LineString([(545222.0, 4807820.0), (545275.0, 4807820.0)]),
+        sequence=["27", "206", "302"], offsets={"27": -20.0, "206": 0.0, "302": 20.0},
+        width=60.0, routes={"27": [("t3", 1)], "206": [("t4", 1)], "302": [("t5", 1)]},
+    )
+    g.add_edge(
+        n2w, n2e, junction=True,
+        routes={},
+        interlines={
+            ((n2w, "28"), (n2e, "27")): [("il1", 1)],
+            ((n2w, "301"), (n2e, "302")): [("il2", 1)],
+        },
+    )
+
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=3.467, min_radius=10.0,
+        route_colors={"10": "333333", "27": "444444", "28": "555555", "206": "009933", "301": "006bb7", "302": "006bb7"},
+    )
+    catalog = _make_direct_bus_station_catalog(
+        545135.0,
+        4807860.0,
+        [("s_fw", "Fairway Station", 545200.0, 4807820.0)],
+        station_routes=["301", "302"],
+        trip_stops={r: ["s_fw"] for r in ("10", "27", "28", "206", "301", "302")},
+    )
+    scene = build_scene(g, cfg, _UTM17, station_catalog=catalog, stations=StationsConfig())
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    assert set(st.routes) == {"10", "206", "27", "28", "301", "302"}
+    # Pill should be centered at the hub midpoint x = 545201, not back on the west edge at 545140.
+    cx = 0.5 * (st.polygon.bounds[0] + st.polygon.bounds[2])
+    assert 545190.0 <= cx <= 545212.0, f"Expected pill centered on hub (~545201), got cx={cx:.1f}"
