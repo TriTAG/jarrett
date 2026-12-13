@@ -260,8 +260,9 @@ def test_sort_routes_lop_transitivity_enforces_acyclic_order_for_condorcet_cycle
     seq12 = tg.graph.edges[e12]["sequence"]
     assert set(seq12) == {"A", "B", "C"}
     assert len(seq12) == 3
-    # Conflicting branch preferences force >= 1 crossing; LOP keeps total order acyclic.
-    assert obj == pytest.approx(1.5)
+    # Conflicting branch preferences force 3 branch crossings across 3 nodes (3 * (0.5 + 0.25) = 2.25);
+    # LOP keeps total order acyclic.
+    assert obj == pytest.approx(2.25)
 
 
 def test_sort_routes_junction_deduplication_and_calibrated_weights():
@@ -301,10 +302,10 @@ def test_sort_routes_junction_deduplication_and_calibrated_weights():
     cfg = _make_config(routes)
     obj = sort_routes(tg.graph, cfg)
 
-    # Crossing must land on the 90-deg junction n12<->n24 (cost 2.0 + 0.25 = 2.25) plus 0.5 branch term.
+    # Crossing must land on the 90-deg co-splitting junction n12<->n24 (cost 1.5 + 0.25 = 1.75) plus 0.5 branch term.
     assert _junction_crossing_count(tg.graph, n12, n23) == 0
     assert _junction_crossing_count(tg.graph, n12, n24) == 1
-    assert obj == pytest.approx(2.75)
+    assert obj == pytest.approx(2.25)
 
 
 def test_sort_routes_single_route_edges_bypass_milp():
@@ -331,3 +332,46 @@ def test_sort_routes_single_route_edges_bypass_milp():
     assert obj == 0.0
     assert tg.graph.edges[fullEdge((1, (1, 2, 0)))]["sequence"] == ["A"]
     assert tg.graph.edges[fullEdge((2, (2, 3, 0)))]["sequence"] == ["A"]
+
+
+def test_sort_routes_concentrates_crossings_and_avoids_shallow_merge():
+    """A route crossing a 2-route bundle must stay outside it and cross both at the wider split."""
+    # Trunk 1--2 runs east; at node 1 a shallow merge joins from SW (10) and WSW (11);
+    # at node 2 a wide split exits NW (20) and SW (21) so X must cross {A, B} once.
+    coords = {
+        1: (0.0, 0.0),
+        2: (100.0, 0.0),
+        10: (-100.0, -35.0),  # shallow SW arm for X (south/inside)
+        11: (-100.0, 5.0),    # nearly parallel arm for A, B (north/outside)
+        20: (140.0, 90.0),    # wide NE arm for X (north/outside)
+        21: (140.0, -90.0),   # wide SE arm for A, B (south/inside)
+    }
+    G = nx.MultiDiGraph()
+    for nid, (x, y) in coords.items():
+        G.add_node(nid, x=x, y=y)
+    for u, v in ((10, 1), (11, 1), (1, 2), (2, 20), (2, 21)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        G.add_edge(v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False)
+
+    paths = {
+        "pX": [(10, 1, 0), (1, 2, 0), (2, 20, 0)],
+        "pA": [(11, 1, 0), (1, 2, 0), (2, 21, 0)],
+        "pB": [(11, 1, 0), (1, 2, 0), (2, 21, 0)],
+    }
+    routes = ["A", "B", "X"]
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in routes]),
+        trips=pd.DataFrame([{"route_id": r, "trip_id": f"t{r}", "shape_id": f"p{r}"} for r in routes]),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    tg = TransitGraph(G, paths, schedule)
+    cfg = _make_config(routes)
+    sort_routes(tg.graph, cfg)
+
+    seq12 = tg.graph.edges[fullEdge((1, (1, 2, 0)))]["sequence"]
+    # For eastbound (1, 2), index 0 is the south (negative-offset) side: X must NOT split A and B
+    # apart, and must stay on the south side (matching node 1's shallow merge) until crossing both at node 2.
+    assert seq12[0] == "X"
+    assert set(seq12[1:]) == {"A", "B"}

@@ -315,7 +315,16 @@ def sort_routes(graph, config: LayoutConfig, time_limit=30):
                 pre_vars[cid] = _add_lop_chain_vars(problem, cid, ch.routes)
 
         c_ctr = count()
-        junc_ind = {}
+        node_ind = {}
+
+        def _get_node_ind(nid):
+            y = node_ind.get(nid)
+            if y is None:
+                y = LpVariable(f"yn_{len(node_ind)}", 0, 1, cat="Continuous")
+                node_ind[nid] = y
+                crossings.append(0.25 * y)
+            return y
+
         for cid in comp:
             ch = chains[cid]
             if ch.is_cycle:
@@ -325,11 +334,24 @@ def sort_routes(graph, config: LayoutConfig, time_limit=30):
             ends = (ch.start_end,) if ch.start_end == ch.end_end else (ch.start_end, ch.end_end)
             for end in ends:
                 current_node = graph.nodes[end]
-                is_deg2 = len(current_node["order"]) == 1
+                order = current_node["order"]
+                is_deg2 = len(order) == 1
                 _, d_end = getDirection(graph.edges[fullEdge(end)]["geom"], firstNode(end))
                 end_start = end_is_start[end]
+                nid = end[0]
 
-                for other in current_node["order"]:
+                arm_dirs = {}
+                arm_routes = {}
+                for o in order:
+                    oe = fullEdge(o)
+                    _, arm_dirs[o] = getDirection(graph.edges[oe]["geom"], firstNode(o))
+                    arm_routes[o] = {
+                        rA
+                        for rA, _, _ in junction_route_pairs(graph.edges[end, o], end, o)
+                        if rA in rset
+                    }
+
+                for other in order:
                     # Constrain each unordered junction pair {end, other} exactly once.
                     if end >= other or other not in end_is_start:
                         continue
@@ -340,10 +362,7 @@ def sort_routes(graph, config: LayoutConfig, time_limit=30):
                     if is_deg2:
                         w_junc = 4.0
                     else:
-                        _, d_oth = getDirection(
-                            graph.edges[other_e]["geom"], firstNode(other)
-                        )
-                        w_junc = 3.0 if float(np.dot(d_end, d_oth)) < -0.85 else 2.0
+                        w_junc = 3.0 if float(np.dot(d_end, arm_dirs[other])) < -0.85 else 2.0
                     p_other = pre_vars[other_cid]
                     other_rset = rsets[other_e]
                     j_pairs = [
@@ -353,18 +372,36 @@ def sort_routes(graph, config: LayoutConfig, time_limit=30):
                         )
                         if rA in rset and rB in other_rset
                     ]
-                    jk = (end, other)
-                    y = junc_ind.get(jk)
                     oth_start = end_is_start[other]
+                    other_arm_routes = {
+                        oo: {
+                            rB
+                            for rB, _, _ in junction_route_pairs(
+                                graph.edges[other, oo], other, oo
+                            )
+                            if rB in other_rset
+                        }
+                        for oo in graph.nodes[other]["order"]
+                        if oo != end
+                    }
                     for (r1_a, r1_b), (r2_a, r2_b) in combinations(j_pairs, 2):
                         if r1_a == r2_a or r1_b == r2_b:
                             continue
+                        co_split = not is_deg2 and (
+                            any(
+                                r1_a in arm_routes[oo] and r2_a in arm_routes[oo]
+                                for oo in order
+                                if oo != other
+                            )
+                            or any(
+                                r1_b in rs_oo and r2_b in rs_oo
+                                for rs_oo in other_arm_routes.values()
+                            )
+                        )
+                        w_pair = (w_junc - 0.5) if co_split else w_junc
                         pa = p_edge[r1_a, r2_a] if r1_a < r2_a else 1 - p_edge[r2_a, r1_a]
                         pb = p_other[r1_b, r2_b] if r1_b < r2_b else 1 - p_other[r2_b, r1_b]
-                        if y is None:
-                            y = LpVariable(f"y_{len(junc_ind)}", 0, 1, cat="Continuous")
-                            junc_ind[jk] = y
-                            crossings.append(0.25 * y)
+                        y = _get_node_ind(nid)
                         c = LpVariable(f"c_{next(c_ctr)}", 0, 1, cat="Continuous")
                         if end_start == oth_start:
                             problem += pa + pb - 1 <= c, ""
@@ -373,9 +410,8 @@ def sort_routes(graph, config: LayoutConfig, time_limit=30):
                             problem += pa - pb <= c, ""
                             problem += pb - pa <= c, ""
                         problem += c <= y, ""
-                        crossings.append(w_junc * c)
+                        crossings.append(w_pair * c)
 
-                order = current_node["order"]
                 idx_map = {o: i for i, o in enumerate(order)}
                 arm_nbr_indices = {}
                 if len(order) >= 3:
@@ -407,6 +443,8 @@ def sort_routes(graph, config: LayoutConfig, time_limit=30):
                         )
                     )
                     i1, i2 = idx_map[o1], idx_map[o2]
+                    shallow = max(0.0, float(np.dot(arm_dirs[o1], arm_dirs[o2])))
+                    w_base = 0.5 * (1.0 + 0.25 * shallow)
                     for (r1, r1_o), (r2, r2_o) in product(jr1, jr2):
                         if r1 == r2:
                             continue
@@ -415,14 +453,18 @@ def sort_routes(graph, config: LayoutConfig, time_limit=30):
                         ) or any(
                             ix > i2 for ix in arm_nbr_indices.get(o1, {}).get(r1_o, ())
                         )
-                        w_branch = 0.05 if already_crosses else 0.5
+                        w_branch = 0.05 if already_crosses else w_base
                         reverse = not end_start
                         if r1 > r2:
                             p = p_edge[r2, r1]
                             reverse = not reverse
                         else:
                             p = p_edge[r1, r2]
-                        crossings.append((1 - p) * w_branch if reverse else p * w_branch)
+                        expr = (1 - p) if reverse else p
+                        crossings.append(expr * w_branch)
+                        if not already_crosses:
+                            y = _get_node_ind(nid)
+                            problem += expr <= y, ""
 
         if crossings:
             problem.setObjective(lpSum(crossings))
