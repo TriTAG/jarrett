@@ -775,6 +775,7 @@ def resolve_branch_crossings(graph, junc_curves, seg_geoms, config: LayoutConfig
                 continue
             refs = []
             seen_refs = set()
+            has_branch_ref = False
             for end_node, end_route, opp_node in (
                 (info["A"], info["routeA"], info["B"]),
                 (info["B"], info["routeB"], info["A"]),
@@ -795,6 +796,8 @@ def resolve_branch_crossings(graph, junc_curves, seg_geoms, config: LayoutConfig
                         graph, end_node, end_route, opp_node, r_other, o_other
                     ):
                         continue
+                    else:
+                        has_branch_ref = True
                     seen_refs.add(k_other)
                     refs.append(
                         (
@@ -802,7 +805,7 @@ def resolve_branch_crossings(graph, junc_curves, seg_geoms, config: LayoutConfig
                             target_curve_spacing(graph, end_node, end_route, r_other, config),
                         )
                     )
-            if not refs:
+            if not refs or not has_branch_ref:
                 continue
             cur_min_ratio = min(
                 info["ls"].distance(ref_ls) / sep for ref_ls, sep in refs if sep > 1e-6

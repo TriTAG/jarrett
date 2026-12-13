@@ -509,3 +509,67 @@ def test_expand_tortuous_bundle_preserves_nominal_radius_for_sibling_fillet():
     pts = [np.asarray(p) for p in curves[turn_key]["pts"]]
     arc_mid = pts[len(pts) // 2]
     assert np.linalg.norm(arc_mid) < 25.0
+
+
+def test_parallel_straight_scurve_bundle_stays_smooth_and_nested():
+    """Multi-route straight-through S-curves use concentric trims and stay nested through Pass 3."""
+    e_in = (1, 2, 0)
+    e_out = (2, 3, 0)
+    n1, n2_in = (1, e_in), (2, e_in)
+    n2_out, n3 = (2, e_out), (3, e_out)
+
+    routes = ["12", "29", "202"]
+    offs_in = {"12": -19.1, "29": -5.2, "202": 13.9}
+    offs_out = {"12": -32.9, "29": -19.1, "202": 0.0}
+
+    g = nx.Graph()
+    g.add_node(n1, order=[], trim=0.0)
+    g.add_node(n2_in, order=[n2_out], trim=0.0)
+    g.add_node(n2_out, order=[n2_in], trim=0.0)
+    g.add_node(n3, order=[], trim=0.0)
+
+    g.add_edge(
+        n1, n2_in, junction=False,
+        geom=LineString([(0.0, 0.0), (200.0, 0.0)]),
+        sequence=routes, offsets=offs_in,
+        routes={r: [("t", 1)] for r in routes},
+    )
+    g.add_edge(
+        n2_out, n3, junction=False,
+        geom=LineString([(200.0, 0.0), (400.0, 0.0)]),
+        sequence=routes, offsets=offs_out,
+        routes={r: [("t", 1)] for r in routes},
+    )
+    g.add_edge(n2_in, n2_out, junction=True, routes={r: [("t", 1)] for r in routes})
+
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=3.467, min_radius=10.0, max_angle=math.radians(20.0)
+    )
+    trim_and_collapse_edges(g, cfg)
+
+    node_points, node_dirs, seg_geoms = {}, {}, {}
+    for u, v, data in g.edges(data=True):
+        if data["junction"]:
+            continue
+        geom = data["geom"].simplify(cfg.total_thickness / 2.0)
+        node_points[u], node_points[v] = {}, {}
+        _, node_dirs[u] = getDirection(geom, True)
+        _, node_dirs[v] = getDirection(geom, False)
+        for r in data["sequence"]:
+            off_ls = oriented_offset_curve(geom, data["offsets"][r])
+            node_points[u][r] = off_ls.coords[0]
+            node_points[v][r] = off_ls.coords[-1]
+            seg_geoms[(u, r)] = off_ls
+            seg_geoms[(v, r)] = off_ls
+
+    curves = build_junction_curves(g, node_points, node_dirs, cfg)
+    before_pts = {k: [tuple(p) for p in info["pts"]] for k, info in curves.items()}
+    resolve_branch_crossings(g, curves, seg_geoms, cfg)
+
+    # Pass 3 must not individually warp a pure same-junction parallel S-curve bundle.
+    for k, info in curves.items():
+        assert [tuple(p) for p in info["pts"]] == before_pts[k]
+        assert info["ls"].length >= 35.0
+    by_r = {info["routeA"]: info["ls"] for info in curves.values()}
+    assert by_r["12"].distance(by_r["29"]) >= 11.5
+    assert by_r["29"].distance(by_r["202"]) >= 15.5

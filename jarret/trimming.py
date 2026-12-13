@@ -166,7 +166,7 @@ def _pair_radii_for_junction(graph, node_a, node_b, junc_edge, sin_ab, raw_pairs
     edge_b = graph.edges[fullEdge(node_b)]
     seq_a = list(edge_a.get("sequence") or ())
     seq_b = list(edge_b.get("sequence") or ())
-    if not seq_a or not seq_b or abs(sin_ab) <= 1e-12:
+    if not seq_a or not seq_b:
         return {pair: base_r for pair in raw_pairs}
     if firstNode(node_a) == firstNode(node_b):
         seq_b.reverse()
@@ -253,7 +253,9 @@ def calc_edge_trim(graph, A, current_edge, config: LayoutConfig):
                 if use_straight_trim:
                     lat_shift = abs(_cross2d(pO - pA, dA))
                     along = float(np.dot(pO - pA, dA))
-                    radius = config.min_radius
+                    radius = config.min_radius + 0.5 * (
+                        pair_radii[(rA, rO)] - config.min_radius
+                    )
                     needed = (
                         np.sqrt(
                             max(0.0, radius ** 2.0 - max(0.0, radius - lat_shift * 0.5) ** 2.0)
