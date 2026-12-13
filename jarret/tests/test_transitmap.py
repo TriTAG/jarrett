@@ -1802,3 +1802,67 @@ def test_rendered_junction_curves_include_route_and_junction_metadata():
     assert len(junc_feats) == 1
     assert junc_feats[0]["properties"]["route"] == "7"
     assert junc_feats[0]["properties"]["stroke"].lower() == "#009933"
+
+
+def test_through_bundle_clears_adjacent_turning_arc_at_asymmetric_four_way():
+    """Straight-through Bezier bundle maintains even spacing from adjacent turning arcs."""
+    utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm17(-80.324, 43.395)
+    coords = {
+        1: (ox, oy - 250.0),  # South
+        2: (ox, oy),          # Center
+        3: (ox, oy + 350.0),  # North
+        4: (ox + 300.0, oy),  # East
+        5: (ox - 300.0, oy),  # West
+    }
+    G = nx.MultiDiGraph()
+    for nid, (x, y) in coords.items():
+        G.add_node(nid, x=x, y=y)
+    for u, v in ((1, 2), (2, 3), (2, 4), (2, 5)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        G.add_edge(v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False)
+
+    west_routes = ["50", "61"]
+    north_routes = ["56", "302", "51"]
+    east_routes = ["67", "53", "58", "65", "203a", "203b"]
+    all_routes = west_routes + north_routes + east_routes
+
+    paths = {}
+    trips = []
+    for r in west_routes:
+        paths[f"s{r}"] = [(1, 2, 0), (2, 5, 0)]
+        trips.append({"route_id": r, "trip_id": f"t{r}", "shape_id": f"s{r}", "block_id": ""})
+    for r in north_routes:
+        paths[f"s{r}"] = [(1, 2, 0), (2, 3, 0)]
+        trips.append({"route_id": r, "trip_id": f"t{r}", "shape_id": f"s{r}", "block_id": ""})
+    for r in east_routes:
+        paths[f"s{r}"] = [(1, 2, 0), (2, 4, 0)]
+        trips.append({"route_id": r, "trip_id": f"t{r}", "shape_id": f"s{r}", "block_id": ""})
+
+    lon_min, lat_min = utm17(ox - 350.0, oy - 300.0, inverse=True)
+    lon_max, lat_max = utm17(ox + 350.0, oy + 400.0, inverse=True)
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "666666"} for r in all_routes]),
+        trips=pd.DataFrame(trips),
+        stops=pd.DataFrame(
+            [
+                {"stop_id": "s1", "stop_lat": lat_min, "stop_lon": lon_min},
+                {"stop_id": "s2", "stop_lat": lat_max, "stop_lon": lon_max},
+            ]
+        ),
+        stop_times=pd.DataFrame(),
+    )
+
+    m = SimpleMap(TransitGraph(G, paths, schedule))
+    scene = m.build_scene()
+    juncs = {jc.route: jc.geometry for jc in scene.junctions}
+
+    # Nominal center-to-center spacing for equal-width routes is m.totalThickness.
+    east_geoms = [juncs[r] for r in east_routes]
+    north_geoms = [juncs[r] for r in north_routes]
+    min_east_north = min(eg.distance(ng) for eg in east_geoms for ng in north_geoms)
+    assert min_east_north >= 0.85 * m.totalThickness, (
+        f"Through bundle pinches adjacent turning arc: "
+        f"{min_east_north:.2f}m < {0.85 * m.totalThickness:.2f}m"
+    )

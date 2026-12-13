@@ -13,6 +13,7 @@ from .junctions import (
     _cross2d,
     are_non_crossing_at_node,
     build_junction_curves,
+    build_junction_points,
     curves_strictly_cross,
     index_junction_curves,
     junction_curve_radius,
@@ -394,6 +395,171 @@ def _required_corner_trim(graph, node, other, junc_edge, radius):
         adjustment = _cross2d(pO - pA, dO) / sinAO
         req = max(req, max(0.0, setback + adjustment))
     return req
+
+
+def _mid_curve_pinch_extra_trim(
+    info_bez, o_bez, s_ls, other_ls, cur_dist, target_sep, guards, config
+):
+    """Return extra trim on *o_bez* to pull a mid-curve fallback pinch away from *other_ls*."""
+    max_allowed = min(s_ls.length * 0.4, max(target_sep * 4.0, config.min_radius * 2.5))
+    if max_allowed < 2.0:
+        return 0.0
+    is_a = o_bez == info_bez["A"]
+    if not is_a and o_bez != info_bez["B"]:
+        return 0.0
+    at_start = firstNode(o_bez)
+    step = max(2.0, target_sep * 0.25)
+    goal = target_sep * 0.92
+    min_gain = max(1.0, (target_sep - cur_dist) * 0.25)
+
+    trials = []
+    extra = step
+    while extra <= max_allowed + 1e-6:
+        ex = min(extra, max_allowed)
+        pos = ex if at_start else max(0.0, s_ls.length - ex)
+        pos_ahead = min(s_ls.length, pos + 1.0) if at_start else max(0.0, pos - 1.0)
+        pt_new = np.array(s_ls.interpolate(pos).coords[0], dtype=float)
+        p_ahead = np.array(s_ls.interpolate(pos_ahead).coords[0], dtype=float)
+        vec = p_ahead - pt_new
+        vlen = float(np.linalg.norm(vec))
+        d_new = (vec / vlen) if vlen > 1e-6 else (info_bez["dA"] if is_a else info_bez["dB"])
+        if is_a:
+            ptA, dA, ptB, dB = pt_new, d_new, info_bez["ptB"], info_bez["dB"]
+        else:
+            ptA, dA, ptB, dB = info_bez["ptA"], info_bez["dA"], pt_new, d_new
+        sin_ab = _cross2d(dA, dB)
+        cos_ab = float(np.dot(dA, dB))
+        angle = float(np.arctan2(abs(sin_ab), cos_ab))
+        pts, fb = build_junction_points(
+            ptA, dA, ptB, dB, info_bez["radius"], sin_ab > 0, angle, config.max_angle
+        )
+        if pts is not None and fb:
+            cand_ls = LineString(pts)
+            if (
+                cand_ls.is_simple
+                and not curves_strictly_cross(cand_ls, other_ls)
+                and not any(
+                    curves_strictly_cross(cand_ls, g_ls) or cand_ls.distance(g_ls) < min_keep
+                    for g_ls, min_keep in guards
+                )
+            ):
+                d = cand_ls.distance(other_ls)
+                trials.append((ex, d))
+                if d >= goal:
+                    return ex
+        if ex >= max_allowed - 1e-6:
+            break
+        extra += step
+
+    if not trials:
+        return 0.0
+    best_d = max(d for _, d in trials)
+    if best_d < cur_dist + min_gain:
+        return 0.0
+    for ex, d in trials:
+        if d >= best_d - 0.5:
+            return ex
+    return 0.0
+
+
+def resolve_mid_curve_pinches(graph, config: LayoutConfig):
+    """Trim the far arm of a fallback curve when its mid-span pinches a non-crossing sibling."""
+    for _ in range(2):
+        node_points, node_dirs, seg_geoms = _trimmed_offset_snapshot(
+            graph, config, collect_segs=True
+        )
+        junc_curves = build_junction_curves(graph, node_points, node_dirs, config)
+        by_node_route, by_node, by_junc = index_junction_curves(junc_curves)
+
+        extra_trims = {}
+        for node, inc in by_node.items():
+            if len(inc) < 2:
+                continue
+            for (k1, r1, o1, ro1), (k2, r2, o2, ro2) in combinations(inc, 2):
+                if r1 == r2 or o1 == o2:
+                    continue
+                if not are_non_crossing_at_node(graph, node, r1, o1, r2, o2):
+                    continue
+                target_sep = target_curve_spacing(graph, node, r1, r2, config)
+                cur_dist = junc_curves[k1]["ls"].distance(junc_curves[k2]["ls"])
+                if cur_dist >= target_sep * 0.75:
+                    continue
+                for (k_bez, r_bez, o_bez, ro_bez), (k_other, _, _, _) in (
+                    ((k1, r1, o1, ro1), (k2, r2, o2, ro2)),
+                    ((k2, r2, o2, ro2), (k1, r1, o1, ro1)),
+                ):
+                    info_bez = junc_curves[k_bez]
+                    if not info_bez["used_fallback"]:
+                        continue
+                    if o_bez not in node_points or ro_bez not in node_points[o_bez]:
+                        continue
+                    # Do not pull back an arm where any route in this bundle splits into a sibling branch.
+                    if any(
+                        len(
+                            by_node_route.get(
+                                (
+                                    o_bez,
+                                    junc_curves[kb]["routeA"]
+                                    if junc_curves[kb]["A"] == o_bez
+                                    else junc_curves[kb]["routeB"],
+                                ),
+                                (),
+                            )
+                        )
+                        > 1
+                        for kb in by_junc.get(k_bez[0], ())
+                    ):
+                        continue
+                    seg_key = (fullEdge(o_bez), ro_bez)
+                    if seg_key not in seg_geoms:
+                        continue
+                    other_ls = junc_curves[k_other]["ls"]
+                    guards = []
+                    for end_node, end_route, opp_node in (
+                        (node, r_bez, o_bez),
+                        (o_bez, ro_bez, node),
+                    ):
+                        for k_g, r_g, o_g, _ in by_node.get(end_node, ()):
+                            if k_g in (k_bez, k_other) or k_g[0] == k_bez[0]:
+                                continue
+                            if r_g == end_route or o_g == opp_node:
+                                continue
+                            if not are_non_crossing_at_node(
+                                graph, end_node, end_route, opp_node, r_g, o_g
+                            ):
+                                continue
+                            g_ls = junc_curves[k_g]["ls"]
+                            g_sep = target_curve_spacing(graph, end_node, end_route, r_g, config)
+                            min_keep = min(info_bez["ls"].distance(g_ls), g_sep * 0.9) - 0.5
+                            if min_keep > 0.0:
+                                guards.append((g_ls, min_keep))
+                    need = _mid_curve_pinch_extra_trim(
+                        info_bez,
+                        o_bez,
+                        seg_geoms[seg_key],
+                        other_ls,
+                        cur_dist,
+                        target_sep,
+                        guards,
+                        config,
+                    )
+                    if need > 0.0:
+                        extra_trims[o_bez] = max(extra_trims.get(o_bez, 0.0), need)
+
+        if not extra_trims:
+            break
+        applied = False
+        for node, extra in extra_trims.items():
+            fe = fullEdge(node)
+            other = fe[1] if node == fe[0] else fe[0]
+            g_len = graph.edges[fe]["geom"].length
+            cur_trim = graph.nodes[node]["trim"]
+            other_trim = graph.nodes[other]["trim"]
+            if cur_trim + extra + other_trim < g_len - 5.0:
+                graph.nodes[node]["trim"] = cur_trim + extra
+                applied = True
+        if not applied:
+            break
 
 
 def resolve_branch_clearances(graph, config: LayoutConfig):
@@ -936,6 +1102,7 @@ def trim_and_collapse_edges(graph, config: LayoutConfig):
     resolve_corner_overshoots(graph, config)
     resolve_branch_clearances(graph, config)
     resolve_pinched_corners(graph, config)
+    resolve_mid_curve_pinches(graph, config)
     balance_t_stub_radii(graph, config)
 
     for edge in graph.edges:
