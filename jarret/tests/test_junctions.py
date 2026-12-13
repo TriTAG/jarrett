@@ -638,3 +638,69 @@ def test_resolve_branch_crossings_prevents_cusp_on_s_curve():
     assert _min_polyline_dot(c301["pts"]) >= 0.96, (
         f"Expected cusp-free 301 curve (min_dot >= 0.96), got {_min_polyline_dot(c301['pts']):.4f}"
     )
+
+
+def test_resolve_branch_crossings_preserves_multi_route_bezier_nesting():
+    """Pass 3 must not individually warp one lane of a multi-route nested Bezier bundle."""
+    e_in = (1, 2, 0)
+    e_out = (2, 3, 0)
+    e_br = (2, 4, 0)
+    n1, n2_in = (1, e_in), (2, e_in)
+    n2_out, n3 = (2, e_out), (3, e_out)
+    n2_br, n4 = (2, e_br), (4, e_br)
+
+    g = nx.Graph()
+    g.add_node(n1, order=[], trim=0.0)
+    g.add_node(n2_in, order=[n2_out, n2_br], trim=0.0)
+    g.add_node(n2_out, order=[n2_br, n2_in], trim=0.0)
+    g.add_node(n2_br, order=[n2_in, n2_out], trim=0.0)
+    g.add_node(n3, order=[], trim=0.0)
+    g.add_node(n4, order=[], trim=0.0)
+
+    # Mirror Conestoga: 3-route bundle (14, 31, 29) makes a tight fallback Bezier turn,
+    # while route 7 joins from e_br next to 29 on e_out.
+    g.add_edge(
+        n1, n2_in, junction=False,
+        geom=LineString([(20.0, 120.0), (0.0, 0.0)]),
+        sequence=["14", "31", "29"], offsets={"14": -13.87, "31": 0.0, "29": 13.87},
+        routes={r: [("t", 1)] for r in ("14", "31", "29")},
+    )
+    g.add_edge(
+        n2_out, n3, junction=False,
+        geom=LineString([(-60.0, -25.0), (-120.0, 50.0)]),
+        sequence=["14", "31", "29", "7"],
+        offsets={"14": -27.74, "31": -13.87, "29": 0.0, "7": 19.07},
+        routes={r: [("t", 1)] for r in ("14", "31", "29", "7")},
+    )
+    g.add_edge(
+        n2_br, n4, junction=False,
+        geom=LineString([(-25.0, -120.0), (-25.0, -250.0)]),
+        sequence=["7"], offsets={"7": 0.0},
+        routes={"7": [("t", 1)]},
+    )
+    g.add_edge(n2_in, n2_out, junction=True, routes={r: [("t", 1)] for r in ("14", "31", "29")})
+    g.add_edge(n2_br, n2_out, junction=True, routes={"7": [("t", 1)]})
+
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=3.467, min_radius=10.0, max_angle=math.radians(20.0)
+    )
+    node_points, node_dirs, seg_geoms = {}, {}, {}
+    for u, v, data in g.edges(data=True):
+        if data["junction"]:
+            continue
+        geom = data["geom"]
+        node_points[u], node_points[v] = {}, {}
+        _, node_dirs[u] = getDirection(geom, True)
+        _, node_dirs[v] = getDirection(geom, False)
+        for r in data["sequence"]:
+            off_ls = oriented_offset_curve(geom, data["offsets"][r])
+            node_points[u][r] = off_ls.coords[0]
+            node_points[v][r] = off_ls.coords[-1]
+            seg_geoms[(u, r)] = off_ls
+            seg_geoms[(v, r)] = off_ls
+
+    curves = build_junction_curves(g, node_points, node_dirs, cfg)
+    before_29 = [tuple(p) for p in next(v["pts"] for v in curves.values() if v["routeA"] == "29")]
+    resolve_branch_crossings(g, curves, seg_geoms, cfg)
+    after_29 = [tuple(p) for p in next(v["pts"] for v in curves.values() if v["routeA"] == "29")]
+    assert after_29 == before_29

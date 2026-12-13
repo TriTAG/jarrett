@@ -798,7 +798,11 @@ def resolve_branch_crossings(graph, junc_curves, seg_geoms, config: LayoutConfig
     for _ in range(3):
         moved = False
         for k_adj, info in junc_curves.items():
-            if not info["used_fallback"] or k_adj in fillet_hosts:
+            if (
+                not info["used_fallback"]
+                or k_adj in fillet_hosts
+                or info.get("n_routes", 1) > 1
+            ):
                 continue
             refs = []
             seen_refs = set()
