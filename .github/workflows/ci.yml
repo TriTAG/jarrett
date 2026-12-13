@@ -23,7 +23,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install "network-topology @ git+https://github.com/TriTAG/network-topology.git@main"
-          pip install -e ".[test]"
+          pip install -e ".[test,lint]"
+
+      - name: Lint
+        run: ruff check .
 
       - name: Run tests
         run: pytest -v
