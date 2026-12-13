@@ -1545,3 +1545,91 @@ def test_standard_pill_slides_to_junction_end_to_capture_missing_connecting_rout
     # Pill slid south to y=4810000 so it aligns with the cross-street and connects 206.
     cy = 0.5 * (st.polygon.bounds[1] + st.polygon.bounds[3])
     assert abs(cy - 4810000.0) <= 5.0, f"Expected pill slid to junction y=4810000, got cy={cy:.1f}"
+
+
+def test_snap_station_dangling_tip_extends_straight_along_corridor_into_pill():
+    """A dangling route approaching a tall station pill perpendicularly extends straight into the pill without bending toward the centroid."""
+    from ..scene import RouteStroke, StationMarker, _snap_station_dangling_tips
+
+    poly = LineString([(540000.0, 4809940.0), (540000.0, 4810060.0)]).buffer(14.0)
+    st = StationMarker(
+        name="Fairway Station",
+        polygon=poly,
+        stop_ids=["s1"],
+        station_routes=["301"],
+        routes=["301"],
+        stroke_color="#1e293b",
+        stroke_width=2.0,
+        stroke_opacity=1.0,
+        fill_color="#ffffff",
+        fill_opacity=1.0,
+    )
+    # Route 10 approaches near the bottom of the 120m pill, heading straight east at y=4809950.
+    s10 = RouteStroke("10", LineString([(539900.0, 4809950.0), (539978.0, 4809950.0)]), "#ff6600", 3.0)
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=3.467)
+    _snap_station_dangling_tips(
+        [s10],
+        [st],
+        {"Fairway Station": {"10"}},
+        cfg,
+        max_snap_gap=80.0,
+    )
+    assert s10.geometry.intersects(poly)
+    # Every vertex must stay on y = 4809950.0 (no dog-leg bend toward pill centroid y = 4810000).
+    assert all(abs(y - 4809950.0) < 1e-3 for _, y in s10.geometry.coords), (
+        f"Route 10 bent toward centroid: {list(s10.geometry.coords)}"
+    )
+
+
+def test_straighten_station_interline_approaches_enters_pill_straight():
+    """Interline S-curves spanning a station pill enter straight along the corridor tangent and bend inside the pill."""
+    from ..scene import (
+        JunctionCurve,
+        RouteStroke,
+        StationMarker,
+        _snap_station_dangling_tips,
+        _straighten_station_interline_approaches,
+    )
+
+    poly = LineString([(540000.0, 4809940.0), (540000.0, 4810060.0)]).buffer(14.0)
+    st = StationMarker(
+        name="Fairway Station",
+        polygon=poly,
+        stop_ids=["s1"],
+        station_routes=["301"],
+        routes=["301", "302"],
+        stroke_color="#1e293b",
+        stroke_width=2.0,
+        stroke_opacity=1.0,
+        fill_color="#ffffff",
+        fill_opacity=1.0,
+    )
+    # Route 28 approaches east at y=4810010, ending 8m west of pill (x=539978 vs pill west edge x=539986).
+    s28 = RouteStroke("28", LineString([(539900.0, 4810010.0), (539978.0, 4810010.0)]), "#006633", 3.0)
+    # Interline S-curve starts bending south immediately outside the pill toward handoff at (540000, 4809995).
+    j28 = JunctionCurve(
+        "28",
+        LineString([(539978.0, 4810010.0), (539984.0, 4810007.0), (539992.0, 4810001.0), (540000.0, 4809995.0)]),
+        "#006633",
+        3.0,
+        interline=("28", "27"),
+    )
+    # Route 6 approaches east at y=4809996 (14m south of route 28, right across from j28's interior handoff).
+    s6 = RouteStroke("6", LineString([(539900.0, 4809996.0), (539978.0, 4809996.0)]), "#9933cc", 3.0)
+    items = [s28, j28, s6]
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=3.467)
+
+    _straighten_station_interline_approaches(items, [st], max_gap=40.0)
+    # The visible exterior part of j28 must stay dead-straight on y = 4810010.0 up to the pill boundary.
+    ext_j28 = j28.geometry.difference(poly)
+    assert not ext_j28.is_empty
+    assert all(abs(y - 4810010.0) < 1e-3 for _, y in ext_j28.coords), (
+        f"Interline approach still bent outside pill: {list(ext_j28.coords)}"
+    )
+
+    # Snapping route 6 must ignore j28's interior bend and stay dead-straight on y = 4809996.0.
+    _snap_station_dangling_tips(items, [st], {"Fairway Station": {"6"}}, cfg, max_snap_gap=40.0)
+    assert s6.geometry.intersects(poly)
+    assert all(abs(y - 4809996.0) < 1e-3 for _, y in s6.geometry.coords), (
+        f"Route 6 steered around interior interline bend: {list(s6.geometry.coords)}"
+    )

@@ -825,6 +825,102 @@ def _adjacent_terminating_bus_lines(
     return hits
 
 
+def _straighten_station_interline_approaches(
+    line_items,
+    stations: list[StationMarker],
+    max_gap: float = 25.0,
+):
+    """Enter station pills straight along the corridor tangent for interline curves.
+
+    When an interline S-curve spans a terminal hub gap wider than the station
+    pill, the curve starts deflecting sideways in the narrow gap outside the
+    pill.  Extending straight along the attached corridor stroke's tangent up
+    to the pill boundary keeps the visible approach parallel to sibling routes
+    and hides the lane shift inside the opaque pill.
+    """
+    strokes_by_route: dict[str, list[list[np.ndarray]]] = {}
+    for item in line_items:
+        if isinstance(item, RouteStroke):
+            pts = _line_pts(item)
+            if len(pts) >= 2:
+                strokes_by_route.setdefault(item.route, []).append(pts)
+
+    for st in stations:
+        poly = st.polygon
+        for item in line_items:
+            if not isinstance(item, JunctionCurve) or item.interline is None:
+                continue
+            pts = _line_pts(item)
+            if len(pts) < 2:
+                continue
+            in0 = poly.contains(Point(pts[0]))
+            in1 = poly.contains(Point(pts[-1]))
+            if in0 == in1:
+                continue
+
+            if in1:
+                p_out, p_in = pts[0], pts[-1]
+                out_is_start = True
+            else:
+                p_out, p_in = pts[-1], pts[0]
+                out_is_start = False
+
+            d_poly = float(poly.distance(Point(p_out)))
+            if d_poly <= 1e-3 or d_poly > max_gap:
+                continue
+
+            # Find the incoming corridor tangent from the attached RouteStroke.
+            d_in = None
+            best_d = 1.0
+            for s_pts in strokes_by_route.get(item.route, ()):
+                for end_i, sp in ((0, s_pts[0]), (-1, s_pts[-1])):
+                    d_end = float(np.linalg.norm(sp - p_out))
+                    if d_end <= best_d:
+                        cand_dir = _outward_tip_dir(s_pts, end_i)
+                        if cand_dir is not None:
+                            best_d = d_end
+                            d_in = cand_dir
+            if d_in is None:
+                continue
+
+            ray = LineString([p_out, p_out + (d_poly + 30.0) * d_in])
+            if not ray.intersects(poly.boundary):
+                continue
+            inter = ray.intersection(poly.boundary)
+            hit_pts = []
+            if inter.geom_type == "Point":
+                hit_pts = [np.array([inter.x, inter.y], dtype=float)]
+            elif inter.geom_type == "MultiPoint":
+                hit_pts = [np.array([p.x, p.y], dtype=float) for p in inter.geoms]
+            if not hit_pts:
+                continue
+            p_hit = min(hit_pts, key=lambda q: float(np.linalg.norm(q - p_out)))
+            if float(np.linalg.norm(p_hit - p_out)) > max_gap + 10.0:
+                continue
+
+            approach_ls = LineString(
+                [(float(p_out[0]), float(p_out[1])), (float(p_hit[0]), float(p_hit[1]))]
+            )
+            crosses_other = False
+            for other in line_items:
+                if other is item or other.route == item.route:
+                    continue
+                if other.geometry.distance(poly) > max_gap:
+                    continue
+                og_vis = other.geometry.difference(poly)
+                if not og_vis.is_empty and approach_ls.crosses(og_vis):
+                    crosses_other = True
+                    break
+            if crosses_other:
+                continue
+
+            if out_is_start:
+                new_coords = [p_out, p_hit, p_in]
+            else:
+                new_coords = [p_in, p_hit, p_out]
+            item.geometry = LineString([(float(p[0]), float(p[1])) for p in new_coords])
+
+
 def _snap_station_dangling_tips(
     line_items,
     stations,
@@ -878,7 +974,23 @@ def _snap_station_dangling_tips(
             _, pos_i, idx, pts, end_i, p_tip = best
             d_out = _outward_tip_dir(pts, end_i)
 
-            def _build_snap_ext(p_edge_pt):
+            def _build_snap_ext(p_edge_pt, straight_dir=None):
+                if straight_dir is not None:
+                    penetration = max(2.0, 0.25 * cap_radius)
+                    p_tgt = p_edge_pt + penetration * straight_dir
+                    if not poly.contains(Point(p_tgt)):
+                        in_vec = cen - p_edge_pt
+                        in_len = float(np.linalg.norm(in_vec))
+                        p_tgt = (
+                            p_edge_pt + (min(0.5 * in_len, penetration) / in_len) * in_vec
+                            if in_len > 1e-6
+                            else p_edge_pt
+                        )
+                    chord = float(np.linalg.norm(p_tgt - p_tip))
+                    if chord <= 1e-3:
+                        return None, 0.0
+                    return [p_tgt], chord
+
                 in_vec = cen - p_edge_pt
                 in_len = float(np.linalg.norm(in_vec))
                 penetration = min(0.5 * in_len, max(2.0, 0.25 * cap_radius))
@@ -905,21 +1017,50 @@ def _snap_station_dangling_tips(
                     return bez[1:], chord
                 return [p_tgt], chord
 
-            edge_geom = nearest_points(poly.boundary, Point(p_tip))[0]
-            p_edge = np.array([edge_geom.x, edge_geom.y], dtype=float)
-            ext_pts, chord = _build_snap_ext(p_edge)
+            ext_pts = None
+            if d_out is not None:
+                ray_len = float(poly.distance(Point(p_tip))) + max(
+                    2.0 * cap_radius, 20.0
+                )
+                ray = LineString([p_tip, p_tip + ray_len * d_out])
+                if ray.intersects(poly.boundary):
+                    inter = ray.intersection(poly.boundary)
+                    hit_pts = []
+                    if inter.geom_type == "Point":
+                        hit_pts = [np.array([inter.x, inter.y], dtype=float)]
+                    elif inter.geom_type == "MultiPoint":
+                        hit_pts = [
+                            np.array([p.x, p.y], dtype=float) for p in inter.geoms
+                        ]
+                    if hit_pts:
+                        p_hit = min(
+                            hit_pts,
+                            key=lambda q: float(np.linalg.norm(q - p_tip)),
+                        )
+                        if float(np.linalg.norm(p_hit - p_tip)) <= max_snap_gap + 10.0:
+                            ext_pts, chord = _build_snap_ext(p_hit, straight_dir=d_out)
+
+            if ext_pts is None:
+                edge_geom = nearest_points(poly.boundary, Point(p_tip))[0]
+                p_edge = np.array([edge_geom.x, edge_geom.y], dtype=float)
+                ext_pts, chord = _build_snap_ext(p_edge)
             if ext_pts is None:
                 continue
 
-            other_geoms = [
-                item.geometry
-                for item in line_items
-                if item.route != r and item.geometry.distance(poly) <= max_snap_gap
-            ]
+            other_geoms = []
+            for item in line_items:
+                if item.route == r or item.geometry.distance(poly) > max_snap_gap:
+                    continue
+                og_vis = item.geometry.difference(poly)
+                if not og_vis.is_empty:
+                    other_geoms.append(og_vis)
             ext_ls = LineString([(float(p[0]), float(p[1])) for p in [p_tip] + ext_pts])
-            n_cross = sum(1 for og in other_geoms if ext_ls.crosses(og))
+            ext_vis = ext_ls.difference(poly)
+            if ext_vis.is_empty:
+                ext_vis = ext_ls
+            n_cross = sum(1 for og in other_geoms if ext_vis.crosses(og))
             init_clear = min(
-                (ext_ls.distance(og) for og in other_geoms),
+                (ext_vis.distance(og) for og in other_geoms),
                 default=config.total_thickness,
             )
             if n_cross > 0 or init_clear < config.total_thickness * 0.85:
@@ -949,9 +1090,12 @@ def _snap_station_dangling_tips(
                             fn = float(np.linalg.norm(first_vec))
                             if fn > 1e-6 and float(np.dot(first_vec / fn, d_out)) < 0.0:
                                 continue
-                        cand_cross = sum(1 for og in other_geoms if cand_ls.crosses(og))
+                        cand_vis = cand_ls.difference(poly)
+                        if cand_vis.is_empty:
+                            cand_vis = cand_ls
+                        cand_cross = sum(1 for og in other_geoms if cand_vis.crosses(og))
                         cand_clear = min(
-                            (cand_ls.distance(og) for og in other_geoms),
+                            (cand_vis.distance(og) for og in other_geoms),
                             default=config.total_thickness,
                         )
                         cand_score = (
@@ -1879,6 +2023,9 @@ def build_scene(
 
         _shift_nearby_interlines_to_stations(
             line_items, station_markers, config, max_dist=station_search_dist
+        )
+        _straighten_station_interline_approaches(
+            line_items, station_markers, max_gap=overshoot_dist
         )
         _snap_station_dangling_tips(
             line_items,
