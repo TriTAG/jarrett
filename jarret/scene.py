@@ -918,7 +918,16 @@ def _snap_station_dangling_tips(
             ext_ls = LineString([(float(p[0]), float(p[1])) for p in [p_tip] + ext_pts])
             n_cross = sum(1 for og in other_geoms if ext_ls.crosses(og))
             if n_cross > 0:
-                best_cand = (n_cross, ext_ls.length, ext_pts)
+                init_clear = min(
+                    (ext_ls.distance(og) for og in other_geoms),
+                    default=config.total_thickness,
+                )
+                best_cand = (
+                    n_cross,
+                    max(0.0, config.total_thickness - init_clear),
+                    ext_ls.length,
+                    ext_pts,
+                )
                 boundary = poly.boundary
                 b_len = boundary.length
                 if b_len > 1e-3:
@@ -940,10 +949,18 @@ def _snap_station_dangling_tips(
                             if fn > 1e-6 and float(np.dot(first_vec / fn, d_out)) < 0.0:
                                 continue
                         cand_cross = sum(1 for og in other_geoms if cand_ls.crosses(og))
-                        cand_score = (cand_cross, cand_ls.length)
-                        if cand_score < best_cand[:2]:
-                            best_cand = (cand_cross, cand_ls.length, cand_ext)
-                ext_pts = best_cand[2]
+                        cand_clear = min(
+                            (cand_ls.distance(og) for og in other_geoms),
+                            default=config.total_thickness,
+                        )
+                        cand_score = (
+                            cand_cross,
+                            max(0.0, config.total_thickness - cand_clear),
+                            cand_ls.length,
+                        )
+                        if cand_score < best_cand[:3]:
+                            best_cand = (*cand_score, cand_ext)
+                ext_pts = best_cand[3]
 
             if end_i == 0:
                 new_pts = list(reversed(ext_pts)) + pts
@@ -1203,7 +1220,7 @@ def build_scene(
         overshoot_dist = max(120.0, 6.5 * total_thickness)
         junc_snap_dist = max(100.0, 4.0 * total_thickness)
         spur_promo_dist = max(25.0, 1.5 * total_thickness)
-        hub_gap_max = max(65.0, 4.5 * total_thickness)
+        hub_gap_max = max(50.0, 3.5 * total_thickness)
         gtfs_connecting_by_station = {}
 
         for station in station_catalog.stations:
