@@ -645,15 +645,29 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
             for (k1, i1), (k2, i2) in combinations(items, 2):
                 A1, B1 = i1["A"], i1["B"]
                 A2, B2 = i2["A"], i2["B"]
-                if not {A1, B1}.isdisjoint({A2, B2}):
-                    continue
-                order = graph.nodes[A1]["order"]
-                if B1 not in order or A2 not in order or B2 not in order:
-                    continue
-                ib = order.index(B1)
-                ia2 = order.index(A2)
-                ib2 = order.index(B2)
-                if not ((ia2 < ib and ib2 < ib) or (ia2 > ib and ib2 > ib)):
+                shared = {A1, B1} & {A2, B2}
+                if len(shared) == 0:
+                    order = graph.nodes[A1]["order"]
+                    if B1 not in order or A2 not in order or B2 not in order:
+                        continue
+                    ib = order.index(B1)
+                    ia2 = order.index(A2)
+                    ib2 = order.index(B2)
+                    if not ((ia2 < ib and ib2 < ib) or (ia2 > ib and ib2 > ib)):
+                        continue
+                elif len(shared) == 1 and k1[0] != k2[0]:
+                    # Opposite-approach turns merging onto the same arm (e.g. W->N and E->N)
+                    # can pass anti-parallel through the intersection too closely.
+                    if i1["ls"].crosses(i2["ls"]):
+                        continue
+                    sh = next(iter(shared))
+                    opp1 = B1 if A1 == sh else A1
+                    opp2 = B2 if A2 == sh else A2
+                    if opp1 not in node_dirs or opp2 not in node_dirs:
+                        continue
+                    if float(np.dot(node_dirs[opp1], node_dirs[opp2])) > -0.7:
+                        continue
+                else:
                     continue
                 sep = 0.5 * (
                     config.route_total_thickness(i1["routeA"])

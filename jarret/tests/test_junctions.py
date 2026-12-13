@@ -780,3 +780,48 @@ def test_resolve_pinched_corners_clears_deep_opposite_turn_double_crossing():
     assert len(c65) == 2
     assert not c65[0].crosses(c65[1]), "Route 65 curves should not double-cross"
     assert c65[0].distance(c65[1]) >= 12.0, f"Expected >= 12m spacing, got {c65[0].distance(c65[1]):.2f}m"
+
+
+def test_resolve_pinched_corners_widens_opposite_approach_turns_on_shared_arm():
+    """Opposite-approach turns (W->N and E->N) passing anti-parallel too closely widen the smaller bundle."""
+    e_w = (1, 2, 0)
+    e_e = (2, 3, 0)
+    e_n = (2, 4, 0)
+    n_w, n_e, n_n = (2, e_w), (2, e_e), (2, e_n)
+
+    g = nx.Graph()
+    g.add_node((1, e_w), order=[], trim=0.0)
+    g.add_node((3, e_e), order=[], trim=0.0)
+    g.add_node((4, e_n), order=[], trim=0.0)
+    g.add_node(n_w, order=[n_e, n_n], trim=0.0)
+    g.add_node(n_e, order=[n_n, n_w], trim=0.0)
+    g.add_node(n_n, order=[n_w, n_e], trim=0.0)
+
+    # Mirror node 20808: 50 from west turns onto east side of N arm, while 203 from east
+    # turns onto west side of N arm, passing anti-parallel 6.9m apart before widening.
+    g.add_edge(
+        (1, e_w), n_w, junction=False,
+        geom=LineString([(-300.0, 0.0), (0.0, 0.0)]),
+        sequence=["50"], offsets={"50": 0.0},
+        routes={"50": [("t1", 1)]},
+    )
+    g.add_edge(
+        n_e, (3, e_e), junction=False,
+        geom=LineString([(0.0, 0.0), (300.0, 0.0)]),
+        sequence=["60", "203"], offsets={"60": -12.14, "203": 6.93},
+        routes={"60": [("t2", 1)], "203": [("t3", 1)]},
+    )
+    g.add_edge(
+        n_n, (4, e_n), junction=False,
+        geom=LineString([(0.0, 0.0), (0.0, 300.0)]),
+        sequence=["60", "50", "203"], offsets={"60": 38.1, "50": 24.3, "203": -32.9},
+        routes={"60": [("t2", 1)], "50": [("t1", 1)], "203": [("t3", 1)]},
+    )
+    g.add_edge(n_w, n_n, junction=True, routes={"50": [("t1", 1)]})
+    g.add_edge(n_e, n_n, junction=True, routes={"60": [("t2", 1)], "203": [("t3", 1)]})
+
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=3.467, min_radius=10.0, max_angle=math.radians(20.0)
+    )
+    trim_and_collapse_edges(g, cfg)
+    assert g.edges[n_w, n_n].get("extra_radius", 0.0) > 15.0
