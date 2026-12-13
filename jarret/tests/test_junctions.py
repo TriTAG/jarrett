@@ -877,6 +877,76 @@ def test_resolve_pinched_corners_ignores_same_route_y_merge_on_shared_arm():
     assert g.edges[n_s, n_e].get("extra_radius", 0.0) == 0.0
 
 
+def test_full_pipeline_asymmetric_y_branch_keeps_matching_turn_radii():
+    """Full trim + scene build on a node-871-like T-junction keeps both Route 10 Y-turns at nominal radius."""
+    from ..audit import _estimate_arc_radius
+    from ..scene import build_scene
+    from ..util import utm_projector_for_lon
+
+    e_s = (2, 1, 0)
+    e_n = (2, 3, 0)
+    e_e = (2, 4, 0)
+    n_s, n_n, n_e = (2, e_s), (2, e_n), (2, e_e)
+
+    # 8-route corridor matching node 871 (201, 10, 16, 76, 36, 57, 61, 203):
+    # S->N and S->E carry all 8 routes; N->E carries only Route 10.
+    routes = ["201", "10", "16", "76", "36", "57", "61", "203"]
+    step = 13.87
+    offsets_fwd = {r: (i - 3.5) * step for i, r in enumerate(routes)}
+    offsets_rev = {r: -offsets_fwd[r] for r in routes}
+    route_trips = {r: [(f"t_{r}", 1)] for r in routes}
+
+    # Angles mirroring node 871: S->N ~180 deg, S->E ~121 deg, N->E ~58 deg.
+    cx, cy = 547700.0, 4804200.0
+    dx_sn, dy_sn = math.sin(math.radians(20.0)), math.cos(math.radians(20.0))
+    dx_e, dy_e = math.cos(math.radians(12.0)), math.sin(math.radians(12.0))
+
+    g = nx.Graph()
+    g.add_node((1, e_s), order=[], trim=0.0)
+    g.add_node((3, e_n), order=[], trim=0.0)
+    g.add_node((4, e_e), order=[], trim=0.0)
+    g.add_node(n_s, order=[n_e, n_n], trim=0.0)
+    g.add_node(n_n, order=[n_s, n_e], trim=0.0)
+    g.add_node(n_e, order=[n_n, n_s], trim=0.0)
+
+    g.add_edge(
+        n_s, (1, e_s), junction=False,
+        geom=LineString([(cx, cy), (cx - 300.0 * dx_sn, cy - 300.0 * dy_sn)]),
+        sequence=list(routes), offsets=dict(offsets_fwd), routes=dict(route_trips),
+    )
+    g.add_edge(
+        n_n, (3, e_n), junction=False,
+        geom=LineString([(cx, cy), (cx + 300.0 * dx_sn, cy + 300.0 * dy_sn)]),
+        sequence=list(reversed(routes)), offsets=dict(offsets_rev), routes=dict(route_trips),
+    )
+    g.add_edge(
+        n_e, (4, e_e), junction=False,
+        geom=LineString([(cx, cy), (cx + 300.0 * dx_e, cy + 300.0 * dy_e)]),
+        sequence=list(routes), offsets=dict(offsets_fwd), routes=dict(route_trips),
+    )
+    g.add_edge(n_s, n_n, junction=True, routes=dict(route_trips))
+    g.add_edge(n_s, n_e, junction=True, routes=dict(route_trips))
+    g.add_edge(n_n, n_e, junction=True, routes={"10": [("t_10", 1)]})
+
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=3.467, min_radius=10.0, max_angle=math.radians(20.0)
+    )
+    trim_and_collapse_edges(g, cfg)
+    assert g.edges[n_n, n_e].get("extra_radius", 0.0) == 0.0
+    assert g.edges[n_s, n_e].get("extra_radius", 0.0) == 0.0
+
+    scene = build_scene(g, cfg, utm_projector_for_lon(-80.41))
+    rt10_turns = [
+        jc for jc in scene.junctions if jc.route == "10" and jc.angles != "bezier"
+    ]
+    assert len(rt10_turns) == 2
+    radii = [_estimate_arc_radius(list(jc.geometry.coords)) for jc in rt10_turns]
+    assert all(r is not None for r in radii)
+    for r in radii:
+        assert 8.5 <= r <= 12.5, f"Expected nominal ~10m turn radius, got {r:.2f}m"
+    assert max(radii) / min(radii) <= 1.25
+
+
 def test_round_corridor_corners_fillets_bundle_concentrically():
     """Sharp interior corridor bends are filleted so outer, centre, and inner offset routes all curve smoothly."""
     from ..junctions import round_corridor_corners

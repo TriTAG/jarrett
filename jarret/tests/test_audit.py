@@ -187,3 +187,44 @@ def test_audit_ignores_station_polygon_features():
     assert report["total_features"] == 2
     assert report["severe_count"] == 0
     assert report["anomalies"] == []
+
+
+def test_audit_detects_asymmetric_y_merge_radius():
+    """Same-route Y-merge arcs sharing an endpoint with wildly different radii are flagged."""
+    import math
+    from ..util import utm_projector_for_lon
+
+    utm = utm_projector_for_lon(-80.41)
+
+    def _arc_feature(cx, cy, r, ang0, ang1, tail_pt, route="10"):
+        pts = [
+            (cx + r * math.cos(a), cy + r * math.sin(a))
+            for a in [ang0 + (ang1 - ang0) * i / 8 for i in range(9)]
+        ] + [tail_pt]
+        coords = [list(utm(x, y, inverse=True)) for x, y in pts]
+        return {
+            "type": "Feature",
+            "properties": {"route": route, "junction": True, "angles": ""},
+            "geometry": {"type": "LineString", "coordinates": coords},
+        }
+
+    # Shared east-arm endpoint at (547770, 4804200):
+    # Small 10m radius turn from south vs oversized 60m radius turn from north.
+    shared_ep = (547770.0, 4804200.0)
+    small_turn = _arc_feature(547670.0, 4804190.0, 10.0, math.pi, math.pi / 2, shared_ep)
+    big_turn = _arc_feature(547720.0, 4804260.0, 60.0, math.pi, 1.5 * math.pi, shared_ep)
+    matching_turn = _arc_feature(547670.0, 4804210.0, 10.0, math.pi, 1.5 * math.pi, shared_ep)
+
+    bad_report = audit_geojson_data(
+        {"type": "FeatureCollection", "features": [small_turn, big_turn]}
+    )
+    assert bad_report["counts"]["asymmetric_y_radius"] == 1
+    assert bad_report["severe_count"] == 1
+    assert bad_report["anomalies"][0]["index"] == 1
+    assert any(r.startswith("asymmetric_y_radius") for r in bad_report["anomalies"][0]["reasons"])
+
+    good_report = audit_geojson_data(
+        {"type": "FeatureCollection", "features": [small_turn, matching_turn]}
+    )
+    assert good_report["counts"]["asymmetric_y_radius"] == 0
+    assert good_report["severe_count"] == 0

@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 from dataclasses import asdict, dataclass
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +32,15 @@ class FeatureAnomaly:
     def is_severe(self) -> bool:
         """Return True for twisted/crossing artifacts (excluding tiny zero-chord stubs)."""
         return any(
-            r.startswith(("self_intersect", "tortuous", "sharp_bend", "endpoint_reversal"))
+            r.startswith(
+                (
+                    "self_intersect",
+                    "tortuous",
+                    "sharp_bend",
+                    "endpoint_reversal",
+                    "asymmetric_y_radius",
+                )
+            )
             for r in self.reasons
         )
 
@@ -92,6 +101,31 @@ def _max_endpoint_reversal_dot(
     return max_dot
 
 
+def _estimate_arc_radius(pts: list[tuple[float, float]]) -> float | None:
+    """Return median Menger circumradius of uniform-step arc vertices, or None if straight."""
+    if len(pts) < 4:
+        return None
+    radii: list[float] = []
+    for p0, p1, p2 in zip(pts[:-2], pts[1:-1], pts[2:]):
+        ab = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+        bc = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+        if ab < 0.2 or bc < 0.2:
+            continue
+        # Circular arc steps are uniform; skip the transition into a long straight tangent tail.
+        if max(ab, bc) > 1.5 * min(ab, bc):
+            continue
+        ca = math.hypot(p2[0] - p0[0], p2[1] - p0[1])
+        area2 = abs((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]))
+        if area2 > 1e-6:
+            r = (ab * bc * ca) / (2.0 * area2)
+            if r < 500.0:
+                radii.append(r)
+    if len(radii) < 2:
+        return None
+    radii.sort()
+    return radii[len(radii) // 2]
+
+
 def audit_geojson_data(
     geojson: dict[str, Any],
     *,
@@ -99,6 +133,8 @@ def audit_geojson_data(
     sharp_dot_threshold: float = -0.5,
     reversal_dot_threshold: float = 0.3,
     long_junction_m: float = 150.0,
+    y_radius_ratio_threshold: float = 2.5,
+    y_radius_min_large_m: float = 25.0,
     cluster_radius_m: float = 150.0,
 ) -> dict[str, Any]:
     """Analyze rendered GeoJSON features and return anomaly counts and spatial clusters."""
@@ -137,9 +173,38 @@ def audit_geojson_data(
         "tortuous": 0,
         "sharp_bend": 0,
         "endpoint_reversal": 0,
+        "asymmetric_y_radius": 0,
         "zero_chord_loop": 0,
         "long_junction": 0,
     }
+
+    # Index non-Bezier junction arcs by (route, rounded endpoint) to detect asymmetric Y-merges.
+    y_endpoints: dict[tuple[str, float, float], list[tuple[int, float]]] = {}
+    for (idx, feat), pts in zip(line_features, projected):
+        if pts is None:
+            continue
+        props = feat.get("properties", {})
+        if not _is_junction_feature(props) or props.get("angles") == "bezier":
+            continue
+        route = props.get("route")
+        if not route:
+            continue
+        arc_r = _estimate_arc_radius(pts)
+        if arc_r is None:
+            continue
+        for ep in (pts[0], pts[-1]):
+            y_endpoints.setdefault((route, round(ep[0], 1), round(ep[1], 1)), []).append((idx, arc_r))
+
+    asymmetric_y_by_idx: dict[int, tuple[float, float]] = {}
+    for items in y_endpoints.values():
+        if len(items) < 2:
+            continue
+        for (i1, r1), (i2, r2) in combinations(items, 2):
+            hi_idx, hi_r, lo_r = (i1, r1, r2) if r1 >= r2 else (i2, r2, r1)
+            if hi_r > y_radius_min_large_m and (hi_r / lo_r) > y_radius_ratio_threshold:
+                prev = asymmetric_y_by_idx.get(hi_idx)
+                if prev is None or (hi_r / lo_r) > (prev[0] / prev[1]):
+                    asymmetric_y_by_idx[hi_idx] = (hi_r, lo_r)
 
     for (idx, feat), pts in zip(line_features, projected):
         coords = feat["geometry"]["coordinates"]
@@ -186,6 +251,10 @@ def audit_geojson_data(
             if rev_dot > reversal_dot_threshold:
                 reasons.append(f"endpoint_reversal(dot={rev_dot:.2f})")
                 counts["endpoint_reversal"] += 1
+        if is_junc and idx in asymmetric_y_by_idx:
+            hi_r, lo_r = asymmetric_y_by_idx[idx]
+            reasons.append(f"asymmetric_y_radius({hi_r:.1f}m vs {lo_r:.1f}m)")
+            counts["asymmetric_y_radius"] += 1
         if is_junc and path_m > long_junction_m:
             reasons.append(f"long_junction({path_m:.0f}m)")
             counts["long_junction"] += 1
