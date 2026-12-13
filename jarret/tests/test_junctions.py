@@ -704,3 +704,79 @@ def test_resolve_branch_crossings_preserves_multi_route_bezier_nesting():
     resolve_branch_crossings(g, curves, seg_geoms, cfg)
     after_29 = [tuple(p) for p in next(v["pts"] for v in curves.values() if v["routeA"] == "29")]
     assert after_29 == before_29
+
+
+def test_resolve_pinched_corners_clears_deep_opposite_turn_double_crossing():
+    """Opposite turns across wide outer offsets can widen beyond 60m extra_radius to clear a double-crossing."""
+    e_s = (1, 2, 0)
+    e_w = (2, 3, 0)
+    e_e = (2, 4, 0)
+    e_n = (2, 5, 0)
+    n_s, n_w, n_e, n_n = (2, e_s), (2, e_w), (2, e_e), (2, e_n)
+
+    g = nx.Graph()
+    g.add_node((1, e_s), order=[], trim=0.0)
+    g.add_node((3, e_w), order=[], trim=0.0)
+    g.add_node((4, e_e), order=[], trim=0.0)
+    g.add_node((5, e_n), order=[], trim=0.0)
+    g.add_node(n_s, order=[n_e, n_n, n_w], trim=0.0)
+    g.add_node(n_e, order=[n_n, n_w, n_s], trim=0.0)
+    g.add_node(n_n, order=[n_w, n_s, n_e], trim=0.0)
+    g.add_node(n_w, order=[n_s, n_e, n_n], trim=0.0)
+
+    # Mirror node 19601: 65 turns S->W on the outer (NE) side of S/W bundles, while another
+    # branch of 65 turns E->N to the outer (W) side of the N bundle.
+    g.add_edge(
+        (1, e_s), n_s, junction=False,
+        geom=LineString([(0.0, -300.0), (0.0, 0.0)]),
+        sequence=["65", "60", "53", "58"],
+        offsets={"65": -20.8, "60": -6.9, "53": 6.9, "58": 20.8},
+        routes={r: [("t", 1)] for r in ("65", "60", "53", "58")},
+    )
+    g.add_edge(
+        n_w, (3, e_w), junction=False,
+        geom=LineString([(0.0, 0.0), (-300.0, 0.0)]),
+        sequence=["65", "60", "203"],
+        offsets={"65": -19.1, "60": -5.2, "203": 13.9},
+        routes={r: [("t", 1)] for r in ("65", "60", "203")},
+    )
+    g.add_edge(
+        n_e, (4, e_e), junction=False,
+        geom=LineString([(0.0, 0.0), (300.0, 0.0)]),
+        sequence=["65"],
+        offsets={"65": 0.0},
+        routes={"65": [("t", 1)]},
+    )
+    g.add_edge(
+        n_n, (5, e_n), junction=False,
+        geom=LineString([(0.0, 0.0), (0.0, 300.0)]),
+        sequence=["203", "53", "58", "65"],
+        offsets={"203": -20.8, "53": -1.7, "58": 12.1, "65": 26.0},
+        routes={r: [("t", 1)] for r in ("203", "53", "58", "65")},
+    )
+    g.add_edge(n_s, n_w, junction=True, routes={"65": [("t1", 1)], "60": [("t2", 1)]})
+    g.add_edge(n_e, n_n, junction=True, routes={"65": [("t3", 1)]})
+
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=3.467, min_radius=10.0, max_angle=math.radians(20.0)
+    )
+    trim_and_collapse_edges(g, cfg)
+
+    node_points, node_dirs = {}, {}
+    for u, v, data in g.edges(data=True):
+        if data["junction"]:
+            continue
+        geom = data["geom"].simplify(cfg.total_thickness / 2.0)
+        node_points[u], node_points[v] = {}, {}
+        _, node_dirs[u] = getDirection(geom, True)
+        _, node_dirs[v] = getDirection(geom, False)
+        for r in data["sequence"]:
+            off_ls = oriented_offset_curve(geom, data["offsets"][r])
+            node_points[u][r] = off_ls.coords[0]
+            node_points[v][r] = off_ls.coords[-1]
+
+    curves = build_junction_curves(g, node_points, node_dirs, cfg)
+    c65 = [info["ls"] for info in curves.values() if info["routeA"] == "65"]
+    assert len(c65) == 2
+    assert not c65[0].crosses(c65[1]), "Route 65 curves should not double-cross"
+    assert c65[0].distance(c65[1]) >= 12.0, f"Expected >= 12m spacing, got {c65[0].distance(c65[1]):.2f}m"

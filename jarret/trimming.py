@@ -533,7 +533,7 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
                 continue
             cur_extra_r = graph.edges[junc_edge].get("extra_radius", 0.0)
             delta_r = deficit / apex_factor
-            max_extra_r = max(60.0, 2.0 * config.min_radius)
+            max_extra_r = max(120.0, 4.0 * config.min_radius)
             target_extra_r = min(max_extra_r, cur_extra_r + delta_r)
 
             tan_half = math.tan(angle / 2.0)
@@ -565,7 +565,7 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
             return True
         return False
 
-    for _ in range(2):
+    for _ in range(4):
         node_points, node_dirs, _ = _trimmed_offset_snapshot(graph, config)
         junc_curves = build_junction_curves(graph, node_points, node_dirs, config)
         by_node = {}
