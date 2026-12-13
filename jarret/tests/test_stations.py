@@ -8,7 +8,7 @@ import gtfs_kit as gk
 import networkx as nx
 import pandas as pd
 import pyproj
-from shapely.geometry import LineString
+from shapely.geometry import LineString, Point
 
 from ..config import RouteStyleRule, StationsConfig, StyleConfig, load_config
 from ..corridors import LayoutConfig
@@ -1951,3 +1951,167 @@ def test_sliding_station_pill_centers_on_colinear_intersection_gap():
     # Pill must be centered on the intersection midpoint y = 4810000 (not stuck at y = 4810011).
     cy = 0.5 * (st.polygon.bounds[1] + st.polygon.bounds[3])
     assert abs(cy - 4810000.0) <= 3.0, f"Expected pill centered on intersection y=4810000, got cy={cy:.1f}"
+
+
+def test_shift_nearby_interlines_shifts_non_station_partner_behind_pill():
+    """Interline handoff on a JunctionCurve outside a station pill shifts behind the pill
+    even when the partner route is not in station_routes (e.g. 4<->3 at Frederick Station)."""
+    from ..scene import (
+        JunctionCurve,
+        LayoutConfig,
+        RouteStroke,
+        StationMarker,
+        _shift_nearby_interlines_to_stations,
+    )
+
+    poly = LineString([(541465.0, 4810855.0), (541495.0, 4810855.0)]).buffer(10.0)
+    st = StationMarker(
+        name="Frederick Station",
+        polygon=poly,
+        stop_ids=["6113"],
+        station_routes=["301"],
+        routes=["3", "301"],
+    )
+    items = [
+        RouteStroke(
+            route="3",
+            geometry=LineString([(541485.0, 4810820.0), (541485.0, 4810885.0)]),
+            stroke_color="#666666",
+            stroke_width=3.0,
+        ),
+        JunctionCurve(
+            route="3",
+            geometry=LineString([(541485.0, 4810885.0), (541485.0, 4810888.5)]),
+            stroke_color="#666666",
+            stroke_width=3.0,
+            angles="bezier",
+            interline=("4", "3"),
+        ),
+        JunctionCurve(
+            route="4",
+            geometry=LineString([(541485.0, 4810888.5), (541485.0, 4810892.0)]),
+            stroke_color="#666666",
+            stroke_width=3.0,
+            angles="bezier",
+            interline=("4", "3"),
+        ),
+        RouteStroke(
+            route="4",
+            geometry=LineString([(541485.0, 4810892.0), (541485.0, 4810940.0)]),
+            stroke_color="#666666",
+            stroke_width=3.0,
+        ),
+    ]
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=3.5)
+
+    _shift_nearby_interlines_to_stations(items, [st], cfg)
+
+    assert "4" in st.routes
+    r3_geoms = [it.geometry for it in items if it.route == "3"]
+    r4_geoms = [it.geometry for it in items if it.route == "4"]
+    assert any(g.intersects(poly) for g in r3_geoms)
+    assert any(g.intersects(poly) for g in r4_geoms)
+    # Every meeting point between route 3 and route 4 must lie inside the station pill.
+    for g3 in r3_geoms:
+        for ep3 in (g3.coords[0], g3.coords[-1]):
+            for g4 in r4_geoms:
+                for ep4 in (g4.coords[0], g4.coords[-1]):
+                    if Point(ep3).distance(Point(ep4)) <= 1.0:
+                        assert poly.contains(Point(ep3)), (
+                            f"3<->4 handoff {ep3} remained outside Frederick Station pill"
+                        )
+
+
+def test_shift_nearby_interlines_relabels_tiny_sub_1m_interline_curve():
+    """A sub-1m interline half-curve (e.g. 8<->12 at King/University) is relabeled too,
+    never left stranded outside the station as an orphaned r_near speck."""
+    from ..scene import (
+        JunctionCurve,
+        LayoutConfig,
+        RouteStroke,
+        StationMarker,
+        _shift_nearby_interlines_to_stations,
+    )
+
+    poly = Point(538420.0, 4813805.0).buffer(15.0)
+    st = StationMarker(
+        name="King/University",
+        polygon=poly,
+        stop_ids=["2785"],
+        station_routes=["8", "12"],
+        routes=["8", "12"],
+    )
+    items = [
+        RouteStroke(
+            route="8",
+            geometry=LineString([(538420.0, 4813805.0), (538326.4, 4813805.0)]),
+            stroke_color="#666666",
+            stroke_width=3.0,
+        ),
+        JunctionCurve(
+            route="8",
+            geometry=LineString([(538326.4, 4813805.0), (538326.3, 4813805.0)]),
+            stroke_color="#666666",
+            stroke_width=3.0,
+            angles="bezier",
+            interline=("8", "12"),
+        ),
+        JunctionCurve(
+            route="12",
+            geometry=LineString([(538326.3, 4813805.0), (538326.2, 4813805.0)]),
+            stroke_color="#666666",
+            stroke_width=3.0,
+            angles="bezier",
+            interline=("8", "12"),
+        ),
+        RouteStroke(
+            route="12",
+            geometry=LineString([(538326.2, 4813805.0), (538200.0, 4813805.0)]),
+            stroke_color="#666666",
+            stroke_width=3.0,
+        ),
+    ]
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=3.5)
+
+    _shift_nearby_interlines_to_stations(items, [st], cfg)
+
+    # The 0.1m junction curve must be relabeled to route 12, not left behind as route 8.
+    assert items[1].route == "12"
+    r8_outside = [it for it in items if it.route == "8" and not it.geometry.intersects(poly)]
+    assert not r8_outside
+
+
+def test_shift_nearby_interlines_does_not_cross_other_station():
+    """A farther station must not steal an interline handoff across an intervening station."""
+    from ..scene import (
+        JunctionCurve,
+        LayoutConfig,
+        RouteStroke,
+        StationMarker,
+        _shift_nearby_interlines_to_stations,
+    )
+
+    far_poly = Point(540000.0, 4810000.0).buffer(8.0)
+    near_poly = Point(540000.0, 4810050.0).buffer(8.0)
+    st_far = StationMarker(
+        name="Far Station", polygon=far_poly, stop_ids=["1"], station_routes=["301"], routes=["3", "301"]
+    )
+    st_near = StationMarker(
+        name="Near Station", polygon=near_poly, stop_ids=["2"], station_routes=["301"], routes=["3", "301"]
+    )
+    items = [
+        RouteStroke(route="3", geometry=LineString([(540000.0, 4809980.0), (540000.0, 4810025.0)]), stroke_color="#666666", stroke_width=3.0),
+        RouteStroke(route="3", geometry=LineString([(540000.0, 4810025.0), (540000.0, 4810075.0)]), stroke_color="#666666", stroke_width=3.0),
+        JunctionCurve(route="3", geometry=LineString([(540000.0, 4810075.0), (540000.0, 4810078.0)]), stroke_color="#666666", stroke_width=3.0, angles="bezier", interline=("4", "3")),
+        JunctionCurve(route="4", geometry=LineString([(540000.0, 4810078.0), (540000.0, 4810081.0)]), stroke_color="#666666", stroke_width=3.0, angles="bezier", interline=("4", "3")),
+        RouteStroke(route="4", geometry=LineString([(540000.0, 4810081.0), (540000.0, 4810120.0)]), stroke_color="#666666", stroke_width=3.0),
+    ]
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=3.5)
+
+    # Put st_far first to ensure st_far does not claim the handoff across st_near.
+    _shift_nearby_interlines_to_stations(items, [st_far, st_near], cfg)
+
+    assert "4" not in st_far.routes
+    assert "4" in st_near.routes
+    assert any(it.route == "4" and it.geometry.intersects(near_poly) for it in items)
+    assert not any(it.route == "4" and it.geometry.intersects(far_poly) for it in items)

@@ -303,7 +303,17 @@ def _trim_dead_end_tail_at_station(line_items, route, tip_pt, poly):
 
 
 def _shift_interline_handoff_to_station(
-    line_items, r_near, r_far, handoff_pt, poly, r_line, config: LayoutConfig
+    line_items,
+    r_near,
+    r_far,
+    handoff_pt,
+    poly,
+    r_line,
+    config: LayoutConfig,
+    *,
+    start_item=None,
+    other_station_polys=(),
+    max_path_len: float | None = None,
 ):
     """Shift an interline handoff ``r_near <-> r_far`` to meet right inside *poly*."""
     r_indices = [idx for idx, item in enumerate(line_items) if item.route == r_near]
@@ -312,20 +322,35 @@ def _shift_interline_handoff_to_station(
 
     pts_by_idx = {idx: _line_pts(line_items[idx]) for idx in r_indices}
 
-    best_start = None
-    for idx, pts in pts_by_idx.items():
-        for end_i, p in ((0, pts[0]), (-1, pts[-1])):
-            d = float(np.linalg.norm(p - handoff_pt))
-            if best_start is None or d < best_start[0]:
-                best_start = (d, idx, end_i)
-    if best_start is None or best_start[0] > 5.0:
-        return False
+    cur_idx = None
+    cur_end = None
+    if start_item is not None:
+        for idx in r_indices:
+            if line_items[idx] is start_item:
+                pts = pts_by_idx[idx]
+                d0 = float(np.linalg.norm(pts[0] - handoff_pt))
+                d1 = float(np.linalg.norm(pts[-1] - handoff_pt))
+                if min(d0, d1) <= 5.0:
+                    cur_idx = idx
+                    cur_end = 0 if d0 <= d1 else -1
+                break
+
+    if cur_idx is None:
+        best_start = None
+        for idx, pts in pts_by_idx.items():
+            for end_i, p in ((0, pts[0]), (-1, pts[-1])):
+                d = float(np.linalg.norm(p - handoff_pt))
+                if best_start is None or d < best_start[0]:
+                    best_start = (d, idx, end_i)
+        if best_start is None or best_start[0] > 5.0:
+            return False
+        cur_idx = best_start[1]
+        cur_end = best_start[2]
 
     chain = []
     visited = set()
-    cur_idx = best_start[1]
-    cur_end = best_start[2]
     split_info = None
+    walked_len = 0.0
 
     while cur_idx is not None:
         visited.add(cur_idx)
@@ -336,6 +361,13 @@ def _shift_interline_handoff_to_station(
         if ls.intersects(poly):
             split_info = (cur_idx, cur_end, pts, ls)
             break
+
+        if other_station_polys and any(ls.intersects(op) for op in other_station_polys):
+            return False
+
+        walked_len += float(ls.length)
+        if max_path_len is not None and walked_len > max_path_len:
+            return False
 
         chain.append(cur_idx)
         nbrs = []
@@ -676,8 +708,18 @@ def _shift_matching_interlines_for_poly(
     dist_ref,
     max_dist: float,
     config: LayoutConfig,
-) -> None:
-    """Shift interline handoffs near *dist_ref* into *poly* for matching *target_routes*."""
+    *,
+    allow_any_partner_dist: float = 0.0,
+    other_station_polys=(),
+) -> set[str]:
+    """Shift interline handoffs near *dist_ref* into *poly* for matching *target_routes*.
+
+    When *allow_any_partner_dist* > 0, an interline where one route already hits *poly*
+    and its partner is not yet at *poly* is also shifted if the handoff lies within
+    *allow_any_partner_dist* of *dist_ref* (and does not cross another station).
+    Returns the set of newly added partner route ids.
+    """
+    added_routes: set[str] = set()
     for item in list(line_items):
         if not isinstance(item, JunctionCurve) or item.interline is None:
             continue
@@ -685,16 +727,22 @@ def _shift_matching_interlines_for_poly(
         il_key = tuple(sorted((r1, r2)))
         if il_key in shifted_global:
             continue
-        if r1 in hit_routes and r2 in target_routes and r2 not in hit_routes:
+        if r1 in hit_routes and r2 not in hit_routes:
             r_near, r_far = r1, r2
-        elif r2 in hit_routes and r1 in target_routes and r1 not in hit_routes:
+        elif r2 in hit_routes and r1 not in hit_routes:
             r_near, r_far = r2, r1
         else:
             continue
-        if item.route != r_near or item.geometry.distance(dist_ref) > max_dist:
+        if r_far in target_routes:
+            eff_max_dist = max_dist
+        elif allow_any_partner_dist > 0.0:
+            eff_max_dist = allow_any_partner_dist
+        else:
+            continue
+        if item.route != r_near or item.geometry.distance(dist_ref) > eff_max_dist:
             continue
         f_pts = _line_pts(item)
-        handoff_pt = None
+        best_handoff = None
         for item2 in line_items:
             if (
                 item2 is item
@@ -706,13 +754,10 @@ def _shift_matching_interlines_for_poly(
             f2_pts = _line_pts(item2)
             for p_a in (f_pts[0], f_pts[-1]):
                 for p_b in (f2_pts[0], f2_pts[-1]):
-                    if float(np.linalg.norm(p_a - p_b)) <= 1.0:
-                        handoff_pt = p_a
-                        break
-                if handoff_pt is not None:
-                    break
-            if handoff_pt is not None:
-                break
+                    d_ab = float(np.linalg.norm(p_a - p_b))
+                    if d_ab <= 1.0 and (best_handoff is None or d_ab < best_handoff[0]):
+                        best_handoff = (d_ab, p_a)
+        handoff_pt = best_handoff[1] if best_handoff is not None else None
         if handoff_pt is not None and _shift_interline_handoff_to_station(
             line_items,
             r_near,
@@ -721,26 +766,36 @@ def _shift_matching_interlines_for_poly(
             poly,
             r_line,
             config,
+            start_item=item,
+            other_station_polys=other_station_polys,
+            max_path_len=1.5 * eff_max_dist,
         ):
             shifted_global.add(il_key)
             hit_routes.add(r_far)
+            added_routes.add(r_far)
+    return added_routes
 
 
 def _shift_nearby_interlines_to_stations(
-    line_items, stations, config: LayoutConfig, max_dist=150.0
+    line_items,
+    stations,
+    config: LayoutConfig,
+    max_dist: float = 150.0,
+    any_partner_dist: float = 120.0,
 ):
-    """Shift nearby interline handoffs into a station pill when one route hits the pill and the other belongs to it."""
+    """Shift nearby interline handoffs into a station pill when one route hits the pill."""
     if not line_items or not stations:
         return
 
     shifted_global = set()
     for st in stations:
         poly = st.polygon
+        other_polys = tuple(st2.polygon for st2 in stations if st2 is not st)
         st_routes = set(st.routes) | set(st.station_routes)
         hit_routes = {
             item.route for item in line_items if item.geometry.intersects(poly)
         }
-        _shift_matching_interlines_for_poly(
+        added = _shift_matching_interlines_for_poly(
             line_items,
             poly,
             None,
@@ -750,7 +805,11 @@ def _shift_nearby_interlines_to_stations(
             poly,
             max_dist,
             config,
+            allow_any_partner_dist=any_partner_dist,
+            other_station_polys=other_polys,
         )
+        if added:
+            st.routes = sorted(set(st.routes) | added)
 
 
 def _outward_tip_dir(pts, end_i):
@@ -2097,7 +2156,11 @@ def build_scene(
             )
 
         _shift_nearby_interlines_to_stations(
-            line_items, station_markers, config, max_dist=station_search_dist
+            line_items,
+            station_markers,
+            config,
+            max_dist=station_search_dist,
+            any_partner_dist=overshoot_dist,
         )
         _straighten_station_junction_approaches(
             line_items, station_markers, max_gap=overshoot_dist
