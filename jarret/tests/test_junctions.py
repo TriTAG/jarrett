@@ -827,3 +827,34 @@ def test_resolve_pinched_corners_widens_opposite_approach_turns_on_shared_arm():
     assert g.edges[n_w, n_n].get("extra_radius", 0.0) > 15.0
     # The opposite corner (203) would move *toward* 50 if widened, so it must stay untouched.
     assert g.edges[n_e, n_n].get("extra_radius", 0.0) == 0.0
+
+
+def test_round_corridor_corners_fillets_bundle_concentrically():
+    """Sharp interior corridor bends are filleted so outer, centre, and inner offset routes all curve smoothly."""
+    from ..junctions import round_corridor_corners
+
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=3.467, min_radius=10.0, max_angle=math.radians(20.0)
+    )
+    # 55-degree left bend on a 3-route corridor (offsets -19.07, 0.0, +19.07).
+    bend = LineString([(0.0, 0.0), (200.0, 0.0), (200.0 + 150.0 * math.cos(math.radians(55.0)), 150.0 * math.sin(math.radians(55.0)))])
+    offsets = (-19.07, 0.0, 19.07)
+    rounded = round_corridor_corners(bend, offsets, cfg)
+
+    # Endpoints and endpoint tangents must be preserved.
+    assert np.allclose(rounded.coords[0], bend.coords[0])
+    assert np.allclose(rounded.coords[-1], bend.coords[-1])
+    _, d0_raw = getDirection(bend, True)
+    _, d0_rnd = getDirection(rounded, True)
+    _, d1_raw = getDirection(bend, False)
+    _, d1_rnd = getDirection(rounded, False)
+    assert np.allclose(d0_rnd, d0_raw, atol=1e-6)
+    assert np.allclose(d1_rnd, d1_raw, atol=1e-6)
+
+    # Every offset route (outer, centre, inner) must have smooth turns (no hard 55-deg corner).
+    for off in offsets:
+        og = oriented_offset_curve(rounded, off)
+        assert og.is_simple
+        assert _min_polyline_dot(list(og.coords)) >= math.cos(math.radians(10.0)), (
+            f"Hard corner remaining on offset {off}: min_dot={_min_polyline_dot(list(og.coords)):.4f}"
+        )

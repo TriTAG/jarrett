@@ -13,6 +13,7 @@ from .junctions import (
     build_junction_curves,
     oriented_offset_curve,
     resolve_branch_crossings,
+    round_corridor_corners,
     split_polyline_midpoint,
 )
 from .stations import StationCatalog, StationRecord
@@ -1280,7 +1281,11 @@ def build_scene(
         current_edge = graph.edges[edge]
         node_points[A] = {}
         node_points[B] = {}
-        centre_geom = current_edge["geom"].simplify(config.total_thickness / 2.0)
+        centre_geom = round_corridor_corners(
+            current_edge["geom"].simplify(config.total_thickness / 2.0),
+            current_edge["offsets"].values(),
+            config,
+        )
         edge_centres[fullEdge(A)] = centre_geom
         _, node_dirs[A] = getDirection(centre_geom, True)
         _, node_dirs[B] = getDirection(centre_geom, False)

@@ -187,6 +187,82 @@ def oriented_offset_curve(centre_geom, offset):
     return geom
 
 
+def round_corridor_corners(centre_geom, offsets, config: LayoutConfig):
+    """Fillet sharp interior bends on *centre_geom* so all offset routes stay smoothly concentric.
+
+    Any interior vertex whose turn exceeds ``config.max_angle`` is replaced with a circular arc
+    whose radius clears the innermost offset route by at least
+    ``max(config.min_radius, 1.5 * config.total_thickness)``, capped so adjacent fillets never
+    overlap and corridor endpoint positions and tangents remain unchanged.
+    """
+    raw_coords = list(centre_geom.coords)
+    if len(raw_coords) < 3:
+        return centre_geom
+    pts = [np.asarray(p, dtype=float) for p in raw_coords]
+    seg_lens = [float(np.linalg.norm(pts[i + 1] - pts[i])) for i in range(len(pts) - 1)]
+    off_vals = list(offsets) if offsets else [0.0]
+    min_off = min(off_vals)
+    max_off = max(off_vals)
+    base_r = max(config.min_radius, 1.5 * config.total_thickness)
+    min_turn = config.max_angle
+
+    out_pts = [pts[0]]
+    changed = False
+    for i in range(1, len(pts) - 1):
+        l1, l2 = seg_lens[i - 1], seg_lens[i]
+        if l1 < 1e-3 or l2 < 1e-3:
+            out_pts.append(pts[i])
+            continue
+        u1 = (pts[i] - pts[i - 1]) / l1
+        u2 = (pts[i + 1] - pts[i]) / l2
+        dot = max(-1.0, min(1.0, float(np.dot(u1, u2))))
+        theta = math.acos(dot)
+        cross = _cross2d(u1, u2)
+        if theta <= min_turn or theta >= math.pi - 1e-3 or abs(cross) < 1e-9:
+            out_pts.append(pts[i])
+            continue
+        if cross > 0.0:
+            inner_off = max(0.0, float(max_off))
+            n1 = np.array([-u1[1], u1[0]])
+            n2 = np.array([-u2[1], u2[0]])
+        else:
+            inner_off = max(0.0, float(-min_off))
+            n1 = np.array([u1[1], -u1[0]])
+            n2 = np.array([u2[1], -u2[0]])
+
+        target_r = base_r + inner_off
+        tan_half = math.tan(theta / 2.0)
+        max_prev = 0.45 * l1
+        if i == 1:
+            max_prev = min(max_prev, max(0.0, l1 - 1.0))
+        max_next = 0.45 * l2
+        if i == len(pts) - 2:
+            max_next = min(max_next, max(0.0, l2 - 1.0))
+        setback = min(target_r * tan_half, max_prev, max_next)
+        if setback < 0.5:
+            out_pts.append(pts[i])
+            continue
+        eff_r = setback / tan_half
+        t1 = pts[i] - setback * u1
+        centre = t1 + eff_r * n1
+        ang1 = math.atan2(-n1[1], -n1[0])
+        ang2 = math.atan2(-n2[1], -n2[0])
+        if cross > 0.0:
+            if ang2 < ang1:
+                ang2 += 2.0 * math.pi
+        else:
+            if ang2 > ang1:
+                ang2 -= 2.0 * math.pi
+        steps = max(4, int(math.ceil(theta / math.radians(6.0))))
+        for a in np.linspace(ang1, ang2, steps + 1):
+            out_pts.append(centre + eff_r * np.array([math.cos(a), math.sin(a)]))
+        changed = True
+    out_pts.append(pts[-1])
+    if not changed:
+        return centre_geom
+    return LineString([(float(p[0]), float(p[1])) for p in out_pts])
+
+
 def _fit_fillet_with_radius(str_pts, ptB, dB, radius):
     """Fit a *radius* circular fillet peeling off *str_pts* onto ray *(ptB, dB)*.
 
