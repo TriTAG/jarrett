@@ -1,6 +1,5 @@
 import numpy as np
 import pyproj
-from shapely.geometry import LineString
 
 from .gtfs import get_stop_bounding_box
 

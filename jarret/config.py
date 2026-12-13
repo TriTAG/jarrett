@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
 import os
-from pathlib import Path
 import re
 import tomllib
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
 
 DEFAULT_CONFIG_FILENAME = "jarrett.toml"
 DEFAULT_STATION_DIR_PATTERN = (

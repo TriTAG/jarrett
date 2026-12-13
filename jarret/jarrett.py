@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 import json
 import os
 import pickle
-from pathlib import Path
 import sys
+from dataclasses import replace
+from pathlib import Path
 
 import network_topology as nt
 from shapely.geometry import LineString, Point
 
 from .config import (
-    ConfigError,
     DEFAULT_CONFIG_FILENAME,
+    ConfigError,
     JarrettConfig,
     RoundaboutFilter,
     load_config,

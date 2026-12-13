@@ -1,7 +1,8 @@
 """Edge trimming and short-edge collapse: resolves trims, corner clearances, and slices corridor edges."""
+import math
 from bisect import bisect_left
 from itertools import combinations, product
-import math
+
 import numpy as np
 from scipy.interpolate import interp1d
 from shapely.geometry import LineString, Point

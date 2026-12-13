@@ -1,16 +1,19 @@
 """Corridor layout: route ordering (ILP), transverse offsets, and parallel corridor separation."""
-from collections.abc import Mapping, Sequence
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from itertools import combinations, count, product
-import math
+
 import networkx as nx
 import numpy as np
-from pulp import LpProblem, LpVariable, PULP_CBC_CMD, lpSum, value as lpvalue
+from pulp import PULP_CBC_CMD, LpProblem, LpVariable, lpSum
+from pulp import value as lpvalue
 from shapely.geometry import LineString, Point
 
-from .config import RouteStyleRule, StationMarkerStyle, StyleConfig
+from .config import StationMarkerStyle, StyleConfig
 from .graph import junction_route_pairs
-from .util import firstNode, fullEdge, getDirection, tangent_at_dist as _tangent_at_dist
+from .util import firstNode, fullEdge, getDirection
+from .util import tangent_at_dist as _tangent_at_dist
 
 
 def resolve_route_styles(

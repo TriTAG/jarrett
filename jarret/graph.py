@@ -1,9 +1,11 @@
 import copy
 import math
 from itertools import combinations, cycle
+
 import networkx as nx
 import numpy as np
 import pandas as pd
+
 from .gtfs import get_trip_start_times, resolve_route_ids
 from .util import edgeKey, firstNode, fullEdge, getDirection
 

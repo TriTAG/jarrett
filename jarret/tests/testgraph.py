@@ -155,11 +155,11 @@ class SideTestCase(unittest.TestCase):
             [-80.39771385589908, 43.38552147743032],
             [-80.3977372041496, 43.38582115009315],
         ]
-        l = LineString([utm17(*c) for c in coords])
-        __, dA = getDirection(l, True)
-        __, dB = getDirection(l, False)
-        A = np.array(l.coords[0])
-        B = np.array(l.coords[-1])
+        line = LineString([utm17(*c) for c in coords])
+        __, dA = getDirection(line, True)
+        __, dB = getDirection(line, False)
+        A = np.array(line.coords[0])
+        B = np.array(line.coords[-1])
         features = []
         features.append({
             "type": "Feature",
@@ -169,7 +169,7 @@ class SideTestCase(unittest.TestCase):
             },
             "geometry": {
                 "type": "LineString",
-                "coordinates": [list(utm17(*c, inverse=True)) for c in l.parallel_offset(10).coords[:]],
+                "coordinates": [list(utm17(*c, inverse=True)) for c in line.parallel_offset(10).coords[:]],
             },
         })
         features.append({

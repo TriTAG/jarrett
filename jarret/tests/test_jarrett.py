@@ -976,6 +976,7 @@ def test_normalize_topology_runs_full_pipeline_in_order():
 
 def test_load_topology_cache_drops_legacy_sequence_cache(tmp_path, monkeypatch):
     import pickle
+
     import network_topology.match
 
     class SequenceCache(dict):

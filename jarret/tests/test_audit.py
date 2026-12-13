@@ -192,6 +192,7 @@ def test_audit_ignores_station_polygon_features():
 def test_audit_detects_asymmetric_y_merge_radius():
     """Same-route Y-merge arcs sharing an endpoint with wildly different radii are flagged."""
     import math
+
     from ..util import utm_projector_for_lon
 
     utm = utm_projector_for_lon(-80.41)
@@ -233,6 +234,7 @@ def test_audit_detects_asymmetric_y_merge_radius():
 def test_audit_detects_unshifted_station_interline():
     """An interline handoff left just outside a station served by one of its routes is flagged."""
     from shapely.geometry import Point
+
     from ..util import utm_projector_for_lon
 
     utm = utm_projector_for_lon(-80.49)

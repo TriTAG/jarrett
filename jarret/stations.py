@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import math
 import re
+from dataclasses import dataclass, field
 from typing import Sequence
 
 import networkx as nx
@@ -15,7 +15,12 @@ from .config import (
     DEFAULT_STATION_DIR_PATTERN,
     StationsConfig,
 )
-from .gtfs import get_parent_stations, get_route_stops, index_stop_routes, resolve_route_ids
+from .gtfs import (
+    get_parent_stations,
+    get_route_stops,
+    index_stop_routes,
+    resolve_route_ids,
+)
 
 _STATION_DIR_RE = re.compile(DEFAULT_STATION_DIR_PATTERN, re.IGNORECASE)
 _STATION_BUS_RE = re.compile(DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN, re.IGNORECASE)

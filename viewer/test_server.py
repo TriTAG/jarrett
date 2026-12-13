@@ -18,7 +18,6 @@ if str(VIEWER_DIR) not in sys.path:
 
 import server as viewer_server  # noqa: E402
 
-
 SAMPLE_GEOJSON = {
     "type": "FeatureCollection",
     "features": [

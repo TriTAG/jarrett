@@ -1,5 +1,6 @@
 """Schematic transit map orchestration: connects TransitGraph, layout stages, and MapScene."""
 import json
+
 from .config import DEFAULT_STATION_DIR_PATTERN, StationsConfig, StyleConfig
 from .corridors import LayoutConfig, layout_corridors
 from .graph import align_along_route_station_terminals
@@ -9,15 +10,12 @@ from .gtfs import (
     resolve_route_ids,
 )
 from .scene import (
-    JunctionCurve,
     MapScene,
-    RouteStroke,
-    StationMarker,
     build_scene,
-    make_utm_projector,
 )
 from .stations import StationCatalog
 from .trimming import trim_and_collapse_edges
+from .util import utm_projector_for_schedule as make_utm_projector
 
 
 class SimpleMap():

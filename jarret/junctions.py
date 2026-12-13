@@ -1,6 +1,7 @@
 """Junction curve synthesis: circular-arc/Bezier curve construction and branch-crossing resolution."""
-from itertools import combinations
 import math
+from itertools import combinations
+
 import numpy as np
 import shapely
 from shapely.geometry import LineString

@@ -14,9 +14,13 @@ from ..config import RouteStyleRule, StationsConfig, StyleConfig, load_config
 from ..corridors import LayoutConfig
 from ..graph import TransitGraph
 from ..gtfs import get_parent_stations
-from ..jarrett import parse_args
 from ..scene import build_scene
-from ..stations import StationCatalog, StationRecord, group_station_stops, normalize_station_name
+from ..stations import (
+    StationCatalog,
+    StationRecord,
+    group_station_stops,
+    normalize_station_name,
+)
 from ..transitmap import SimpleMap
 
 _UTM17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
@@ -1638,8 +1642,9 @@ def test_straighten_station_interline_approaches_enters_pill_straight():
 def test_snap_station_dangling_tip_uses_s_curve_for_moderate_lateral_shift():
     """Steered dangling snaps with a ~20-deg lateral shift must use a smooth C1 S-curve, not a hard cusp."""
     import math
+
     import numpy as np
-    from shapely.geometry import Point
+
     from ..junctions import _min_polyline_dot
     from ..scene import (
         JunctionCurve,
@@ -1706,6 +1711,7 @@ def _assert_station_approaches_aligned(
 ):
     """Guardrail helper asserting clean, perpendicular, non-pinched approaches to a station pill."""
     import math
+
     import numpy as np
     from shapely.geometry import Point
 

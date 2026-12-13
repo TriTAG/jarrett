@@ -14,9 +14,13 @@ from shapely.geometry import LineString, Point
 
 from ..audit import audit_geojson_data
 from ..config import RouteStyleRule, StyleConfig
-from ..corridors import LayoutConfig, pixel_size_for_zoom, resolve_route_styles, separate_parallel_corridors
+from ..corridors import (
+    LayoutConfig,
+    pixel_size_for_zoom,
+    resolve_route_styles,
+    separate_parallel_corridors,
+)
 from ..graph import TransitGraph
-from ..topology import mergeColinearPassthroughs, pruneSpuriousReversals
 from ..junctions import (
     build_junction_curves,
     build_junction_points,
@@ -27,6 +31,7 @@ from ..junctions import (
     oriented_offset_curve,
     resolve_branch_crossings,
 )
+from ..topology import mergeColinearPassthroughs, pruneSpuriousReversals
 from ..transitmap import SimpleMap
 from ..trimming import (
     apply_edge_collapses,
@@ -254,7 +259,6 @@ def test_perpendicular_crossing_over_wide_parallel_corridor_does_not_loop():
 
 def test_branch_convergence_straight_and_right_turn_does_not_self_cross():
     """Route branching straight (shifted) and turning right at a T-junction must not cross itself."""
-    import json
     from itertools import combinations
 
     utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
@@ -336,7 +340,6 @@ def test_branch_convergence_straight_and_right_turn_does_not_self_cross():
 
 def test_branch_convergence_straight_and_wide_turning_bundle_does_not_self_cross():
     """Single-route straight branch meeting a wide multi-route turning bundle must not self-cross."""
-    import json
     from itertools import combinations
 
     utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
@@ -604,7 +607,6 @@ def test_obtuse_crossing_maintains_clearance_around_turning_corner():
 
 def test_pinched_middle_route_widens_smaller_turning_corner():
     """A straight route squeezed between two opposite turning corners widens the smaller turn."""
-    import json
 
     utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
     ox, oy = utm17(-80.5455, 43.4740)
@@ -698,7 +700,6 @@ def test_pinched_middle_route_widens_smaller_turning_corner():
 
 def test_opposite_turning_corners_widen_smaller_bundle_without_middle_route():
     """Two opposite turning corners at a 4-way intersection widen the smaller corner so they do not overlap."""
-    import json
 
     utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
     ox, oy = utm17(-80.54637, 43.47474)

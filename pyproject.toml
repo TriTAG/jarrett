@@ -22,6 +22,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest"]
+lint = ["ruff"]
 
 [project.scripts]
 jarrett = "jarret.jarrett:main"
@@ -33,3 +34,6 @@ packages = ["jarret", "jarret.tests"]
 [tool.pytest.ini_options]
 testpaths = ["jarret/tests"]
 python_files = ["test*.py"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

@@ -1,6 +1,6 @@
 """Planar (UTM) Map Scene representation, station placement, and GeoJSON export."""
 from dataclasses import dataclass, replace
-import math
+
 import numpy as np
 import pyproj
 from shapely.geometry import LineString, Point, Polygon
@@ -17,13 +17,12 @@ from .junctions import (
     split_polyline_midpoint,
 )
 from .stations import StationCatalog, StationRecord
+from .util import cubic_bezier_points as _cubic_bezier_points
 from .util import (
-    cubic_bezier_points as _cubic_bezier_points,
     fullEdge,
     getDirection,
-    tangent_at_dist as _tangent_at_dist,
-    utm_projector_for_schedule as make_utm_projector,
 )
+from .util import tangent_at_dist as _tangent_at_dist
 
 
 def _transect_signed_distance(transect, geom, p0, n):
