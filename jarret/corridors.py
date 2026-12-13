@@ -412,6 +412,41 @@ def sort_routes(graph, config: LayoutConfig, time_limit=30):
                         problem += c <= y, ""
                         crossings.append(w_pair * c)
 
+                    if (
+                        is_deg2
+                        and len(j_pairs) >= 2
+                        and (len(rset) > len(j_pairs) or len(other_rset) > len(j_pairs))
+                    ):
+                        other_routes = chains[other_cid].routes
+                        pos_a = {
+                            r: lpSum(
+                                p_edge[x, r] if x < r else 1 - p_edge[r, x]
+                                for x in ch.routes
+                                if x != r
+                            )
+                            for r in {rA for rA, _ in j_pairs}
+                        }
+                        pos_b = {
+                            r: lpSum(
+                                p_other[x, r] if x < r else 1 - p_other[r, x]
+                                for x in other_routes
+                                if x != r
+                            )
+                            for r in {rB for _, rB in j_pairs}
+                        }
+                        for (r1_a, r1_b), (r2_a, r2_b) in combinations(j_pairs, 2):
+                            if r1_a == r2_a or r1_b == r2_b:
+                                continue
+                            da = pos_a[r2_a] - pos_a[r1_a]
+                            db = pos_b[r2_b] - pos_b[r1_b]
+                            diff = (da + db) if end_start == oth_start else (da - db)
+                            g_var = LpVariable(
+                                f"g_{next(c_ctr)}", 0, None, cat="Continuous"
+                            )
+                            problem += diff <= g_var, ""
+                            problem += -diff <= g_var, ""
+                            crossings.append(0.05 * g_var)
+
                 idx_map = {o: i for i, o in enumerate(order)}
                 arm_nbr_indices = {}
                 if len(order) >= 3:

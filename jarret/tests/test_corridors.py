@@ -375,3 +375,57 @@ def test_sort_routes_concentrates_crossings_and_avoids_shallow_merge():
     # apart, and must stay on the south side (matching node 1's shallow merge) until crossing both at node 2.
     assert seq12[0] == "X"
     assert set(seq12[1:]) == {"A", "B"}
+
+
+def test_sort_routes_aligns_terminating_route_slots_across_deg2_junction():
+    """Terminating routes on opposite sides of a degree-2 junction align in the same slot so through routes stay parallel."""
+    # West corridor 1--2 carries [A, T_west, B, C]; T_west is locked between A and B by branches at node 1.
+    # East corridor 2--3 carries [A, B, T_east, C]; T_east terminates at node 2 and is unconstrained at node 3.
+    # Without slot alignment, T_east can land between B and C (forcing B to jog sideways across node 2).
+    coords = {
+        1: (0.0, 0.0),
+        2: (100.0, 0.0),
+        3: (200.0, 0.0),
+        10: (-80.0, 60.0),   # A and T_west from NW
+        11: (-80.0, -60.0),  # B and C from SW
+        30: (280.0, 60.0),   # A from NE
+        31: (280.0, 0.0),    # B and T_east from E
+        32: (280.0, -60.0),  # C from SE
+    }
+    G = nx.MultiDiGraph()
+    for nid, (x, y) in coords.items():
+        G.add_node(nid, x=x, y=y)
+    for u, v in ((10, 1), (11, 1), (1, 2), (2, 3), (3, 30), (3, 31), (3, 32)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        G.add_edge(v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False)
+
+    paths = {
+        "pA": [(10, 1, 0), (1, 2, 0), (2, 3, 0), (3, 30, 0)],
+        "pTw": [(10, 1, 0), (1, 2, 0)],
+        "pB": [(11, 1, 0), (1, 2, 0), (2, 3, 0), (3, 31, 0)],
+        "pTe": [(31, 3, 0), (3, 2, 0)],
+        "pC": [(11, 1, 0), (1, 2, 0), (2, 3, 0), (3, 32, 0)],
+    }
+    routes = ["A", "B", "C", "Te", "Tw"]
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in routes]),
+        trips=pd.DataFrame([
+            {"route_id": "A", "trip_id": "tA", "shape_id": "pA"},
+            {"route_id": "Tw", "trip_id": "tTw", "shape_id": "pTw"},
+            {"route_id": "B", "trip_id": "tB", "shape_id": "pB"},
+            {"route_id": "Te", "trip_id": "tTe", "shape_id": "pTe"},
+            {"route_id": "C", "trip_id": "tC", "shape_id": "pC"},
+        ]),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    tg = TransitGraph(G, paths, schedule)
+    cfg = _make_config(routes)
+    sort_routes(tg.graph, cfg)
+
+    seq12 = tg.graph.edges[fullEdge((1, (1, 2, 0)))]["sequence"]
+    seq23 = tg.graph.edges[fullEdge((2, (2, 3, 0)))]["sequence"]
+    # Both sides should place their terminating route strictly between A and B so A, B, C stay 1-to-1 aligned.
+    assert abs(seq12.index("A") - seq12.index("B")) == abs(seq23.index("A") - seq23.index("B"))
+    assert abs(seq12.index("B") - seq12.index("C")) == abs(seq23.index("B") - seq23.index("C"))
