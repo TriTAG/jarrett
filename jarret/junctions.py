@@ -141,6 +141,23 @@ def _has_interior_intersection(geom, endpoints, endpoint_tol):
     return False
 
 
+def _intersection_on_line(geom, pt_origin, d_unit, tol=0.1):
+    """Return True if every point of *geom* lies within *tol* of the line through *pt_origin* along *d_unit*."""
+    if geom.is_empty:
+        return True
+    gtype = geom.geom_type
+    if gtype == "Point":
+        return abs(_cross2d((geom.x - pt_origin[0], geom.y - pt_origin[1]), d_unit)) <= tol
+    if gtype == "LineString":
+        return all(
+            abs(_cross2d((x - pt_origin[0], y - pt_origin[1]), d_unit)) <= tol
+            for x, y in geom.coords
+        )
+    if gtype in ("MultiPoint", "MultiLineString", "GeometryCollection"):
+        return all(_intersection_on_line(sub, pt_origin, d_unit, tol) for sub in geom.geoms)
+    return False
+
+
 def curves_strictly_cross(ls1, ls2, endpoint_tol=0.5):
     """Return True if *ls1* and *ls2* cross or intersect away from shared endpoints."""
     if not ls1.intersects(ls2):
@@ -625,10 +642,13 @@ def _fillet_preserves_bundle(
             if k_node in (k_adj, k_sib) or k_node in same_junc_keys:
                 continue
             other_ls = junc_curves[k_node]["ls"]
-            # Two same-route branches merging collinearly onto their shared leg without crossing
-            # form a clean symmetric Y-fillet rather than an unwanted crossing.
-            if r_node == end_route and not fillet_ls.crosses(other_ls):
-                continue
+            # Two same-route branches merging collinearly onto their shared leg form a clean
+            # symmetric Y-fillet even if floating-point rounding causes collinear crossings.
+            if r_node == end_route:
+                pt_end = info["ptA"] if end_node == info["A"] else info["ptB"]
+                d_end = info["dA"] if end_node == info["A"] else info["dB"]
+                if _intersection_on_line(fillet_ls.intersection(other_ls), pt_end, d_end):
+                    continue
             if not curves_strictly_cross(info["ls"], other_ls) and curves_strictly_cross(
                 fillet_ls, other_ls
             ):
