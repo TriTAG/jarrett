@@ -14,6 +14,10 @@ After making changes that affect map generation, geometry, or styling:
    ```bash
    .venv/bin/python -m jarret.jarrett --output test.geojson
    ```
+3. Audit `test.geojson` and verify no new severe anomalies (`self_intersect`, `tortuous`, `sharp_bend`, `endpoint_reversal`, `asymmetric_y_radius`) were introduced:
+   ```bash
+   .venv/bin/python -m jarret.audit test.geojson
+   ```
 
 ## Agent skills
 
