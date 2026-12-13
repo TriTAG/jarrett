@@ -517,6 +517,7 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
     non_junc = []
     topo_node_edges = {}
     topo_adj = {}
+    short_adj = {}
     for edge in graph.edges:
         data = graph.edges[edge]
         if data["junction"] or data.get("width", 0.0) <= 0.0:
@@ -527,7 +528,11 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
         topo_node_edges.setdefault(v, []).append(fe)
         topo_adj.setdefault(u, set()).add(v)
         topo_adj.setdefault(v, set()).add(u)
-        if data["geom"].length < 1.0:
+        edge_len = data["geom"].length
+        if edge_len < 20.0:
+            short_adj.setdefault(u, set()).add(v)
+            short_adj.setdefault(v, set()).add(u)
+        if edge_len < 1.0:
             continue
         non_junc.append(fe)
 
@@ -548,9 +553,12 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
             continue
         bs = bounds[e_small]
         nodes_s = {e_small[0][0], e_small[1][0]}
+        short_near_s = set(nodes_s)
         near_nodes_s = set(nodes_s)
         for u in nodes_s:
+            short_near_s.update(short_adj.get(u, ()))
             near_nodes_s.update(topo_adj.get(u, ()))
+        seq_s = set(d_small.get("sequence", ()))
         for e_wide in non_junc:
             if e_wide == e_small:
                 continue
@@ -560,7 +568,12 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
                 continue
             if d_wide["geom"].length < max(60.0, w_wide):
                 continue
-            if not near_nodes_s.isdisjoint({e_wide[0][0], e_wide[1][0]}):
+            nodes_w = {e_wide[0][0], e_wide[1][0]}
+            if not short_near_s.isdisjoint(nodes_w):
+                continue
+            if not near_nodes_s.isdisjoint(nodes_w) and not seq_s.isdisjoint(
+                d_wide.get("sequence", ())
+            ):
                 continue
             min_clear = 0.5 * (w_wide + w_small) + extra_gap
             bw = bounds[e_wide]

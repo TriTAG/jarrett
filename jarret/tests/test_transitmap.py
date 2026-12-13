@@ -969,6 +969,52 @@ def test_separate_parallel_corridors_ignores_adjacent_corridor_linked_by_submete
     assert len(small_geom.coords) == 2
 
 
+def test_separate_parallel_corridors_separates_disjoint_routes_linked_by_cross_street():
+    """Two disjoint-route parallel corridors linked by a >= 20m cross-street should still separate."""
+    e_cross = (1, 2, 0)
+    e_wide = (1, 3, 0)
+    e_small = (2, 4, 0)
+
+    g = nx.Graph()
+    for ek in (e_cross, e_wide, e_small):
+        g.add_node((ek[0], ek), order=[])
+        g.add_node((ek[1], ek), order=[])
+
+    g.add_edge(
+        (1, e_cross),
+        (2, e_cross),
+        junction=False,
+        geom=LineString([(0.0, 0.0), (27.0, 0.0)]),
+        width=80.0,
+        sequence=["201", "31", "13", "91", "30"],
+    )
+    g.add_edge(
+        (1, e_wide),
+        (3, e_wide),
+        junction=False,
+        geom=LineString([(0.0, 0.0), (0.0, 200.0)]),
+        width=80.0,
+        sequence=["201", "31", "13", "91", "30"],
+    )
+    g.add_edge(
+        (2, e_small),
+        (4, e_small),
+        junction=False,
+        geom=LineString([(27.0, 0.0), (27.0, 260.0)]),
+        width=24.3,
+        sequence=["301"],
+    )
+
+    separate_parallel_corridors(g, LayoutConfig(pixel_size=13.87 / 4.0))
+
+    wide_geom = g.edges[(1, e_wide), (3, e_wide)]["geom"]
+    small_geom = g.edges[(2, e_small), (4, e_small)]["geom"]
+    mid_pt = small_geom.interpolate(0.5, normalized=True)
+    assert mid_pt.distance(wide_geom) >= 50.0, (
+        f"Expected >= 50m separation between disjoint parallel corridors, got {mid_pt.distance(wide_geom):.1f}m"
+    )
+
+
 def test_separate_parallel_corridors_blends_degree2_node_push_without_elbow():
     """Pushing a movable degree-2 node on a curved ramp blends smoothly along incident edges without an outward elbow."""
     e_wide = (1, 2, 0)
