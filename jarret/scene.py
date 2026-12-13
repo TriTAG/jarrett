@@ -876,33 +876,74 @@ def _snap_station_dangling_tips(
                 continue
 
             _, pos_i, idx, pts, end_i, p_tip = best
+            d_out = _outward_tip_dir(pts, end_i)
+
+            def _build_snap_ext(p_edge_pt):
+                in_vec = cen - p_edge_pt
+                in_len = float(np.linalg.norm(in_vec))
+                penetration = min(0.5 * in_len, max(2.0, 0.25 * cap_radius))
+                p_tgt = (
+                    p_edge_pt + (penetration / in_len) * in_vec
+                    if in_len > 1e-6
+                    else p_edge_pt
+                )
+                delta = p_tgt - p_tip
+                chord = float(np.linalg.norm(delta))
+                if chord <= 1e-3:
+                    return None, 0.0
+                dir_to_tgt = delta / chord
+                if d_out is not None and float(np.dot(d_out, dir_to_tgt)) < 0.90:
+                    h = 0.35 * chord
+                    bez = _cubic_bezier_points(
+                        p_tip,
+                        p_tip + h * d_out,
+                        p_tgt - h * dir_to_tgt,
+                        p_tgt,
+                        steps=12,
+                    )
+                    return bez[1:], chord
+                return [p_tgt], chord
+
             edge_geom = nearest_points(poly.boundary, Point(p_tip))[0]
             p_edge = np.array([edge_geom.x, edge_geom.y], dtype=float)
-            in_vec = cen - p_edge
-            in_len = float(np.linalg.norm(in_vec))
-            penetration = min(0.5 * in_len, max(2.0, 0.25 * cap_radius))
-            p_target = (
-                p_edge + (penetration / in_len) * in_vec if in_len > 1e-6 else p_edge
-            )
-
-            delta = p_target - p_tip
-            chord = float(np.linalg.norm(delta))
-            if chord <= 1e-3:
+            ext_pts, chord = _build_snap_ext(p_edge)
+            if ext_pts is None:
                 continue
-            dir_to_target = delta / chord
-            d_out = _outward_tip_dir(pts, end_i)
-            if d_out is not None and float(np.dot(d_out, dir_to_target)) < 0.90:
-                h = 0.35 * chord
-                bez = _cubic_bezier_points(
-                    p_tip,
-                    p_tip + h * d_out,
-                    p_target - h * dir_to_target,
-                    p_target,
-                    steps=12,
-                )
-                ext_pts = bez[1:]
-            else:
-                ext_pts = [p_target]
+
+            other_geoms = [
+                item.geometry
+                for item in line_items
+                if item.route != r and item.geometry.distance(poly) <= max_snap_gap
+            ]
+            ext_ls = LineString([(float(p[0]), float(p[1])) for p in [p_tip] + ext_pts])
+            n_cross = sum(1 for og in other_geoms if ext_ls.crosses(og))
+            if n_cross > 0:
+                best_cand = (n_cross, ext_ls.length, ext_pts)
+                boundary = poly.boundary
+                b_len = boundary.length
+                if b_len > 1e-3:
+                    n_samples = 32
+                    for k_s in range(n_samples):
+                        b_pt = boundary.interpolate((k_s / n_samples) * b_len)
+                        p_cand = np.array([b_pt.x, b_pt.y], dtype=float)
+                        if float(np.linalg.norm(p_cand - p_tip)) > max_snap_gap + 40.0:
+                            continue
+                        cand_ext, _ = _build_snap_ext(p_cand)
+                        if cand_ext is None:
+                            continue
+                        cand_ls = LineString(
+                            [(float(p[0]), float(p[1])) for p in [p_tip] + cand_ext]
+                        )
+                        if d_out is not None and len(cand_ext) >= 1:
+                            first_vec = cand_ext[0] - p_tip
+                            fn = float(np.linalg.norm(first_vec))
+                            if fn > 1e-6 and float(np.dot(first_vec / fn, d_out)) < 0.0:
+                                continue
+                        cand_cross = sum(1 for og in other_geoms if cand_ls.crosses(og))
+                        cand_score = (cand_cross, cand_ls.length)
+                        if cand_score < best_cand[:2]:
+                            best_cand = (cand_cross, cand_ls.length, cand_ext)
+                ext_pts = best_cand[2]
 
             if end_i == 0:
                 new_pts = list(reversed(ext_pts)) + pts

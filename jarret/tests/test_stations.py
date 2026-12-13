@@ -1462,3 +1462,40 @@ def test_circular_station_centers_on_arm_ray_intersection_despite_asymmetric_tri
     cy = 0.5 * (st.polygon.bounds[1] + st.polygon.bounds[3])
     # Arm-ray intersection stays right at (540000, 4810000) instead of being dragged west to ~539987.
     assert abs(cx - 540000.0) <= 3.0 and abs(cy - 4810000.0) <= 3.0, f"Off-center hub: ({cx:.1f}, {cy:.1f})"
+
+
+def test_snap_station_dangling_tip_avoids_crossing_adjacent_route():
+    """Snapping a dangling bus tip into a station pill steers around an adjacent route instead of crossing it."""
+    from ..scene import RouteStroke, StationMarker, _snap_station_dangling_tips
+
+    poly = LineString([(540000.0, 4809940.0), (540000.0, 4810060.0)]).buffer(15.0)
+    st = StationMarker(
+        name="Ainslie Terminal",
+        polygon=poly,
+        stop_ids=["s1"],
+        station_routes=["302"],
+        routes=["302", "55", "63"],
+        stroke_color="#1e293b",
+        stroke_width=2.0,
+        stroke_opacity=1.0,
+        fill_color="#ffffff",
+        fill_opacity=1.0,
+    )
+    # Route 55 curves diagonally SW from (540060, 4810020) into the pill at (540005, 4809980).
+    # Route 63 curves diagonally SW below it from (540065, 4809992) into (540005, 4809955).
+    # Route 57 terminates between them at (540062, 4810006); snapping straight west would cross 55.
+    s55 = RouteStroke("55", LineString([(540100.0, 4810025.0), (540060.0, 4810020.0), (540005.0, 4809980.0)]), "#ff0000", 3.0)
+    s63 = RouteStroke("63", LineString([(540100.0, 4809997.0), (540065.0, 4809992.0), (540005.0, 4809955.0)]), "#00aa00", 3.0)
+    s57 = RouteStroke("57", LineString([(540100.0, 4810011.0), (540062.0, 4810006.0)]), "#0000ff", 3.0)
+
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=3.467)
+    _snap_station_dangling_tips(
+        [s55, s63, s57],
+        [st],
+        {"Ainslie Terminal": {"55", "57", "63"}},
+        cfg,
+        max_snap_gap=120.0,
+    )
+    assert s57.geometry.intersects(poly)
+    assert not s57.geometry.crosses(s55.geometry), "Route 57 crossed route 55 when snapping into station"
+    assert not s57.geometry.crosses(s63.geometry), "Route 57 crossed route 63 when snapping into station"
