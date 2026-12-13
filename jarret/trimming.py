@@ -5,6 +5,7 @@ import math
 import numpy as np
 from scipy.interpolate import interp1d
 from shapely.geometry import LineString, Point
+from shapely.ops import nearest_points
 
 from .corridors import LayoutConfig
 from .graph import continuing_routes_at_node, interline_key, junction_route_pairs
@@ -677,14 +678,30 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
                 if gap >= sep * 0.9:
                     continue
                 deficit = sep - gap
+                cand_pair = (k1, k2)
+                if len(shared) == 1:
+                    p_n1, p_n2 = nearest_points(i1["ls"], i2["ls"])
+                    v12 = np.array([p_n1.x - p_n2.x, p_n1.y - p_n2.y], dtype=float)
+                    v12_len = float(np.linalg.norm(v12))
+                    if v12_len > 1e-6:
+                        u12 = v12 / v12_len
+                        valid_cands = []
+                        for kc, ic, away in ((k1, i1, u12), (k2, i2, -u12)):
+                            in_vec = ic["dA"] + ic["dB"]
+                            in_len = float(np.linalg.norm(in_vec))
+                            if in_len > 1e-6 and float(np.dot(in_vec / in_len, away)) > 0.1:
+                                valid_cands.append(kc)
+                        if not valid_cands:
+                            continue
+                        cand_pair = tuple(valid_cands)
                 jp = (k1[0], k2[0]) if k1[0] <= k2[0] else (k2[0], k1[0])
                 prev = worst_by_junc_pair.get(jp)
                 if prev is None or deficit > prev[0]:
-                    worst_by_junc_pair[jp] = (deficit, k1, k2)
+                    worst_by_junc_pair[jp] = (deficit, cand_pair)
 
-        for deficit, k1, k2 in worst_by_junc_pair.values():
+        for deficit, cand_pair in worst_by_junc_pair.values():
             candidates = sorted(
-                (k1, k2),
+                cand_pair,
                 key=lambda k: (
                     junc_curves[k]["n_routes"],
                     graph.edges[k[0]].get("extra_radius", 0.0),

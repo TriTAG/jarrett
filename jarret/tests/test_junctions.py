@@ -808,13 +808,13 @@ def test_resolve_pinched_corners_widens_opposite_approach_turns_on_shared_arm():
     g.add_edge(
         n_e, (3, e_e), junction=False,
         geom=LineString([(0.0, 0.0), (300.0, 0.0)]),
-        sequence=["60", "203"], offsets={"60": -12.14, "203": 6.93},
+        sequence=["60", "203"], offsets={"60": 12.14, "203": -6.93},
         routes={"60": [("t2", 1)], "203": [("t3", 1)]},
     )
     g.add_edge(
         n_n, (4, e_n), junction=False,
         geom=LineString([(0.0, 0.0), (0.0, 300.0)]),
-        sequence=["60", "50", "203"], offsets={"60": 38.1, "50": 24.3, "203": -32.9},
+        sequence=["60", "50", "203"], offsets={"60": -38.1, "50": -24.3, "203": 32.9},
         routes={"60": [("t2", 1)], "50": [("t1", 1)], "203": [("t3", 1)]},
     )
     g.add_edge(n_w, n_n, junction=True, routes={"50": [("t1", 1)]})
@@ -825,3 +825,5 @@ def test_resolve_pinched_corners_widens_opposite_approach_turns_on_shared_arm():
     )
     trim_and_collapse_edges(g, cfg)
     assert g.edges[n_w, n_n].get("extra_radius", 0.0) > 15.0
+    # The opposite corner (203) would move *toward* 50 if widened, so it must stay untouched.
+    assert g.edges[n_e, n_n].get("extra_radius", 0.0) == 0.0
