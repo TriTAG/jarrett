@@ -851,8 +851,18 @@ def mergeColinearPassthroughs(G, paths, maxTurnDeg=30.0, maxSpanDeg=45.0):
                 g2 = G[w][n2][next(iter(G[w][n2]))]["geom"]
                 _, d1_in = getDirection(g1, False)
                 _, d2_in = getDirection(g2, True)
-                if float(np.dot(-d1_in, d2_in)) < cos_turn:
-                    continue
+                dot_turn = float(np.dot(-d1_in, d2_in))
+                if dot_turn < cos_turn:
+                    min_len = min(g1.length, g2.length)
+                    max_len = max(g1.length, g2.length)
+                    lat_jog = min_len * math.sqrt(max(0.0, 1.0 - dot_turn * dot_turn))
+                    if not (
+                        min_len < 15.0
+                        and max_len >= 40.0
+                        and dot_turn >= cos_span
+                        and lat_jog < 6.0
+                    ):
+                        continue
                 _, d1_start = getDirection(g1, True)
                 _, d2_end = getDirection(g2, False)
                 if float(np.dot(d1_start, -d2_end)) < cos_span:

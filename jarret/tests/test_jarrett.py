@@ -259,6 +259,22 @@ def test_merge_colinear_passthroughs_preserves_short_two_edge_and_monotonic_bend
     assert mp_mono["s"] == paths_mono["s"]
 
 
+def test_merge_colinear_passthroughs_merges_tiny_micro_stub_on_long_approach():
+    """A tiny (<15m) Voronoi micro-stub with a ~34 deg bend into a long edge merges cleanly."""
+    g = nx.MultiDiGraph()
+    pts = {1: (0.0, 0.0), 2: (8.0, 0.0), 3: (174.0, 112.0)}  # ~34 deg turn, lat_jog ~ 4.5m
+    for nid, (px, py) in pts.items():
+        g.add_node(nid, x=px, y=py, terminal=False)
+    for u, v in ((1, 2), (2, 3)):
+        ls = LineString([pts[u], pts[v]])
+        g.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g.add_edge(v, u, key=0, geom=LineString([pts[v], pts[u]]), length=ls.length, terminal=False)
+    paths = {"s": [(1, 2, 0), (2, 3, 0)]}
+    mg, mp = mergeColinearPassthroughs(g, paths)
+    assert 2 not in mg
+    assert mp["s"] == [(1, 3, 0)]
+
+
 def test_unpinch_parallel_corridor_bridges_smooths_divided_highway_pinch():
     """A short bridge pinching two parallel one-way highway carriageways is removed cleanly."""
     g = nx.MultiDiGraph()
