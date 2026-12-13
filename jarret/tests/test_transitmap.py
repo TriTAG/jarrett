@@ -1323,6 +1323,53 @@ def test_calc_edge_trim_keeps_corner_trim_for_wide_121deg_turn():
     assert trimB > 40.0, f"Expected full corner trim on B (>40m), got {trimB:.1f}m"
 
 
+def test_calc_edge_trim_uses_straight_trim_for_obtuse_136deg_outer_offset_mismatch():
+    """An obtuse (~136 deg) bend with a large outer-lane offset mismatch avoids over-trimming."""
+    eA = (1, 2, 0)
+    eB = (2, 3, 0)
+    nA = (2, eA)
+    nB = (2, eB)
+    # Reproduce Duke St W at Francis St N: 136.3-degree interior angle (43.7-degree bend),
+    # cosAO = -0.723 < -0.7, single-route corridor (offset 0m) meeting 6-route outer lane (50m).
+    g = nx.Graph()
+    g.add_node((1, eA), order=[])
+    g.add_node(nA, order=[nB])
+    g.add_node(nB, order=[nA])
+    g.add_node((3, eB), order=[])
+    g.add_edge(
+        (1, eA),
+        nA,
+        junction=False,
+        geom=LineString([(0.0, 128.8), (51.9, 10.8)]),
+        sequence=["20"],
+        offsets={"20": 0.0},
+    )
+    g.add_edge(
+        nB,
+        (3, eB),
+        junction=False,
+        geom=LineString([(66.0, 10.5), (730.0, -266.0)]),
+        sequence=["20"],
+        offsets={"20": -50.3},
+    )
+    g.add_edge(nA, nB, junction=True, routes={"20": [("t1", 1)]})
+
+    cfg = LayoutConfig(min_radius=10.0, max_angle=float(np.radians(20.0)))
+    trimA = calc_edge_trim(g, nA, g.edges[(1, eA), nA], cfg)
+    trimB = calc_edge_trim(g, nB, g.edges[nB, (3, eB)], cfg)
+    # Without straight-trim fallback, trimA explodes to ~84 m (leaving < 2 m of the corridor).
+    assert trimA < 40.0, f"Expected straight-trim fallback on A (<40m), got {trimA:.1f}m"
+    assert trimB < 20.0, f"Expected small trim on B (<20m), got {trimB:.1f}m"
+
+    # resolve_corner_overshoots must not re-inflate trimA back toward the far-off arc corner.
+    g.nodes[(1, eA)]["trim"] = 43.0
+    g.nodes[nA]["trim"] = trimA
+    g.nodes[nB]["trim"] = max(trimB, 6.8)
+    g.nodes[(3, eB)]["trim"] = 0.0
+    resolve_corner_overshoots(g, cfg)
+    assert g.nodes[nA]["trim"] == trimA
+
+
 def test_resolve_branch_crossings_ignores_topologically_crossing_peers():
     """A turning branch on a reversing junction avoids self-crossing even while crossing peer routes."""
     e_stem = (1, 2, 0)

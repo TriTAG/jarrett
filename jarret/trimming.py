@@ -250,7 +250,10 @@ def calc_edge_trim(graph, A, current_edge, config: LayoutConfig):
                     setback = radius / tAO2
                     adjustment = _cross2d(pO - pA, dO) / sinAO
                     other_adjustment = _cross2d(pO - pA, dA) / sinAO
-                    if cosAO < -0.85 and (
+                    # For obtuse bends (deflection <= ~45 deg), an outer-lane offset
+                    # mismatch can push the circular-arc corner past one endpoint and
+                    # force an oversized trim + long straight tail on the other arm.
+                    if cosAO < -0.7 and (
                         setback + adjustment < 0.0 or setback + other_adjustment < 0.0
                     ):
                         use_straight_trim = True
@@ -811,7 +814,7 @@ def resolve_corner_overshoots(graph, config: LayoutConfig):
                 endB = corner + dB * setback
                 overA = float(np.dot(endA - ptA, dA))
                 overB = float(np.dot(endB - ptB, dB))
-                if cosAB < -0.85 and min(overA, overB) < -config.min_radius:
+                if cosAB < -0.7 and min(overA, overB) < -config.min_radius:
                     continue
                 if 0.5 < overA <= max_overshoot:
                     extra_trims[A] = max(extra_trims.get(A, 0.0), overA + 1.0)
