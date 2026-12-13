@@ -1633,3 +1633,64 @@ def test_straighten_station_interline_approaches_enters_pill_straight():
     assert all(abs(y - 4809996.0) < 1e-3 for _, y in s6.geometry.coords), (
         f"Route 6 steered around interior interline bend: {list(s6.geometry.coords)}"
     )
+
+
+def test_snap_station_dangling_tip_uses_s_curve_for_moderate_lateral_shift():
+    """Steered dangling snaps with a ~20-deg lateral shift must use a smooth C1 S-curve, not a hard cusp."""
+    import math
+    import numpy as np
+    from ..junctions import _min_polyline_dot
+    from ..scene import (
+        JunctionCurve,
+        RouteStroke,
+        StationMarker,
+        _snap_station_dangling_tips,
+    )
+    from ..util import cubic_bezier_points
+
+    poly = LineString([(555640.0, 4800665.0), (555640.0, 4800780.0)]).buffer(14.0)
+    st = StationMarker(
+        name="Ainslie Terminal",
+        polygon=poly,
+        stop_ids=["s1"],
+        station_routes=["55", "57", "63"],
+        routes=["55", "63"],
+        stroke_color="#1e293b",
+        stroke_width=2.0,
+        stroke_opacity=1.0,
+        fill_color="#ffffff",
+        fill_opacity=1.0,
+    )
+    # Routes 55 and 63 approach west-southwest and S-curve ~22m south into the pill,
+    # with dangling Route 57 in between them.
+    s55 = RouteStroke("55", LineString([(555740.0, 4800752.0), (555705.0, 4800746.0)]), "#666666", 3.0)
+    s57 = RouteStroke("57", LineString([(555742.0, 4800738.0), (555707.0, 4800732.0)]), "#666666", 3.0)
+    s63 = RouteStroke("63", LineString([(555745.0, 4800724.0), (555710.0, 4800718.0)]), "#666666", 3.0)
+
+    d = np.array([-35.0, -6.0])
+    d = d / np.linalg.norm(d)
+    p55_a, p55_b = np.array([555705.0, 4800746.0]), np.array([555650.0, 4800717.0])
+    p63_a, p63_b = np.array([555710.0, 4800718.0]), np.array([555655.0, 4800689.0])
+    h55 = 0.35 * float(np.linalg.norm(p55_b - p55_a))
+    h63 = 0.35 * float(np.linalg.norm(p63_b - p63_a))
+    j55 = JunctionCurve(
+        "55",
+        LineString(cubic_bezier_points(p55_a, p55_a + h55 * d, p55_b - h55 * d, p55_b)),
+        "#666666",
+        3.0,
+    )
+    j63 = JunctionCurve(
+        "63",
+        LineString(cubic_bezier_points(p63_a, p63_a + h63 * d, p63_b - h63 * d, p63_b)),
+        "#666666",
+        3.0,
+    )
+    items = [s55, s57, s63, j55, j63]
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=3.467)
+
+    _snap_station_dangling_tips(items, [st], {"Ainslie Terminal": {"57"}}, cfg, max_snap_gap=80.0)
+    assert s57.geometry.intersects(poly)
+    assert len(s57.geometry.coords) > 3, "Expected smooth S-curve extension rather than a straight dog-leg"
+    assert _min_polyline_dot(list(s57.geometry.coords)) >= math.cos(math.radians(8.0)), (
+        f"Unwanted cusp on Route 57 snap: min_dot={_min_polyline_dot(list(s57.geometry.coords)):.4f}"
+    )

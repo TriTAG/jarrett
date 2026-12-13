@@ -1005,7 +1005,7 @@ def _snap_station_dangling_tips(
                 if chord <= 1e-3:
                     return None, 0.0
                 dir_to_tgt = delta / chord
-                if d_out is not None and float(np.dot(d_out, dir_to_tgt)) < 0.90:
+                if d_out is not None and float(np.dot(d_out, dir_to_tgt)) < 0.995:
                     h = 0.35 * chord
                     end_dir = d_out if float(np.dot(d_out, dir_to_tgt)) > 0.3 else dir_to_tgt
                     bez = _cubic_bezier_points(
