@@ -917,11 +917,11 @@ def _snap_station_dangling_tips(
             ]
             ext_ls = LineString([(float(p[0]), float(p[1])) for p in [p_tip] + ext_pts])
             n_cross = sum(1 for og in other_geoms if ext_ls.crosses(og))
-            if n_cross > 0:
-                init_clear = min(
-                    (ext_ls.distance(og) for og in other_geoms),
-                    default=config.total_thickness,
-                )
+            init_clear = min(
+                (ext_ls.distance(og) for og in other_geoms),
+                default=config.total_thickness,
+            )
+            if n_cross > 0 or init_clear < config.total_thickness * 0.85:
                 best_cand = (
                     n_cross,
                     max(0.0, config.total_thickness - init_clear),
