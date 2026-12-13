@@ -1,0 +1,24 @@
+# Contributing to Jarrett
+
+## Pull request flow
+
+`main` is protected: changes land only through pull requests, and direct pushes are blocked.
+
+1. Branch from an up-to-date `main`:
+   ```bash
+   git switch main && git pull
+   git switch -c my-change
+   ```
+2. Make small, atomic commits.
+3. Before pushing, run the checks CI will run:
+   ```bash
+   pip install -e ".[test,lint]"
+   ruff check .
+   pytest
+   ```
+   If your change affects map generation, geometry or styling, also regenerate and audit `test.geojson` (see `AGENTS.md`).
+4. Push the branch and open a pull request against `main`.
+5. The `test` CI check (lint + tests) must pass before merging.
+6. Merge once the check is green. Repository admins can force-merge a PR if needed.
+
+Note: Jarrett depends on [network-topology](https://github.com/TriTAG/network-topology); CI installs it from its `main` branch.
