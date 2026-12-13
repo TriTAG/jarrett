@@ -445,7 +445,7 @@ def sort_routes(graph, config: LayoutConfig, time_limit=30):
                             )
                             problem += diff <= g_var, ""
                             problem += -diff <= g_var, ""
-                            crossings.append(0.05 * g_var)
+                            crossings.append(0.25 * g_var)
 
                 idx_map = {o: i for i, o in enumerate(order)}
                 arm_nbr_indices = {}
