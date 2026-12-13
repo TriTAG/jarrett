@@ -10,7 +10,7 @@ from itertools import combinations
 from pathlib import Path
 from typing import Any
 
-from shapely.geometry import LineString
+from shapely.geometry import LineString, Point, Polygon
 
 from .util import utm_projector_for_lon
 
@@ -39,6 +39,7 @@ class FeatureAnomaly:
                     "sharp_bend",
                     "endpoint_reversal",
                     "asymmetric_y_radius",
+                    "unshifted_station_interline",
                 )
             )
             for r in self.reasons
@@ -135,6 +136,7 @@ def audit_geojson_data(
     long_junction_m: float = 150.0,
     y_radius_ratio_threshold: float = 2.5,
     y_radius_min_large_m: float = 25.0,
+    unshifted_interline_dist_m: float = 120.0,
     cluster_radius_m: float = 150.0,
 ) -> dict[str, Any]:
     """Analyze rendered GeoJSON features and return anomaly counts and spatial clusters."""
@@ -174,6 +176,7 @@ def audit_geojson_data(
         "sharp_bend": 0,
         "endpoint_reversal": 0,
         "asymmetric_y_radius": 0,
+        "unshifted_station_interline": 0,
         "zero_chord_loop": 0,
         "long_junction": 0,
     }
@@ -205,6 +208,75 @@ def audit_geojson_data(
                 prev = asymmetric_y_by_idx.get(hi_idx)
                 if prev is None or (hi_r / lo_r) > (prev[0] / prev[1]):
                     asymmetric_y_by_idx[hi_idx] = (hi_r, lo_r)
+
+    # Detect interline handoffs left just outside a station served by one of the two routes.
+    station_polys: list[tuple[str, Polygon, set[str]]] = []
+    for feat in features:
+        geom = feat.get("geometry") or {}
+        props = feat.get("properties") or {}
+        if not props.get("station") or geom.get("type") != "Polygon":
+            continue
+        ring = geom.get("coordinates", [[]])[0]
+        if len(ring) < 3:
+            continue
+        poly = Polygon([utm(c[0], c[1]) for c in ring])
+        st_routes = set(props.get("routes") or ()) | set(props.get("station_routes") or ())
+        station_polys.append((str(props.get("name") or "station"), poly, st_routes))
+
+    unshifted_interline_by_idx: dict[int, str] = {}
+    if station_polys:
+        # Index LineString endpoints by route, tracking any interline tag.
+        by_route_eps: dict[str, list[tuple[int, tuple[float, float], tuple[str, str] | None]]] = {}
+        interline_pairs: set[tuple[str, str]] = set()
+        for (idx, feat), pts in zip(line_features, projected):
+            if pts is None or len(pts) < 2:
+                continue
+            props = feat.get("properties") or {}
+            route = props.get("route")
+            if not route:
+                continue
+            il_raw = props.get("interline")
+            il_pair: tuple[str, str] | None = None
+            if isinstance(il_raw, str) and "<->" in il_raw:
+                ra, rb = il_raw.split("<->", 1)
+                il_pair = tuple(sorted((ra, rb)))
+                interline_pairs.add(il_pair)
+            by_route_eps.setdefault(route, []).append((idx, pts[0], il_pair))
+            by_route_eps[route].append((idx, pts[-1], il_pair))
+
+        seen_handoffs: list[tuple[tuple[str, str], float, float]] = []
+        for r1, r2 in sorted(interline_pairs):
+            pair_key = (r1, r2)
+            eps1 = by_route_eps.get(r1, ())
+            eps2 = by_route_eps.get(r2, ())
+            for idx1, p1, il1 in eps1:
+                for idx2, p2, il2 in eps2:
+                    if il1 != pair_key and il2 != pair_key:
+                        continue
+                    if math.hypot(p1[0] - p2[0], p1[1] - p2[1]) > 1.5:
+                        continue
+                    if any(
+                        pk == pair_key and math.hypot(p1[0] - sx, p1[1] - sy) <= 5.0
+                        for pk, sx, sy in seen_handoffs
+                    ):
+                        continue
+                    pt = Point(p1)
+                    if any(poly.distance(pt) <= 1e-6 for _, poly, _ in station_polys):
+                        continue
+                    candidates = [
+                        (poly.distance(pt), st_name)
+                        for st_name, poly, st_routes in station_polys
+                        if r1 in st_routes or r2 in st_routes
+                    ]
+                    if not candidates:
+                        continue
+                    dist_m, st_name = min(candidates, key=lambda item: item[0])
+                    if dist_m <= unshifted_interline_dist_m:
+                        seen_handoffs.append((pair_key, p1[0], p1[1]))
+                        flag_idx = idx1 if il1 == pair_key else idx2
+                        unshifted_interline_by_idx[flag_idx] = (
+                            f"unshifted_station_interline({r1}<->{r2} {dist_m:.1f}m from {st_name})"
+                        )
 
     for (idx, feat), pts in zip(line_features, projected):
         coords = feat["geometry"]["coordinates"]
@@ -255,6 +327,9 @@ def audit_geojson_data(
             hi_r, lo_r = asymmetric_y_by_idx[idx]
             reasons.append(f"asymmetric_y_radius({hi_r:.1f}m vs {lo_r:.1f}m)")
             counts["asymmetric_y_radius"] += 1
+        if idx in unshifted_interline_by_idx:
+            reasons.append(unshifted_interline_by_idx[idx])
+            counts["unshifted_station_interline"] += 1
         if is_junc and path_m > long_junction_m:
             reasons.append(f"long_junction({path_m:.0f}m)")
             counts["long_junction"] += 1

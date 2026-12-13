@@ -228,3 +228,85 @@ def test_audit_detects_asymmetric_y_merge_radius():
     )
     assert good_report["counts"]["asymmetric_y_radius"] == 0
     assert good_report["severe_count"] == 0
+
+
+def test_audit_detects_unshifted_station_interline():
+    """An interline handoff left just outside a station served by one of its routes is flagged."""
+    from shapely.geometry import Point
+    from ..util import utm_projector_for_lon
+
+    utm = utm_projector_for_lon(-80.49)
+
+    def _to_lonlat(pts):
+        return [list(utm(x, y, inverse=True)) for x, y in pts]
+
+    st_poly = Point(541485.0, 4810855.0).buffer(10.0)
+    station_feat = {
+        "type": "Feature",
+        "properties": {"station": True, "name": "Frederick Station", "routes": ["3", "301"]},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [_to_lonlat(list(st_poly.exterior.coords))],
+        },
+    }
+
+    # Unshifted: 3<->4 handoff happens 20m north of Frederick Station.
+    bad_geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"route": "3"},
+                "geometry": {"type": "LineString", "coordinates": _to_lonlat([(541485.0, 4810820.0), (541485.0, 4810885.0)])},
+            },
+            {
+                "type": "Feature",
+                "properties": {"route": "3", "junction": True, "angles": "bezier", "interline": "4<->3"},
+                "geometry": {"type": "LineString", "coordinates": _to_lonlat([(541485.0, 4810885.0), (541485.0, 4810888.0)])},
+            },
+            {
+                "type": "Feature",
+                "properties": {"route": "4", "junction": True, "angles": "bezier", "interline": "4<->3"},
+                "geometry": {"type": "LineString", "coordinates": _to_lonlat([(541485.0, 4810888.0), (541485.0, 4810891.0)])},
+            },
+            station_feat,
+        ],
+    }
+    bad_report = audit_geojson_data(bad_geojson)
+    assert bad_report["counts"]["unshifted_station_interline"] == 1
+    assert bad_report["severe_count"] == 1
+    assert any(
+        r.startswith("unshifted_station_interline(3<->4")
+        for r in bad_report["anomalies"][0]["reasons"]
+    )
+
+    # Shifted: 3<->4 handoff happens inside Frederick Station, while the old junction curves outside both carry route 4.
+    good_geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"route": "3"},
+                "geometry": {"type": "LineString", "coordinates": _to_lonlat([(541485.0, 4810820.0), (541485.0, 4810855.0)])},
+            },
+            {
+                "type": "Feature",
+                "properties": {"route": "4"},
+                "geometry": {"type": "LineString", "coordinates": _to_lonlat([(541485.0, 4810855.0), (541485.0, 4810885.0)])},
+            },
+            {
+                "type": "Feature",
+                "properties": {"route": "4", "junction": True, "angles": "bezier", "interline": "4<->3"},
+                "geometry": {"type": "LineString", "coordinates": _to_lonlat([(541485.0, 4810885.0), (541485.0, 4810888.0)])},
+            },
+            {
+                "type": "Feature",
+                "properties": {"route": "4", "junction": True, "angles": "bezier", "interline": "4<->3"},
+                "geometry": {"type": "LineString", "coordinates": _to_lonlat([(541485.0, 4810888.0), (541485.0, 4810891.0)])},
+            },
+            station_feat,
+        ],
+    }
+    good_report = audit_geojson_data(good_geojson)
+    assert good_report["counts"]["unshifted_station_interline"] == 0
+    assert good_report["severe_count"] == 0
