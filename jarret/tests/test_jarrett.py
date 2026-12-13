@@ -225,6 +225,40 @@ def test_merge_colinear_passthroughs_preserves_long_curve_and_real_bend():
     assert 1 in mg_sub and 2 in mg_sub and 5 in mg_sub
 
 
+def test_merge_colinear_passthroughs_preserves_short_two_edge_and_monotonic_bends():
+    """Short 2-edge corners and same-sign monotonic curves stay unmerged."""
+    # 1. Short 2-segment corner with a ~38.7 deg turn (> maxTurnDeg=30 deg)
+    g_two = nx.MultiDiGraph()
+    pts_two = {1: (0.0, 0.0), 2: (20.0, 0.0), 3: (35.0, 12.0)}
+    for nid, (px, py) in pts_two.items():
+        g_two.add_node(nid, x=px, y=py, terminal=False)
+    for u, v in ((1, 2), (2, 3)):
+        ls = LineString([pts_two[u], pts_two[v]])
+        g_two.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g_two.add_edge(v, u, key=0, geom=LineString([pts_two[v], pts_two[u]]), length=ls.length, terminal=False)
+    paths_two = {"s": [(1, 2, 0), (2, 3, 0)]}
+    mg_two, mp_two = mergeColinearPassthroughs(g_two, paths_two)
+    assert 2 in mg_two
+    assert mp_two["s"] == paths_two["s"]
+
+    # 2. Short 3-segment same-sign curve (+22 deg then +21 deg left, total span 43 deg <= 45 deg):
+    # both turns exceed maxTurnDeg=20 deg and turn in the same direction, so it is not a stair-step.
+    g_mono = nx.MultiDiGraph()
+    pts_mono = {1: (0.0, 0.0), 2: (40.0, 0.0), 3: (77.1, 15.0), 4: (106.3, 42.3)}
+    for nid, (px, py) in pts_mono.items():
+        g_mono.add_node(nid, x=px, y=py, terminal=False)
+    for u, v in ((1, 2), (2, 3), (3, 4)):
+        ls = LineString([pts_mono[u], pts_mono[v]])
+        g_mono.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g_mono.add_edge(v, u, key=0, geom=LineString([pts_mono[v], pts_mono[u]]), length=ls.length, terminal=False)
+    paths_mono = {"s": [(1, 2, 0), (2, 3, 0), (3, 4, 0)]}
+    mg_mono, mp_mono = mergeColinearPassthroughs(
+        g_mono, paths_mono, maxTurnDeg=20.0, maxSpanDeg=45.0
+    )
+    assert 2 in mg_mono and 3 in mg_mono
+    assert mp_mono["s"] == paths_mono["s"]
+
+
 def test_unpinch_parallel_corridor_bridges_smooths_divided_highway_pinch():
     """A short bridge pinching two parallel one-way highway carriageways is removed cleanly."""
     g = nx.MultiDiGraph()

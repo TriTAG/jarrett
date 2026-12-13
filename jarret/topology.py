@@ -712,7 +712,7 @@ def _merge_stairstep_chains(
                 nxt = nbrs[0]
                 full_chain.append(nxt)
                 prev, cur = cur, nxt
-            if len(full_chain) < 3 or full_chain[-1] in free:
+            if len(full_chain) < 4 or full_chain[-1] in free:
                 continue
             key = (
                 tuple(full_chain)
@@ -730,10 +730,10 @@ def _merge_stairstep_chains(
                 a, b = full_chain[idx], full_chain[idx + 1]
                 seg_len = G[a][b][next(iter(G[a][b]))]["geom"].length
                 if seg_len > max_seg_len:
-                    if idx - run_start >= 2:
+                    if idx - run_start >= 3:
                         candidates.append(full_chain[run_start : idx + 1])
                     run_start = idx + 1
-            if (len(full_chain) - 1) - run_start >= 2:
+            if (len(full_chain) - 1) - run_start >= 3:
                 candidates.append(full_chain[run_start:])
 
     merged_any = False
@@ -784,6 +784,17 @@ def _merge_stairstep_chains(
         _, d_start = getDirection(geoms[0], True)
         _, d_end = getDirection(geoms[-1], False)
         if float(np.dot(d_start, -d_end)) < cos_span:
+            continue
+
+        # Require an actual alternating zig-zag / stair-step (consecutive turns of
+        # opposite sign), so single-direction curves and street corners stay intact.
+        turn_crosses = []
+        for g1, g2 in zip(geoms[:-1], geoms[1:]):
+            _, v_in = getDirection(g1, False)
+            _, v_out = getDirection(g2, True)
+            v_in = -v_in
+            turn_crosses.append(float(v_in[0] * v_out[1] - v_in[1] * v_out[0]))
+        if not any(c1 * c2 < -1e-6 for c1, c2 in zip(turn_crosses[:-1], turn_crosses[1:])):
             continue
 
         ls_fwd = LineString(coords)
