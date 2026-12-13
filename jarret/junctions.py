@@ -122,6 +122,24 @@ def _min_polyline_dot(pts):
     return min_dot
 
 
+def _min_polyline_radius(pts):
+    """Return minimum discrete circumradius (Menger curvature radius) along *pts*."""
+    min_r = float("inf")
+    for p0, p1, p2 in zip(pts[:-2], pts[1:-1], pts[2:]):
+        ax, ay = float(p0[0]), float(p0[1])
+        bx, by = float(p1[0]), float(p1[1])
+        cx, cy = float(p2[0]), float(p2[1])
+        ab = math.hypot(bx - ax, by - ay)
+        bc = math.hypot(cx - bx, cy - by)
+        ca = math.hypot(cx - ax, cy - ay)
+        area2 = abs((bx - ax) * (cy - ay) - (by - ay) * (cx - ax))
+        if area2 > 1e-9:
+            r = (ab * bc * ca) / (2.0 * area2)
+            if r < min_r:
+                min_r = r
+    return min_r
+
+
 def _has_interior_intersection(geom, endpoints, endpoint_tol):
     """Return True if *geom* contains any point further than *endpoint_tol* from *endpoints*."""
     if geom.is_empty:
@@ -417,7 +435,7 @@ def _fit_non_crossing_bezier(ptA, dA, ptB, dB, obstacles):
                 continue
             if _min_polyline_dot(pts) < 0.0:
                 continue
-            if any(curves_strictly_cross(ls, obs) for obs in obstacles):
+            if any(curves_strictly_cross(ls, obs) or ls.crosses(obs) for obs in obstacles):
                 continue
             score = (f0 - 0.35) ** 2 + (f1 - 0.35) ** 2 + 0.5 * (ls.length / chord_len - 1.0)
             if best is None or score < best[0]:
@@ -939,10 +957,13 @@ def resolve_branch_crossings(graph, junc_curves, seg_geoms, config: LayoutConfig
                 continue
             tA, tB = -dA, dB
             cur_min_dot = _min_polyline_dot(info["pts"])
-            min_allowed_dot = max(0.2, min(cur_min_dot - 0.015, 0.95))
+            cur_min_r = _min_polyline_radius(info["pts"])
+            min_allowed_dot = max(0.2, cur_min_dot - 0.015)
+            min_allowed_r = min(cur_min_r * 0.70, config.min_radius * 0.70)
+            is_s_bend = float(np.dot(tA, tB)) > 0.7
             best = None
-            if float(np.dot(tA, tB)) > 0.7:
-                handles = (0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.65)
+            if is_s_bend:
+                handles = (0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55)
             else:
                 handles = (
                     0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50,
@@ -951,6 +972,8 @@ def resolve_branch_crossings(graph, junc_curves, seg_geoms, config: LayoutConfig
             for f0 in handles:
                 p1 = ptA + (f0 * chord_len) * tA
                 for f1 in handles:
+                    if is_s_bend and max(f0, f1) > 2.2 * min(f0, f1):
+                        continue
                     p2 = ptB - (f1 * chord_len) * tB
                     pts = cubic_bezier_points(ptA, p1, p2, ptB, steps=14)
                     ls = LineString(pts)
@@ -958,7 +981,9 @@ def resolve_branch_crossings(graph, junc_curves, seg_geoms, config: LayoutConfig
                         continue
                     if _min_polyline_dot(pts) < min_allowed_dot or not _endpoints_forward(pts, tA, tB):
                         continue
-                    if any(curves_strictly_cross(ls, obs) for obs in sibling_obs):
+                    if _min_polyline_radius(pts) < min_allowed_r:
+                        continue
+                    if any(curves_strictly_cross(ls, obs) or ls.crosses(obs) for obs in sibling_obs):
                         continue
                     if any(
                         curves_strictly_cross(ls, g_ls) or ls.distance(g_ls) < min_keep

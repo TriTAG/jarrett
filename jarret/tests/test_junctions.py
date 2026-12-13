@@ -858,3 +858,77 @@ def test_round_corridor_corners_fillets_bundle_concentrically():
         assert _min_polyline_dot(list(og.coords)) >= math.cos(math.radians(10.0)), (
             f"Hard corner remaining on offset {off}: min_dot={_min_polyline_dot(list(og.coords)):.4f}"
         )
+
+
+def test_resolve_branch_crossings_preserves_s_bend_curvature_radius():
+    """Pass 3 must not crush an S-bend Bezier's curvature radius with asymmetric handles to gain minor spacing."""
+    from ..junctions import _min_polyline_radius
+
+    e_a = (1, 2, 0)
+    e_b = (2, 3, 0)
+    e_c = (2, 4, 0)
+    n_a, n_b, n_c = (2, e_a), (2, e_b), (2, e_c)
+
+    g = nx.Graph()
+    g.add_node((1, e_a), order=[], trim=0.0)
+    g.add_node((3, e_b), order=[], trim=0.0)
+    g.add_node((4, e_c), order=[], trim=0.0)
+    g.add_node(n_a, order=[n_b, n_c], trim=0.0)
+    g.add_node(n_b, order=[n_c, n_a], trim=0.0)
+    g.add_node(n_c, order=[n_a, n_b], trim=0.0)
+
+    # Mirror node 7522 / 5628: route 203 enters solo on e_a and shifts laterally onto shared e_b,
+    # while route 62 joins e_b from side branch e_c.
+    g.add_edge(
+        (1, e_a), n_a, junction=False,
+        geom=LineString([(-200.0, 0.0), (-9.0, 0.0)]),
+        sequence=["203"], offsets={"203": 0.0},
+        routes={"203": [("t1", 1)]},
+    )
+    g.add_edge(
+        n_b, (3, e_b), junction=False,
+        geom=LineString([(8.0, 0.0), (200.0, 0.0)]),
+        sequence=["62", "203"], offsets={"62": 12.14, "203": -6.93},
+        routes={"62": [("t2", 1)], "203": [("t1", 1)]},
+    )
+    g.add_edge(
+        n_c, (4, e_c), junction=False,
+        geom=LineString([(0.0, 20.0), (0.0, 200.0)]),
+        sequence=["62"], offsets={"62": 0.0},
+        routes={"62": [("t2", 1)]},
+    )
+    g.add_edge(n_a, n_b, junction=True, routes={"203": [("t1", 1)]})
+    g.add_edge(n_c, n_b, junction=True, routes={"62": [("t2", 1)]})
+
+    cfg = LayoutConfig(
+        thickness=3.0,
+        spacing=1.0,
+        pixel_size=3.467,
+        min_radius=10.0,
+        max_angle=math.radians(20.0),
+        route_widths={"203": 6.0, "62": 3.0},
+    )
+    node_points, node_dirs, seg_geoms = {}, {}, {}
+    for u, v, data in g.edges(data=True):
+        if data["junction"]:
+            continue
+        geom = data["geom"]
+        node_points[u], node_points[v] = {}, {}
+        _, node_dirs[u] = getDirection(geom, True)
+        _, node_dirs[v] = getDirection(geom, False)
+        for r in data["sequence"]:
+            off_ls = oriented_offset_curve(geom, data["offsets"][r])
+            node_points[u][r] = off_ls.coords[0]
+            node_points[v][r] = off_ls.coords[-1]
+            seg_geoms[(u, r)] = off_ls
+            seg_geoms[(v, r)] = off_ls
+
+    curves = build_junction_curves(g, node_points, node_dirs, cfg)
+    resolve_branch_crossings(g, curves, seg_geoms, cfg)
+    c203 = next(info for info in curves.values() if info["routeA"] == "203")
+    assert _min_polyline_dot(c203["pts"]) >= 0.975, (
+        f"Expected smooth S-bend for 203, got min_dot={_min_polyline_dot(c203['pts']):.4f}"
+    )
+    assert _min_polyline_radius(c203["pts"]) >= 7.0, (
+        f"Expected cusp-free curvature radius >= 7m for 203, got {_min_polyline_radius(c203['pts']):.2f}m"
+    )
