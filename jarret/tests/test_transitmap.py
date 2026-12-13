@@ -1866,3 +1866,128 @@ def test_through_bundle_clears_adjacent_turning_arc_at_asymmetric_four_way():
         f"Through bundle pinches adjacent turning arc: "
         f"{min_east_north:.2f}m < {0.85 * m.totalThickness:.2f}m"
     )
+
+
+def test_short_s_curve_bridge_between_adjacent_intersections_collapses():
+    """A short single-route bridge between two adjacent offset-shifting junctions collapses cleanly."""
+    utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm17(-80.4786, 43.4342)
+    coords = {
+        1: (ox, oy - 250.0),       # South approach
+        2: (ox, oy - 13.0),        # South junction (route 3 branches west)
+        3: (ox, oy + 13.0),        # North junction (route 301 crosses/joins from SE/NW)
+        4: (ox, oy + 250.0),       # North continuation
+        5: (ox - 120.0, oy + 50.0),  # NW branch for route 3
+        6: (ox + 120.0, oy - 80.0),  # SE approach for route 301
+        7: (ox - 120.0, oy + 120.0), # NW continuation for route 301
+    }
+    G = nx.MultiDiGraph()
+    for nid, (x, y) in coords.items():
+        G.add_node(nid, x=x, y=y)
+    for u, v in ((1, 2), (2, 3), (3, 4), (2, 5), (6, 3), (3, 7)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        G.add_edge(v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False)
+
+    paths = {
+        "s205": [(1, 2, 0), (2, 3, 0), (3, 4, 0)],
+        "s3": [(1, 2, 0), (2, 5, 0)],
+        "s301a": [(6, 3, 0), (3, 4, 0)],
+        "s301b": [(6, 3, 0), (3, 7, 0)],
+    }
+    trips = [
+        {"route_id": "205", "trip_id": "t205", "shape_id": "s205", "block_id": ""},
+        {"route_id": "3", "trip_id": "t3", "shape_id": "s3", "block_id": ""},
+        {"route_id": "301", "trip_id": "t301a", "shape_id": "s301a", "block_id": ""},
+        {"route_id": "301", "trip_id": "t301b", "shape_id": "s301b", "block_id": ""},
+    ]
+    lon_min, lat_min = utm17(ox - 200.0, oy - 250.0, inverse=True)
+    lon_max, lat_max = utm17(ox + 200.0, oy + 250.0, inverse=True)
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "666666"} for r in ("205", "3", "301")]),
+        trips=pd.DataFrame(trips),
+        stops=pd.DataFrame(
+            [
+                {"stop_id": "s1", "stop_lat": lat_min, "stop_lon": lon_min},
+                {"stop_id": "s2", "stop_lat": lat_max, "stop_lon": lon_max},
+            ]
+        ),
+        stop_times=pd.DataFrame(),
+    )
+    style = StyleConfig(
+        route_rules=(
+            RouteStyleRule(routes=("205", "301"), width_multiplier=2.0),
+        )
+    )
+    m = SimpleMap(TransitGraph(G, paths, schedule), style=style)
+    scene = m.build_scene()
+
+    juncs_205 = [jc for jc in scene.junctions if jc.route == "205"]
+    strokes_205 = [st for st in scene.strokes if st.route == "205"]
+    # The short 26m bridge between nodes 2 and 3 must collapse so route 205 has a single
+    # smooth transition between the south and north corridors (not two stacked S-curves).
+    assert len(juncs_205) == 1, f"Expected 1 smooth junction for 205, got {len(juncs_205)}"
+    assert len(strokes_205) == 2, f"Expected 2 strokes for 205, got {len(strokes_205)}"
+    # Routes 3 and 301 must still have their junctions intact.
+    assert any(jc.route == "3" for jc in scene.junctions)
+    assert any(jc.route == "301" for jc in scene.junctions)
+
+
+def test_long_corridor_between_offset_shifts_does_not_collapse():
+    """A genuine city block (100m) between two offset-shifting intersections must NOT collapse."""
+    utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm17(-80.4786, 43.4342)
+    coords = {
+        1: (ox, oy - 250.0),
+        2: (ox, oy - 50.0),        # 100m bridge between nodes 2 and 3
+        3: (ox, oy + 50.0),
+        4: (ox, oy + 250.0),
+        5: (ox - 120.0, oy),
+        6: (ox + 120.0, oy - 40.0),
+        7: (ox - 120.0, oy + 160.0),
+    }
+    G = nx.MultiDiGraph()
+    for nid, (x, y) in coords.items():
+        G.add_node(nid, x=x, y=y)
+    for u, v in ((1, 2), (2, 3), (3, 4), (2, 5), (6, 3), (3, 7)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        G.add_edge(v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False)
+
+    paths = {
+        "s205": [(1, 2, 0), (2, 3, 0), (3, 4, 0)],
+        "s3": [(1, 2, 0), (2, 5, 0)],
+        "s301a": [(6, 3, 0), (3, 4, 0)],
+        "s301b": [(6, 3, 0), (3, 7, 0)],
+    }
+    trips = [
+        {"route_id": "205", "trip_id": "t205", "shape_id": "s205", "block_id": ""},
+        {"route_id": "3", "trip_id": "t3", "shape_id": "s3", "block_id": ""},
+        {"route_id": "301", "trip_id": "t301a", "shape_id": "s301a", "block_id": ""},
+        {"route_id": "301", "trip_id": "t301b", "shape_id": "s301b", "block_id": ""},
+    ]
+    lon_min, lat_min = utm17(ox - 200.0, oy - 250.0, inverse=True)
+    lon_max, lat_max = utm17(ox + 200.0, oy + 250.0, inverse=True)
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "666666"} for r in ("205", "3", "301")]),
+        trips=pd.DataFrame(trips),
+        stops=pd.DataFrame(
+            [
+                {"stop_id": "s1", "stop_lat": lat_min, "stop_lon": lon_min},
+                {"stop_id": "s2", "stop_lat": lat_max, "stop_lon": lon_max},
+            ]
+        ),
+        stop_times=pd.DataFrame(),
+    )
+    style = StyleConfig(
+        route_rules=(
+            RouteStyleRule(routes=("205", "301"), width_multiplier=2.0),
+        )
+    )
+    m = SimpleMap(TransitGraph(G, paths, schedule), style=style)
+    scene = m.build_scene()
+
+    juncs_205 = [jc for jc in scene.junctions if jc.route == "205"]
+    strokes_205 = [st for st in scene.strokes if st.route == "205"]
+    assert len(juncs_205) == 2
+    assert len(strokes_205) == 3

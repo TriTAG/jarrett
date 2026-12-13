@@ -280,6 +280,77 @@ def calc_edge_trim(graph, A, current_edge, config: LayoutConfig):
     return trimA
 
 
+def _is_short_s_curve_bridge(graph, A, B, current_edge, trimA, trimB, config: LayoutConfig):
+    """Return True when *A-B* is a short straight pass-through bridge between two S-curve offset shifts."""
+    geom = current_edge["geom"]
+    remaining = geom.length - (trimA + trimB)
+    ab_routes = set(current_edge["routes"])
+    if not ab_routes:
+        return False
+    contA = continuing_routes_at_node(graph, A, ab_routes)
+    contB = continuing_routes_at_node(graph, B, ab_routes)
+    if not (ab_routes <= contA and ab_routes <= contB):
+        return False
+
+    endA, dA = getDirection(geom, firstNode(A))
+    endB, dB = getDirection(geom, firstNode(B))
+    sin_max = math.sin(config.max_angle)
+    cos_max = math.cos(config.max_angle)
+    # Bridge itself must be nearly straight (opposite endpoint directions).
+    if float(np.dot(dA, dB)) > -cos_max:
+        return False
+
+    T = np.array([[0, 1], [-1, 0]])
+    lat_shifts = []
+    outer_dirs = []
+    for node, endN, dN in ((A, endA, dA), (B, endB, dB)):
+        active = []
+        for other in graph.nodes[node].get("order", ()):
+            if (node, other) not in graph.edges:
+                continue
+            junc_edge = graph.edges[node, other]
+            other_edge = graph.edges[fullEdge(other)]
+            raw_pairs = [
+                (rA, rO)
+                for rA, rO, _ in junction_route_pairs(junc_edge, node, other)
+                if rA in current_edge["offsets"] and rO in other_edge["offsets"]
+            ]
+            if raw_pairs:
+                active.append((other, other_edge, raw_pairs))
+        if len(active) != 1:
+            return False
+        other, other_edge, raw_pairs = active[0]
+        endO, dO = getDirection(other_edge["geom"], firstNode(other))
+        sinAO = _cross2d(dN, dO)
+        cosAO = float(np.dot(dN, dO))
+        if cosAO >= 0.0 or abs(sinAO) >= sin_max:
+            return False
+        max_lat = 0.0
+        for rA, rO in raw_pairs:
+            offsetA = (
+                current_edge["offsets"][rA]
+                if firstNode(node)
+                else -current_edge["offsets"][rA]
+            )
+            offsetO = (
+                other_edge["offsets"][rO]
+                if firstNode(other)
+                else -other_edge["offsets"][rO]
+            )
+            pA = endN + offsetA * np.dot(dN, T)
+            pO = endO + offsetO * np.dot(dO, T)
+            max_lat = max(max_lat, abs(_cross2d(pO - pA, dN)))
+        if max_lat <= config.spacing:
+            return False
+        lat_shifts.append(max_lat)
+        outer_dirs.append(dO)
+
+    # Outer arms must also be roughly collinear (no sharp net bend across the bridge).
+    if float(np.dot(outer_dirs[0], outer_dirs[1])) > -0.7:
+        return False
+    return remaining <= lat_shifts[0] + lat_shifts[1]
+
+
 def run_trim_collapses(graph, config: LayoutConfig):
     """Iteratively trim and collapse edges whose combined endpoint trims exceed length."""
     while True:
@@ -316,6 +387,8 @@ def run_trim_collapses(graph, config: LayoutConfig):
                         contB = continuing_routes_at_node(graph, B, ab_routes)
                         if ab_routes <= contA and ab_routes <= contB:
                             to_kill.append(edge)
+                elif _is_short_s_curve_bridge(graph, A, B, current_edge, trimA, trimB, config):
+                    to_kill.append(edge)
         if not to_kill:
             break
         apply_edge_collapses(graph, to_kill)
