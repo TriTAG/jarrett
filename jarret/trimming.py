@@ -40,13 +40,14 @@ def slice_edge_geom(geom, trim_start, trim_end):
     return LineString(coords).simplify(1)
 
 
-def _trimmed_offset_snapshot(graph, config: LayoutConfig, *, collect_segs=False):
+def _trimmed_offset_snapshot(graph, config: LayoutConfig, *, collect_segs=False, only_edges=None):
     """Compute provisional trimmed offset endpoints/directions (and optionally segments)."""
     seg_geoms = {} if collect_segs else None
     node_points = {}
     node_dirs = {}
-    for edge in graph.edges:
-        if graph.edges[edge]["junction"]:
+    edges_iter = only_edges if only_edges is not None else graph.edges
+    for edge in edges_iter:
+        if not graph.has_edge(*edge) or graph.edges[edge]["junction"]:
             continue
         A, B = fullEdge(edge[0])
         current_edge = graph.edges[edge]
@@ -519,7 +520,51 @@ def resolve_branch_clearances(graph, config: LayoutConfig):
 
 def resolve_pinched_corners(graph, config: LayoutConfig):
     """Widen the smaller-bundle turning corner when opposite turns collide or pinch a middle route."""
-    def _widen_corner(candidates, deficit, node_dirs):
+    def _widen_corner(candidates, k_a, k_b, cur_gap, deficit, node_dirs):
+        local_edges = {
+            fullEdge(n) for n in (k_a[0][0], k_a[0][1], k_b[0][0], k_b[0][1])
+        }
+
+        def _clamp_extra_r(u, v, junc_edge, cur_extra_r, desired_extra_r, tan_half):
+            clamped = desired_extra_r
+            for w, opp in ((u, v), (v, u)):
+                fe = fullEdge(w)
+                other_end = fe[1] if w == fe[0] else fe[0]
+                g_len = graph.edges[fe]["geom"].length
+                max_trim = g_len - graph.nodes[other_end]["trim"] - max(15.0, g_len * 0.25)
+                req = _required_corner_trim(
+                    graph, w, opp, junc_edge, config.min_radius + clamped
+                )
+                if req > max_trim:
+                    excess = req - max_trim
+                    clamped = min(
+                        clamped, max(cur_extra_r, clamped - excess * tan_half)
+                    )
+            return clamped
+
+        def _trial_improves_gap(u, v, junc_edge, trial_extra_r, old_trim_u, old_trim_v):
+            req_u = _required_corner_trim(
+                graph, u, v, junc_edge, config.min_radius + trial_extra_r
+            )
+            req_v = _required_corner_trim(
+                graph, v, u, junc_edge, config.min_radius + trial_extra_r
+            )
+            graph.edges[junc_edge]["extra_radius"] = trial_extra_r
+            graph.nodes[u]["trim"] = max(old_trim_u, req_u)
+            graph.nodes[v]["trim"] = max(old_trim_v, req_v)
+            lp, ld, _ = _trimmed_offset_snapshot(graph, config, only_edges=local_edges)
+            trial_curves = build_junction_curves(graph, lp, ld, config)
+            if k_a in trial_curves and k_b in trial_curves:
+                ls_a, ls_b = trial_curves[k_a]["ls"], trial_curves[k_b]["ls"]
+                new_gap = ls_a.distance(ls_b)
+                if new_gap > cur_gap + 0.5 and not ls_a.crosses(ls_b):
+                    return True
+                # For non-touching anti-parallel pinches (e.g. opposite-approach turns on a
+                # shared arm that must cross), widening can resolve a long graze into a clean crossing.
+                if cur_gap > 1e-3 and ls_a.crosses(ls_b):
+                    return True
+            return False
+
         for k_widen in candidates:
             junc_edge = k_widen[0]
             u, v = junc_edge
@@ -532,28 +577,41 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
             apex_factor = 1.0 / math.sin(angle / 2.0) - 1.0
             if apex_factor < 0.1:
                 continue
+            had_extra_r = "extra_radius" in graph.edges[junc_edge]
             cur_extra_r = graph.edges[junc_edge].get("extra_radius", 0.0)
             delta_r = deficit / apex_factor
             max_extra_r = max(120.0, 4.0 * config.min_radius)
-            target_extra_r = min(max_extra_r, cur_extra_r + delta_r)
-
             tan_half = math.tan(angle / 2.0)
-            for w, opp in ((u, v), (v, u)):
-                fe = fullEdge(w)
-                other_end = fe[1] if w == fe[0] else fe[0]
-                g_len = graph.edges[fe]["geom"].length
-                max_trim = g_len - graph.nodes[other_end]["trim"] - max(15.0, g_len * 0.25)
-                req = _required_corner_trim(
-                    graph, w, opp, junc_edge, config.min_radius + target_extra_r
-                )
-                if req > max_trim:
-                    excess = req - max_trim
-                    target_extra_r = min(
-                        target_extra_r, max(cur_extra_r, target_extra_r - excess * tan_half)
-                    )
-
+            target_extra_r = _clamp_extra_r(
+                u, v, junc_edge, cur_extra_r, min(max_extra_r, cur_extra_r + delta_r), tan_half
+            )
             if target_extra_r <= cur_extra_r + 1.0:
                 continue
+
+            old_trim_u = graph.nodes[u]["trim"]
+            old_trim_v = graph.nodes[v]["trim"]
+            improved = _trial_improves_gap(
+                u, v, junc_edge, target_extra_r, old_trim_u, old_trim_v
+            )
+            if not improved:
+                # Multi-pass parallel-leg overlaps may only open up at a larger feasible radius;
+                # reject if even the maximum feasible widening on this corner cannot increase gap.
+                max_feasible = _clamp_extra_r(
+                    u, v, junc_edge, cur_extra_r, max_extra_r, tan_half
+                )
+                if max_feasible > target_extra_r + 1.0:
+                    improved = _trial_improves_gap(
+                        u, v, junc_edge, max_feasible, old_trim_u, old_trim_v
+                    )
+            if not improved:
+                if had_extra_r:
+                    graph.edges[junc_edge]["extra_radius"] = cur_extra_r
+                else:
+                    graph.edges[junc_edge].pop("extra_radius", None)
+                graph.nodes[u]["trim"] = old_trim_u
+                graph.nodes[v]["trim"] = old_trim_v
+                continue
+            # Restore the single-step target_extra_r (in case max_feasible was probed above).
             req_u = _required_corner_trim(
                 graph, u, v, junc_edge, config.min_radius + target_extra_r
             )
@@ -561,8 +619,8 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
                 graph, v, u, junc_edge, config.min_radius + target_extra_r
             )
             graph.edges[junc_edge]["extra_radius"] = target_extra_r
-            graph.nodes[u]["trim"] = max(graph.nodes[u]["trim"], req_u)
-            graph.nodes[v]["trim"] = max(graph.nodes[v]["trim"], req_v)
+            graph.nodes[u]["trim"] = max(old_trim_u, req_u)
+            graph.nodes[v]["trim"] = max(old_trim_v, req_v)
             return True
         return False
 
@@ -636,7 +694,7 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
                         graph.edges[k[0]].get("extra_radius", 0.0),
                     ),
                 )
-                if _widen_corner(candidates, needed - gap, node_dirs):
+                if _widen_corner(candidates, k1, k2, gap, needed - gap, node_dirs):
                     widened = True
 
         worst_by_junc_pair = {}
@@ -701,9 +759,9 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
                 jp = (k1[0], k2[0]) if k1[0] <= k2[0] else (k2[0], k1[0])
                 prev = worst_by_junc_pair.get(jp)
                 if prev is None or deficit > prev[0]:
-                    worst_by_junc_pair[jp] = (deficit, cand_pair)
+                    worst_by_junc_pair[jp] = (deficit, gap, k1, k2, cand_pair)
 
-        for deficit, cand_pair in worst_by_junc_pair.values():
+        for deficit, gap, k1, k2, cand_pair in worst_by_junc_pair.values():
             candidates = sorted(
                 cand_pair,
                 key=lambda k: (
@@ -711,7 +769,7 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
                     graph.edges[k[0]].get("extra_radius", 0.0),
                 ),
             )
-            if _widen_corner(candidates, deficit, node_dirs):
+            if _widen_corner(candidates, k1, k2, gap, deficit, node_dirs):
                 widened = True
 
         if not widened:
