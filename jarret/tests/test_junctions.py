@@ -829,6 +829,54 @@ def test_resolve_pinched_corners_widens_opposite_approach_turns_on_shared_arm():
     assert g.edges[n_e, n_n].get("extra_radius", 0.0) == 0.0
 
 
+def test_resolve_pinched_corners_ignores_same_route_y_merge_on_shared_arm():
+    """Opposite-approach turns of the same route merging onto one lane share an endpoint and must not inflate radius."""
+    e_s = (1, 2, 0)
+    e_n = (2, 3, 0)
+    e_e = (2, 4, 0)
+    n_s, n_n, n_e = (2, e_s), (2, e_n), (2, e_e)
+
+    g = nx.Graph()
+    g.add_node((1, e_s), order=[], trim=0.0)
+    g.add_node((3, e_n), order=[], trim=0.0)
+    g.add_node((4, e_e), order=[], trim=0.0)
+    g.add_node(n_s, order=[n_e, n_n], trim=0.0)
+    g.add_node(n_n, order=[n_s, n_e], trim=0.0)
+    g.add_node(n_e, order=[n_n, n_s], trim=0.0)
+
+    # Route 10 turns onto the east arm from both the south (with a multi-route bundle)
+    # and the north (alone). Because both turns terminate at route 10's shared lane on the
+    # east arm, their distance is identically 0 and neither corner should be widened.
+    g.add_edge(
+        (1, e_s), n_s, junction=False,
+        geom=LineString([(0.0, -300.0), (0.0, 0.0)]),
+        sequence=["10", "16"], offsets={"10": -6.93, "16": 6.93},
+        routes={"10": [("t1", 1)], "16": [("t2", 1)]},
+    )
+    g.add_edge(
+        n_n, (3, e_n), junction=False,
+        geom=LineString([(0.0, 0.0), (0.0, 300.0)]),
+        sequence=["16", "10"], offsets={"16": -6.93, "10": 6.93},
+        routes={"16": [("t2", 1)], "10": [("t1", 1)]},
+    )
+    g.add_edge(
+        n_e, (4, e_e), junction=False,
+        geom=LineString([(0.0, 0.0), (300.0, 0.0)]),
+        sequence=["10", "16"], offsets={"10": -6.93, "16": 6.93},
+        routes={"10": [("t1", 1)], "16": [("t2", 1)]},
+    )
+    g.add_edge(n_s, n_n, junction=True, routes={"10": [("t1", 1)], "16": [("t2", 1)]})
+    g.add_edge(n_s, n_e, junction=True, routes={"10": [("t1", 1)], "16": [("t2", 1)]})
+    g.add_edge(n_n, n_e, junction=True, routes={"10": [("t1", 1)]})
+
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=3.467, min_radius=10.0, max_angle=math.radians(20.0)
+    )
+    trim_and_collapse_edges(g, cfg)
+    assert g.edges[n_n, n_e].get("extra_radius", 0.0) == 0.0
+    assert g.edges[n_s, n_e].get("extra_radius", 0.0) == 0.0
+
+
 def test_round_corridor_corners_fillets_bundle_concentrically():
     """Sharp interior corridor bends are filleted so outer, centre, and inner offset routes all curve smoothly."""
     from ..junctions import round_corridor_corners

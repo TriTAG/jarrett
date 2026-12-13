@@ -662,6 +662,10 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
                     if i1["ls"].crosses(i2["ls"]):
                         continue
                     sh = next(iter(shared))
+                    r1_sh = i1["routeA"] if A1 == sh else i1["routeB"]
+                    r2_sh = i2["routeA"] if A2 == sh else i2["routeB"]
+                    if r1_sh == r2_sh:
+                        continue
                     opp1 = B1 if A1 == sh else A1
                     opp2 = B2 if A2 == sh else A2
                     if opp1 not in node_dirs or opp2 not in node_dirs:
