@@ -102,6 +102,7 @@
     refreshIssuesBtn: document.getElementById("refresh-issues-btn"),
     issueSearchInput: document.getElementById("issue-search-input"),
     issueStatusFilter: document.getElementById("issue-status-filter"),
+    showAcceptedCheckbox: document.getElementById("show-accepted-checkbox"),
     issueMapFilter: document.getElementById("issue-map-filter"),
     issueClassificationFilter: document.getElementById("issue-classification-filter"),
     issueGithubFilter: document.getElementById("issue-github-filter"),
@@ -1144,6 +1145,7 @@
     return Boolean(
       els.issueSearchInput.value.trim() ||
       els.issueStatusFilter.value ||
+      els.showAcceptedCheckbox.checked ||
       (els.issueMapFilter.value && els.issueMapFilter.value !== "__current__") ||
       els.issueMapFilter.value === "" ||
       els.issueClassificationFilter.value ||
@@ -1157,8 +1159,16 @@
     const mapFilter = els.issueMapFilter.value;
     const clsFilter = els.issueClassificationFilter.value;
     const ghFilter = els.issueGithubFilter.value;
+    const showAccepted = els.showAcceptedCheckbox.checked;
 
     return state.issues.filter((issue) => {
+      if (
+        !showAccepted &&
+        statusFilter !== "accepted" &&
+        String(issue.status || "").toLowerCase() === "accepted"
+      ) {
+        return false;
+      }
       if (statusFilter && String(issue.status || "").toLowerCase() !== statusFilter) {
         return false;
       }
@@ -1541,6 +1551,7 @@
   };
   els.issueSearchInput.addEventListener("input", onIssueFilterChange);
   els.issueStatusFilter.addEventListener("change", onIssueFilterChange);
+  els.showAcceptedCheckbox.addEventListener("change", onIssueFilterChange);
   els.issueMapFilter.addEventListener("change", onIssueFilterChange);
   els.issueClassificationFilter.addEventListener("change", onIssueFilterChange);
   els.issueGithubFilter.addEventListener("change", onIssueFilterChange);
@@ -1548,6 +1559,7 @@
   els.clearIssueFiltersBtn.addEventListener("click", () => {
     els.issueSearchInput.value = "";
     els.issueStatusFilter.value = "";
+    els.showAcceptedCheckbox.checked = false;
     els.issueMapFilter.value = "__current__";
     els.issueClassificationFilter.value = "";
     els.issueGithubFilter.value = "";
