@@ -617,11 +617,18 @@ def _fillet_preserves_bundle(
             return False
 
     same_junc_keys = set(by_junc.get(edge_adj, ()))
-    for end_node in (info["A"], info["B"]):
-        for k_node, _, _, _ in by_node.get(end_node, ()):
+    for end_node, end_route in (
+        (info["A"], info["routeA"]),
+        (info["B"], info["routeB"]),
+    ):
+        for k_node, r_node, _, _ in by_node.get(end_node, ()):
             if k_node in (k_adj, k_sib) or k_node in same_junc_keys:
                 continue
             other_ls = junc_curves[k_node]["ls"]
+            # Two same-route branches merging collinearly onto their shared leg without crossing
+            # form a clean symmetric Y-fillet rather than an unwanted crossing.
+            if r_node == end_route and not fillet_ls.crosses(other_ls):
+                continue
             if not curves_strictly_cross(info["ls"], other_ls) and curves_strictly_cross(
                 fillet_ls, other_ls
             ):
