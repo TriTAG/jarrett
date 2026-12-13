@@ -49,10 +49,20 @@ def _is_dead_end_node(graph, node, routes):
 
 
 def _find_head_to_head_hub(
-    graph, fe_anchor, centre_geom, proj_s, sroutes, edge_centres, max_dist=150.0, max_gap=40.0
+    graph,
+    fe_anchor,
+    centre_geom,
+    proj_s,
+    sroutes,
+    edge_centres,
+    max_dist=150.0,
+    max_gap=40.0,
+    cpt=None,
+    max_two_sided_gap=None,
 ):
     """Return ``(node, nb, fe_opp)`` if *fe_anchor* meets an opposing bundle at a terminal hub."""
     seq_a = graph.edges[fe_anchor]["sequence"]
+    d_anchor_cpt = float(centre_geom.distance(cpt)) if cpt is not None else None
     best = None
     for idx, node in enumerate(fe_anchor):
         dist_to_end = proj_s if idx == 0 else (centre_geom.length - proj_s)
@@ -76,7 +86,13 @@ def _find_head_to_head_hub(
         cg_opp = edge_centres[fe_opp]
         p_a = np.array(centre_geom.coords[0 if idx == 0 else -1], dtype=float)
         p_b = np.array(cg_opp.coords[0 if nb == fe_opp[0] else -1], dtype=float)
-        if float(np.linalg.norm(p_b - p_a)) > max_gap:
+        gap = float(np.linalg.norm(p_b - p_a))
+        eff_max_gap = max_gap
+        if term_a and term_b and max_two_sided_gap is not None and cpt is not None:
+            mid_pt = Point(0.5 * (p_a + p_b))
+            if float(mid_pt.distance(cpt)) <= d_anchor_cpt + 10.0:
+                eff_max_gap = max(eff_max_gap, max_two_sided_gap)
+        if gap > eff_max_gap:
             continue
         t_a = _tangent_at_dist(centre_geom, 0.0 if idx == 0 else centre_geom.length)
         t_b = _tangent_at_dist(cg_opp, 0.0 if nb == fe_opp[0] else cg_opp.length)
@@ -826,18 +842,23 @@ def _adjacent_terminating_bus_lines(
     return hits
 
 
-def _straighten_station_interline_approaches(
+def _straighten_station_junction_approaches(
     line_items,
     stations: list[StationMarker],
     max_gap: float = 25.0,
 ):
-    """Enter station pills straight along the corridor tangent for interline curves.
+    """Enter station pills straight along the corridor tangent for colinear junction S-curves.
 
-    When an interline S-curve spans a terminal hub gap wider than the station
-    pill, the curve starts deflecting sideways in the narrow gap outside the
-    pill.  Extending straight along the attached corridor stroke's tangent up
-    to the pill boundary keeps the visible approach parallel to sibling routes
-    and hides the lane shift inside the opaque pill.
+    Handles two cases where a junction S-curve spans a hub gap wider than the
+    station pill:
+    1. An interline half-curve with one endpoint inside *poly* and one outside.
+    2. A full colinear junction S-curve (same-route or interline) whose two
+       endpoints lie outside *poly* on opposite colinear corridor strokes and
+       whose curve passes through *poly*.
+
+    Extending straight along the attached corridor stroke tangent up to the
+    pill boundary keeps visible approaches parallel and equidistant, hiding
+    the lateral lane shift inside the opaque pill.
     """
     strokes_by_route: dict[str, list[list[np.ndarray]]] = {}
     for item in line_items:
@@ -846,80 +867,112 @@ def _straighten_station_interline_approaches(
             if len(pts) >= 2:
                 strokes_by_route.setdefault(item.route, []).append(pts)
 
+    def _attached_dir(route: str, p_end: np.ndarray):
+        d_in = None
+        best_d = 1.0
+        for s_pts in strokes_by_route.get(route, ()):
+            for end_i, sp in ((0, s_pts[0]), (-1, s_pts[-1])):
+                d_end = float(np.linalg.norm(sp - p_end))
+                if d_end <= best_d:
+                    cand_dir = _outward_tip_dir(s_pts, end_i)
+                    if cand_dir is not None:
+                        best_d = d_end
+                        d_in = cand_dir
+        return d_in
+
+    def _ray_hit_boundary(p_out: np.ndarray, d_in: np.ndarray, poly, d_poly: float):
+        ray = LineString([p_out, p_out + (d_poly + 30.0) * d_in])
+        if not ray.intersects(poly.boundary):
+            return None
+        inter = ray.intersection(poly.boundary)
+        hit_pts = []
+        if inter.geom_type == "Point":
+            hit_pts = [np.array([inter.x, inter.y], dtype=float)]
+        elif inter.geom_type == "MultiPoint":
+            hit_pts = [np.array([p.x, p.y], dtype=float) for p in inter.geoms]
+        if not hit_pts:
+            return None
+        p_hit = min(hit_pts, key=lambda q: float(np.linalg.norm(q - p_out)))
+        if float(np.linalg.norm(p_hit - p_out)) > max_gap + 10.0:
+            return None
+        return p_hit
+
+    def _approach_is_clear(item, p_out: np.ndarray, p_hit: np.ndarray, poly):
+        approach_ls = LineString(
+            [(float(p_out[0]), float(p_out[1])), (float(p_hit[0]), float(p_hit[1]))]
+        )
+        for other in line_items:
+            if other is item or other.route == item.route:
+                continue
+            if other.geometry.distance(poly) > max_gap:
+                continue
+            og_vis = other.geometry.difference(poly)
+            if not og_vis.is_empty and approach_ls.crosses(og_vis):
+                return False
+        return True
+
     for st in stations:
         poly = st.polygon
         for item in line_items:
-            if not isinstance(item, JunctionCurve) or item.interline is None:
+            if not isinstance(item, JunctionCurve):
+                continue
+            if not item.geometry.intersects(poly):
                 continue
             pts = _line_pts(item)
             if len(pts) < 2:
                 continue
             in0 = poly.contains(Point(pts[0]))
             in1 = poly.contains(Point(pts[-1]))
-            if in0 == in1:
-                continue
 
-            if in1:
-                p_out, p_in = pts[0], pts[-1]
-                out_is_start = True
-            else:
-                p_out, p_in = pts[-1], pts[0]
-                out_is_start = False
-
-            d_poly = float(poly.distance(Point(p_out)))
-            if d_poly <= 1e-3 or d_poly > max_gap:
-                continue
-
-            # Find the incoming corridor tangent from the attached RouteStroke.
-            d_in = None
-            best_d = 1.0
-            for s_pts in strokes_by_route.get(item.route, ()):
-                for end_i, sp in ((0, s_pts[0]), (-1, s_pts[-1])):
-                    d_end = float(np.linalg.norm(sp - p_out))
-                    if d_end <= best_d:
-                        cand_dir = _outward_tip_dir(s_pts, end_i)
-                        if cand_dir is not None:
-                            best_d = d_end
-                            d_in = cand_dir
-            if d_in is None:
-                continue
-
-            ray = LineString([p_out, p_out + (d_poly + 30.0) * d_in])
-            if not ray.intersects(poly.boundary):
-                continue
-            inter = ray.intersection(poly.boundary)
-            hit_pts = []
-            if inter.geom_type == "Point":
-                hit_pts = [np.array([inter.x, inter.y], dtype=float)]
-            elif inter.geom_type == "MultiPoint":
-                hit_pts = [np.array([p.x, p.y], dtype=float) for p in inter.geoms]
-            if not hit_pts:
-                continue
-            p_hit = min(hit_pts, key=lambda q: float(np.linalg.norm(q - p_out)))
-            if float(np.linalg.norm(p_hit - p_out)) > max_gap + 10.0:
-                continue
-
-            approach_ls = LineString(
-                [(float(p_out[0]), float(p_out[1])), (float(p_hit[0]), float(p_hit[1]))]
-            )
-            crosses_other = False
-            for other in line_items:
-                if other is item or other.route == item.route:
+            if in0 != in1:
+                if item.interline is None:
                     continue
-                if other.geometry.distance(poly) > max_gap:
-                    continue
-                og_vis = other.geometry.difference(poly)
-                if not og_vis.is_empty and approach_ls.crosses(og_vis):
-                    crosses_other = True
-                    break
-            if crosses_other:
-                continue
+                if in1:
+                    p_out, p_in = pts[0], pts[-1]
+                    out_is_start = True
+                else:
+                    p_out, p_in = pts[-1], pts[0]
+                    out_is_start = False
 
-            if out_is_start:
-                new_coords = [p_out, p_hit, p_in]
-            else:
-                new_coords = [p_in, p_hit, p_out]
-            item.geometry = LineString([(float(p[0]), float(p[1])) for p in new_coords])
+                d_poly = float(poly.distance(Point(p_out)))
+                if d_poly <= 1e-3 or d_poly > max_gap:
+                    continue
+                d_in = _attached_dir(item.route, p_out)
+                if d_in is None:
+                    continue
+                p_hit = _ray_hit_boundary(p_out, d_in, poly, d_poly)
+                if p_hit is None or not _approach_is_clear(item, p_out, p_hit, poly):
+                    continue
+                new_coords = [p_out, p_hit, p_in] if out_is_start else [p_in, p_hit, p_out]
+                item.geometry = LineString([(float(p[0]), float(p[1])) for p in new_coords])
+            elif not in0 and not in1:
+                p0, p1 = pts[0], pts[-1]
+                d0 = float(poly.distance(Point(p0)))
+                d1 = float(poly.distance(Point(p1)))
+                if d0 <= 1e-3 or d1 <= 1e-3 or d0 > max_gap or d1 > max_gap:
+                    continue
+                dir0 = _attached_dir(item.route, p0)
+                dir1 = _attached_dir(item.route, p1)
+                if dir0 is None or dir1 is None:
+                    continue
+                # Only straighten colinear opposite-facing lane-shift S-curves, not turns.
+                if float(np.dot(dir0, dir1)) > -0.85:
+                    continue
+                hit0 = _ray_hit_boundary(p0, dir0, poly, d0)
+                hit1 = _ray_hit_boundary(p1, dir1, poly, d1)
+                if hit0 is None or hit1 is None:
+                    continue
+                if not _approach_is_clear(item, p0, hit0, poly):
+                    continue
+                if not _approach_is_clear(item, p1, hit1, poly):
+                    continue
+                item.geometry = LineString(
+                    [(float(p[0]), float(p[1])) for p in (p0, hit0, hit1, p1)]
+                )
+
+
+# Backwards-compatible alias for tests/callers importing the earlier name.
+_straighten_station_interline_approaches = _straighten_station_junction_approaches
 
 
 def _snap_station_dangling_tips(
@@ -1616,6 +1669,8 @@ def build_scene(
                 edge_centres,
                 max_dist=dead_snap_max,
                 max_gap=hub_gap_max,
+                cpt=cpt,
+                max_two_sided_gap=max(hub_gap_max, 5.5 * total_thickness),
             )
 
             connected = []
@@ -1981,37 +2036,52 @@ def build_scene(
                 and (gtfs_connecting - set(connected_routes))
             ):
                 best_slide = None
-                for s_end in (0.0, centre_geom.length):
+                for end_idx, s_end in ((0, 0.0), (1, centre_geom.length)):
                     p_end_c = np.array(
                         centre_geom.interpolate(s_end).coords[0], dtype=float
                     )
-                    d_cpt = float(Point(p_end_c).distance(cpt))
-                    if d_cpt > station_search_dist:
-                        continue
                     t_end = _tangent_at_dist(centre_geom, s_end)
                     n_end = np.array([-t_end[1], t_end[0]], dtype=float)
-                    ps_end = p_end_c + d_min * n_end
-                    pe_end = p_end_c + d_max * n_end
-                    if float(np.linalg.norm(pe_end - ps_end)) < 1e-3:
-                        cand_poly = Point(ps_end).buffer(cap_radius, quad_segs=32)
-                    else:
-                        cand_poly = LineString([ps_end, pe_end]).buffer(
-                            cap_radius, cap_style=1, quad_segs=32
+                    slide_centers = [(0, p_end_c)]
+                    node_end = fe_anchor[end_idx]
+                    for nb in graph.nodes[node_end].get("order", ()):
+                        fe_nb = fullEdge(nb)
+                        if fe_nb == fe_anchor or fe_nb not in edge_centres:
+                            continue
+                        cg_nb = edge_centres[fe_nb]
+                        s_nb = 0.0 if nb == fe_nb[0] else cg_nb.length
+                        t_nb = _tangent_at_dist(cg_nb, s_nb)
+                        if abs(float(np.dot(t_end, t_nb))) < 0.85:
+                            continue
+                        p_nb = np.array(cg_nb.coords[0 if nb == fe_nb[0] else -1], dtype=float)
+                        if float(np.linalg.norm(p_nb - p_end_c)) <= 40.0:
+                            slide_centers.append((1, 0.5 * (p_end_c + p_nb)))
+                    for is_junc_mid, p_cand_c in slide_centers:
+                        d_cpt = float(Point(p_cand_c).distance(cpt))
+                        if d_cpt > station_search_dist:
+                            continue
+                        ps_end = p_cand_c + d_min * n_end
+                        pe_end = p_cand_c + d_max * n_end
+                        if float(np.linalg.norm(pe_end - ps_end)) < 1e-3:
+                            cand_poly = Point(ps_end).buffer(cap_radius, quad_segs=32)
+                        else:
+                            cand_poly = LineString([ps_end, pe_end]).buffer(
+                                cap_radius, cap_style=1, quad_segs=32
+                            )
+                        cand_routes = sorted(
+                            set(seq)
+                            | sroutes
+                            | {
+                                item.route
+                                for item in line_items
+                                if item.route in gtfs_connecting
+                                and item.geometry.intersects(cand_poly)
+                            }
                         )
-                    cand_routes = sorted(
-                        set(seq)
-                        | sroutes
-                        | {
-                            item.route
-                            for item in line_items
-                            if item.route in gtfs_connecting
-                            and item.geometry.intersects(cand_poly)
-                        }
-                    )
-                    if len(cand_routes) > len(connected_routes):
-                        score = (len(cand_routes), -d_cpt)
-                        if best_slide is None or score > best_slide[0]:
-                            best_slide = (score, cand_poly, cand_routes)
+                        if len(cand_routes) > len(connected_routes):
+                            score = (len(cand_routes), is_junc_mid, -d_cpt)
+                            if best_slide is None or score > best_slide[0]:
+                                best_slide = (score, cand_poly, cand_routes)
                 if best_slide is not None:
                     _, poly, connected_routes = best_slide
 
@@ -2029,7 +2099,7 @@ def build_scene(
         _shift_nearby_interlines_to_stations(
             line_items, station_markers, config, max_dist=station_search_dist
         )
-        _straighten_station_interline_approaches(
+        _straighten_station_junction_approaches(
             line_items, station_markers, max_gap=overshoot_dist
         )
         _snap_station_dangling_tips(

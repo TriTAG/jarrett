@@ -1639,6 +1639,7 @@ def test_snap_station_dangling_tip_uses_s_curve_for_moderate_lateral_shift():
     """Steered dangling snaps with a ~20-deg lateral shift must use a smooth C1 S-curve, not a hard cusp."""
     import math
     import numpy as np
+    from shapely.geometry import Point
     from ..junctions import _min_polyline_dot
     from ..scene import (
         JunctionCurve,
@@ -1694,3 +1695,259 @@ def test_snap_station_dangling_tip_uses_s_curve_for_moderate_lateral_shift():
     assert _min_polyline_dot(list(s57.geometry.coords)) >= math.cos(math.radians(8.0)), (
         f"Unwanted cusp on Route 57 snap: min_dot={_min_polyline_dot(list(s57.geometry.coords)):.4f}"
     )
+
+
+def _assert_station_approaches_aligned(
+    scene,
+    station_name: str,
+    *,
+    max_angle_deg: float = 10.0,
+    min_entry_spacing: float = 8.0,
+):
+    """Guardrail helper asserting clean, perpendicular, non-pinched approaches to a station pill."""
+    import math
+    import numpy as np
+    from shapely.geometry import Point
+
+    st = next(s for s in scene.stations if s.name == station_name)
+    poly = st.polygon
+    mrr = poly.minimum_rotated_rectangle
+    mc = list(mrr.exterior.coords)[:4]
+    e0 = np.array(mc[1]) - np.array(mc[0])
+    e1 = np.array(mc[2]) - np.array(mc[1])
+    l0, l1 = float(np.linalg.norm(e0)), float(np.linalg.norm(e1))
+    axis = (e0 / l0) if l0 >= l1 else (e1 / l1)
+    normal = np.array([-axis[1], axis[0]])
+
+    entries = []
+    for item in list(scene.strokes) + list(scene.junctions):
+        g = item.geometry
+        if not g.intersects(poly):
+            continue
+        ext = g.difference(poly)
+        if ext.is_empty:
+            continue
+        parts = list(ext.geoms) if hasattr(ext, "geoms") else [ext]
+        for part in parts:
+            if part.geom_type != "LineString" or part.length < 3.0:
+                continue
+            pts = [np.array(c) for c in part.coords]
+            for end_i in (0, -1):
+                p_end = pts[end_i]
+                if poly.boundary.distance(Point(p_end)) > 1.0:
+                    continue
+                s_far = min(15.0, part.length) if end_i == 0 else max(0.0, part.length - 15.0)
+                p_far = np.array(part.interpolate(s_far).coords[0])
+                v = p_far - p_end
+                vn = float(np.linalg.norm(v))
+                if vn < 1e-3:
+                    continue
+                v /= vn
+                ang = math.degrees(math.acos(min(1.0, abs(float(np.dot(v, normal))))))
+                assert ang <= max_angle_deg, (
+                    f"{station_name} route {item.route} enters at {ang:.1f} deg from perpendicular "
+                    f"(limit {max_angle_deg} deg)"
+                )
+                entries.append((item.route, p_end, v))
+
+    for i in range(len(entries)):
+        for j in range(i + 1, len(entries)):
+            r1, p1, v1 = entries[i]
+            r2, p2, v2 = entries[j]
+            if r1 == r2:
+                continue
+            if float(np.dot(v1, v2)) > 0.5:
+                d = float(np.linalg.norm(p1 - p2))
+                assert d >= min_entry_spacing, (
+                    f"{station_name} routes {r1} and {r2} pinched at pill boundary (dist={d:.1f}m < {min_entry_spacing}m)"
+                )
+
+
+def test_two_sided_hub_with_lateral_shift_straightens_all_approaches():
+    """A two-sided terminal hub with a >50m lateral-shift gap (Boardwalk pattern) centers the pill on the hub and keeps all approaches straight and perpendicular."""
+    # North edge: routes [13, 202, 4, 204] heading south, ending at y=4810026.
+    # South edge: routes [77, 1, 202, 204] heading south, starting at y=4809974 (52m gap > 50m).
+    # Routes 13, 4 terminate from north; 77, 1 terminate from south; 202, 204 continue with a lateral shift.
+    e_n = (0, 1, 0)
+    e_s = (1, 2, 0)
+    n_top, n_mid_n = (0, e_n), (1, e_n)
+    n_mid_s, n_bot = (1, e_s), (2, e_s)
+
+    g = nx.Graph()
+    g.add_node(n_top, order=[])
+    g.add_node(n_mid_n, order=[n_mid_s])
+    g.add_node(n_mid_s, order=[n_mid_n])
+    g.add_node(n_bot, order=[])
+
+    # 14m lane spacing (thickness=3, spacing=1, pixel_size=3.5 -> total_thickness=14.0)
+    g.add_edge(
+        n_top,
+        n_mid_n,
+        junction=False,
+        geom=LineString([(540000.0, 4810140.0), (540000.0, 4810026.0)]),
+        sequence=["13", "202", "4", "204"],
+        offsets={"13": -21.0, "202": -7.0, "4": 7.0, "204": 21.0},
+        width=56.0,
+    )
+    g.add_edge(
+        n_mid_s,
+        n_bot,
+        junction=False,
+        geom=LineString([(540000.0, 4809974.0), (540000.0, 4809860.0)]),
+        sequence=["77", "1", "202", "204"],
+        offsets={"77": -21.0, "1": -7.0, "202": 7.0, "204": 21.0},
+        width=56.0,
+    )
+    g.add_edge(n_mid_n, n_mid_s, junction=True, routes=[("202", "202"), ("204", "204")])
+
+    cfg = LayoutConfig(
+        thickness=3.0,
+        spacing=1.0,
+        pixel_size=3.5,
+        min_radius=10.0,
+        route_colors={r: "336699" for r in ("13", "202", "4", "204", "77", "1")},
+    )
+    # Station centroid sits right in the middle of the 52m hub gap.
+    catalog = _make_direct_bus_station_catalog(
+        540000.0,
+        4810000.0,
+        [("s_bw", "The Boardwalk Station", 540000.0, 4810000.0)],
+        station_routes=["202", "204"],
+        trip_stops={r: ["s_bw"] for r in ("13", "202", "4", "204", "77", "1")},
+    )
+    scene = build_scene(g, cfg, _UTM17, station_catalog=catalog, stations=StationsConfig())
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    assert set(st.routes) == {"13", "202", "4", "204", "77", "1"}
+    # Pill centered on the hub gap y = 4810000.
+    cy = 0.5 * (st.polygon.bounds[1] + st.polygon.bounds[3])
+    assert abs(cy - 4810000.0) <= 5.0, f"Expected pill centered on hub y=4810000, got cy={cy:.1f}"
+    # Every approach on both north and south sides must be straight, perpendicular, and non-pinched.
+    _assert_station_approaches_aligned(scene, "The Boardwalk Station", max_angle_deg=3.0, min_entry_spacing=10.0)
+
+
+def test_straighten_station_junction_approaches_preserves_turns_and_straightens_s_curves():
+    """Full colinear same-route S-curves are straightened outside pills, while 90-degree turning curves are untouched."""
+    from ..scene import (
+        JunctionCurve,
+        RouteStroke,
+        StationMarker,
+        _straighten_station_junction_approaches,
+    )
+
+    poly = LineString([(540000.0, 4809940.0), (540000.0, 4810060.0)]).buffer(14.0)
+    st = StationMarker(
+        name="Hub Station",
+        polygon=poly,
+        stop_ids=["s1"],
+        station_routes=["202"],
+        routes=["202", "99"],
+        stroke_color="#1e293b",
+        stroke_width=2.0,
+        stroke_opacity=1.0,
+        fill_color="#ffffff",
+        fill_opacity=1.0,
+    )
+    # Colinear same-route S-curve (Route 202) shifting from y=4810000 (west) to y=4810020 (east).
+    s202_w = RouteStroke("202", LineString([(539900.0, 4810000.0), (539972.0, 4810000.0)]), "#0066cc", 3.0)
+    s202_e = RouteStroke("202", LineString([(540028.0, 4810020.0), (540100.0, 4810020.0)]), "#0066cc", 3.0)
+    j202 = JunctionCurve(
+        "202",
+        LineString([
+            (539972.0, 4810000.0),
+            (539986.0, 4810004.0),
+            (540000.0, 4810010.0),
+            (540014.0, 4810016.0),
+            (540028.0, 4810020.0),
+        ]),
+        "#0066cc",
+        3.0,
+    )
+    # 90-degree turn (Route 99) entering from west and turning north — must NOT be flattened.
+    s99_w = RouteStroke("99", LineString([(539900.0, 4809960.0), (539978.0, 4809960.0)]), "#cc3300", 3.0)
+    s99_n = RouteStroke("99", LineString([(540000.0, 4810082.0), (540000.0, 4810150.0)]), "#cc3300", 3.0)
+    orig_turn = LineString([
+        (539978.0, 4809960.0),
+        (539995.0, 4809980.0),
+        (540000.0, 4810082.0),
+    ])
+    j99 = JunctionCurve("99", orig_turn, "#cc3300", 3.0)
+
+    _straighten_station_junction_approaches([s202_w, s202_e, j202, s99_w, s99_n, j99], [st], max_gap=40.0)
+
+    # Route 202 exterior approaches on both sides must be flat on y=4810000 (west) and y=4810020 (east).
+    ext_202 = j202.geometry.difference(poly)
+    parts = list(ext_202.geoms) if hasattr(ext_202, "geoms") else [ext_202]
+    assert len(parts) == 2
+    for part in parts:
+        ys = [y for _, y in part.coords]
+        assert max(ys) - min(ys) < 1e-3, f"Same-route S-curve still bent outside pill: {list(part.coords)}"
+
+    # Route 99 90-degree turn must remain unchanged.
+    assert list(j99.geometry.coords) == list(orig_turn.coords)
+
+
+def test_sliding_station_pill_centers_on_colinear_intersection_gap():
+    """When sliding a pill to a junction end to capture a cross-street route (Sportsworld pattern), center it on the colinear intersection gap."""
+    # North arm [203, 302] ends at y=4810011; south colinear arm [203, 206] starts at y=4809989 (22m gap);
+    # west cross-street [206] enters at y=4810000; east cross-street [302] exits at y=4810000.
+    e_n = (0, 1, 0)
+    e_s = (1, 2, 0)
+    e_w = (1, 3, 0)
+    e_e = (1, 4, 0)
+    n0, n1_n = (0, e_n), (1, e_n)
+    n1_s, n2 = (1, e_s), (2, e_s)
+    n1_w, n3 = (1, e_w), (3, e_w)
+    n1_e, n4 = (1, e_e), (4, e_e)
+
+    g = nx.Graph()
+    g.add_node(n0, order=[])
+    g.add_node(n2, order=[])
+    g.add_node(n3, order=[])
+    g.add_node(n4, order=[])
+    g.add_node(n1_n, order=[n1_e, n1_s, n1_w])
+    g.add_node(n1_e, order=[n1_s, n1_w, n1_n])
+    g.add_node(n1_s, order=[n1_w, n1_n, n1_e])
+    g.add_node(n1_w, order=[n1_n, n1_e, n1_s])
+
+    g.add_edge(
+        n0, n1_n, junction=False,
+        geom=LineString([(540000.0, 4810140.0), (540000.0, 4810008.0)]),
+        sequence=["203", "302"], offsets={"203": -7.0, "302": 7.0}, width=28.0,
+    )
+    g.add_edge(
+        n1_s, n2, junction=False,
+        geom=LineString([(540000.0, 4809992.0), (540000.0, 4809860.0)]),
+        sequence=["203", "206"], offsets={"203": -7.0, "206": 7.0}, width=28.0,
+    )
+    g.add_edge(
+        n1_w, n3, junction=False,
+        geom=LineString([(539975.0, 4810000.0), (539880.0, 4810000.0)]),
+        sequence=["206"], offsets={"206": 0.0}, width=14.0,
+    )
+    g.add_edge(
+        n1_e, n4, junction=False,
+        geom=LineString([(540025.0, 4810000.0), (540120.0, 4810000.0)]),
+        sequence=["302"], offsets={"302": 0.0}, width=14.0,
+    )
+    g.add_edge(n1_n, n1_s, junction=True, routes=[("203", "203")])
+    g.add_edge(n1_n, n1_e, junction=True, routes=[("302", "302")])
+    g.add_edge(n1_w, n1_s, junction=True, routes=[("206", "206")])
+
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=3.5, min_radius=10.0,
+        route_colors={"203": "009933", "206": "00aa44", "302": "006bb7"},
+    )
+    catalog = _make_direct_bus_station_catalog(
+        540000.0, 4810050.0,
+        [("s_sw", "Sportsworld Station", 540000.0, 4810050.0)],
+        station_routes=["302"],
+        trip_stops={"302": ["s_sw"], "203": ["s_sw"], "206": ["s_sw"]},
+    )
+    scene = build_scene(g, cfg, _UTM17, station_catalog=catalog, stations=StationsConfig())
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    assert set(st.routes) == {"203", "206", "302"}
+    # Pill must be centered on the intersection midpoint y = 4810000 (not stuck at y = 4810011).
+    cy = 0.5 * (st.polygon.bounds[1] + st.polygon.bounds[3])
+    assert abs(cy - 4810000.0) <= 3.0, f"Expected pill centered on intersection y=4810000, got cy={cy:.1f}"
