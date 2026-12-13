@@ -46,7 +46,7 @@ extra = [
     "Stanley Park",
     "King/University",
 ]
-circular = ["Central Station", "King/University", "Sportsworld Station"]
+circular = ["Central Station", "King/University"]
 along_route = ["University Of Waterloo Station"]
 # Optional regex stripped from stop names when grouping stops into stations:
 # directional_suffix_pattern = '\s*[-–]\s*(?:northbound|southbound|eastbound|westbound|inbound|outbound)\s*$'

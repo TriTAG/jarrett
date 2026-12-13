@@ -1808,6 +1808,46 @@ def build_scene(
                 }
             )
 
+            if (
+                hub is None
+                and not spine_extra_pts
+                and (gtfs_connecting - set(connected_routes))
+            ):
+                best_slide = None
+                for s_end in (0.0, centre_geom.length):
+                    p_end_c = np.array(
+                        centre_geom.interpolate(s_end).coords[0], dtype=float
+                    )
+                    d_cpt = float(Point(p_end_c).distance(cpt))
+                    if d_cpt > station_search_dist:
+                        continue
+                    t_end = _tangent_at_dist(centre_geom, s_end)
+                    n_end = np.array([-t_end[1], t_end[0]], dtype=float)
+                    ps_end = p_end_c + d_min * n_end
+                    pe_end = p_end_c + d_max * n_end
+                    if float(np.linalg.norm(pe_end - ps_end)) < 1e-3:
+                        cand_poly = Point(ps_end).buffer(cap_radius, quad_segs=32)
+                    else:
+                        cand_poly = LineString([ps_end, pe_end]).buffer(
+                            cap_radius, cap_style=1, quad_segs=32
+                        )
+                    cand_routes = sorted(
+                        set(seq)
+                        | sroutes
+                        | {
+                            item.route
+                            for item in line_items
+                            if item.route in gtfs_connecting
+                            and item.geometry.intersects(cand_poly)
+                        }
+                    )
+                    if len(cand_routes) > len(connected_routes):
+                        score = (len(cand_routes), -d_cpt)
+                        if best_slide is None or score > best_slide[0]:
+                            best_slide = (score, cand_poly, cand_routes)
+                if best_slide is not None:
+                    _, poly, connected_routes = best_slide
+
             station_markers.append(
                 _make_station_marker(
                     name=station.name,

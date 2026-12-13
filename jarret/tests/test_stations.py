@@ -1499,3 +1499,49 @@ def test_snap_station_dangling_tip_avoids_crossing_adjacent_route():
     assert s57.geometry.intersects(poly)
     assert not s57.geometry.crosses(s55.geometry), "Route 57 crossed route 55 when snapping into station"
     assert not s57.geometry.crosses(s63.geometry), "Route 57 crossed route 63 when snapping into station"
+
+
+def test_standard_pill_slides_to_junction_end_to_capture_missing_connecting_route():
+    """When a GTFS-connected bus route meets the anchor corridor at a nearby junction end, slide the pill there."""
+    e_main = (1, 2, 0)
+    e_cross = (1, 3, 0)
+    n1_m, n2_m = (1, e_main), (2, e_main)
+    n1_c, n3_c = (1, e_cross), (3, e_cross)
+
+    g = nx.Graph()
+    g.add_node(n1_m, order=[n1_c], trim=0.0)
+    g.add_node(n2_m, order=[], trim=0.0)
+    g.add_node(n1_c, order=[n1_m], trim=0.0)
+    g.add_node(n3_c, order=[], trim=0.0)
+
+    # Main corridor runs S->N from y=4810000 to y=4810150; bus 206 meets at y=4810000.
+    g.add_edge(
+        n1_m, n2_m, junction=False,
+        geom=LineString([(540000.0, 4810000.0), (540000.0, 4810150.0)]),
+        sequence=["203", "302"], offsets={"203": -12.0, "302": 12.0},
+        width=48.0, routes={"203": [("t1", 1)], "302": [("t2", 1)]},
+    )
+    g.add_edge(
+        n1_c, n3_c, junction=False,
+        geom=LineString([(540000.0, 4810000.0), (539850.0, 4810000.0)]),
+        sequence=["206"], offsets={"206": 0.0},
+        width=24.0, routes={"206": [("t3", 1)]},
+    )
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=3.467, min_radius=10.0,
+        route_colors={"203": "009933", "206": "00aa44", "302": "006bb7"},
+    )
+    # Station stop centroid is 70m north of the intersection along the main corridor.
+    catalog = _make_direct_bus_station_catalog(
+        540000.0, 4810070.0,
+        [("s_sw", "Sportsworld Station", 540000.0, 4810070.0)],
+        station_routes=["302"],
+        trip_stops={"302": ["s_sw"], "203": ["s_sw"], "206": ["s_sw"]},
+    )
+    scene = build_scene(g, cfg, _UTM17, station_catalog=catalog, stations=StationsConfig())
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    assert set(st.routes) == {"203", "206", "302"}
+    # Pill slid south to y=4810000 so it aligns with the cross-street and connects 206.
+    cy = 0.5 * (st.polygon.bounds[1] + st.polygon.bounds[3])
+    assert abs(cy - 4810000.0) <= 5.0, f"Expected pill slid to junction y=4810000, got cy={cy:.1f}"
