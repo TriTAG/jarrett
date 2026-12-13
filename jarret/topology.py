@@ -811,7 +811,9 @@ def _merge_stairstep_chains(
     return merged_any
 
 
-def mergeColinearPassthroughs(G, paths, maxTurnDeg=30.0, maxSpanDeg=45.0):
+def mergeColinearPassthroughs(
+    G, paths, maxTurnDeg=30.0, maxSpanDeg=45.0, mergeMicroStubs=True
+):
     """Strip unused terminal stubs and merge gentle degree-2 pass-through nodes.
 
     Nodes where any matched path starts, ends, branches, or reverses are kept
@@ -853,6 +855,8 @@ def mergeColinearPassthroughs(G, paths, maxTurnDeg=30.0, maxSpanDeg=45.0):
                 _, d2_in = getDirection(g2, True)
                 dot_turn = float(np.dot(-d1_in, d2_in))
                 if dot_turn < cos_turn:
+                    if not mergeMicroStubs:
+                        continue
                     min_len = min(g1.length, g2.length)
                     max_len = max(g1.length, g2.length)
                     lat_jog = min_len * math.sqrt(max(0.0, 1.0 - dot_turn * dot_turn))
@@ -1763,7 +1767,7 @@ def normalize_topology(
     """Run the full post-matching Road Topology normalization pipeline in order."""
     if clean_linestrings is not None:
         paths = pruneSpuriousReversals(paths, G, clean_linestrings)
-    G, paths = mergeColinearPassthroughs(G, paths)
+    G, paths = mergeColinearPassthroughs(G, paths, mergeMicroStubs=False)
     if raw_linestrings is not None and clean_linestrings is not None:
         G, paths = prunePathEndDefects(G, paths, raw_linestrings, clean_linestrings)
     G, paths = collapseTerminalStations(G, paths, schedule)
