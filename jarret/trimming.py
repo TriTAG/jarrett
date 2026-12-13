@@ -14,8 +14,10 @@ from .junctions import (
     are_non_crossing_at_node,
     build_junction_curves,
     curves_strictly_cross,
+    index_junction_curves,
     junction_curve_radius,
     oriented_offset_curve,
+    shares_route_endpoint,
     target_curve_spacing,
 )
 from .util import firstNode, fullEdge, getDirection, intersection
@@ -398,21 +400,7 @@ def resolve_branch_clearances(graph, config: LayoutConfig):
             graph, config, collect_segs=True
         )
         junc_curves = build_junction_curves(graph, node_points, node_dirs, config)
-        by_node_route = {}
-        by_node = {}
-        for key, info in junc_curves.items():
-            by_node_route.setdefault((info["A"], info["routeA"]), []).append(
-                (key, info["B"], info["routeB"])
-            )
-            by_node_route.setdefault((info["B"], info["routeB"]), []).append(
-                (key, info["A"], info["routeA"])
-            )
-            by_node.setdefault(info["A"], []).append(
-                (key, info["routeA"], info["B"], info["routeB"])
-            )
-            by_node.setdefault(info["B"], []).append(
-                (key, info["routeB"], info["A"], info["routeA"])
-            )
+        by_node_route, by_node, _ = index_junction_curves(junc_curves)
 
         extra_trims = {}
         for (_, _), inc in by_node_route.items():
@@ -714,13 +702,9 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
                 elif len(shared) == 1 and k1[0] != k2[0]:
                     # Opposite-approach turns merging onto the same arm (e.g. W->N and E->N)
                     # can pass anti-parallel through the intersection too closely.
-                    if i1["ls"].crosses(i2["ls"]):
+                    if i1["ls"].crosses(i2["ls"]) or shares_route_endpoint(i1, i2):
                         continue
                     sh = next(iter(shared))
-                    r1_sh = i1["routeA"] if A1 == sh else i1["routeB"]
-                    r2_sh = i2["routeA"] if A2 == sh else i2["routeB"]
-                    if r1_sh == r2_sh:
-                        continue
                     opp1 = B1 if A1 == sh else A1
                     opp2 = B2 if A2 == sh else A2
                     if opp1 not in node_dirs or opp2 not in node_dirs:

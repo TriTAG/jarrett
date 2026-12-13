@@ -503,6 +503,41 @@ def curves_topologically_cross(info1, info2):
     return (seqA.index(r1a) - seqA.index(r2a)) * (seqB.index(r1b) - seqB.index(r2b)) < 0
 
 
+def curve_route_endpoints(info):
+    """Return the two ``(node, route)`` corridor lane endpoints of junction curve *info*."""
+    return ((info["A"], info["routeA"]), (info["B"], info["routeB"]))
+
+
+def shares_route_endpoint(info1, info2):
+    """Return True if *info1* and *info2* terminate at the same ``(node, route)`` lane endpoint."""
+    ep1 = curve_route_endpoints(info1)
+    ep2 = curve_route_endpoints(info2)
+    return ep1[0] in ep2 or ep1[1] in ep2
+
+
+def index_junction_curves(junc_curves):
+    """Index *junc_curves* into ``(by_node_route, by_node, by_junc)`` adjacency tables."""
+    by_node_route = {}
+    by_node = {}
+    by_junc = {}
+    for key, info in junc_curves.items():
+        edge = key[0]
+        by_node_route.setdefault((info["A"], info["routeA"]), []).append(
+            (key, info["B"], info["routeB"])
+        )
+        by_node_route.setdefault((info["B"], info["routeB"]), []).append(
+            (key, info["A"], info["routeA"])
+        )
+        by_node.setdefault(info["A"], []).append(
+            (key, info["routeA"], info["B"], info["routeB"])
+        )
+        by_node.setdefault(info["B"], []).append(
+            (key, info["routeB"], info["A"], info["routeA"])
+        )
+        by_junc.setdefault(edge, []).append(key)
+    return by_node_route, by_node, by_junc
+
+
 def _expand_tortuous_bundle(built, dA, dB, angle, right, max_angle):
     """Expand concentric arc radii uniformly into surplus leg setbacks when curves detour >1.45x."""
     if not built or any(fb for _, _, _, _, _, _, _, fb in built):
@@ -728,17 +763,15 @@ def _fillet_preserves_bundle(
             return False
 
     same_junc_keys = set(by_junc.get(edge_adj, ()))
-    for end_node, end_route in (
-        (info["A"], info["routeA"]),
-        (info["B"], info["routeB"]),
-    ):
-        for k_node, r_node, _, _ in by_node.get(end_node, ()):
+    for end_node, _ in curve_route_endpoints(info):
+        for k_node, _, _, _ in by_node.get(end_node, ()):
             if k_node in (k_adj, k_sib) or k_node in same_junc_keys:
                 continue
-            other_ls = junc_curves[k_node]["ls"]
+            other_info = junc_curves[k_node]
+            other_ls = other_info["ls"]
             # Two same-route branches merging collinearly onto their shared leg form a clean
             # symmetric Y-fillet even if floating-point rounding causes collinear crossings.
-            if r_node == end_route:
+            if shares_route_endpoint(info, other_info):
                 pt_end = info["ptA"] if end_node == info["A"] else info["ptB"]
                 d_end = info["dA"] if end_node == info["A"] else info["dB"]
                 if _intersection_on_line(fillet_ls.intersection(other_ls), pt_end, d_end):
@@ -752,24 +785,7 @@ def _fillet_preserves_bundle(
 
 def resolve_branch_crossings(graph, junc_curves, seg_geoms, config: LayoutConfig):
     """Adjust colliding sibling branch junctions so same-route branches diverge smoothly."""
-    by_node_route = {}
-    by_junc = {}
-    by_node = {}
-    for key, info in junc_curves.items():
-        edge = key[0]
-        by_node_route.setdefault((info["A"], info["routeA"]), []).append(
-            (key, info["B"], info["routeB"])
-        )
-        by_node_route.setdefault((info["B"], info["routeB"]), []).append(
-            (key, info["A"], info["routeA"])
-        )
-        by_junc.setdefault(edge, []).append(key)
-        by_node.setdefault(info["A"], []).append(
-            (key, info["routeA"], info["B"], info["routeB"])
-        )
-        by_node.setdefault(info["B"], []).append(
-            (key, info["routeB"], info["A"], info["routeA"])
-        )
+    by_node_route, by_node, by_junc = index_junction_curves(junc_curves)
 
     filleted = set()
     fillet_hosts = set()

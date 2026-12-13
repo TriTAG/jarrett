@@ -947,6 +947,33 @@ def test_full_pipeline_asymmetric_y_branch_keeps_matching_turn_radii():
     assert max(radii) / min(radii) <= 1.25
 
 
+def test_shares_route_endpoint_and_index_junction_curves():
+    """shares_route_endpoint identifies shared (node, route) lane endpoints including interlines."""
+    from ..junctions import index_junction_curves, shares_route_endpoint
+
+    n_s, n_n, n_e = (2, (2, 1, 0)), (2, (2, 3, 0)), (2, (2, 4, 0))
+    c_se_10 = {"A": n_s, "B": n_e, "routeA": "10", "routeB": "10"}
+    c_ne_10 = {"A": n_n, "B": n_e, "routeA": "10", "routeB": "10"}
+    c_se_16 = {"A": n_s, "B": n_e, "routeA": "16", "routeB": "16"}
+    c_il = {"A": n_n, "B": n_e, "routeA": "7", "routeB": "10"}
+
+    assert shares_route_endpoint(c_se_10, c_ne_10) is True
+    assert shares_route_endpoint(c_se_10, c_il) is True
+    assert shares_route_endpoint(c_se_10, c_se_16) is False
+    assert shares_route_endpoint(c_ne_10, c_se_16) is False
+
+    curves = {
+        ((n_s, n_e), "10"): c_se_10,
+        ((n_n, n_e), "10"): c_ne_10,
+        ((n_s, n_e), "16"): c_se_16,
+    }
+    by_node_route, by_node, by_junc = index_junction_curves(curves)
+    assert len(by_node_route[(n_e, "10")]) == 2
+    assert len(by_node[n_e]) == 3
+    assert len(by_junc[(n_s, n_e)]) == 2
+    assert len(by_junc[(n_n, n_e)]) == 1
+
+
 def test_round_corridor_corners_fillets_bundle_concentrically():
     """Sharp interior corridor bends are filleted so outer, centre, and inner offset routes all curve smoothly."""
     from ..junctions import round_corridor_corners
