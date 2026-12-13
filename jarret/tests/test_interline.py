@@ -372,3 +372,45 @@ def test_head_to_tail_bridges_short_same_route_gap():
     geojson = SimpleMap(tg).build_scene().to_geojson()
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
+
+
+def test_same_route_bidirectional_ends_link_before_cross_route_interline():
+    """Two bidirectional ends of the same route meeting at a hub connect to each other rather than interlining to another route."""
+    utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm17(-80.313, 43.357)
+    coords = {1: (ox - 120.0, oy), 2: (ox, oy), 3: (ox + 120.0, oy)}
+    g = _make_utm_graph(coords, [(1, 2), (2, 3)])
+    paths = {
+        "r55_w_in": [(1, 2, 0)],
+        "r55_w_out": [(2, 1, 0)],
+        "r55_e_in": [(3, 2, 0)],
+        "r55_e_out": [(2, 3, 0)],
+        "r50_w": [(2, 1, 0)],
+    }
+    schedule = _make_schedule(
+        utm17,
+        ox,
+        oy,
+        routes=[
+            {"route_id": "55", "route_color": "E91E63"},
+            {"route_id": "50", "route_color": "FF9800"},
+        ],
+        trips=[
+            {"route_id": "55", "trip_id": "t55_wi", "shape_id": "r55_w_in", "block_id": "b1"},
+            {"route_id": "55", "trip_id": "t55_wo", "shape_id": "r55_w_out", "block_id": "b2"},
+            {"route_id": "55", "trip_id": "t55_ei", "shape_id": "r55_e_in", "block_id": "b3"},
+            {"route_id": "55", "trip_id": "t55_eo", "shape_id": "r55_e_out", "block_id": "b4"},
+            {"route_id": "50", "trip_id": "t50_w", "shape_id": "r50_w", "block_id": "b3"},
+        ],
+        stop_times=[
+            {"trip_id": "t55_wi", "arrival_time": "08:00:00", "departure_time": "08:00:00"},
+            {"trip_id": "t55_wo", "arrival_time": "08:10:00", "departure_time": "08:10:00"},
+            {"trip_id": "t55_ei", "arrival_time": "08:00:00", "departure_time": "08:00:00"},
+            {"trip_id": "t55_eo", "arrival_time": "08:10:00", "departure_time": "08:10:00"},
+            {"trip_id": "t50_w", "arrival_time": "08:15:00", "departure_time": "08:15:00"},
+        ],
+    )
+    tg = TransitGraph(g, paths, schedule)
+    junc = tg.graph.edges[(2, (1, 2, 0)), (2, (2, 3, 0))]
+    assert "55" in junc["routes"], "Route 55 should connect to itself across the hub"
+    assert not junc.get("interlines"), "Route 55 must not be hijacked into a 55<->50 interline"

@@ -165,9 +165,9 @@ class TransitGraph():
                             trips.append((trip_id, -1))
                 lastNode = (v, (a, b, i))
         self._linkBlocks(paths)
+        self._linkHeadToTailEnds()
         self._linkInterlines(paths)
         self._linkManualInterlines(self.manual_interlines)
-        self._linkHeadToTailEnds()
 
     @staticmethod
     def _interline_key(nodeA, rA, nodeB, rB):
@@ -536,6 +536,7 @@ class TransitGraph():
     def _linkHeadToTailEnds(self, max_gap=80.0):
         """Close same-route loops where one arriving and one departing dangling end meet or sit across a short gap."""
         by_route_node = {}
+        both_by_route_node = {}
         for edge in self.graph.edges:
             if self.graph.edges[edge]['junction']:
                 continue
@@ -550,6 +551,8 @@ class TransitGraph():
                         by_route_node.setdefault((r, end[0]), ([], []))[0].append((end, arr_tids))
                     elif dep_tids and not arr_tids:
                         by_route_node.setdefault((r, end[0]), ([], []))[1].append((end, dep_tids))
+                    elif arr_tids and dep_tids:
+                        both_by_route_node.setdefault((r, end[0]), []).append((end, arr_tids, dep_tids))
 
         for (r, _), (arr_ends, dep_ends) in by_route_node.items():
             if len(arr_ends) != 1 or len(dep_ends) != 1:
@@ -567,6 +570,26 @@ class TransitGraph():
             for idx in range(n):
                 t1 = arr_tids[idx % len(arr_tids)]
                 t2 = dep_tids[idx % len(dep_tids)]
+                jtrips.append((t1, direction))
+                jtrips.append((t2, direction))
+                bp.add((t1, t2))
+
+        for (r, _), ends in both_by_route_node.items():
+            if len(ends) != 2:
+                continue
+            (end1, arr1, _), (end2, _, dep2) = ends[0], ends[1]
+            if end1 == end2 or (end1, end2) not in self.graph.edges:
+                continue
+            junc = self.graph.edges[end1, end2]
+            if not junc.get('junction'):
+                continue
+            direction = 1 if end1[1] < end2[1] else -1
+            jtrips = junc['routes'].setdefault(r, [])
+            bp = junc.setdefault('block_pairs', {}).setdefault(r, set())
+            n = max(len(arr1), len(dep2))
+            for idx in range(n):
+                t1 = arr1[idx % len(arr1)]
+                t2 = dep2[idx % len(dep2)]
                 jtrips.append((t1, direction))
                 jtrips.append((t2, direction))
                 bp.add((t1, t2))
