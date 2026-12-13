@@ -1321,3 +1321,37 @@ def test_along_route_station_curved_dangling_prefers_non_crossing_end():
     other_lines = _scene_route_lines(scene, "201") + _scene_route_lines(scene, "31")
     assert r30_lines
     assert all(not r30.intersects(o) for r30 in r30_lines for o in other_lines)
+
+
+def test_station_pill_bridges_angled_bus_corridor_at_nearest_point():
+    """When a connecting bus corridor meets a station at ~50 deg, bridge to its nearest point instead of shooting skewed along the rail normal."""
+    G = nx.MultiDiGraph()
+    # Rail 301 runs SE->NW through (540200, 4810000); bus 205 runs N-S ~90m west.
+    for u, v, p1, p2 in (
+        (1, 2, (540350.0, 4809820.0), (540050.0, 4810180.0)),
+        (3, 4, (540090.0, 4809800.0), (540130.0, 4810200.0)),
+    ):
+        G.add_edge(u, v, key=0, geom=LineString([p1, p2]))
+        G.add_edge(v, u, key=0, geom=LineString([p2, p1]))
+
+    paths = {"s_301": [(1, 2, 0)], "s_205": [(3, 4, 0)]}
+    lat_m, lon_m = _to_wgs84(540200.0, 4810000.0)
+    feed = _make_feed(
+        stops_rows=[
+            {"stop_id": "s_mill", "stop_name": "Mill Station - Northbound", "stop_lat": lat_m, "stop_lon": lon_m},
+        ],
+        route_ids=["301", "205"],
+        trip_stops={"301": ["s_mill"], "205": ["s_mill"]},
+        shapes_by_route={
+            "301": [(540350.0, 4809820.0), (540050.0, 4810180.0)],
+            "205": [(540090.0, 4809800.0), (540130.0, 4810200.0)],
+        },
+    )
+    tg = TransitGraph(G, paths, feed)
+    scene = SimpleMap(tg, stationRoutes=["301"]).build_scene()
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    assert set(st.routes) == {"205", "301"}
+    # Without the fix, the skewed rail normal shoots SW to y ~ 4809915;
+    # bridging to the nearest point keeps min_y near 4809980.
+    assert st.polygon.bounds[1] >= 4809970.0, f"Pill stretched too far south: {st.polygon.bounds}"

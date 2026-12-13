@@ -1616,7 +1616,7 @@ def build_scene(
                             continue
                         s_b = g_b.project(Point(ipt))
                         t2 = _tangent_at_dist(g_b, s_b)
-                        if abs(float(np.dot(t, t2))) < 0.55:
+                        if abs(float(np.dot(t, t2))) < 0.75:
                             continue
                         thick_b = config.route_line_thickness(r_b)
                         hw_b = 0.5 * thick_b * pixel_size
@@ -1682,7 +1682,10 @@ def build_scene(
                             delta_b = pt_b - p_ref
                             along_t = abs(float(np.dot(delta_b, t)))
                             along_n = abs(float(np.dot(delta_b, n)))
-                            if along_n < along_t:
+                            n2 = np.array([-t2[1], t2[0]], dtype=float)
+                            along_t2 = abs(float(np.dot(delta_b, t2)))
+                            along_n2 = abs(float(np.dot(delta_b, n2)))
+                            if along_n < along_t and along_n2 < along_t2:
                                 continue
                             is_head_on_tip = False
                             for tip_d, d_out in dangling_endpoints_by_route.get(r_b, ()):
