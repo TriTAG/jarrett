@@ -12,6 +12,10 @@ _Avoid_: Raw graph, street network, matched shapes
 A street segment carrying one or more parallel transit routes in a fixed transverse order.
 _Avoid_: Bundle, edge, street link
 
+**Route Slot**:
+The sideways space reserved for one route within a **Corridor** (its line thickness plus the gap to its neighbour), fixed in ground distance when a **Zoom Band** is laid out.
+_Avoid_: Lane, track, offset width
+
 **Edge Trim**:
 The setback distance shaved off a **Corridor** endpoint so turning **Junction Curves** clear each other without overlapping.
 _Avoid_: Clip distance, corner margin, stub cut
