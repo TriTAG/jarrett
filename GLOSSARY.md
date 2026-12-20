@@ -52,6 +52,18 @@ _Avoid_: Station feature, station badge, stop polygon
 The resolved set of configured transit stations and their nearby connecting-route stops in planar UTM, derived from a GTFS schedule.
 _Avoid_: Stop index, station list, stop cache
 
+**Couplet**:
+A pair of one-way streets carrying opposite directions of the same transit route.
+_Avoid_: Split pair, one-way pair
+
+**Station Merge**:
+Combining a **Couplet**'s paired directional stations into a single **Station Marker** in a **Zoom Band** whose **Road Topology** folds the **Couplet** into one **Corridor**.
+_Avoid_: Station collapse, couplet join
+
+**Station Thinning**:
+Dropping lower-importance stations in a **Zoom Band** so that stations along a shared route keep a minimum on-screen spacing; each band's surviving stations are a subset of the next more-zoomed-in band's.
+_Avoid_: Station culling, decluttering, station filtering
+
 **Zoom Band**:
 A contiguous MapLibre zoom range rendered from a single **Map Scene** laid out at its **Reference Zoom**.
 _Avoid_: Zoom tier, zoom bucket, LOD level, scale level
