@@ -64,6 +64,10 @@ _Avoid_: Station collapse, couplet join
 Dropping lower-importance stations in a **Zoom Band** so that stations along a shared route keep a minimum on-screen spacing; each band's surviving stations are a subset of the next more-zoomed-in band's.
 _Avoid_: Station culling, decluttering, station filtering
 
+**Route Shield**:
+A compact, route-colored badge displaying a route's short identifier placed along its **Corridors** to identify individual lines on the map.
+_Avoid_: Line badge, route badge, route pill, route label
+
 **Zoom Band**:
 A contiguous MapLibre zoom range rendered from a single **Map Scene** laid out at its **Reference Zoom**.
 _Avoid_: Zoom tier, zoom bucket, LOD level, scale level
