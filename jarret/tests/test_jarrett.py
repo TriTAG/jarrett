@@ -302,6 +302,82 @@ routes = ["all"]
     assert single_geo["jarrett"]["band"] == "urban"
 
 
+def test_main_filters_route_shields_per_band_and_emits_geojson_features(tmp_path, monkeypatch):
+    import json
+
+    from ..jarrett import main
+    from ..packager import FakePackager
+
+    _stub_pipeline_io(monkeypatch, tmp_path)
+    cfg_path = tmp_path / "shields.toml"
+    pmtiles_path = tmp_path / "out" / "shields.pmtiles"
+    geojson_path = tmp_path / "out" / "shields.geojson"
+    cache_dir = tmp_path / "cache"
+    cfg_path.write_text(
+        f"""
+[inputs]
+feeds = ["local.zip"]
+
+[output]
+pmtiles = "{pmtiles_path.as_posix()}"
+geojson = "{geojson_path.as_posix()}"
+max_tile_zoom = 14
+
+[cache]
+topology_dir = "{cache_dir.as_posix()}"
+
+[route_groups.rail]
+route_types = [0]
+
+[[bands]]
+name = "quiet"
+min_zoom = 9
+max_zoom = 11
+reference_zoom = 10
+routes = ["all"]
+shields = "none"
+
+[[bands]]
+name = "city"
+min_zoom = 11
+max_zoom = 13
+reference_zoom = 12
+routes = ["all"]
+shields = ["rail"]
+
+[[bands]]
+name = "urban"
+min_zoom = 13
+max_zoom = 17
+reference_zoom = 14
+routes = ["all"]
+shields = "all"
+""",
+        encoding="utf-8",
+    )
+
+    packager = FakePackager()
+    main(["--config", str(cfg_path), "--band", "city"], packager=packager)
+
+    by_band = {a.band.name: a.scene for a in packager.artifacts}
+    assert by_band["quiet"].shields == []
+    assert {s.route for s in by_band["city"].shields} == {"r301"}
+    assert {s.route for s in by_band["urban"].shields} == {"r301", "r7"}
+
+    geo = json.loads(geojson_path.read_text(encoding="utf-8"))
+    shield_feats = [f for f in geo["features"] if f["properties"].get("kind") == "shield"]
+    assert len(shield_feats) >= 1
+    assert {f["properties"]["route"] for f in shield_feats} == {"r301"}
+    assert shield_feats[0]["geometry"]["type"] == "LineString"
+    props = shield_feats[0]["properties"]
+    assert props["band"] == "city"
+    assert props["label"]
+    assert props["color"].startswith("#")
+    assert props["text_color"] in ("#000000", "#ffffff")
+    assert isinstance(props["stroke-width"], float)
+    assert isinstance(props["sort_key"], float)
+
+
 def test_merge_colinear_passthroughs_merges_gentle_stub_and_keeps_corners():
     g = nx.MultiDiGraph()
     pts = {

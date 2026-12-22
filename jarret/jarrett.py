@@ -487,6 +487,7 @@ def main(argv=None, *, packager: TilePackager | None = None):
             reference_zoom=band.reference_zoom,
             route_groups=route_groups,
             band_name=band.name,
+            shields=band.shields,
         )
         scenes_by_band[band.name] = M.build_scene()
 

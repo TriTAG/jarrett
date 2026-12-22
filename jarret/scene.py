@@ -1,12 +1,13 @@
 """Planar (UTM) Map Scene representation, station placement, and GeoJSON export."""
-from dataclasses import dataclass, replace
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import pyproj
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import linemerge, nearest_points, substring
 
-from .config import StationMarkerStyle, StationsConfig
+from .config import RouteShieldStyle, StationMarkerStyle, StationsConfig
 from .corridors import LayoutConfig
 from .graph import continuing_routes_at_node
 from .junctions import (
@@ -16,6 +17,7 @@ from .junctions import (
     round_corridor_corners,
     split_polyline_midpoint,
 )
+from .shields import RouteShield, build_route_shields
 from .stations import StationCatalog, StationRecord
 from .util import cubic_bezier_points as _cubic_bezier_points
 from .util import (
@@ -155,6 +157,7 @@ class MapScene:
     band_name: str | None = None
     reference_zoom: float | None = None
     pixel_size: float | None = None
+    shields: list[RouteShield] = field(default_factory=list)
 
     def to_geojson(self):
         """Project this planar scene to WGS84 and return a GeoJSON FeatureCollection dict."""
@@ -215,6 +218,25 @@ class MapScene:
                         "fill-opacity": station.fill_opacity,
                     },
                     "geometry": {"type": "Polygon", "coordinates": [ring_coords]},
+                }
+            )
+
+        for shield in self.shields:
+            coords = [list(self.utm(*c, inverse=True)) for c in shield.geometry.coords]
+            features.append(
+                {
+                    "type": "Feature",
+                    "properties": {
+                        "kind": "shield",
+                        "band": shield.band,
+                        "route": shield.route,
+                        "label": shield.label,
+                        "color": shield.color,
+                        "text_color": shield.text_color,
+                        "stroke-width": shield.stroke_width,
+                        "sort_key": shield.sort_key,
+                    },
+                    "geometry": {"type": "LineString", "coordinates": coords},
                 }
             )
 
@@ -1446,6 +1468,10 @@ def build_scene(
     station_catalog: StationCatalog | None = None,
     stations: StationsConfig | None = None,
     max_snap_dist: float = 500.0,
+    route_metadata: Mapping[str, Mapping[str, object]] | None = None,
+    shield_routes: Collection[str] | None = None,
+    shield_style: RouteShieldStyle | None = None,
+    band_name: str | None = None,
 ) -> MapScene:
     """Build a planar (UTM) MapScene from a laid-out graph: strokes, junctions, and stations."""
     strokes: list[RouteStroke] = []
@@ -2259,9 +2285,25 @@ def build_scene(
 
     final_strokes = [item for item in line_items if isinstance(item, RouteStroke)]
     final_junctions = [item for item in line_items if isinstance(item, JunctionCurve)]
+    shields = (
+        build_route_shields(
+            final_strokes,
+            final_junctions,
+            station_markers,
+            config,
+            route_metadata if route_metadata is not None else {},
+            shield_routes,
+            shield_style,
+            band_name or "",
+        )
+        if shield_style is not None
+        else []
+    )
     return MapScene(
         strokes=final_strokes,
         junctions=final_junctions,
         stations=station_markers,
         utm=utm,
+        band_name=band_name,
+        shields=shields,
     )
