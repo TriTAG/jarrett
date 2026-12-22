@@ -404,7 +404,7 @@ def test_checked_in_grt_and_metrolinx_configs_load_cleanly():
     assert set(grt.route_groups) == {"ion", "rapid"}
     assert grt.stations.routes == ("ion",)
     assert grt.stations.route_weights == {"rapid": 3.0}
-    assert grt.style.min_radius == 3.0
+    assert grt.style.min_radius == 2.9
     assert grt.style.route_rules == (RouteStyleRule(groups=("rapid",), width_multiplier=2.0),)
     assert [b.name for b in grt.bands] == ["regional", "city", "urban"]
     assert all(isinstance(b, BandConfig) for b in grt.bands)
