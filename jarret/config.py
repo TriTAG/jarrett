@@ -7,7 +7,7 @@ import os
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .route_groups import (
@@ -27,6 +27,7 @@ DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN = (
     r"|Bus\s+Terminal|Terminal(?:\s+\d+)?|Bus|GO(?:/UP)?))\s*$"
 )
 _HEX_COLOR_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
+_VALID_LABEL_MODES = frozenset({"all", "priority", "none"})
 _TOPOLOGY_DIM_FIELDS = (
     "thickness",
     "min_inner_perimeter",
@@ -393,6 +394,96 @@ class StyleConfig:
 
 
 @dataclass(frozen=True)
+class BandStationMarkerOverride:
+    """Partial per-band override for ``[style.station_marker]``."""
+
+    stroke_color: str | None = None
+    stroke_width: float | None = None
+    stroke_opacity: float | None = None
+    fill_color: str | None = None
+    fill_opacity: float | None = None
+
+
+@dataclass(frozen=True)
+class BandStyleOverride:
+    """Partial per-band override for ``[style]`` scalar layout keys and ``station_marker``."""
+
+    thickness: float | None = None
+    spacing: float | None = None
+    min_radius: float | None = None
+    max_angle: float | None = None
+    station_marker: BandStationMarkerOverride | None = None
+
+
+@dataclass(frozen=True)
+class BandStationsOverride:
+    """Partial per-band override for ``[stations]``."""
+
+    routes: tuple[str, ...] | None = None
+    extra: tuple[str, ...] | None = None
+    circular: tuple[str, ...] | None = None
+    along_route: tuple[str, ...] | None = None
+    min_spacing: float | None = None
+    priority: tuple[str, ...] | None = None
+    route_weights: Mapping[str, float] | None = None
+
+
+@dataclass(frozen=True)
+class BandTopologyOverride:
+    """Partial per-band override for ``[topology]`` (accepts px defaults or ``_m`` overrides)."""
+
+    thickness: Dimension | None = None
+    min_inner_perimeter: Dimension | None = None
+    turn_threshold: float | None = None
+    scope: Dimension | None = None
+    merge_gap: Dimension | None = None
+    increment: Dimension | None = None
+
+
+@dataclass(frozen=True)
+class BandConfig:
+    """Declarative definition of a contiguous MapLibre Zoom Band."""
+
+    min_zoom: int
+    max_zoom: int
+    reference_zoom: float
+    name: str = ""
+    routes: tuple[str, ...] = (ALL_ROUTES_GROUP,)
+    labels: str = "all"
+    shields: str | tuple[str, ...] = "all"
+    style: BandStyleOverride = field(default_factory=BandStyleOverride)
+    stations: BandStationsOverride = field(default_factory=BandStationsOverride)
+    topology: BandTopologyOverride = field(default_factory=BandTopologyOverride)
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            object.__setattr__(self, "name", f"z{self.min_zoom}-{self.max_zoom}")
+
+
+@dataclass(frozen=True)
+class ResolvedBandConfig:
+    """Effective style, station, and topology settings for a single Zoom Band."""
+
+    band: BandConfig
+    style: StyleConfig
+    stations: StationsConfig
+    topology: TopologyConfig
+
+
+DEFAULT_BANDS: tuple[BandConfig, ...] = (
+    BandConfig(name="z7-9", min_zoom=7, max_zoom=9, reference_zoom=8.0),
+    BandConfig(name="z9-11", min_zoom=9, max_zoom=11, reference_zoom=10.0),
+    BandConfig(name="z11-13", min_zoom=11, max_zoom=13, reference_zoom=12.0),
+    BandConfig(name="z13-17", min_zoom=13, max_zoom=17, reference_zoom=14.0),
+)
+
+
+def _apply_overrides(base: object, override: object, keys: Sequence[str]):
+    updates = {k: v for k in keys if (v := getattr(override, k)) is not None}
+    return replace(base, **updates) if updates else base
+
+
+@dataclass(frozen=True)
 class JarrettConfig:
     """Top-level configuration for a jarrett map generation run."""
 
@@ -404,6 +495,43 @@ class JarrettConfig:
     graph: GraphConfig = field(default_factory=GraphConfig)
     stations: StationsConfig = field(default_factory=StationsConfig)
     style: StyleConfig = field(default_factory=StyleConfig)
+    bands: tuple[BandConfig, ...] = DEFAULT_BANDS
+
+    def resolve_band(self, band: BandConfig | str) -> ResolvedBandConfig:
+        """Resolve *band* (instance or band name) with top-level defaults inherited."""
+        if isinstance(band, str):
+            target = next((b for b in self.bands if b.name == band), None)
+            if target is None:
+                available = ", ".join(b.name for b in self.bands)
+                raise ConfigError(f"Unknown band {band!r}. Configured bands: {available}")
+        else:
+            target = band
+
+        marker = self.style.station_marker
+        if target.style.station_marker is not None:
+            marker = _apply_overrides(
+                marker,
+                target.style.station_marker,
+                ("stroke_color", "stroke_width", "stroke_opacity", "fill_color", "fill_opacity"),
+            )
+        resolved_style = replace(
+            _apply_overrides(self.style, target.style, ("thickness", "spacing", "min_radius", "max_angle")),
+            station_marker=marker,
+        )
+        resolved_stations = _apply_overrides(
+            self.stations,
+            target.stations,
+            ("routes", "extra", "circular", "along_route", "min_spacing", "priority", "route_weights"),
+        )
+        resolved_topo = _apply_overrides(
+            self.topology, target.topology, (*_TOPOLOGY_DIM_FIELDS, "turn_threshold")
+        )
+        return ResolvedBandConfig(
+            band=target,
+            style=resolved_style,
+            stations=resolved_stations,
+            topology=resolved_topo,
+        )
 
 
 def _parse_matcher_list(value: object, name: str) -> tuple[dict[str, object], ...]:
@@ -897,6 +1025,145 @@ def _has_legacy_config_markers(data: Mapping[str, object]) -> bool:
     return False
 
 
+def _parse_optional_fields(
+    raw: Mapping[str, object], section: str, parsers: Mapping[str, object]
+) -> dict[str, object]:
+    _check_keys(raw, set(parsers), section)
+    return {k: fn(raw[k], f"{section}.{k}") for k, fn in parsers.items() if k in raw}
+
+
+def _parse_shields_selector(value: object, name: str) -> str | tuple[str, ...]:
+    if isinstance(value, str):
+        if value not in ("all", "none"):
+            raise ConfigError(
+                f"Expected 'all', 'none', or a list of Route Group names for {name}, got {value!r}"
+            )
+        return value
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return tuple(value)
+    raise ConfigError(f"Expected 'all', 'none', or a list of Route Group names for {name}")
+
+
+def _parse_band_topology(raw: Mapping[str, object], section: str) -> BandTopologyOverride:
+    dims = _parse_dimension_fields(raw, section)
+    turn = (
+        _expect_positive_float(raw["turn_threshold"], f"{section}.turn_threshold")
+        if "turn_threshold" in raw
+        else None
+    )
+    return BandTopologyOverride(**dims, turn_threshold=turn)
+
+
+def _parse_band_stations(raw: Mapping[str, object], section: str) -> BandStationsOverride:
+    return BandStationsOverride(
+        **_parse_optional_fields(
+            raw,
+            section,
+            {
+                "routes": _expect_str_tuple,
+                "extra": _expect_str_tuple,
+                "circular": _expect_str_tuple,
+                "along_route": _expect_str_tuple,
+                "min_spacing": _expect_positive_float,
+                "priority": _expect_str_tuple,
+                "route_weights": _expect_float_dict,
+            },
+        )
+    )
+
+
+def _parse_band_style(raw: Mapping[str, object], section: str) -> BandStyleOverride:
+    marker_parsers = {
+        "stroke_color": _normalize_hex_hash,
+        "stroke_width": _expect_nonneg_float,
+        "stroke_opacity": _expect_nonneg_float,
+        "fill_color": _normalize_hex_hash,
+        "fill_opacity": _expect_nonneg_float,
+    }
+    parsed = _parse_optional_fields(
+        raw,
+        section,
+        {
+            "thickness": _expect_positive_float,
+            "spacing": _expect_nonneg_float,
+            "min_radius": _expect_nonneg_float,
+            "max_angle": _expect_positive_float,
+            "station_marker": lambda v, n: BandStationMarkerOverride(
+                **_parse_optional_fields(_expect_table(v, n), n, marker_parsers)
+            ),
+        },
+    )
+    return BandStyleOverride(**parsed)
+
+
+def _parse_bands(raw: object) -> tuple[BandConfig, ...]:
+    if not isinstance(raw, list):
+        raise ConfigError("Expected a list of tables for [[bands]]")
+    if not raw:
+        raise ConfigError("[[bands]] must contain at least one band when specified")
+
+    allowed = {
+        "name", "min_zoom", "max_zoom", "reference_zoom",
+        "routes", "labels", "shields", "style", "stations", "topology",
+    }
+    bands: list[BandConfig] = []
+    for idx, entry in enumerate(raw):
+        sec = f"bands[{idx}]"
+        table = _expect_table(entry, sec)
+        _check_keys(table, allowed, sec)
+        for required in ("min_zoom", "max_zoom", "reference_zoom"):
+            if required not in table:
+                raise ConfigError(f"{sec} is missing required key {required!r}")
+        min_z = _expect_int(table["min_zoom"], f"{sec}.min_zoom")
+        max_z = _expect_int(table["max_zoom"], f"{sec}.max_zoom")
+        ref_z = _expect_float(table["reference_zoom"], f"{sec}.reference_zoom")
+        if not (min_z < max_z):
+            raise ConfigError(f"{sec} must satisfy min_zoom < max_zoom, got min_zoom={min_z}, max_zoom={max_z}")
+        if not (min_z <= ref_z <= max_z):
+            raise ConfigError(
+                f"{sec} must satisfy min_zoom <= reference_zoom <= max_zoom, "
+                f"got min_zoom={min_z}, reference_zoom={ref_z}, max_zoom={max_z}"
+            )
+        name = _expect_str(table["name"], f"{sec}.name").strip() if "name" in table else f"z{min_z}-{max_z}"
+        if not name:
+            raise ConfigError(f"{sec}.name must be non-empty")
+        labels = _expect_str(table.get("labels", "all"), f"{sec}.labels")
+        if labels not in _VALID_LABEL_MODES:
+            raise ConfigError(f"{sec}.labels must be one of 'all', 'priority', or 'none', got {labels!r}")
+        bands.append(
+            BandConfig(
+                min_zoom=min_z,
+                max_zoom=max_z,
+                reference_zoom=ref_z,
+                name=name,
+                routes=_expect_str_tuple(table.get("routes", [ALL_ROUTES_GROUP]), f"{sec}.routes"),
+                labels=labels,
+                shields=_parse_shields_selector(table.get("shields", "all"), f"{sec}.shields"),
+                style=_parse_band_style(_expect_table(table["style"], f"{sec}.style"), f"{sec}.style")
+                if "style" in table else BandStyleOverride(),
+                stations=_parse_band_stations(_expect_table(table["stations"], f"{sec}.stations"), f"{sec}.stations")
+                if "stations" in table else BandStationsOverride(),
+                topology=_parse_band_topology(_expect_table(table["topology"], f"{sec}.topology"), f"{sec}.topology")
+                if "topology" in table else BandTopologyOverride(),
+            )
+        )
+
+    bands.sort(key=lambda b: b.min_zoom)
+    seen: set[str] = set()
+    for band in bands:
+        if band.name in seen:
+            raise ConfigError(f"Duplicate band name {band.name!r} in [[bands]]")
+        seen.add(band.name)
+    for prev, curr in zip(bands[:-1], bands[1:]):
+        if prev.max_zoom != curr.min_zoom:
+            raise ConfigError(
+                "[[bands]] must be contiguous with no gaps or overlaps: "
+                f"band {prev.name!r} ends at max_zoom={prev.max_zoom}, "
+                f"but band {curr.name!r} starts at min_zoom={curr.min_zoom}"
+            )
+    return tuple(bands)
+
+
 def _check_group_refs(
     refs: tuple[str, ...] | Mapping[str, float],
     known_groups: set[str],
@@ -911,6 +1178,7 @@ def _validate_consumer_group_refs(
     route_groups: Mapping[str, RouteGroupConfig],
     style: StyleConfig,
     stations: StationsConfig,
+    bands: tuple[BandConfig, ...],
     *,
     validate_station_routes: bool,
 ) -> None:
@@ -920,6 +1188,14 @@ def _validate_consumer_group_refs(
     if validate_station_routes:
         _check_group_refs(stations.routes, known, "stations.routes")
     _check_group_refs(stations.route_weights, known, "stations.route_weights")
+    for band in bands:
+        _check_group_refs(band.routes, known, f"bands[{band.name!r}].routes")
+        if isinstance(band.shields, tuple):
+            _check_group_refs(band.shields, known, f"bands[{band.name!r}].shields")
+        if band.stations.routes is not None:
+            _check_group_refs(band.stations.routes, known, f"bands[{band.name!r}].stations.routes")
+        if band.stations.route_weights is not None:
+            _check_group_refs(band.stations.route_weights, known, f"bands[{band.name!r}].stations.route_weights")
 
 
 def parse_config(
@@ -929,7 +1205,7 @@ def parse_config(
     """Validate a parsed TOML mapping and return a :class:`JarrettConfig`."""
     _check_keys(
         data,
-        {"inputs", "output", "cache", "route_groups", "topology", "graph", "stations", "style"},
+        {"inputs", "output", "cache", "route_groups", "topology", "graph", "stations", "style", "bands"},
         "top-level config",
     )
     raw_topology = _expect_table(data.get("topology", {}), "[topology]")
@@ -948,15 +1224,22 @@ def parse_config(
     graph = _parse_graph(_expect_table(data.get("graph", {}), "[graph]"))
     stations = _parse_stations(raw_stations)
     style = _parse_style(raw_style)
+    bands = _parse_bands(data["bands"]) if "bands" in data else DEFAULT_BANDS
+    if output.max_tile_zoom < bands[-1].min_zoom:
+        raise ConfigError(
+            f"output.max_tile_zoom ({output.max_tile_zoom}) must be >= highest band "
+            f"min_zoom ({bands[-1].min_zoom})"
+        )
     # Expand-step compatibility: legacy TOML files (e.g. jarrett.toml) pass raw
-    # route IDs in stations.routes without declaring Route Groups.
+    # route IDs in stations.routes without declaring Route Groups or bands.
     validate_station_routes = (
         "route_groups" in data
+        or "bands" in data
         or "route_weights" in raw_stations
         or any(bool(rule.groups) for rule in style.route_rules)
     )
     _validate_consumer_group_refs(
-        route_groups, style, stations, validate_station_routes=validate_station_routes
+        route_groups, style, stations, bands, validate_station_routes=validate_station_routes
     )
     return JarrettConfig(
         inputs=inputs,
@@ -967,6 +1250,7 @@ def parse_config(
         graph=graph,
         stations=stations,
         style=style,
+        bands=bands,
     )
 
 

@@ -8,7 +8,9 @@ from pathlib import Path
 import pytest
 
 from ..config import (
+    DEFAULT_BANDS,
     DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN,
+    BandConfig,
     ConfigError,
     Dimension,
     JarrettConfig,
@@ -372,3 +374,127 @@ def test_route_groups_station_label_shield_and_route_rule_groups():
         parse_config({"stations": {"route_weights": {"nope": 2.0}}})
     with pytest.raises(ConfigError, match="Unknown Route Group"):
         parse_config({"route_groups": {}, "stations": {"routes": ["nope"]}})
+
+
+def test_default_bands_and_validation_rules():
+    assert [(b.min_zoom, b.max_zoom, b.reference_zoom) for b in parse_config({}).bands] == [
+        (7, 9, 8),
+        (9, 11, 10),
+        (11, 13, 12),
+        (13, 17, 14),
+    ]
+    assert parse_config({}).bands == DEFAULT_BANDS
+    assert all(isinstance(b, BandConfig) for b in DEFAULT_BANDS)
+
+    ordered = parse_config(
+        {
+            "bands": [
+                {"min_zoom": 11, "max_zoom": 15, "reference_zoom": 12},
+                {"min_zoom": 9, "max_zoom": 11, "reference_zoom": 10},
+            ]
+        }
+    )
+    assert [b.name for b in ordered.bands] == ["z9-11", "z11-15"]
+
+    bad_cases = [
+        ({"bands": []}, "at least one band"),
+        ({"bands": [{"min_zoom": 11, "max_zoom": 11, "reference_zoom": 11}]}, "min_zoom < max_zoom"),
+        ({"bands": [{"min_zoom": 9, "max_zoom": 11, "reference_zoom": 12}]}, "reference_zoom"),
+        (
+            {
+                "bands": [
+                    {"name": "dup", "min_zoom": 9, "max_zoom": 11, "reference_zoom": 10},
+                    {"name": "dup", "min_zoom": 11, "max_zoom": 13, "reference_zoom": 12},
+                ]
+            },
+            "Duplicate band name",
+        ),
+        (
+            {
+                "bands": [
+                    {"min_zoom": 9, "max_zoom": 11, "reference_zoom": 10},
+                    {"min_zoom": 12, "max_zoom": 14, "reference_zoom": 13},
+                ]
+            },
+            "contiguous",
+        ),
+        (
+            {
+                "output": {"max_tile_zoom": 12},
+                "bands": [{"min_zoom": 13, "max_zoom": 17, "reference_zoom": 14}],
+            },
+            "max_tile_zoom",
+        ),
+        (
+            {"bands": [{"min_zoom": 13, "max_zoom": 17, "reference_zoom": 14, "labels": "some"}]},
+            "labels",
+        ),
+        (
+            {"bands": [{"min_zoom": 13, "max_zoom": 17, "reference_zoom": 14, "shields": "some"}]},
+            "shields",
+        ),
+    ]
+    for data, pattern in bad_cases:
+        with pytest.raises(ConfigError, match=pattern):
+            parse_config(data)
+
+
+def test_per_band_overrides_resolve_band_and_group_validation():
+    cfg = parse_config(
+        {
+            "route_groups": {"ion": {"routes": ["301", "302"]}, "rail": {"route_types": [2]}},
+            "topology": {"thickness": 2.3, "min_inner_perimeter_m": 150.0, "scope": 10.0},
+            "stations": {"routes": ["ion"], "extra": ["Central"], "route_weights": {"ion": 3.0}},
+            "style": {"thickness": 3.0, "spacing": 1.0, "station_marker": {"stroke_width": 2.0}},
+            "bands": [
+                {
+                    "name": "regional",
+                    "min_zoom": 9,
+                    "max_zoom": 11,
+                    "reference_zoom": 10,
+                    "routes": ["ion"],
+                    "labels": "priority",
+                    "shields": ["rail"],
+                    "style": {"thickness": 4.0, "station_marker": {"stroke_width": 1.5}},
+                    "stations": {"min_spacing": 48.0, "route_weights": {"rail": 5.0}},
+                    "topology": {"thickness_m": 50.0, "min_inner_perimeter": 40.0},
+                },
+                {"name": "urban", "min_zoom": 11, "max_zoom": 17, "reference_zoom": 14},
+            ],
+        }
+    )
+    reg = cfg.resolve_band("regional")
+    assert reg.style.thickness == 4.0
+    assert reg.style.spacing == 1.0
+    assert reg.style.station_marker.stroke_width == 1.5
+    assert reg.stations.extra == ("Central",)
+    assert reg.stations.min_spacing == 48.0
+    assert reg.stations.route_weights == {"rail": 5.0}
+    assert reg.topology.thickness == Dimension(50.0, "m")
+    assert reg.topology.min_inner_perimeter == Dimension(40.0, "px")
+    assert reg.topology.resolve_metres(4.0).min_inner_perimeter == 160.0
+    assert cfg.resolve_band(cfg.bands[1]).topology.min_inner_perimeter == Dimension(150.0, "m")
+
+    with pytest.raises(ConfigError, match="Unknown band"):
+        cfg.resolve_band("missing")
+    with pytest.raises(ConfigError, match="Cannot specify both 'scope' and 'scope_m'"):
+        parse_config(
+            {
+                "bands": [
+                    {
+                        "min_zoom": 13,
+                        "max_zoom": 17,
+                        "reference_zoom": 14,
+                        "topology": {"scope": 10.0, "scope_m": 35.0},
+                    }
+                ]
+            }
+        )
+    for band_patch in (
+        {"routes": ["nope"]},
+        {"shields": ["nope"]},
+        {"stations": {"routes": ["nope"]}},
+        {"stations": {"route_weights": {"nope": 2.0}}},
+    ):
+        with pytest.raises(ConfigError, match="Unknown Route Group"):
+            parse_config({"bands": [{"min_zoom": 13, "max_zoom": 17, "reference_zoom": 14, **band_patch}]})
