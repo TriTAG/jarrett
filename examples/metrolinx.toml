@@ -11,40 +11,43 @@ feeds = [
 exclude_shapes = []
 
 [output]
+pmtiles = "metrolinx.pmtiles"
 geojson = "metrolinx.geojson"
+max_tile_zoom = 15
 
 [cache]
-topology_file = "metrolinx.pickle"
+topology_dir = ".topology_cache/metrolinx"
 gtfs_dir = ".gtfs_cache"
 
-# Scaled for the ~215 km x 160 km Greater Golden Horseshoe rail & highway network
-# so divided highways and parallel tracks merge cleanly and junctions remain
-# large enough to support noticeable rounded curves at a 20 km screen width.
+[route_groups.rail]
+route_types = [2]
+
+# Scaled in px at Reference Zoom (turn_threshold in degrees).
 [topology]
-thickness = 50.0
-min_inner_perimeter = 1800.0
+thickness = 3.6
+min_inner_perimeter = 130.0
 turn_threshold = 15.0
-scope = 200.0
-merge_gap = 220.0
-increment = 250.0
+scope = 14.5
+merge_gap = 16.0
+increment = 18.0
 
 [graph]
 manual_interlines = []
 
 # Show all GO Train and UP Express rail stations.
 [stations]
-routes = ["BR", "KI", "LE", "LW", "MI", "RH", "ST", "UP"]
+routes = ["rail"]
 circular = ["Union Station GO"]
 
-# Zoom 13 (~13.8 m/px at 43.7° N) frames ~20 km across a typical ~1440 px screen.
-# A 120 m minimum curve radius renders at ~8.7 px (~17 px diameter), keeping
-# rounded turns clearly visible at regional scale.
+[stations.route_weights]
+rail = 4.0
+
+# 8.7 px at z_ML = 12 (~13.8 m/px at 43.7° N) matches the legacy 120 m curve radius.
 [style]
 thickness = 3.0
 spacing = 1.0
-min_radius = 120.0
+min_radius = 8.7
 max_angle = 20.0
-zoom = 13
 fallback_color = "666666"
 
 [style.station_marker]
@@ -54,7 +57,46 @@ stroke_opacity = 1.0
 fill_color = "#ffffff"
 fill_opacity = 1.0
 
+[style.station_label]
+strip_patterns = ['\s+GO(?:/UP)?$']
+
 # Emphasize rail lines (GTFS route_type = 2: GO Trains & UP Express) over bus routes.
 [[style.route_rules]]
-route_types = [2]
+groups = ["rail"]
 width_multiplier = 2.0
+
+[[bands]]
+name = "region"
+min_zoom = 7
+max_zoom = 9
+reference_zoom = 8
+routes = ["rail"]
+labels = "priority"
+
+[bands.stations]
+min_spacing = 48.0
+
+[[bands]]
+name = "metro"
+min_zoom = 9
+max_zoom = 11
+reference_zoom = 10
+routes = ["rail"]
+
+[bands.stations]
+min_spacing = 36.0
+
+[[bands]]
+name = "corridor"
+min_zoom = 11
+max_zoom = 13
+reference_zoom = 12
+routes = ["all"]
+shields = ["rail"]
+
+[[bands]]
+name = "urban"
+min_zoom = 13
+max_zoom = 17
+reference_zoom = 14
+routes = ["all"]
