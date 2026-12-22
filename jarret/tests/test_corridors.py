@@ -10,7 +10,12 @@ import pandas as pd
 import pytest
 from shapely.geometry import LineString
 
-from ..corridors import LayoutConfig, _contract_degree2_chains, sort_routes
+from ..corridors import (
+    LayoutConfig,
+    _contract_degree2_chains,
+    separate_parallel_corridors,
+    sort_routes,
+)
 from ..graph import TransitGraph, junction_route_pairs
 from ..util import edgeKey, firstNode, fullEdge
 
@@ -429,3 +434,50 @@ def test_sort_routes_aligns_terminating_route_slots_across_deg2_junction():
     # Both sides should place their terminating route strictly between A and B so A, B, C stay 1-to-1 aligned.
     assert abs(seq12.index("A") - seq12.index("B")) == abs(seq23.index("A") - seq23.index("B"))
     assert abs(seq12.index("B") - seq12.index("C")) == abs(seq23.index("B") - seq23.index("C"))
+
+
+def test_separate_parallel_corridors_scales_proportionally_with_pixel_size():
+    """Doubling pixel_size and synthetic Corridor coordinates doubles separated geometry exactly."""
+    def _run_scaled(scale: float) -> list[tuple[float, float]]:
+        px = 3.47 * scale
+        cfg = LayoutConfig(
+            thickness=3.0,
+            spacing=1.0,
+            pixel_size=px,
+            min_radius=2.9 * px,
+            route_colors={r: "336699" for r in ("A", "B", "C")},
+        )
+        s_width = cfg.total_thickness
+        g = nx.Graph()
+        e_wide = ((1, (1, 2, 0)), (2, (1, 2, 0)))
+        e_small = ((3, (3, 4, 0)), (4, (3, 4, 0)))
+        wide_geom = LineString([(0.0, 0.0), (120.0 * scale, 0.0)])
+        small_geom = LineString([(0.0, 14.0 * scale), (120.0 * scale, 14.0 * scale)])
+        g.add_edge(
+            *e_wide,
+            junction=False,
+            geom=wide_geom,
+            sequence=["A", "B"],
+            width=2.0 * s_width,
+        )
+        g.add_edge(
+            *e_small,
+            junction=False,
+            geom=small_geom,
+            sequence=["C"],
+            width=s_width,
+        )
+        separate_parallel_corridors(g, cfg)
+        return list(g.edges[e_small]["geom"].coords)
+
+    coords_1x = _run_scaled(1.0)
+    coords_2x = _run_scaled(2.0)
+
+    assert len(coords_1x) > 2
+    assert len(coords_2x) == len(coords_1x)
+    # Verify e_small actually got pushed upward near its midpoint.
+    assert max(y for _, y in coords_1x) > 14.0
+    for (x1, y1), (x2, y2) in zip(coords_1x, coords_2x):
+        assert x2 == pytest.approx(2.0 * x1, abs=1e-6)
+        assert y2 == pytest.approx(2.0 * y1, abs=1e-6)
+

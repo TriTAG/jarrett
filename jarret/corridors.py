@@ -556,6 +556,13 @@ def find_offsets(graph, config: LayoutConfig):
 
 def separate_parallel_corridors(graph, config: LayoutConfig):
     """Push smaller non-touching parallel corridors away from wider bundles to prevent crowding."""
+    slot_w = config.total_thickness
+    short_edge_len = 1.5 * slot_w
+    tiny_edge_len = max(1.0, 0.1 * slot_w)
+    min_corridor_len = 4.3 * slot_w
+    densify_seg = 1.8 * slot_w
+    taper_len = 2.5 * slot_w
+
     non_junc = []
     topo_node_edges = {}
     topo_adj = {}
@@ -571,27 +578,27 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
         topo_adj.setdefault(u, set()).add(v)
         topo_adj.setdefault(v, set()).add(u)
         edge_len = data["geom"].length
-        if edge_len < 20.0:
+        if edge_len < short_edge_len:
             short_adj.setdefault(u, set()).add(v)
             short_adj.setdefault(v, set()).add(u)
-        if edge_len < 1.0:
+        if edge_len < tiny_edge_len:
             continue
         non_junc.append(fe)
 
     movable_nodes = {
         u
         for u, elist in topo_node_edges.items()
-        if len(elist) == 2 and all(graph.edges[fe]["geom"].length >= 60.0 for fe in elist)
+        if len(elist) == 2 and all(graph.edges[fe]["geom"].length >= min_corridor_len for fe in elist)
     }
     bounds = {fe: graph.edges[fe]["geom"].bounds for fe in non_junc}
-    extra_gap = 0.75 * config.total_thickness
+    extra_gap = 0.75 * slot_w
 
     crowders = {}
     for e_small in non_junc:
         d_small = graph.edges[e_small]
         w_small = d_small["width"]
         g_small = d_small["geom"]
-        if g_small.length < 60.0:
+        if g_small.length < min_corridor_len:
             continue
         bs = bounds[e_small]
         nodes_s = {e_small[0][0], e_small[1][0]}
@@ -608,7 +615,7 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
             w_wide = d_wide["width"]
             if w_wide <= w_small + 1e-6:
                 continue
-            if d_wide["geom"].length < max(60.0, w_wide):
+            if d_wide["geom"].length < max(min_corridor_len, w_wide):
                 continue
             nodes_w = {e_wide[0][0], e_wide[1][0]}
             if not short_near_s.isdisjoint(nodes_w):
@@ -638,7 +645,7 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
     updated_pts = {}
     for e_small, wide_list in crowders.items():
         g_small = graph.edges[e_small]["geom"]
-        pts = _densify_coords(list(g_small.coords), max_seg=25.0)
+        pts = _densify_coords(list(g_small.coords), max_seg=densify_seg)
         n = len(pts)
         cum_s = [0.0]
         for a, b in zip(pts[:-1], pts[1:]):
@@ -655,9 +662,9 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
                 continue
             taper = 1.0
             if start_fixed:
-                taper = min(taper, min(1.0, cum_s[i] / 35.0))
+                taper = min(taper, min(1.0, cum_s[i] / taper_len))
             if end_fixed:
-                taper = min(taper, min(1.0, (total_len - cum_s[i]) / 35.0))
+                taper = min(taper, min(1.0, (total_len - cum_s[i]) / taper_len))
             if taper <= 1e-3:
                 continue
             if i == 0:
@@ -708,7 +715,7 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
         push_norm = float(np.linalg.norm(push))
         push_dir = push / push_norm if push_norm > 1e-9 else None
         for fe in topo_node_edges[u]:
-            orig_pts = _densify_coords(list(graph.edges[fe]["geom"].coords), max_seg=25.0)
+            orig_pts = _densify_coords(list(graph.edges[fe]["geom"].coords), max_seg=densify_seg)
             entry = updated_pts.get(fe)
             if entry is None:
                 pts = [p.copy() for p in orig_pts]
