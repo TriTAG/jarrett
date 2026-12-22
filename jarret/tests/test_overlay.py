@@ -67,7 +67,42 @@ def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
     assert spec["bands"][0]["overzoom"] is False
 
     under = spec["layers"]["under_labels"]
-    assert spec["layers"]["over_labels"] == []
+    over = spec["layers"]["over_labels"]
+    assert [layer["source-layer"] for layer in over] == ["shields", "shields", "shields"]
+    assert [layer["id"] for layer in over] == [
+        "jarrett-shields-metro",
+        "jarrett-shields-city",
+        "jarrett-shields-urban",
+    ]
+    shields_by_band = {layer["metadata"]["jarrett:band"]: layer for layer in over}
+    for band_name, min_z, max_z in (("metro", 9, 11), ("city", 11, 13), ("urban", 13, None)):
+        sh = shields_by_band[band_name]
+        assert sh["type"] == "symbol"
+        assert sh["source"] == "jarrett"
+        assert sh["source-layer"] == "shields"
+        assert sh["filter"] == ["==", ["get", "band"], band_name]
+        assert sh["metadata"] == {"jarrett:kind": "shield", "jarrett:band": band_name}
+        assert sh["minzoom"] == min_z
+        if max_z is None:
+            assert "maxzoom" not in sh
+        else:
+            assert sh["maxzoom"] == max_z
+        layout = sh["layout"]
+        paint = sh["paint"]
+        assert layout["symbol-placement"] == "line"
+        assert layout["symbol-sort-key"] == ["get", "sort_key"]
+        assert layout["icon-image"] == "jarrett-shield-pill"
+        assert layout["icon-text-fit"] == "both"
+        assert layout["icon-rotation-alignment"] == "viewport"
+        assert layout["text-rotation-alignment"] == "viewport"
+        assert layout["icon-allow-overlap"] is False
+        assert layout["text-allow-overlap"] is False
+        assert layout["text-field"] == ["get", "label"]
+        assert layout["text-size"][0] == "interpolate"
+        assert layout["text-size"][3] < layout["text-size"][5]
+        assert paint["icon-color"] == ["get", "color"]
+        assert paint["icon-halo-color"] == "#ffffff"
+        assert paint["text-color"] == ["get", "text_color"]
     assert [layer["source-layer"] for layer in under] == [
         "routes",
         "routes",
@@ -175,3 +210,36 @@ def test_basemap_resolution_overlay_path_catalog_and_write(tmp_path):
     written = write_overlay_spec(spec, out_path)
     assert written == out_path
     assert json.loads(out_path.read_text(encoding="utf-8")) == spec
+
+
+def test_overlay_skips_shield_layer_when_band_shields_is_none():
+    cfg = parse_config(
+        {
+            "route_groups": {"rail": {"route_types": [2]}},
+            "style": {
+                "route_shield": {
+                    "font_size": 10.5,
+                    "spacing": 240.0,
+                    "casing_color": "#f8fafc",
+                    "casing_width": 1.5,
+                    "padding": 3.0,
+                }
+            },
+            "bands": [
+                {"name": "region", "min_zoom": 7, "max_zoom": 10, "reference_zoom": 8, "shields": "none"},
+                {"name": "metro", "min_zoom": 10, "max_zoom": 13, "reference_zoom": 12, "shields": ["rail"]},
+                {"name": "urban", "min_zoom": 13, "max_zoom": 17, "reference_zoom": 14, "shields": "all"},
+            ],
+        }
+    )
+    spec = build_overlay_spec(cfg, [cfg.resolve_band(b) for b in cfg.bands], [], None)
+    over = spec["layers"]["over_labels"]
+    assert [layer["id"] for layer in over] == [
+        "jarrett-shields-metro",
+        "jarrett-shields-urban",
+    ]
+    metro = over[0]
+    assert metro["layout"]["symbol-spacing"] == 240.0
+    assert metro["layout"]["icon-padding"] == 3.0
+    assert metro["paint"]["icon-halo-color"] == "#f8fafc"
+    assert metro["paint"]["icon-halo-width"] == 1.5
