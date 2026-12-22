@@ -165,6 +165,13 @@
       if (layers.some(function (l) { return l && l.id === explicitBeforeLayer; })) {
         return explicitBeforeLayer;
       }
+      if (typeof console !== "undefined" && typeof console.warn === "function") {
+        console.warn(
+          'Explicit beforeLayer "' +
+            explicitBeforeLayer +
+            '" not found in basemap style; falling back to first symbol layer.'
+        );
+      }
     }
     const firstSymbol = layers.find(function (l) {
       return l && l.type === "symbol" && typeof l.id === "string";
@@ -259,11 +266,13 @@
     );
 
     const anchorId = findBeforeLayer({ layers: baseLayers }, explicitBeforeLayer);
+    const anchorIdx = anchorId
+      ? baseLayers.findIndex(function (l) {
+          return l && l.id === anchorId;
+        })
+      : -1;
     let mergedLayers;
-    if (anchorId) {
-      const anchorIdx = baseLayers.findIndex(function (l) {
-        return l && l.id === anchorId;
-      });
+    if (anchorIdx >= 0) {
       mergedLayers = baseLayers
         .slice(0, anchorIdx)
         .concat(underLabels, baseLayers.slice(anchorIdx), overLabels);

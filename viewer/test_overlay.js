@@ -327,7 +327,46 @@ const tests = [
   testGeojsonSourceUsesZeroTolerance,
   testRegisterPmtilesProtocolIdempotent,
   testRegisterShieldSpriteCanvasSdf,
+  testStaleBeforeLayerWarnsAndFallsBack,
+  testHideBasemapTransitFalseAndPmtilesPrefixAndNoMutation,
 ];
+
+function testStaleBeforeLayerWarnsAndFallsBack() {
+  const warnings = [];
+  const origWarn = console.warn;
+  console.warn = (msg) => warnings.push(String(msg));
+  try {
+    const basemap = sampleVectorBasemap();
+    const spec = sampleOverlaySpec();
+    const composed = JarrettOverlay.composeStyle(basemap, spec, {
+      beforeLayer: "missing-layer-id",
+    });
+    assert.strictEqual(warnings.length, 1);
+    assert.ok(warnings[0].includes("missing-layer-id"));
+    const ids = composed.layers.map((l) => l.id);
+    assert.ok(ids.indexOf("jarrett-routes-local") < ids.indexOf("waterway_line_label"));
+  } finally {
+    console.warn = origWarn;
+  }
+}
+
+function testHideBasemapTransitFalseAndPmtilesPrefixAndNoMutation() {
+  const basemap = sampleVectorBasemap();
+  const spec = sampleOverlaySpec();
+  const basemapSnapshot = JSON.stringify(basemap);
+  const specSnapshot = JSON.stringify(spec);
+
+  const composed = JarrettOverlay.composeStyle(basemap, spec, {
+    hideBasemapTransit: false,
+    pmtilesUrl: "https://example.com/map.pmtiles",
+  });
+
+  const poiTransit = composed.layers.find((l) => l.id === "poi_transit");
+  assert.notStrictEqual(poiTransit.layout && poiTransit.layout.visibility, "none");
+  assert.strictEqual(composed.sources.jarrett.url, "pmtiles://https://example.com/map.pmtiles");
+  assert.strictEqual(JSON.stringify(basemap), basemapSnapshot);
+  assert.strictEqual(JSON.stringify(spec), specSnapshot);
+}
 
 for (const fn of tests) {
   fn();

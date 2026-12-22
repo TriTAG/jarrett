@@ -806,10 +806,11 @@ class GeoJSONViewerHandler(BaseHTTPRequestHandler):
             stat = os.fstat(fp.fileno())
             file_size = stat.st_size
             etag = compute_file_etag(stat)
+            last_modified = formatdate(stat.st_mtime, usegmt=True)
             common_headers = {
                 "Accept-Ranges": "bytes",
                 "ETag": etag,
-                "Last-Modified": formatdate(stat.st_mtime, usegmt=True),
+                "Last-Modified": last_modified,
                 "Cache-Control": "no-cache",
             }
 
@@ -822,6 +823,11 @@ class GeoJSONViewerHandler(BaseHTTPRequestHandler):
                 return
 
             range_header = self.headers.get("Range")
+            if_range = self.headers.get("If-Range")
+            if range_header is not None and if_range is not None:
+                val = if_range.strip()
+                if not (etag_matches(val, etag) or val == last_modified):
+                    range_header = None
             if range_header is None:
                 status = HTTPStatus.OK
                 start = 0
@@ -861,7 +867,10 @@ class GeoJSONViewerHandler(BaseHTTPRequestHandler):
                 chunk = fp.read(min(STREAM_CHUNK_BYTES, remaining))
                 if not chunk:
                     break
-                self.wfile.write(chunk)
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
                 remaining -= len(chunk)
 
     def _serve_carto_tile(self, route: str) -> None:

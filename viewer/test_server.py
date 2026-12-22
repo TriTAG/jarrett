@@ -616,6 +616,20 @@ class GeoJSONViewerServerTests(unittest.TestCase):
             with urlopen(Request(url, headers={"If-None-Match": '"stale"'})) as resp:
                 self.assertEqual(resp.status, 200)
                 self.assertEqual(resp.read(), payload)
+                last_modified = resp.headers["Last-Modified"]
+
+            # If-Range: matching ETag / Last-Modified -> 206; stale validator -> full 200
+            for validator in (etag, last_modified):
+                with self.subTest(if_range=validator):
+                    req = Request(url, headers={"Range": "bytes=5-14", "If-Range": validator})
+                    with urlopen(req) as resp:
+                        self.assertEqual(resp.status, 206)
+                        self.assertEqual(resp.read(), payload[5:15])
+
+            stale_req = Request(url, headers={"Range": "bytes=5-14", "If-Range": '"stale-etag"'})
+            with urlopen(stale_req) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read(), payload)
 
             # Invalid / unsatisfiable ranges -> 416 with Content-Range: bytes */<size>
             bad_ranges = (
