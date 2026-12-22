@@ -16,6 +16,8 @@ from ..corridors import (
     _contract_degree2_chains,
     compute_ordering_priors,
     extract_corridor_orders,
+    find_offsets,
+    record_fine_orders,
     separate_parallel_corridors,
     sort_routes,
 )
@@ -716,4 +718,115 @@ def test_compute_ordering_priors_concentric_loop_collapse_lets_stem_win():
         ),
     )
     assert tg.graph.edges[e12]["sequence"] == ["B", "A"]
+
+
+def test_compute_ordering_priors_geo_side_tie_breaker_for_folded_couplet():
+    """Folded parallel streets sharing no fine edge get a w_geo=0.5 tie-breaker aligned with offsets[0] < 0."""
+    # Coarse edge (10, 20, 0) runs eastbound along y=0; south (right) has negative offset and cross2d < 0.
+    coarse_g = nx.MultiDiGraph()
+    cls = LineString([(0.0, 0.0), (200.0, 0.0)])
+    coarse_g.add_edge(10, 20, key=0, geom=cls, length=cls.length, terminal=False)
+    coarse_g.add_edge(20, 10, key=0, geom=LineString(list(reversed(cls.coords))), length=cls.length, terminal=False)
+    sched = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in ("A", "B")]),
+        trips=pd.DataFrame([
+            {"route_id": "A", "trip_id": "tA", "shape_id": "sA"},
+            {"route_id": "B", "trip_id": "tB", "shape_id": "sB"},
+        ]),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    tg = TransitGraph(coarse_g, {"sA": [(10, 20, 0)], "sB": [(10, 20, 0)]}, sched)
+    e12 = fullEdge((10, (10, 20, 0)))
+    chains, _, _ = _contract_degree2_chains(tg.graph, {e12: ["A", "B"]})
+
+    # Route A runs on north parallel street (y=+20, left), route B runs on south parallel street (y=-20, right).
+    fine_g = nx.MultiDiGraph()
+    fe_a, fe_b, fe_stub = (1, 2, 0), (3, 4, 0), (5, 6, 0)
+    fine_g.add_edge(1, 2, key=0, geom=LineString([(0.0, 20.0), (200.0, 20.0)]), terminal=False)
+    fine_g.add_edge(3, 4, key=0, geom=LineString([(0.0, -20.0), (200.0, -20.0)]), terminal=False)
+    # Orthogonal stub carrying A far south must not skew A's lateral average (dot=0).
+    fine_g.add_edge(5, 6, key=0, geom=LineString([(100.0, 20.0), (100.0, -300.0)]), terminal=False)
+    fine_routes = {fe_a: frozenset({"A"}), fe_b: frozenset({"B"}), fe_stub: frozenset({"A"})}
+    prov = ProvenanceMap(
+        {
+            fe_a: (ProvenanceTarget((10, 20, 0), 1, 200.0),),
+            fe_b: (ProvenanceTarget((10, 20, 0), -1, 200.0),),
+            fe_stub: (ProvenanceTarget((10, 20, 0), 1, 50.0),),
+        }
+    )
+
+    priors = compute_ordering_priors(
+        tg.graph, chains, fine_g, prov, {}, w_consistency=1.25, w_geo=0.5, fine_edge_routes=fine_routes
+    )
+    assert priors.chain_priors == {}
+    # B sits farther right (y=-20 < y=+20) so p_ref["A", "B"] == 0 (B before A).
+    assert priors.geo_priors[0][("A", "B")] == (0, pytest.approx(0.5))
+
+    cfg = _make_config(["A", "B"])
+    sort_routes(tg.graph, cfg, order_priors=priors)
+    find_offsets(tg.graph, cfg)
+    assert tg.graph.edges[e12]["sequence"] == ["B", "A"]
+    assert tg.graph.edges[e12]["offsets"]["B"] < tg.graph.edges[e12]["offsets"]["A"]
+
+    # Reversed coarse chain walk (flip=True, westbound) flips p_ref to 1 while keeping B south in canonical seq.
+    from ..corridors import _CorridorChain
+
+    rev_chain = [_CorridorChain(edges=((e12, True),), routes=("A", "B"), start_end=e12[1], end_end=e12[0])]
+    rev_priors = compute_ordering_priors(
+        tg.graph, rev_chain, fine_g, prov, {}, w_consistency=1.25, w_geo=0.5, fine_edge_routes=fine_routes
+    )
+    assert rev_priors.geo_priors[0][("A", "B")] == (1, pytest.approx(0.5))
+
+
+def test_record_fine_orders_preserves_prior_and_records_non_nested_route():
+    """Earlier bands' orders stay intact while non-nested route pairs are recorded onto shared fine edges."""
+    coarse_g = nx.MultiDiGraph()
+    cls = LineString([(0.0, 0.0), (200.0, 0.0)])
+    coarse_g.add_edge(10, 20, key=0, geom=cls, length=cls.length, terminal=False)
+    coarse_g.add_edge(20, 10, key=0, geom=LineString(list(reversed(cls.coords))), length=cls.length, terminal=False)
+    sched = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in ("A", "B", "C")]),
+        trips=pd.DataFrame([
+            {"route_id": r, "trip_id": f"t{r}", "shape_id": f"s{r}"} for r in ("A", "B", "C")
+        ]),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    tg = TransitGraph(coarse_g, {f"s{r}": [(10, 20, 0)] for r in ("A", "B", "C")}, sched)
+    e12 = fullEdge((10, (10, 20, 0)))
+    chains, _, _ = _contract_degree2_chains(tg.graph, {e12: ["A", "B", "C"]})
+
+    fine_g = nx.MultiDiGraph()
+    fe_shared = (1, 2, 0)
+    fe_only_ac = (3, 4, 0)
+    fine_g.add_edge(1, 2, key=0, geom=LineString([(0.0, 0.0), (100.0, 0.0)]), terminal=False)
+    fine_g.add_edge(3, 4, key=0, geom=LineString([(200.0, 0.0), (100.0, 0.0)]), terminal=False)
+    fine_routes = {fe_shared: frozenset({"A", "B", "C"}), fe_only_ac: frozenset({"A", "C"})}
+    prov = ProvenanceMap(
+        {
+            fe_shared: (ProvenanceTarget((10, 20, 0), 1, 100.0),),
+            fe_only_ac: (ProvenanceTarget((10, 20, 0), -1, 100.0),),
+        }
+    )
+
+    # Prior band solved (A, B) = 1 only; C is a non-nested route first appearing in this coarse band.
+    prior_orders = {fe_shared: {("A", "B"): 1}}
+    priors = compute_ordering_priors(
+        tg.graph, chains, fine_g, prov, prior_orders, fine_edge_routes=fine_routes
+    )
+    # C shared fe_shared with A and B, so NO geo tie-breaker fires for (A, C) or (B, C).
+    assert priors.geo_priors == {}
+    assert set(priors.chain_priors[0].keys()) == {("A", "B")}
+
+    # Record coarse order ["C", "B", "A"] onto G_fine: (A, B)=1 must NOT be overwritten,
+    # while new pairs (A, C)=0 and (B, C)=0 are recorded (and flipped to (A, C)=1 on fe_only_ac!).
+    record_fine_orders(
+        prior_orders,
+        {(10, 20, 0): {("A", "B"): 0, ("A", "C"): 0, ("B", "C"): 0}},
+        prov,
+        fine_edge_routes=fine_routes,
+    )
+    assert prior_orders[fe_shared] == {("A", "B"): 1, ("A", "C"): 0, ("B", "C"): 0}
+    assert prior_orders[fe_only_ac] == {("A", "C"): 1}
 

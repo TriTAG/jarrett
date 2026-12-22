@@ -90,22 +90,22 @@ def _get_fine_edge_routes(
     fine_graph,
     fe: CanonicalEdge,
     fine_edge_routes: Mapping[CanonicalEdge, Collection[str]] | None,
-) -> Collection[str]:
+) -> Collection[str] | None:
     if fine_edge_routes is not None:
         return fine_edge_routes.get(fe, ())
     if fine_graph is None:
-        return ()
+        return None
     u, v, k = fe
     if fine_graph.is_multigraph():
         if fine_graph.has_edge(u, v, key=k):
-            return fine_graph[u][v][k].get("routes", ())
+            return fine_graph[u][v][k].get("routes")
         if fine_graph.has_edge(v, u, key=k):
-            return fine_graph[v][u][k].get("routes", ())
-        return ()
+            return fine_graph[v][u][k].get("routes")
+        return None
     half = ((u, fe), (v, fe))
     if half in fine_graph.edges:
-        return fine_graph.edges[half].get("routes", ())
-    return ()
+        return fine_graph.edges[half].get("routes")
+    return None
 
 
 def _longitudinal_projected_length(fine_geom: LineString, coarse_geom: LineString) -> float:
@@ -145,6 +145,73 @@ def _chain_fine_sources(
     return entries
 
 
+def _signed_lateral_side(
+    fine_geom: LineString,
+    coarse_geom: LineString,
+    coarse_dir_sign: int,
+) -> float:
+    """Return signed lateral offset of *fine_geom*'s midpoint from directed *coarse_geom* (< 0 is right)."""
+    mid = fine_geom.interpolate(0.5 * float(fine_geom.length))
+    s_c = float(coarse_geom.project(mid))
+    q = coarse_geom.interpolate(s_c)
+    t_c = _tangent_at_dist(coarse_geom, s_c)
+    tx = float(coarse_dir_sign) * float(t_c[0])
+    ty = float(coarse_dir_sign) * float(t_c[1])
+    return tx * (float(mid.y) - float(q.y)) - ty * (float(mid.x) - float(q.x))
+
+
+def _route_mean_lateral_side(
+    route: str,
+    enriched: list[tuple[CanonicalEdge, int, float, Collection[str] | None, float]],
+) -> float | None:
+    num = 0.0
+    den = 0.0
+    for _, _, proj, f_routes, side in enriched:
+        if proj <= 1e-9 or not f_routes or route not in f_routes:
+            continue
+        num += proj * side
+        den += proj
+    if den <= 1e-9:
+        return None
+    return num / den
+
+
+def record_fine_orders(
+    prior_fine_orders: dict[CanonicalEdge, dict[tuple[str, str], int]],
+    corridor_orders: Mapping[CanonicalEdge, Mapping[tuple[str, str], int]],
+    provenance: ProvenanceMap | None,
+    *,
+    fine_edge_routes: Mapping[CanonicalEdge, Collection[str]] | None = None,
+    fine_graph=None,
+) -> None:
+    """Record newly solved pairwise orders onto *prior_fine_orders* keyed by ``G_fine`` edges."""
+    if provenance is None:
+        for ce, pairs in corridor_orders.items():
+            dst = prior_fine_orders.setdefault(ce, {})
+            for pair, val in pairs.items():
+                dst.setdefault(pair, val)
+        return
+
+    routes_cache: dict[CanonicalEdge, Collection[str] | None] = {}
+    for ce, pairs in corridor_orders.items():
+        if not pairs:
+            continue
+        # fine_sources() is ordered by descending overlap_m; keep strongest entry per fine edge.
+        best_ori_by_fine: dict[CanonicalEdge, int] = {}
+        for fe, prov_ori, _ in provenance.fine_sources(ce):
+            best_ori_by_fine.setdefault(fe, prov_ori)
+        for fe, prov_ori in best_ori_by_fine.items():
+            if fe not in routes_cache:
+                routes_cache[fe] = _get_fine_edge_routes(fine_graph, fe, fine_edge_routes)
+            f_routes = routes_cache[fe]
+            dst = prior_fine_orders.setdefault(fe, {})
+            for (r1, r2), coarse_val in pairs.items():
+                if f_routes is not None and (r1 not in f_routes or r2 not in f_routes):
+                    continue
+                fine_val = coarse_val if prov_ori >= 0 else 1 - coarse_val
+                dst.setdefault((r1, r2), fine_val)
+
+
 def compute_ordering_priors(
     coarse_graph,
     chains: list[_CorridorChain],
@@ -172,10 +239,10 @@ def compute_ordering_priors(
         for fe, _, ov, _, _ in sources:
             total_ov_by_fine[fe] = total_ov_by_fine.get(fe, 0.0) + max(0.0, ov)
 
-        enriched: list[tuple[CanonicalEdge, int, float, Collection[str]]] = []
+        enriched: list[tuple[CanonicalEdge, int, float, Collection[str] | None, float]] = []
         geom_cache: dict[CanonicalEdge, LineString | None] = {}
-        routes_cache: dict[CanonicalEdge, Collection[str]] = {}
-        for fe, rel_ori, ov, coarse_geom, _ in sources:
+        routes_cache: dict[CanonicalEdge, Collection[str] | None] = {}
+        for fe, rel_ori, ov, coarse_geom, coarse_dir_sign in sources:
             if fe not in geom_cache:
                 geom_cache[fe] = _fine_edge_geom(fine_graph, fe)
                 routes_cache[fe] = _get_fine_edge_routes(fine_graph, fe, fine_edge_routes)
@@ -186,15 +253,20 @@ def compute_ordering_priors(
             total_ov = total_ov_by_fine.get(fe, 0.0)
             if total_ov > 0.0 and ov > 0.0 and ov < total_ov:
                 proj *= ov / total_ov
-            enriched.append((fe, rel_ori, proj, routes_cache[fe]))
+            side = _signed_lateral_side(fg, coarse_geom, coarse_dir_sign)
+            enriched.append((fe, rel_ori, proj, routes_cache[fe], side))
 
         c_out: dict[tuple[str, str], tuple[int, float]] = {}
+        g_out: dict[tuple[str, str], tuple[int, float]] = {}
         for r1, r2 in combinations(sorted(chain.routes), 2):
             vote_1 = 0.0
             vote_0 = 0.0
-            for fe, rel_ori, proj, f_routes in enriched:
-                if f_routes and (r1 not in f_routes or r2 not in f_routes):
+            shared_fine_edge = False
+            for fe, rel_ori, proj, f_routes, _ in enriched:
+                if f_routes is not None and (r1 not in f_routes or r2 not in f_routes):
                     continue
+                if f_routes is not None:
+                    shared_fine_edge = True
                 prior_val = prior_fine_orders.get(fe, {}).get((r1, r2))
                 if prior_val is None or proj <= 1e-9:
                     continue
@@ -204,13 +276,23 @@ def compute_ordering_priors(
                 else:
                     vote_0 += proj
             total_proj = vote_1 + vote_0
-            if total_proj > 1e-9 and vote_1 != vote_0:
-                p_ref = 1 if vote_1 > vote_0 else 0
-                w_eff = w_consistency * abs(vote_1 - vote_0) / total_proj
-                if w_eff > 0.0:
-                    c_out[r1, r2] = (p_ref, w_eff)
+            if total_proj > 1e-9:
+                if vote_1 != vote_0:
+                    p_ref = 1 if vote_1 > vote_0 else 0
+                    w_eff = w_consistency * abs(vote_1 - vote_0) / total_proj
+                    if w_eff > 0.0:
+                        c_out[r1, r2] = (p_ref, w_eff)
+            elif not shared_fine_edge and w_geo > 0.0:
+                s1 = _route_mean_lateral_side(r1, enriched)
+                s2 = _route_mean_lateral_side(r2, enriched)
+                if s1 is not None and s2 is not None and abs(s1 - s2) > 1e-6:
+                    # Verified convention: offsets[0] < 0 is right side (cross2d < 0),
+                    # so p_ref[r1, r2] = 1 when r1 sits farther right than r2.
+                    g_out[r1, r2] = (1 if s1 < s2 else 0, w_geo)
         if c_out:
             chain_priors[cid] = c_out
+        if g_out:
+            geo_priors[cid] = g_out
 
     return OrderingPriors(
         fine_orders=prior_fine_orders,
