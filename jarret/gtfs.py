@@ -245,6 +245,90 @@ def index_stop_routes(
     return stop_routes
 
 
+def index_stop_route_order(
+    feed: gk.Feed,
+    route_ids: Sequence[str] | None = None,
+) -> tuple[
+    dict[tuple[str, str], int],
+    set[tuple[str, str]],
+    dict[tuple[str, str], frozenset[int]],
+]:
+    """Return ``(stop_route_seq, terminus_stop_routes, stop_route_dirs)`` from GTFS stop_times.
+
+    ``stop_route_seq`` prefers ``direction_id == 0`` (or lowest available direction)
+    per route and falls back to all trips for one-way stops only served in another
+    direction. ``terminus_stop_routes`` marks the first and last stop of every trip.
+    """
+    wanted = None if route_ids is None else {str(r) for r in route_ids}
+    if wanted is not None and not wanted:
+        return {}, set(), {}
+    trips = getattr(feed, "trips", None)
+    stop_times = getattr(feed, "stop_times", None)
+    if (
+        trips is None
+        or trips.empty
+        or stop_times is None
+        or stop_times.empty
+        or "stop_sequence" not in stop_times.columns
+    ):
+        return {}, set(), {}
+
+    has_dir = "direction_id" in trips.columns
+    trip_cols = ["trip_id", "route_id"] + (["direction_id"] if has_dir else [])
+    trips_df = trips[trip_cols].dropna(subset=["trip_id", "route_id"]).copy()
+    trips_df["trip_id"] = trips_df["trip_id"].astype(str)
+    trips_df["route_id"] = trips_df["route_id"].astype(str)
+    if wanted is not None:
+        trips_df = trips_df[trips_df["route_id"].isin(wanted)]
+    if trips_df.empty:
+        return {}, set(), {}
+
+    st_df = stop_times[["trip_id", "stop_id", "stop_sequence"]].dropna().copy()
+    st_df["stop_sequence"] = pd.to_numeric(st_df["stop_sequence"], errors="coerce")
+    st_df = st_df.dropna(subset=["stop_sequence"])
+    if st_df.empty:
+        return {}, set(), {}
+    st_df["trip_id"] = st_df["trip_id"].astype(str)
+    st_df["stop_id"] = st_df["stop_id"].astype(str)
+    st_df["stop_sequence"] = st_df["stop_sequence"].astype(int)
+
+    merged = st_df.merge(trips_df, on="trip_id", how="inner")
+    if merged.empty:
+        return {}, set(), {}
+
+    # Terminus flags: first and last stop of each trip across all directions.
+    idx_min = merged.groupby("trip_id")["stop_sequence"].idxmin()
+    idx_max = merged.groupby("trip_id")["stop_sequence"].idxmax()
+    term_rows = merged.loc[pd.Index(idx_min).union(pd.Index(idx_max)), ["stop_id", "route_id"]]
+    terminus_stop_routes = {(str(r.stop_id), str(r.route_id)) for r in term_rows.itertuples(index=False)}
+
+    # Direction sets per (stop_id, route_id).
+    dirs_acc: dict[tuple[str, str], set[int]] = {}
+    if has_dir:
+        dir_num = pd.to_numeric(merged["direction_id"], errors="coerce")
+        dir_df = merged.loc[dir_num.notna(), ["stop_id", "route_id"]].copy()
+        dir_df["dir_int"] = dir_num.loc[dir_num.notna()].astype(int)
+        for pair, grp in dir_df.groupby(["stop_id", "route_id"], sort=False)["dir_int"]:
+            dirs_acc[(str(pair[0]), str(pair[1]))] = {int(d) for d in grp.unique()}
+    stop_route_dirs = {k: frozenset(v) for k, v in dirs_acc.items()}
+
+    # Representative stop_sequence preferring direction_id == 0 (or min direction_id).
+    all_min = merged.groupby(["stop_id", "route_id"], sort=False)["stop_sequence"].min()
+    stop_route_seq = {(str(s), str(r)): int(seq) for (s, r), seq in all_min.items()}
+    if has_dir:
+        dir_num = pd.to_numeric(merged["direction_id"], errors="coerce")
+        with_dir = merged.loc[dir_num.notna()].copy()
+        if not with_dir.empty:
+            with_dir["dir_int"] = dir_num.loc[dir_num.notna()].astype(int)
+            pref_dir = with_dir.groupby("route_id", sort=False)["dir_int"].min()
+            pref_df = with_dir.loc[with_dir["dir_int"] == with_dir["route_id"].map(pref_dir)]
+            pref_min = pref_df.groupby(["stop_id", "route_id"], sort=False)["stop_sequence"].min()
+            for (s, r), seq in pref_min.items():
+                stop_route_seq[(str(s), str(r))] = int(seq)
+
+    return stop_route_seq, terminus_stop_routes, stop_route_dirs
+
+
 def get_route_stops(
     feed: gk.Feed,
     route_ids: Sequence[str] | None,
