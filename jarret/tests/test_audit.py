@@ -312,3 +312,157 @@ def test_audit_detects_unshifted_station_interline():
     good_report = audit_geojson_data(good_geojson)
     assert good_report["counts"]["unshifted_station_interline"] == 0
     assert good_report["severe_count"] == 0
+
+
+def test_audit_scales_thresholds_from_jarrett_pixel_size_metadata():
+    """GeoJSON top-level jarrett.pixel_size scales drawing-distance thresholds relative to 3.47 m/px."""
+    import math
+
+    from shapely.geometry import Point
+
+    from ..util import utm_projector_for_lon
+
+    utm = utm_projector_for_lon(-80.49)
+
+    def _ll(pts):
+        return [list(utm(x, y, inverse=True)) for x, y in pts]
+
+    # 1. 250 m long junction (flagged at 1x = 150 m, clean at 4x = 600 m).
+    long_junc = {
+        "type": "Feature",
+        "properties": {"route": "1", "junction": True, "angles": ""},
+        "geometry": {"type": "LineString", "coordinates": _ll([(541000.0, 4810000.0), (541250.0, 4810000.0)])},
+    }
+
+    # 2. Asymmetric Y-merge with 40 m vs 10 m radii (flagged at 1x > 25 m, clean at 4x <= 100 m).
+    def _arc(cx, cy, r, ang0, ang1, tail_pt):
+        pts = [
+            (cx + r * math.cos(a), cy + r * math.sin(a))
+            for a in [ang0 + (ang1 - ang0) * i / 8 for i in range(9)]
+        ] + [tail_pt]
+        return {
+            "type": "Feature",
+            "properties": {"route": "10", "junction": True, "angles": ""},
+            "geometry": {"type": "LineString", "coordinates": _ll(pts)},
+        }
+
+    shared_ep = (542000.0, 4810000.0)
+    y_small = _arc(541900.0, 4809990.0, 10.0, math.pi, math.pi / 2, shared_ep)
+    y_big = _arc(541960.0, 4810040.0, 40.0, math.pi, 1.5 * math.pi, shared_ep)
+
+    # 3. Two self-intersecting bowties 300 m apart (2 clusters at 1x = 150 m, 1 cluster at 4x = 600 m).
+    def _bowtie(x0, y0):
+        return {
+            "type": "Feature",
+            "properties": {"route": "2", "junction": True, "angles": "x"},
+            "geometry": {
+                "type": "LineString",
+                "coordinates": _ll([(x0, y0), (x0 + 40, y0 + 30), (x0 + 40, y0), (x0, y0 + 30)]),
+            },
+        }
+
+    bt1 = _bowtie(543000.0, 4810000.0)
+    bt2 = _bowtie(543300.0, 4810000.0)
+
+    # 4. Unshifted interline 300 m from station (clean at 1x = 120 m, flagged at 4x = 480 m).
+    st_poly = Point(544000.0, 4810000.0).buffer(10.0)
+    st_feat = {
+        "type": "Feature",
+        "properties": {"station": True, "name": "Coarse Hub", "routes": ["3"]},
+        "geometry": {"type": "Polygon", "coordinates": [_ll(list(st_poly.exterior.coords))]},
+    }
+    il_a = {
+        "type": "Feature",
+        "properties": {"route": "3", "junction": True, "angles": "bezier", "interline": "3<->4"},
+        "geometry": {"type": "LineString", "coordinates": _ll([(544000.0, 4810310.0), (544000.0, 4810315.0)])},
+    }
+    il_b = {
+        "type": "Feature",
+        "properties": {"route": "4", "junction": True, "angles": "bezier", "interline": "3<->4"},
+        "geometry": {"type": "LineString", "coordinates": _ll([(544000.0, 4810315.0), (544000.0, 4810320.0)])},
+    }
+
+    features = [long_junc, y_small, y_big, bt1, bt2, st_feat, il_a, il_b]
+    street_report = audit_geojson_data({"type": "FeatureCollection", "features": features})
+    assert street_report["counts"]["long_junction"] == 1
+    assert street_report["counts"]["asymmetric_y_radius"] == 1
+    assert street_report["counts"]["unshifted_station_interline"] == 0
+    assert len(street_report["clusters"]) == 3
+
+    coarse_report = audit_geojson_data(
+        {
+            "type": "FeatureCollection",
+            "features": features,
+            "jarrett": {"version": 1, "band": "regional", "reference_zoom": 12.0, "pixel_size": 13.88},
+        }
+    )
+    assert coarse_report["counts"]["long_junction"] == 0
+    assert coarse_report["counts"]["asymmetric_y_radius"] == 0
+    assert coarse_report["counts"]["unshifted_station_interline"] == 1
+    # bt1 + bt2 collapse into 1 cluster (300 m <= 600 m); il_a forms its own cluster (~1000 m away).
+    assert len(coarse_report["clusters"]) == 2
+
+
+def test_audit_cli_reference_zoom_overrides_metadata(tmp_path, capsys):
+    """CLI --reference-zoom scales audit thresholds and overrides jarrett.pixel_size metadata."""
+    from ..audit import main
+    from ..corridors import pixel_size_for_zoom
+    from ..util import utm_projector_for_lon
+
+    utm = utm_projector_for_lon(-80.49)
+    geojson = {
+        "type": "FeatureCollection",
+        "jarrett": {"version": 1, "band": "street", "reference_zoom": 14.0, "pixel_size": 3.47},
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"route": "1", "junction": True, "angles": ""},
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [
+                        list(utm(541000.0, 4810000.0, inverse=True)),
+                        list(utm(541250.0, 4810000.0, inverse=True)),
+                    ],
+                },
+            }
+        ],
+    }
+    path = tmp_path / "map.geojson"
+    path.write_text(json.dumps(geojson), encoding="utf-8")
+
+    main([str(path), "--reference-zoom", "12", "--json"])
+    report = json.loads(capsys.readouterr().out)
+    assert report["counts"]["long_junction"] == 0
+    sample_lat = geojson["features"][0]["geometry"]["coordinates"][0][1]
+    assert abs(report["pixel_size"] - pixel_size_for_zoom(sample_lat, 12.0)) < 1e-3
+
+
+def test_audit_ignores_shield_linestrings_and_point_labels():
+    """kind=='shield' LineStrings and Point labels are excluded from route/junction anomaly checks."""
+    geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"kind": "shield", "route": "7", "label": "7"},
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [
+                        [-80.4990, 43.4530],
+                        [-80.4985, 43.4533],
+                        [-80.4985, 43.4530],
+                        [-80.4990, 43.4533],
+                    ],
+                },
+            },
+            {
+                "type": "Feature",
+                "properties": {"kind": "station", "name": "Central Station"},
+                "geometry": {"type": "Point", "coordinates": [-80.4990, 43.4530]},
+            },
+        ],
+    }
+    report = audit_geojson_data(geojson)
+    assert report["severe_count"] == 0
+    assert report["anomalies"] == []
+

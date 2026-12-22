@@ -12,7 +12,11 @@ from typing import Any
 
 from shapely.geometry import LineString, Point, Polygon
 
+from .corridors import pixel_size_for_zoom
 from .util import utm_projector_for_lon
+
+REFERENCE_PIXEL_SIZE_M = 3.47
+DEFAULT_REFERENCE_ZOOM = 14.0
 
 
 @dataclass(frozen=True)
@@ -102,15 +106,21 @@ def _max_endpoint_reversal_dot(
     return max_dot
 
 
-def _estimate_arc_radius(pts: list[tuple[float, float]]) -> float | None:
+def _estimate_arc_radius(
+    pts: list[tuple[float, float]],
+    *,
+    scale: float = 1.0,
+) -> float | None:
     """Return median Menger circumradius of uniform-step arc vertices, or None if straight."""
     if len(pts) < 4:
         return None
+    min_step = 0.2 * scale
+    max_radius = 500.0 * scale
     radii: list[float] = []
     for p0, p1, p2 in zip(pts[:-2], pts[1:-1], pts[2:]):
         ab = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
         bc = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-        if ab < 0.2 or bc < 0.2:
+        if ab < min_step or bc < min_step:
             continue
         # Circular arc steps are uniform; skip the transition into a long straight tangent tail.
         if max(ab, bc) > 1.5 * min(ab, bc):
@@ -119,7 +129,7 @@ def _estimate_arc_radius(pts: list[tuple[float, float]]) -> float | None:
         area2 = abs((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]))
         if area2 > 1e-6:
             r = (ab * bc * ca) / (2.0 * area2)
-            if r < 500.0:
+            if r < max_radius:
                 radii.append(r)
     if len(radii) < 2:
         return None
@@ -127,17 +137,38 @@ def _estimate_arc_radius(pts: list[tuple[float, float]]) -> float | None:
     return radii[len(radii) // 2]
 
 
+def _resolve_pixel_size(
+    geojson: dict[str, Any],
+    sample_lat: float,
+    pixel_size: float | None,
+    reference_zoom: float | None,
+) -> float:
+    """Resolve effective metres/px from explicit arg, reference_zoom, GeoJSON metadata, or GRT z14."""
+    if pixel_size is not None:
+        return float(pixel_size)
+    if reference_zoom is not None:
+        return pixel_size_for_zoom(sample_lat, float(reference_zoom))
+    meta = geojson.get("jarrett")
+    if isinstance(meta, dict):
+        meta_px = meta.get("pixel_size")
+        if isinstance(meta_px, (int, float)) and not isinstance(meta_px, bool) and meta_px > 0:
+            return float(meta_px)
+    return REFERENCE_PIXEL_SIZE_M
+
+
 def audit_geojson_data(
     geojson: dict[str, Any],
     *,
+    pixel_size: float | None = None,
+    reference_zoom: float | None = None,
     tortuosity_threshold: float = 1.6,
     sharp_dot_threshold: float = -0.5,
     reversal_dot_threshold: float = 0.3,
-    long_junction_m: float = 150.0,
+    long_junction_m: float | None = None,
     y_radius_ratio_threshold: float = 2.5,
-    y_radius_min_large_m: float = 25.0,
-    unshifted_interline_dist_m: float = 120.0,
-    cluster_radius_m: float = 150.0,
+    y_radius_min_large_m: float | None = None,
+    unshifted_interline_dist_m: float | None = None,
+    cluster_radius_m: float | None = None,
 ) -> dict[str, Any]:
     """Analyze rendered GeoJSON features and return anomaly counts and spatial clusters."""
     features = geojson.get("features", [])
@@ -145,11 +176,39 @@ def audit_geojson_data(
         (idx, feat)
         for idx, feat in enumerate(features)
         if (feat.get("geometry") or {}).get("type") == "LineString"
+        and (feat.get("properties") or {}).get("kind") != "shield"
     ]
     if not line_features:
-        return {"total_features": len(features), "counts": {}, "anomalies": [], "clusters": []}
+        px = _resolve_pixel_size(geojson, 43.45, pixel_size, reference_zoom)
+        return {
+            "total_features": len(features),
+            "pixel_size": round(px, 4),
+            "scale": round(max(1.0, px / REFERENCE_PIXEL_SIZE_M), 4),
+            "counts": {},
+            "severe_count": 0,
+            "anomalies": [],
+            "clusters": [],
+        }
 
-    sample_lon = line_features[0][1]["geometry"]["coordinates"][0][0]
+    sample_lon, sample_lat = line_features[0][1]["geometry"]["coordinates"][0][:2]
+    px = _resolve_pixel_size(geojson, sample_lat, pixel_size, reference_zoom)
+    scale = max(1.0, px / REFERENCE_PIXEL_SIZE_M)
+    eff_long_junction_m = 150.0 * scale if long_junction_m is None else long_junction_m
+    eff_y_radius_min_large_m = (
+        25.0 * scale if y_radius_min_large_m is None else y_radius_min_large_m
+    )
+    eff_unshifted_interline_dist_m = (
+        120.0 * scale if unshifted_interline_dist_m is None else unshifted_interline_dist_m
+    )
+    eff_cluster_radius_m = 150.0 * scale if cluster_radius_m is None else cluster_radius_m
+    min_self_intersect_m = 5.0 * scale
+    min_zero_chord_path_m = 0.5 * scale
+    min_chord_m = 2.0 * scale
+    min_tortuous_path_m = 20.0 * scale
+    min_sharp_bend_m = 5.0 * scale
+    handoff_match_tol_m = 1.5 * scale
+    handoff_dedup_tol_m = 5.0 * scale
+
     utm = utm_projector_for_lon(sample_lon)
 
     projected: list[list[tuple[float, float]] | None] = []
@@ -192,7 +251,7 @@ def audit_geojson_data(
         route = props.get("route")
         if not route:
             continue
-        arc_r = _estimate_arc_radius(pts)
+        arc_r = _estimate_arc_radius(pts, scale=scale)
         if arc_r is None:
             continue
         for ep in (pts[0], pts[-1]):
@@ -204,7 +263,7 @@ def audit_geojson_data(
             continue
         for (i1, r1), (i2, r2) in combinations(items, 2):
             hi_idx, hi_r, lo_r = (i1, r1, r2) if r1 >= r2 else (i2, r2, r1)
-            if hi_r > y_radius_min_large_m and (hi_r / lo_r) > y_radius_ratio_threshold:
+            if hi_r > eff_y_radius_min_large_m and (hi_r / lo_r) > y_radius_ratio_threshold:
                 prev = asymmetric_y_by_idx.get(hi_idx)
                 if prev is None or (hi_r / lo_r) > (prev[0] / prev[1]):
                     asymmetric_y_by_idx[hi_idx] = (hi_r, lo_r)
@@ -253,10 +312,11 @@ def audit_geojson_data(
                 for idx2, p2, il2 in eps2:
                     if il1 != pair_key and il2 != pair_key:
                         continue
-                    if math.hypot(p1[0] - p2[0], p1[1] - p2[1]) > 1.5:
+                    if math.hypot(p1[0] - p2[0], p1[1] - p2[1]) > handoff_match_tol_m:
                         continue
                     if any(
-                        pk == pair_key and math.hypot(p1[0] - sx, p1[1] - sy) <= 5.0
+                        pk == pair_key
+                        and math.hypot(p1[0] - sx, p1[1] - sy) <= handoff_dedup_tol_m
                         for pk, sx, sy in seen_handoffs
                     ):
                         continue
@@ -271,7 +331,7 @@ def audit_geojson_data(
                     if not candidates:
                         continue
                     dist_m, st_name = min(candidates, key=lambda item: item[0])
-                    if dist_m <= unshifted_interline_dist_m:
+                    if dist_m <= eff_unshifted_interline_dist_m:
                         seen_handoffs.append((pair_key, p1[0], p1[1]))
                         flag_idx = idx1 if il1 == pair_key else idx2
                         unshifted_interline_by_idx[flag_idx] = (
@@ -306,19 +366,24 @@ def audit_geojson_data(
         min_dot = _min_segment_dot(pts)
 
         reasons: list[str] = []
-        if not ls.is_simple and path_m > 5.0:
+        if not ls.is_simple and path_m > min_self_intersect_m:
             reasons.append("self_intersect")
             counts["self_intersect"] += 1
-        if is_junc and path_m > 0.5 and chord_m < 2.0:
+        if is_junc and path_m > min_zero_chord_path_m and chord_m < min_chord_m:
             reasons.append("zero_chord_loop")
             counts["zero_chord_loop"] += 1
-        if is_junc and chord_m >= 2.0 and path_m > 20.0 and (path_m / chord_m) > tortuosity_threshold:
+        if (
+            is_junc
+            and chord_m >= min_chord_m
+            and path_m > min_tortuous_path_m
+            and (path_m / chord_m) > tortuosity_threshold
+        ):
             reasons.append(f"tortuous({path_m / chord_m:.1f}x)")
             counts["tortuous"] += 1
-        if is_junc and path_m > 5.0 and min_dot < sharp_dot_threshold:
+        if is_junc and path_m > min_sharp_bend_m and min_dot < sharp_dot_threshold:
             reasons.append(f"sharp_bend(dot={min_dot:.2f})")
             counts["sharp_bend"] += 1
-        if is_junc and chord_m >= 2.0 and len(pts) >= 2:
+        if is_junc and chord_m >= min_chord_m and len(pts) >= 2:
             rev_dot = _max_endpoint_reversal_dot(pts, route_endpoints)
             if rev_dot > reversal_dot_threshold:
                 reasons.append(f"endpoint_reversal(dot={rev_dot:.2f})")
@@ -330,7 +395,7 @@ def audit_geojson_data(
         if idx in unshifted_interline_by_idx:
             reasons.append(unshifted_interline_by_idx[idx])
             counts["unshifted_station_interline"] += 1
-        if is_junc and path_m > long_junction_m:
+        if is_junc and path_m > eff_long_junction_m:
             reasons.append(f"long_junction({path_m:.0f}m)")
             counts["long_junction"] += 1
 
@@ -357,7 +422,7 @@ def audit_geojson_data(
         placed = False
         for cl in clusters:
             cx, cy = cl["_xy"]
-            if math.hypot(ix - cx, iy - cy) <= cluster_radius_m:
+            if math.hypot(ix - cx, iy - cy) <= eff_cluster_radius_m:
                 cl["items"].append(item)
                 placed = True
                 break
@@ -384,6 +449,8 @@ def audit_geojson_data(
 
     return {
         "total_features": len(features),
+        "pixel_size": round(px, 4),
+        "scale": round(scale, 4),
         "counts": counts,
         "severe_count": sum(1 for a in anomalies if a.is_severe),
         "anomalies": [asdict(a) for a in anomalies],
@@ -404,16 +471,30 @@ def main(argv: list[str] | None = None) -> None:
         description="Detect twisted junctions, self-intersections, and loops in rendered GeoJSON."
     )
     parser.add_argument("geojson", help="Path to rendered GeoJSON file.")
+    parser.add_argument(
+        "--reference-zoom",
+        type=float,
+        default=None,
+        help=(
+            f"MapLibre 512 px Reference Zoom for scaling drawing-distance thresholds "
+            f"(defaults to GeoJSON jarrett.pixel_size metadata, or GRT street scale "
+            f"z_ML={DEFAULT_REFERENCE_ZOOM:g})."
+        ),
+    )
     parser.add_argument("--top", type=int, default=15, help="Max severe clusters to print.")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report.")
     args = parser.parse_args(argv)
 
-    report = audit_geojson_file(args.geojson)
+    report = audit_geojson_file(args.geojson, reference_zoom=args.reference_zoom)
     if args.as_json:
         print(json.dumps(report, indent=2))
         return
 
-    print(f"Features: {report['total_features']} | Severe twisted features: {report['severe_count']}")
+    print(
+        f"Features: {report['total_features']} | "
+        f"Scale: {report['scale']:.2f}x ({report['pixel_size']:.2f} m/px) | "
+        f"Severe twisted features: {report['severe_count']}"
+    )
     print(f"Counts: {report['counts']}")
     print(f"Severe hotspot clusters ({len(report['clusters'])} total, showing top {args.top}):")
     for idx, cl in enumerate(report["clusters"][: args.top], start=1):
