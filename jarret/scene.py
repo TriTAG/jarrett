@@ -58,8 +58,10 @@ def _find_head_to_head_hub(
     max_gap=40.0,
     cpt=None,
     max_two_sided_gap=None,
+    slot_width: float | None = None,
 ):
     """Return ``(node, nb, fe_opp)`` if *fe_anchor* meets an opposing bundle at a terminal hub."""
+    two_sided_tol = 10.0 if slot_width is None else 0.75 * slot_width
     seq_a = graph.edges[fe_anchor]["sequence"]
     d_anchor_cpt = float(centre_geom.distance(cpt)) if cpt is not None else None
     best = None
@@ -89,7 +91,7 @@ def _find_head_to_head_hub(
         eff_max_gap = max_gap
         if term_a and term_b and max_two_sided_gap is not None and cpt is not None:
             mid_pt = Point(0.5 * (p_a + p_b))
-            if float(mid_pt.distance(cpt)) <= d_anchor_cpt + 10.0:
+            if float(mid_pt.distance(cpt)) <= d_anchor_cpt + two_sided_tol:
                 eff_max_gap = max(eff_max_gap, max_two_sided_gap)
         if gap > eff_max_gap:
             continue
@@ -236,7 +238,13 @@ def _line_pts(item):
 
 
 def _walk_route_chain_to_poly(
-    pts_by_idx, line_items, start_idx, start_end, poly, max_path_len=None
+    pts_by_idx,
+    line_items,
+    start_idx,
+    start_end,
+    poly,
+    max_path_len=None,
+    endpoint_tol: float = 1.0,
 ):
     """Walk degree-1 segments of one route from *(start_idx, start_end)* back toward *poly*."""
     to_remove = set()
@@ -275,12 +283,12 @@ def _walk_route_chain_to_poly(
                 continue
             d0 = float(np.linalg.norm(pts2[0] - other_pt))
             d1 = float(np.linalg.norm(pts2[-1] - other_pt))
-            if d0 <= 1.0 and d1 <= 1.0:
+            if d0 <= endpoint_tol and d1 <= endpoint_tol:
                 to_remove.add(idx2)
                 continue
-            if d0 <= 1.0:
+            if d0 <= endpoint_tol:
                 nbrs.append((idx2, 0))
-            elif d1 <= 1.0:
+            elif d1 <= endpoint_tol:
                 nbrs.append((idx2, -1))
         if len(nbrs) != 1:
             break
@@ -289,7 +297,15 @@ def _walk_route_chain_to_poly(
     return to_remove, hit_info, reached_poly
 
 
-def _trim_dead_end_tail_at_station(line_items, route, tip_pt, poly):
+def _trim_dead_end_tail_at_station(
+    line_items,
+    route,
+    tip_pt,
+    poly,
+    *,
+    endpoint_tol: float = 1.0,
+    match_tol: float = 5.0,
+):
     """Trim a route's dead-end tail past *poly* starting from dangling tip *tip_pt*."""
     r_indices = [
         idx for idx, item in enumerate(line_items) if item is not None and item.route == route
@@ -305,11 +321,16 @@ def _trim_dead_end_tail_at_station(line_items, route, tip_pt, poly):
             d = float(np.linalg.norm(p - tip_pt))
             if best_start is None or d < best_start[0]:
                 best_start = (d, idx, end_i)
-    if best_start is None or best_start[0] > 5.0:
+    if best_start is None or best_start[0] > match_tol:
         return set()
 
     to_remove, _, reached_poly = _walk_route_chain_to_poly(
-        pts_by_idx, line_items, best_start[1], best_start[2], poly
+        pts_by_idx,
+        line_items,
+        best_start[1],
+        best_start[2],
+        poly,
+        endpoint_tol=endpoint_tol,
     )
     if not reached_poly or len(to_remove) >= len(r_indices):
         return set()
@@ -328,6 +349,8 @@ def _shift_interline_handoff_to_station(
     start_item=None,
     other_station_polys=(),
     max_path_len: float | None = None,
+    endpoint_tol: float = 1.0,
+    match_tol: float = 5.0,
 ):
     """Shift an interline handoff ``r_near <-> r_far`` to meet right inside *poly*."""
     r_indices = [idx for idx, item in enumerate(line_items) if item.route == r_near]
@@ -344,7 +367,7 @@ def _shift_interline_handoff_to_station(
                 pts = pts_by_idx[idx]
                 d0 = float(np.linalg.norm(pts[0] - handoff_pt))
                 d1 = float(np.linalg.norm(pts[-1] - handoff_pt))
-                if min(d0, d1) <= 5.0:
+                if min(d0, d1) <= match_tol:
                     cur_idx = idx
                     cur_end = 0 if d0 <= d1 else -1
                 break
@@ -356,7 +379,7 @@ def _shift_interline_handoff_to_station(
                 d = float(np.linalg.norm(p - handoff_pt))
                 if best_start is None or d < best_start[0]:
                     best_start = (d, idx, end_i)
-        if best_start is None or best_start[0] > 5.0:
+        if best_start is None or best_start[0] > match_tol:
             return False
         cur_idx = best_start[1]
         cur_end = best_start[2]
@@ -390,13 +413,13 @@ def _shift_interline_handoff_to_station(
                 continue
             d0 = float(np.linalg.norm(pts2[0] - other_pt))
             d1 = float(np.linalg.norm(pts2[-1] - other_pt))
-            if d0 <= 1.0 and d1 <= 1.0:
+            if d0 <= endpoint_tol and d1 <= endpoint_tol:
                 visited.add(idx2)
                 chain.append(idx2)
                 continue
-            if d0 <= 1.0:
+            if d0 <= endpoint_tol:
                 nbrs.append((idx2, 0))
-            elif d1 <= 1.0:
+            elif d1 <= endpoint_tol:
                 nbrs.append((idx2, -1))
         if len(nbrs) != 1:
             break
@@ -467,9 +490,12 @@ def _build_along_route_station(
     config: LayoutConfig,
 ):
     """Build a station pill running along the station's route across perpendicular buses."""
-    scale_dist = max(150.0, 7.0 * config.total_thickness)
-    conn_dist = max(250.0, 7.0 * config.total_thickness)
-    curve_tip_dist = max(80.0, 3.0 * config.total_thickness)
+    slot_w = config.total_thickness
+    endpoint_tol = 0.08 * slot_w
+    match_tol = 0.35 * slot_w
+    scale_dist = max(150.0, 7.0 * slot_w)
+    conn_dist = max(250.0, 7.0 * slot_w)
+    curve_tip_dist = max(80.0, 3.0 * slot_w)
 
     r_parts = [
         item.geometry
@@ -485,7 +511,7 @@ def _build_along_route_station(
     else:
         r_line = merged
 
-    gtfs_connecting = station_catalog.connecting_routes_for(station, max_dist=conn_dist)
+    gtfs_connecting = station_catalog.connecting_routes_for(station, max_dist=250.0)
     connecting_bus = gtfs_connecting - sroutes
 
     crossings_s = []
@@ -565,10 +591,10 @@ def _build_along_route_station(
             fcoords = list(item.geometry.coords)
             p0_f = np.array(fcoords[0], dtype=float)
             p1_f = np.array(fcoords[-1], dtype=float)
-            if float(np.linalg.norm(p0_f - tip)) <= 1.0:
+            if float(np.linalg.norm(p0_f - tip)) <= endpoint_tol:
                 item.geometry = LineString([(float(pt_hit[0]), float(pt_hit[1]))] + fcoords)
                 break
-            if float(np.linalg.norm(p1_f - tip)) <= 1.0:
+            if float(np.linalg.norm(p1_f - tip)) <= endpoint_tol:
                 item.geometry = LineString(fcoords + [(float(pt_hit[0]), float(pt_hit[1]))])
                 break
 
@@ -592,10 +618,10 @@ def _build_along_route_station(
                 if not isinstance(item, RouteStroke) or item.route != r:
                     continue
                 fpts = _line_pts(item)
-                if float(np.linalg.norm(fpts[0] - tip)) <= 1.0:
+                if float(np.linalg.norm(fpts[0] - tip)) <= endpoint_tol:
                     matched_tips.append((item, True, fpts, tip, d_out))
                     break
-                if float(np.linalg.norm(fpts[-1] - tip)) <= 1.0:
+                if float(np.linalg.norm(fpts[-1] - tip)) <= endpoint_tol:
                     matched_tips.append((item, False, fpts, tip, d_out))
                     break
 
@@ -616,8 +642,8 @@ def _build_along_route_station(
             for item, at_start, fpts, tip, d_out in matched_tips:
                 ls_f = item.geometry
                 along = float(np.dot(p_cand - tip, d_out))
-                clip_back = max(0.0, 20.0 - along)
-                if clip_back > 1.0 and ls_f.length > clip_back + 10.0:
+                clip_back = max(0.0, 1.5 * slot_w - along)
+                if clip_back > endpoint_tol and ls_f.length > clip_back + 0.75 * slot_w:
                     if at_start:
                         ls_clipped = substring(ls_f, clip_back, ls_f.length)
                         base_pts = [np.array(c, dtype=float) for c in ls_clipped.coords]
@@ -680,7 +706,14 @@ def _build_along_route_station(
     best_trim_by_route = {}
     for r, fe, end_idx, tip, g in dangling_tips:
         if r in hit_routes and r not in extended_routes and not poly.contains(Point(tip)):
-            cand = _trim_dead_end_tail_at_station(line_items, r, tip, poly)
+            cand = _trim_dead_end_tail_at_station(
+                line_items,
+                r,
+                tip,
+                poly,
+                endpoint_tol=endpoint_tol,
+                match_tol=match_tol,
+            )
             if cand:
                 d_tip = float(poly.distance(Point(tip)))
                 if r not in best_trim_by_route or d_tip < best_trim_by_route[r][0]:
@@ -733,6 +766,9 @@ def _shift_matching_interlines_for_poly(
     *allow_any_partner_dist* of *dist_ref* (and does not cross another station).
     Returns the set of newly added partner route ids.
     """
+    slot_w = config.total_thickness
+    endpoint_tol = 0.08 * slot_w
+    match_tol = 0.35 * slot_w
     added_routes: set[str] = set()
     for item in list(line_items):
         if not isinstance(item, JunctionCurve) or item.interline is None:
@@ -769,7 +805,7 @@ def _shift_matching_interlines_for_poly(
             for p_a in (f_pts[0], f_pts[-1]):
                 for p_b in (f2_pts[0], f2_pts[-1]):
                     d_ab = float(np.linalg.norm(p_a - p_b))
-                    if d_ab <= 1.0 and (best_handoff is None or d_ab < best_handoff[0]):
+                    if d_ab <= endpoint_tol and (best_handoff is None or d_ab < best_handoff[0]):
                         best_handoff = (d_ab, p_a)
         handoff_pt = best_handoff[1] if best_handoff is not None else None
         if handoff_pt is not None and _shift_interline_handoff_to_station(
@@ -783,6 +819,8 @@ def _shift_matching_interlines_for_poly(
             start_item=item,
             other_station_polys=other_station_polys,
             max_path_len=1.5 * eff_max_dist,
+            endpoint_tol=endpoint_tol,
+            match_tol=match_tol,
         ):
             shifted_global.add(il_key)
             hit_routes.add(r_far)
@@ -855,13 +893,15 @@ def _clip_segment_at_poly(ls, poly, end_i):
     return None, None
 
 
-def _dangling_tip_other_hits(by_route, route, idx, p_tip, removed_indices=()):
+def _dangling_tip_other_hits(
+    by_route, route, idx, p_tip, removed_indices=(), *, endpoint_tol: float = 1.0
+):
     """Return ``(is_dangling_in_route, other_hits)`` for segment endpoint *p_tip*."""
     segs = by_route.get(route, ())
     for idx2, pts2, _ in segs:
         if idx2 != idx and idx2 not in removed_indices and (
-            float(np.linalg.norm(pts2[0] - p_tip)) <= 1.0
-            or float(np.linalg.norm(pts2[-1] - p_tip)) <= 1.0
+            float(np.linalg.norm(pts2[0] - p_tip)) <= endpoint_tol
+            or float(np.linalg.norm(pts2[-1] - p_tip)) <= endpoint_tol
         ):
             return False, []
     other_hits = [
@@ -871,8 +911,8 @@ def _dangling_tip_other_hits(by_route, route, idx, p_tip, removed_indices=()):
         for idx2, pts2, _ in segs2
         if idx2 not in removed_indices
         and (
-            float(np.linalg.norm(pts2[0] - p_tip)) <= 1.0
-            or float(np.linalg.norm(pts2[-1] - p_tip)) <= 1.0
+            float(np.linalg.norm(pts2[0] - p_tip)) <= endpoint_tol
+            or float(np.linalg.norm(pts2[-1] - p_tip)) <= endpoint_tol
         )
     ]
     return True, other_hits
@@ -919,6 +959,8 @@ def _straighten_station_junction_approaches(
     line_items,
     stations: list[StationMarker],
     max_gap: float = 25.0,
+    *,
+    slot_width: float | None = None,
 ):
     """Enter station pills straight along the corridor tangent for colinear junction S-curves.
 
@@ -933,6 +975,10 @@ def _straighten_station_junction_approaches(
     pill boundary keeps visible approaches parallel and equidistant, hiding
     the lateral lane shift inside the opaque pill.
     """
+    endpoint_tol = 1.0 if slot_width is None else 0.08 * slot_width
+    ray_margin = 30.0 if slot_width is None else 2.2 * slot_width
+    hit_margin = 10.0 if slot_width is None else 0.75 * slot_width
+
     strokes_by_route: dict[str, list[list[np.ndarray]]] = {}
     for item in line_items:
         if isinstance(item, RouteStroke):
@@ -942,7 +988,7 @@ def _straighten_station_junction_approaches(
 
     def _attached_dir(route: str, p_end: np.ndarray):
         d_in = None
-        best_d = 1.0
+        best_d = endpoint_tol
         for s_pts in strokes_by_route.get(route, ()):
             for end_i, sp in ((0, s_pts[0]), (-1, s_pts[-1])):
                 d_end = float(np.linalg.norm(sp - p_end))
@@ -954,7 +1000,7 @@ def _straighten_station_junction_approaches(
         return d_in
 
     def _ray_hit_boundary(p_out: np.ndarray, d_in: np.ndarray, poly, d_poly: float):
-        ray = LineString([p_out, p_out + (d_poly + 30.0) * d_in])
+        ray = LineString([p_out, p_out + (d_poly + ray_margin) * d_in])
         if not ray.intersects(poly.boundary):
             return None
         inter = ray.intersection(poly.boundary)
@@ -966,7 +1012,7 @@ def _straighten_station_junction_approaches(
         if not hit_pts:
             return None
         p_hit = min(hit_pts, key=lambda q: float(np.linalg.norm(q - p_out)))
-        if float(np.linalg.norm(p_hit - p_out)) > max_gap + 10.0:
+        if float(np.linalg.norm(p_hit - p_out)) > max_gap + hit_margin:
             return None
         return p_hit
 
@@ -1059,6 +1105,13 @@ def _snap_station_dangling_tips(
     if not line_items or not stations:
         return
 
+    slot_w = config.total_thickness
+    endpoint_tol = 0.08 * slot_w
+    penetration_floor = 0.15 * slot_w
+    ray_margin_floor = 1.5 * slot_w
+    hit_margin = 0.75 * slot_w
+    cand_margin = 3.0 * slot_w
+
     by_route = {}
     for idx, item in enumerate(line_items):
         pts = _line_pts(item)
@@ -1085,7 +1138,7 @@ def _snap_station_dangling_tips(
                     if poly.contains(Point(p_tip)):
                         continue
                     is_dangling, other_hits = _dangling_tip_other_hits(
-                        by_route, r, idx, p_tip
+                        by_route, r, idx, p_tip, endpoint_tol=endpoint_tol
                     )
                     # Never pull an interline handoff endpoint into a station pill.
                     if not is_dangling or other_hits:
@@ -1103,7 +1156,7 @@ def _snap_station_dangling_tips(
 
             def _build_snap_ext(p_edge_pt, straight_dir=None):
                 if straight_dir is not None:
-                    penetration = max(2.0, 0.25 * cap_radius)
+                    penetration = max(penetration_floor, 0.25 * cap_radius)
                     p_tgt = p_edge_pt + penetration * straight_dir
                     if not poly.contains(Point(p_tgt)):
                         in_vec = cen - p_edge_pt
@@ -1120,7 +1173,7 @@ def _snap_station_dangling_tips(
 
                 in_vec = cen - p_edge_pt
                 in_len = float(np.linalg.norm(in_vec))
-                penetration = min(0.5 * in_len, max(2.0, 0.25 * cap_radius))
+                penetration = min(0.5 * in_len, max(penetration_floor, 0.25 * cap_radius))
                 p_tgt = (
                     p_edge_pt + (penetration / in_len) * in_vec
                     if in_len > 1e-6
@@ -1147,7 +1200,7 @@ def _snap_station_dangling_tips(
             ext_pts = None
             if d_out is not None:
                 ray_len = float(poly.distance(Point(p_tip))) + max(
-                    2.0 * cap_radius, 20.0
+                    2.0 * cap_radius, ray_margin_floor
                 )
                 ray = LineString([p_tip, p_tip + ray_len * d_out])
                 if ray.intersects(poly.boundary):
@@ -1164,7 +1217,7 @@ def _snap_station_dangling_tips(
                             hit_pts,
                             key=lambda q: float(np.linalg.norm(q - p_tip)),
                         )
-                        if float(np.linalg.norm(p_hit - p_tip)) <= max_snap_gap + 10.0:
+                        if float(np.linalg.norm(p_hit - p_tip)) <= max_snap_gap + hit_margin:
                             ext_pts, chord = _build_snap_ext(p_hit, straight_dir=d_out)
 
             if ext_pts is None:
@@ -1204,7 +1257,7 @@ def _snap_station_dangling_tips(
                     for k_s in range(n_samples):
                         b_pt = boundary.interpolate((k_s / n_samples) * b_len)
                         p_cand = np.array([b_pt.x, b_pt.y], dtype=float)
-                        if float(np.linalg.norm(p_cand - p_tip)) > max_snap_gap + 40.0:
+                        if float(np.linalg.norm(p_cand - p_tip)) > max_snap_gap + cand_margin:
                             continue
                         cand_ext, _ = _build_snap_ext(p_cand)
                         if cand_ext is None:
@@ -1254,6 +1307,7 @@ def _clip_station_dangling_overshoots(
     if not line_items or not stations:
         return
 
+    endpoint_tol = 0.08 * config.total_thickness
     by_route = {}
     for idx, item in enumerate(line_items):
         pts = _line_pts(item)
@@ -1277,7 +1331,7 @@ def _clip_station_dangling_overshoots(
                     if poly.contains(Point(p_tip)):
                         continue
                     is_dangling, other_hits = _dangling_tip_other_hits(
-                        by_route, r, idx, p_tip, removed_indices
+                        by_route, r, idx, p_tip, removed_indices, endpoint_tol=endpoint_tol
                     )
                     if not is_dangling:
                         continue
@@ -1328,6 +1382,7 @@ def _clip_station_dangling_overshoots(
                         end_i,
                         poly,
                         max_path_len=1.5 * max_overshoot,
+                        endpoint_tol=endpoint_tol,
                     )
                     if not reached_poly or len(to_remove) >= len(pts_by_idx):
                         continue
@@ -1492,8 +1547,13 @@ def build_scene(
         max_adjacent_gap = 1.5 * total_thickness
         station_search_dist = max(150.0, 6.5 * total_thickness)
         parallel_bridge_dist = max(75.0, 6.5 * total_thickness)
-        gtfs_conn_dist = max(250.0, 6.5 * total_thickness)
-        overshoot_dist = max(120.0, 6.5 * total_thickness)
+        # GTFS connecting-stop lookup is a fixed real-world walking radius (never scaled).
+        gtfs_conn_dist = 250.0
+        overshoot_dist = 8.5 * total_thickness
+        search_radius_floor = 8.5 * total_thickness
+        junc_anchor_margin = 0.35 * total_thickness
+        tip_match_tol = 0.75 * total_thickness
+        slide_gap_max = 3.0 * total_thickness
         junc_snap_dist = max(100.0, 4.0 * total_thickness)
         spur_promo_dist = max(25.0, 1.5 * total_thickness)
         hub_gap_max = max(50.0, 3.5 * total_thickness)
@@ -1744,6 +1804,7 @@ def build_scene(
                 max_gap=hub_gap_max,
                 cpt=cpt,
                 max_two_sided_gap=max(hub_gap_max, 5.5 * total_thickness),
+                slot_width=total_thickness,
             )
 
             connected = []
@@ -1777,7 +1838,7 @@ def build_scene(
                         hw = 0.5 * thick_px * pixel_size
                         connected.append((signed_d, hw, thick_px, r))
                 search_radius = max(
-                    120.0,
+                    search_radius_floor,
                     max(ed["width"], graph.edges[fe_opp]["width"])
                     + 6.0 * total_thickness,
                 )
@@ -1812,7 +1873,7 @@ def build_scene(
                             continue
                         d_j = float(item.geometry.distance(cpt))
                         if (
-                            d_j + 5.0 < d_anchor_cpt
+                            d_j + junc_anchor_margin < d_anchor_cpt
                             and float(item.geometry.distance(end_pt)) <= 2.0 * total_thickness
                         ):
                             if best_j_anchor is None or d_j < best_j_anchor[0]:
@@ -1825,7 +1886,7 @@ def build_scene(
                         n = np.array([-t[1], t[0]], dtype=float)
                         anchored_on_junc = True
 
-                search_radius = max(120.0, ed["width"] + 6.0 * total_thickness)
+                search_radius = max(search_radius_floor, ed["width"] + 6.0 * total_thickness)
                 transect = LineString([p0 - search_radius * n, p0 + search_radius * n])
 
                 for r in seq:
@@ -2036,7 +2097,10 @@ def build_scene(
                                 continue
                             is_head_on_tip = False
                             for tip_d, d_out in dangling_endpoints_by_route.get(r_b, ()):
-                                if float(np.linalg.norm(tip_d - pt_b)) <= 10.0 and d_out is not None:
+                                if (
+                                    float(np.linalg.norm(tip_d - pt_b)) <= tip_match_tol
+                                    and d_out is not None
+                                ):
                                     to_st = p_ref - tip_d
                                     to_st_len = float(np.linalg.norm(to_st))
                                     if (
@@ -2127,7 +2191,7 @@ def build_scene(
                         if abs(float(np.dot(t_end, t_nb))) < 0.85:
                             continue
                         p_nb = np.array(cg_nb.coords[0 if nb == fe_nb[0] else -1], dtype=float)
-                        if float(np.linalg.norm(p_nb - p_end_c)) <= 40.0:
+                        if float(np.linalg.norm(p_nb - p_end_c)) <= slide_gap_max:
                             slide_centers.append((1, 0.5 * (p_end_c + p_nb)))
                     for is_junc_mid, p_cand_c in slide_centers:
                         d_cpt = float(Point(p_cand_c).distance(cpt))
@@ -2177,7 +2241,7 @@ def build_scene(
             any_partner_dist=overshoot_dist,
         )
         _straighten_station_junction_approaches(
-            line_items, station_markers, max_gap=overshoot_dist
+            line_items, station_markers, max_gap=overshoot_dist, slot_width=total_thickness
         )
         _snap_station_dangling_tips(
             line_items,
