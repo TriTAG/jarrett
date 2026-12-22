@@ -1052,9 +1052,17 @@
       const clauses = [];
       if (state.mode === "geojson") {
         if (kind === "labels") {
-          clauses.push(["==", ["get", "kind"], "label"]);
+          clauses.push([
+            "all",
+            ["==", ["geometry-type"], "Point"],
+            ["any", ["==", ["get", "kind"], "label"], ["==", ["get", "kind"], "station"]],
+          ]);
         } else {
-          clauses.push(["==", ["get", "kind"], "station"]);
+          clauses.push([
+            "all",
+            ["==", ["geometry-type"], "Polygon"],
+            ["any", ["==", ["get", "kind"], "station"], ["==", ["get", "station"], true]],
+          ]);
         }
       }
       if (!allEnabled) {
