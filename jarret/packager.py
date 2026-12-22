@@ -244,17 +244,45 @@ def _serialize_shields(scene: MapScene, band_name: str) -> list[dict[str, object
     return features
 
 
+def _serialize_labels(scene: MapScene, band_name: str) -> list[dict[str, object]]:
+    features: list[dict[str, object]] = []
+    for label in scene.labels:
+        lon, lat = scene.utm(label.point.x, label.point.y, inverse=True)
+        routes = [str(r) for r in label.routes]
+        features.append(
+            {
+                "type": "Feature",
+                "properties": {
+                    "kind": "station",
+                    "band": label.band or band_name,
+                    "name": str(label.name),
+                    "raw_name": str(label.raw_name),
+                    "is_hub": bool(label.is_hub),
+                    "anchor_class": str(label.anchor_class),
+                    "clearance_px": float(label.clearance_px),
+                    "sort_key": float(label.sort_key),
+                    "routes_pipe": _pipe_delimited(routes),
+                    "routes_json": json.dumps(routes, separators=(",", ":")),
+                },
+                "geometry": {"type": "Point", "coordinates": [lon, lat]},
+            }
+        )
+    return features
+
+
 # Buffer groups drive separate tippecanoe invocations merged via tile-join.
-# Downstream tickets add (128, ("labels",)) here and in LAYER_SERIALIZERS.
 BUFFER_GROUPS: tuple[tuple[int, tuple[str, ...]], ...] = (
     (32, ("routes", "stations")),
     (64, ("shields",)),
+    # tippecanoe v2.x caps --buffer at 127.
+    (127, ("labels",)),
 )
 
 LAYER_SERIALIZERS: dict[str, Callable[[MapScene, str], list[dict[str, object]]]] = {
     "routes": _serialize_routes,
     "stations": _serialize_stations,
     "shields": _serialize_shields,
+    "labels": _serialize_labels,
 }
 
 
