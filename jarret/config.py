@@ -334,6 +334,7 @@ class RouteShieldStyle:
     casing_color: str = "#ffffff"
     casing_width: float = 1.0
     padding: float = 2.0
+    station_clearance_px: float = 4.0
 
 
 @dataclass(frozen=True)
@@ -851,7 +852,15 @@ def _parse_route_shield_style(raw: Mapping[str, object]) -> RouteShieldStyle:
     sec = "style.route_shield"
     _check_keys(
         raw,
-        {"label_overrides", "font_size", "spacing", "casing_color", "casing_width", "padding"},
+        {
+            "label_overrides",
+            "font_size",
+            "spacing",
+            "casing_color",
+            "casing_width",
+            "padding",
+            "station_clearance_px",
+        },
         f"[{sec}]",
     )
     return RouteShieldStyle(
@@ -863,6 +872,9 @@ def _parse_route_shield_style(raw: Mapping[str, object]) -> RouteShieldStyle:
         casing_color=_normalize_hex_hash(raw.get("casing_color", "#ffffff"), f"{sec}.casing_color"),
         casing_width=_expect_nonneg_float(raw.get("casing_width", 1.0), f"{sec}.casing_width"),
         padding=_expect_nonneg_float(raw.get("padding", 2.0), f"{sec}.padding"),
+        station_clearance_px=_expect_nonneg_float(
+            raw.get("station_clearance_px", 4.0), f"{sec}.station_clearance_px"
+        ),
     )
 
 
