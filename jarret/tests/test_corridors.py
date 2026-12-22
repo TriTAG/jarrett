@@ -14,11 +14,13 @@ from ..corridors import (
     LayoutConfig,
     OrderingPriors,
     _contract_degree2_chains,
+    compute_ordering_priors,
     extract_corridor_orders,
     separate_parallel_corridors,
     sort_routes,
 )
 from ..graph import TransitGraph, junction_route_pairs
+from ..multiscale import ProvenanceMap, ProvenanceTarget
 from ..util import edgeKey, firstNode, fullEdge
 
 
@@ -589,4 +591,129 @@ def test_sort_routes_soft_priors_feasible_under_transitivity_conflict_and_yields
     obj_j = sort_routes(tg_j.graph, _make_config(["A", "B"]), order_priors=opposing)
     assert tg_j.graph.edges[fullEdge((1, (1, 2, 0)))]["sequence"] == ["B", "A"]
     assert obj_j == pytest.approx(1.25)
+
+
+def test_compute_ordering_priors_orientation_flip_and_orthogonal_loop_immunity():
+    """Orientation-flipped fine edges agree and long orthogonal loops contribute zero vote weight."""
+    coarse_g = nx.MultiDiGraph()
+    coarse_ls = LineString([(0.0, 0.0), (300.0, 0.0)])
+    coarse_g.add_edge(10, 20, key=0, geom=coarse_ls, length=coarse_ls.length, terminal=False)
+    coarse_g.add_edge(20, 10, key=0, geom=LineString(list(reversed(coarse_ls.coords))), length=coarse_ls.length, terminal=False)
+    paths = {"sA": [(10, 20, 0)], "sB": [(10, 20, 0)]}
+    sched = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in ("A", "B")]),
+        trips=pd.DataFrame([
+            {"route_id": "A", "trip_id": "tA", "shape_id": "sA"},
+            {"route_id": "B", "trip_id": "tB", "shape_id": "sB"},
+        ]),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    tg = TransitGraph(coarse_g, paths, sched)
+    e_canon = fullEdge((10, (10, 20, 0)))
+    chains, _, _ = _contract_degree2_chains(tg.graph, {e_canon: ["A", "B"]})
+
+    fine_g = nx.MultiDiGraph()
+    fe1, fe2, fe_ortho = (1, 2, 0), (3, 4, 0), (5, 6, 0)
+    fine_g.add_edge(1, 2, key=0, geom=LineString([(0.0, 0.0), (100.0, 0.0)]), terminal=False)
+    fine_g.add_edge(3, 4, key=0, geom=LineString([(200.0, 0.0), (100.0, 0.0)]), terminal=False)
+    fine_g.add_edge(5, 6, key=0, geom=LineString([(150.0, 0.0), (150.0, 500.0)]), terminal=False)
+    fine_routes = {fe1: frozenset({"A", "B"}), fe2: frozenset({"A", "B"}), fe_ortho: frozenset({"A", "B"})}
+    prov = ProvenanceMap(
+        {
+            fe1: (ProvenanceTarget((10, 20, 0), 1, 100.0),),
+            fe2: (ProvenanceTarget((10, 20, 0), -1, 100.0),),
+            fe_ortho: (ProvenanceTarget((10, 20, 0), 1, 500.0),),
+        }
+    )
+    prior_orders = {
+        fe1: {("A", "B"): 1},
+        fe2: {("A", "B"): 0},       # flipped orientation (-1) -> agrees with p=1
+        fe_ortho: {("A", "B"): 0},  # 500 m orthogonal loop -> 0 projected weight
+    }
+
+    priors = compute_ordering_priors(
+        tg.graph, chains, fine_g, prov, prior_orders, w_consistency=1.25, fine_edge_routes=fine_routes
+    )
+    assert priors.for_chain(0)[("A", "B")][0] == 1
+    assert priors.for_chain(0)[("A", "B")][1] == pytest.approx(1.25)
+
+    # Reversing chain walk direction (flip=True) flips p_ref to 0 with full net agreement.
+    from ..corridors import _CorridorChain
+
+    rev_chain = [_CorridorChain(edges=((e_canon, True),), routes=("A", "B"), start_end=e_canon[1], end_end=e_canon[0])]
+    rev_priors = compute_ordering_priors(
+        tg.graph, rev_chain, fine_g, prov, prior_orders, w_consistency=1.25, fine_edge_routes=fine_routes
+    )
+    assert rev_priors.for_chain(0)[("A", "B")][0] == 0
+    assert rev_priors.for_chain(0)[("A", "B")][1] == pytest.approx(1.25)
+
+
+def test_compute_ordering_priors_concentric_loop_collapse_lets_stem_win():
+    """Collapsed concentric loop yields near-zero net agreement so the stem junction picks the winner."""
+    coords = {10: (-80.0, 80.0), 11: (-80.0, -80.0), 1: (0.0, 0.0), 2: (200.0, 0.0)}
+    coarse_g = nx.MultiDiGraph()
+    for nid, (x, y) in coords.items():
+        coarse_g.add_node(nid, x=x, y=y)
+    for u, v in ((10, 1), (11, 1), (1, 2)):
+        ls = LineString([coords[u], coords[v]])
+        coarse_g.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        coarse_g.add_edge(v, u, key=0, geom=LineString(list(reversed(ls.coords))), length=ls.length, terminal=False)
+    sched = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in ("A", "B")]),
+        trips=pd.DataFrame([
+            {"route_id": "A", "trip_id": "tA", "shape_id": "pA"},
+            {"route_id": "B", "trip_id": "tB", "shape_id": "pB"},
+        ]),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    tg = TransitGraph(
+        coarse_g,
+        {"pA": [(10, 1, 0), (1, 2, 0)], "pB": [(11, 1, 0), (1, 2, 0)]},
+        sched,
+    )
+    e12 = fullEdge((1, (1, 2, 0)))
+    chains, _, _ = _contract_degree2_chains(tg.graph, {e12: ["A", "B"]})
+
+    fine_g = nx.MultiDiGraph()
+    fe_out, fe_turn, fe_back = (100, 101, 0), (101, 102, 0), (102, 103, 0)
+    fine_g.add_edge(100, 101, key=0, geom=LineString([(0.0, -10.0), (205.0, -10.0)]), terminal=False)
+    fine_g.add_edge(101, 102, key=0, geom=LineString([(205.0, -10.0), (205.0, 10.0)]), terminal=False)
+    fine_g.add_edge(102, 103, key=0, geom=LineString([(205.0, 10.0), (10.0, 10.0)]), terminal=False)
+    fine_routes = {fe_out: frozenset({"A", "B"}), fe_turn: frozenset({"A", "B"}), fe_back: frozenset({"A", "B"})}
+    prov = ProvenanceMap(
+        {
+            fe_out: (ProvenanceTarget((1, 2, 0), 1, 200.0),),
+            fe_turn: (ProvenanceTarget((1, 2, 0), 1, 20.0),),
+            fe_back: (ProvenanceTarget((1, 2, 0), -1, 195.0),),
+        }
+    )
+    # Concentric loop: outer route A stays on the right (p=1) on both outbound and return legs.
+    prior_orders = {
+        fe_out: {("A", "B"): 1},
+        fe_turn: {("A", "B"): 1},
+        fe_back: {("A", "B"): 1},
+    }
+    priors = compute_ordering_priors(
+        tg.graph, chains, fine_g, prov, prior_orders, w_consistency=1.25, fine_edge_routes=fine_routes
+    )
+    p_ref, w_eff = priors.for_chain(0)[("A", "B")]
+    assert p_ref == 1
+    assert w_eff == pytest.approx(1.25 * 10.0 / 400.0)
+    assert w_eff < 0.1
+
+    # Stem branches at node 1 favor ["B", "A"] (p=0); near-zero loop penalty lets it win cleanly.
+    sort_routes(
+        tg.graph,
+        _make_config(["A", "B"]),
+        order_priors=OrderingPriors(
+            fine_orders=prior_orders,
+            fine_graph=fine_g,
+            provenance=prov,
+            fine_edge_routes=fine_routes,
+            w_consistency=1.25,
+        ),
+    )
+    assert tg.graph.edges[e12]["sequence"] == ["B", "A"]
 
