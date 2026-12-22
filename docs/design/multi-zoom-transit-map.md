@@ -244,37 +244,37 @@ Vertical tracer-bullet tickets under Milestone 1 (`Mapping different zoom levels
 
 | # | Repo & Issue | Title | Label | Blocked By |
 | --- | --- | --- | --- | --- |
-| 1 | `TBD (network-topology)` | Expose per-sample match provenance and package version | `ready-for-agent` | — |
-| 1-ref | `TBD (jarrett)` | Track network-topology per-sample match provenance and package version | `ready-for-agent` | #1 (`network-topology`) |
-| 2 | `TBD (jarrett)` | Multi-zoom TOML schema, Route Groups, 512 px Reference Zoom, and single-band GeoJSON export | `ready-for-agent` | — |
-| 3 | `TBD (jarrett)` | Scale-invariant layout constants and scale-aware auditing across Zoom Bands | `ready-for-agent` | #2 |
-| 4 | `TBD (jarrett)` | PMTiles v3 packaging, MapLibre overlay spec, and multi-band CLI output | `ready-for-agent` | #2 |
-| 5 | `TBD (jarrett)` | MapLibre GL JS viewer migration and reusable static overlay composer | `ready-for-agent` | #4 |
-| 6 | `TBD (jarrett)` | Hybrid multi-scale Road Topology, provenance lineage, and keyed topology cache | `ready-for-agent` | #1-ref, #2 |
-| 7 | `TBD (jarrett)` | Cross-zoom Corridor route ordering consistency | `ready-for-agent` | #6 |
-| 8 | `TBD (jarrett)` | Multi-scale Station Marker visibility, automatic Couplet Station Merge, and nested Station Thinning | `ready-for-agent` | #3, #6 |
-| 9 | `TBD (jarrett)` | Station name labels and collision avoidance in MapLibre | `ready-for-agent` | #4, #5, #8 |
-| 10 | `TBD (jarrett)` | Route Shields along Corridors in MapLibre | `ready-for-agent` | #3, #4, #5 |
-| 11 | `TBD (jarrett)` | End-to-end GRT & Metrolinx multi-zoom validation, tuning, and documentation | `ready-for-human` | #7, #8, #9, #10 |
+| 1 | [TriTAG/network-topology#3](https://github.com/TriTAG/network-topology/issues/3) | Expose per-sample match provenance and package version | `ready-for-agent` | — |
+| 1-ref | [TriTAG/jarrett#36](https://github.com/TriTAG/jarrett/issues/36) | Track network-topology per-sample match provenance and package version | `ready-for-agent` | [TriTAG/network-topology#3](https://github.com/TriTAG/network-topology/issues/3) |
+| 2 | [TriTAG/jarrett#33](https://github.com/TriTAG/jarrett/issues/33) | Multi-zoom TOML schema, Route Groups, 512 px Reference Zoom, and single-band GeoJSON export | `ready-for-agent` | — |
+| 3 | [TriTAG/jarrett#34](https://github.com/TriTAG/jarrett/issues/34) | Scale-invariant layout constants and scale-aware auditing across Zoom Bands | `ready-for-agent` | [#33](https://github.com/TriTAG/jarrett/issues/33) |
+| 4 | [TriTAG/jarrett#35](https://github.com/TriTAG/jarrett/issues/35) | PMTiles v3 packaging, MapLibre overlay spec, and multi-band CLI output | `ready-for-agent` | [#33](https://github.com/TriTAG/jarrett/issues/33) |
+| 5 | [TriTAG/jarrett#37](https://github.com/TriTAG/jarrett/issues/37) | MapLibre GL JS viewer migration and reusable static overlay composer | `ready-for-agent` | [#35](https://github.com/TriTAG/jarrett/issues/35) |
+| 6 | [TriTAG/jarrett#38](https://github.com/TriTAG/jarrett/issues/38) | Hybrid multi-scale Road Topology, provenance lineage, and keyed topology cache | `ready-for-agent` | [#36](https://github.com/TriTAG/jarrett/issues/36), [#33](https://github.com/TriTAG/jarrett/issues/33) |
+| 7 | [TriTAG/jarrett#40](https://github.com/TriTAG/jarrett/issues/40) | Cross-zoom Corridor route ordering consistency | `ready-for-agent` | [#38](https://github.com/TriTAG/jarrett/issues/38) |
+| 8 | [TriTAG/jarrett#41](https://github.com/TriTAG/jarrett/issues/41) | Multi-scale Station Marker visibility, automatic Couplet Station Merge, and nested Station Thinning | `ready-for-agent` | [#34](https://github.com/TriTAG/jarrett/issues/34), [#38](https://github.com/TriTAG/jarrett/issues/38) |
+| 9 | [TriTAG/jarrett#42](https://github.com/TriTAG/jarrett/issues/42) | Station name labels and collision avoidance in MapLibre | `ready-for-agent` | [#35](https://github.com/TriTAG/jarrett/issues/35), [#37](https://github.com/TriTAG/jarrett/issues/37), [#41](https://github.com/TriTAG/jarrett/issues/41) |
+| 10 | [TriTAG/jarrett#39](https://github.com/TriTAG/jarrett/issues/39) | Route Shields along Corridors in MapLibre | `ready-for-agent` | [#34](https://github.com/TriTAG/jarrett/issues/34), [#35](https://github.com/TriTAG/jarrett/issues/35), [#37](https://github.com/TriTAG/jarrett/issues/37) |
+| 11 | [TriTAG/jarrett#43](https://github.com/TriTAG/jarrett/issues/43) | End-to-end GRT & Metrolinx multi-zoom validation, tuning, and documentation | `ready-for-human` | [#40](https://github.com/TriTAG/jarrett/issues/40), [#41](https://github.com/TriTAG/jarrett/issues/41), [#42](https://github.com/TriTAG/jarrett/issues/42), [#39](https://github.com/TriTAG/jarrett/issues/39) |
 
 ```mermaid
 flowchart LR
-    T1["1. nt: match provenance"] --> T1R["1-ref. Track nt prerequisite"]
-    T1R --> T6["6. Multi-scale topology & cache"]
-    T2["2. Schema, Route Groups, 512px"] --> T3["3. Scaled constants & audit"]
-    T2 --> T4["4. PMTiles & overlay spec"]
+    T1["nt#3: match provenance"] --> T1R["#36: Track nt#3"]
+    T1R --> T6["#38: Multi-scale topology & cache"]
+    T2["#33: Schema, Route Groups, 512px"] --> T3["#34: Scaled constants & audit"]
+    T2 --> T4["#35: PMTiles & overlay spec"]
     T2 --> T6
-    T4 --> T5["5. MapLibre viewer & composer"]
-    T6 --> T7["7. Cross-zoom ordering"]
-    T3 --> T8["8. Station Merge & Thinning"]
+    T4 --> T5["#37: MapLibre viewer & composer"]
+    T6 --> T7["#40: Cross-zoom ordering"]
+    T3 --> T8["#41: Station Merge & Thinning"]
     T6 --> T8
-    T4 --> T9["9. Station labels"]
+    T4 --> T9["#42: Station labels"]
     T5 --> T9
     T8 --> T9
-    T3 --> T10["10. Route Shields"]
+    T3 --> T10["#39: Route Shields"]
     T4 --> T10
     T5 --> T10
-    T7 --> T11["11. GRT/Metrolinx validation & docs"]
+    T7 --> T11["#43: GRT/Metrolinx validation & docs"]
     T8 --> T11
     T9 --> T11
     T10 --> T11
