@@ -162,6 +162,17 @@ def normalize_optional_text(value: object, field_name: str) -> str | None:
     return cleaned if cleaned else None
 
 
+def normalize_optional_zoom(value: object) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("zoom must be a finite number between 0 and 24, or null.")
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0 or val > 24.0:
+        raise ValueError("zoom must be a finite number between 0 and 24, or null.")
+    return val
+
+
 def normalize_comments(raw_comments: object, now_iso: str) -> list[dict[str, str]]:
     if raw_comments is None:
         return []
@@ -231,6 +242,8 @@ def load_issue_file(path: Path) -> dict[str, object] | None:
     raw.setdefault("geojson", None)
     raw.setdefault("description", "")
     raw.setdefault("bbox", None)
+    raw.setdefault("zoom", None)
+    raw.setdefault("band", None)
     raw.setdefault("comments", [])
     raw.setdefault("classification", None)
     raw.setdefault("github_issue", None)
@@ -357,6 +370,8 @@ def create_issue_record(
     )
 
     comments = normalize_comments(payload.get("comments"), now_iso)
+    zoom = normalize_optional_zoom(payload.get("zoom"))
+    band = normalize_optional_text(payload.get("band"), "band")
     classification = normalize_optional_text(payload.get("classification"), "classification")
     github_issue = normalize_optional_text(payload.get("github_issue"), "github_issue")
     status = normalize_status(payload.get("status"), default="new")
@@ -370,6 +385,8 @@ def create_issue_record(
         "geojson": geojson_val,
         "description": description,
         "bbox": bbox,
+        "zoom": zoom,
+        "band": band,
         "comments": comments,
         "classification": classification,
         "github_issue": github_issue,
@@ -416,6 +433,12 @@ def update_issue_record(
 
     if "bbox" in payload:
         record["bbox"] = normalize_bbox(payload["bbox"])
+
+    if "zoom" in payload:
+        record["zoom"] = normalize_optional_zoom(payload["zoom"])
+
+    if "band" in payload:
+        record["band"] = normalize_optional_text(payload["band"], "band")
 
     if "status" in payload:
         record["status"] = normalize_status(payload["status"])

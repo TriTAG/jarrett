@@ -639,6 +639,88 @@ class GeoJSONViewerServerTests(unittest.TestCase):
             urlopen(f"{missing_url}/api/pmtiles")
         self.assertEqual(ctx.exception.code, 404)
 
+    def test_issues_optional_zoom_and_band_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pmtiles_path = root / "network.pmtiles"
+            pmtiles_path.write_bytes(b"PMTiles\x03")
+            issues_dir = root / "map_issues"
+
+            legacy_file = issues_dir / "legacy-001.json"
+            issues_dir.mkdir(parents=True)
+            legacy_file.write_text(
+                json.dumps(
+                    {
+                        "id": "legacy-001",
+                        "description": "Legacy issue without zoom or band",
+                        "bbox": [-80.5, 43.4, -80.4, 43.5],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            base_url = self._start_server(pmtiles_path, issues_dir=issues_dir)
+
+            # Legacy record loads cleanly with zoom=None, band=None
+            status, legacy = self._json_request(f"{base_url}/api/issues/legacy-001")
+            self.assertEqual(status, 200)
+            self.assertIsNone(legacy["zoom"])
+            self.assertIsNone(legacy["band"])
+
+            # Create issue in PMTiles mode with zoom and band
+            status, created = self._json_request(
+                f"{base_url}/api/issues",
+                method="POST",
+                payload={
+                    "description": "Shield collision at regional zoom",
+                    "bbox": [-80.59, 43.46, -80.58, 43.47],
+                    "zoom": 11.5,
+                    "band": "regional",
+                },
+            )
+            self.assertEqual(status, 201)
+            self.assertEqual(created["map"], str(pmtiles_path.resolve()))
+            self.assertIsNone(created["geojson"])
+            self.assertEqual(created["zoom"], 11.5)
+            self.assertEqual(created["band"], "regional")
+
+            # PATCH updates and clears zoom/band
+            status, updated = self._json_request(
+                f"{base_url}/api/issues/{created['id']}",
+                method="PATCH",
+                payload={"zoom": 14, "band": "local"},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(updated["zoom"], 14.0)
+            self.assertIsInstance(updated["zoom"], float)
+            self.assertEqual(updated["band"], "local")
+
+            status, cleared = self._json_request(
+                f"{base_url}/api/issues/{created['id']}",
+                method="PATCH",
+                payload={"zoom": None, "band": "   "},
+            )
+            self.assertEqual(status, 200)
+            self.assertIsNone(cleared["zoom"])
+            self.assertIsNone(cleared["band"])
+
+            # Invalid zoom/band values return 400
+            for bad_patch in (
+                {"zoom": True},
+                {"zoom": "12"},
+                {"zoom": -1},
+                {"zoom": 25},
+                {"band": ["local"]},
+            ):
+                with self.subTest(bad_patch=bad_patch):
+                    with self.assertRaises(HTTPError) as ctx:
+                        self._json_request(
+                            f"{base_url}/api/issues/{created['id']}",
+                            method="PATCH",
+                            payload=bad_patch,
+                        )
+                    self.assertEqual(ctx.exception.code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()
