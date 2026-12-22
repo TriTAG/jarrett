@@ -463,3 +463,70 @@ def test_normalize_topology_keeps_physical_thresholds_fixed_at_z8():
         gr, rpaths, roundabouts=_roundabout_ring(0.0, 0.0, r=20.0), pixel_size=px_z8
     )
     assert 1 in ngr and 2 in ngr and 3 in ngr
+
+
+def test_coarse_pixel_size_still_collapses_parallel_transit_bypass():
+    """At coarse z8 pixel_size=222, bypass_min must remain <= bypass_max so collapses still run."""
+    g = nx.MultiDiGraph()
+    coords = {
+        1: (0.0, 0.0),
+        2: (0.0, 120.0),
+        3: (600.0, 120.0),
+        4: (600.0, 0.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(1, 4), (1, 2), (2, 3), (3, 4)]:
+        _add_bi_edge(g, coords, u, v)
+    paths = {
+        "solo": [(1, 4, 0)],
+        "bus_a": [(1, 2, 0), (2, 3, 0), (3, 4, 0)],
+        "bus_b": [(1, 2, 0), (2, 3, 0), (3, 4, 0)],
+    }
+    ng, npaths, lineage = normalize_topology(
+        g, paths, pixel_size=222.0, track_lineage=True
+    )
+    assert not ng.has_edge(1, 4), "600m bypass should collapse even at coarse pixel_size=222"
+    assert lineage.resolve((1, 4, 0))
+    assert npaths["solo"]
+
+
+def test_edge_lineage_reverse_index_matches_chained_rewrites_and_deletions():
+    lineage = EdgeLineage()
+    lineage.compose_step({(1, 2, 0): [((2, 3, 0), 1), ((3, 4, 0), -1)]})
+    lineage.compose_step({(2, 3, 0): [((5, 6, 0), -1)]})
+    lineage.compose_step({(3, 4, 0): []})
+    assert lineage.resolve((1, 2, 0)) == (((5, 6, 0), -1),)
+    assert lineage.resolve((2, 3, 0)) == (((5, 6, 0), -1),)
+    assert lineage.resolve((3, 4, 0)) == ()
+    # Re-referencing a deleted key must not resurrect it.
+    lineage.compose_step({(3, 4, 0): [((9, 9, 0), 1)]})
+    assert lineage.resolve((3, 4, 0)) == ()
+    # Independent edge untouched.
+    assert lineage.resolve((10, 11, 0)) is None
+
+
+def test_bypass_collapse_maps_to_empty_when_all_replacements_backtrack_cancel():
+    g = nx.MultiDiGraph()
+    coords = {
+        1: (0.0, 0.0),
+        2: (0.0, 20.0),
+        3: (100.0, 20.0),
+        4: (100.0, 0.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(1, 4), (1, 2), (2, 3), (3, 4)]:
+        _add_bi_edge(g, coords, u, v)
+    # solo runs 4->3->2->1 then immediately traverses bypass 1->4, so replacing 1->4
+    # with 1->2->3->4 cancels every replacement edge via backtracking.
+    paths = {
+        "solo": [(4, 3, 0), (3, 2, 0), (2, 1, 0), (1, 4, 0)],
+        "bus_a": [(1, 2, 0), (2, 3, 0), (3, 4, 0)],
+        "bus_b": [(1, 2, 0), (2, 3, 0), (3, 4, 0)],
+    }
+    lineage = EdgeLineage()
+    ng, npaths = collapseParallelTransitBypasses(g, paths, lineage=lineage)
+    assert not ng.has_edge(1, 4)
+    assert npaths["solo"] == []
+    assert lineage.resolve((1, 4, 0)) == ()
