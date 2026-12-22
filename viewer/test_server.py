@@ -520,6 +520,125 @@ class GeoJSONViewerServerTests(unittest.TestCase):
             self.assertEqual(target.path, (cfg_dir / "sample.geojson").resolve())
             self.assertIsNone(target.overlay_path)
 
+    def test_pmtiles_range_head_and_etag_304(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pmtiles_path = Path(td) / "archive.pmtiles"
+            payload = bytes(i % 256 for i in range(150_000))
+            pmtiles_path.write_bytes(payload)
+            base_url = self._start_server(pmtiles_path)
+            url = f"{base_url}/api/pmtiles"
+
+            # Full GET (no Range) -> 200 with streaming across chunk boundaries
+            with urlopen(url) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers["Content-Type"], "application/vnd.pmtiles")
+                self.assertEqual(resp.headers["Accept-Ranges"], "bytes")
+                self.assertEqual(int(resp.headers["Content-Length"]), len(payload))
+                self.assertEqual(resp.headers["Cache-Control"], "no-cache")
+                etag = resp.headers["ETag"]
+                self.assertTrue(etag)
+                self.assertTrue(resp.headers["Last-Modified"])
+                self.assertEqual(resp.read(), payload)
+
+            # Single range, clamped end, open-ended range, suffix range
+            cases = [
+                ("bytes=0-9", payload[0:10], f"bytes 0-9/{len(payload)}"),
+                ("bytes=70000-70049", payload[70000:70050], f"bytes 70000-70049/{len(payload)}"),
+                (
+                    f"bytes={len(payload) - 5}-999999",
+                    payload[-5:],
+                    f"bytes {len(payload) - 5}-{len(payload) - 1}/{len(payload)}",
+                ),
+                (
+                    f"bytes={len(payload) - 12}-",
+                    payload[-12:],
+                    f"bytes {len(payload) - 12}-{len(payload) - 1}/{len(payload)}",
+                ),
+                (
+                    "bytes=-16",
+                    payload[-16:],
+                    f"bytes {len(payload) - 16}-{len(payload) - 1}/{len(payload)}",
+                ),
+                (
+                    f"bytes=-{len(payload) + 50}",
+                    payload,
+                    f"bytes 0-{len(payload) - 1}/{len(payload)}",
+                ),
+            ]
+            for range_header, expected_body, expected_content_range in cases:
+                with self.subTest(range_header=range_header):
+                    req = Request(url, headers={"Range": range_header})
+                    with urlopen(req) as resp:
+                        self.assertEqual(resp.status, 206)
+                        self.assertEqual(resp.headers["Accept-Ranges"], "bytes")
+                        self.assertEqual(resp.headers["Content-Range"], expected_content_range)
+                        self.assertEqual(int(resp.headers["Content-Length"]), len(expected_body))
+                        self.assertEqual(resp.headers["ETag"], etag)
+                        self.assertEqual(resp.read(), expected_body)
+
+            # HEAD (full and ranged) returns identical headers with empty body
+            head_req = Request(url, method="HEAD")
+            with urlopen(head_req) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(int(resp.headers["Content-Length"]), len(payload))
+                self.assertEqual(resp.headers["Accept-Ranges"], "bytes")
+                self.assertEqual(resp.headers["ETag"], etag)
+                self.assertEqual(resp.read(), b"")
+
+            head_range_req = Request(url, headers={"Range": "bytes=10-29"}, method="HEAD")
+            with urlopen(head_range_req) as resp:
+                self.assertEqual(resp.status, 206)
+                self.assertEqual(int(resp.headers["Content-Length"]), 20)
+                self.assertEqual(resp.headers["Content-Range"], f"bytes 10-29/{len(payload)}")
+                self.assertEqual(resp.read(), b"")
+
+            # If-None-Match matching (exact, weak, list, *) -> 304; mismatch -> 200
+            for inm in (etag, f"W/{etag}", f'"other", {etag}', "*"):
+                with self.subTest(if_none_match=inm):
+                    with self.assertRaises(HTTPError) as ctx:
+                        urlopen(Request(url, headers={"If-None-Match": inm}))
+                    self.assertEqual(ctx.exception.code, 304)
+                    self.assertEqual(ctx.exception.headers["ETag"], etag)
+                    self.assertEqual(ctx.exception.read(), b"")
+
+            with urlopen(Request(url, headers={"If-None-Match": '"stale"'})) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read(), payload)
+
+            # Invalid / unsatisfiable ranges -> 416 with Content-Range: bytes */<size>
+            bad_ranges = (
+                f"bytes={len(payload)}-",
+                "bytes=20-10",
+                "bytes=-0",
+                "bytes=-",
+                "bytes=0-1, 3-4",
+                "items=0-5",
+            )
+            for bad_range in bad_ranges:
+                with self.subTest(bad_range=bad_range):
+                    with self.assertRaises(HTTPError) as ctx:
+                        urlopen(Request(url, headers={"Range": bad_range}))
+                    self.assertEqual(ctx.exception.code, 416)
+                    self.assertEqual(
+                        ctx.exception.headers["Content-Range"], f"bytes */{len(payload)}"
+                    )
+
+    def test_pmtiles_empty_and_missing_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            empty_path = Path(td) / "empty.pmtiles"
+            empty_path.write_bytes(b"")
+            base_url = self._start_server(empty_path)
+
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(Request(f"{base_url}/api/pmtiles", headers={"Range": "bytes=0-0"}))
+            self.assertEqual(ctx.exception.code, 416)
+            self.assertEqual(ctx.exception.headers["Content-Range"], "bytes */0")
+
+        missing_url = self._start_server(Path("/tmp/definitely_missing_viewer.pmtiles"))
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(f"{missing_url}/api/pmtiles")
+        self.assertEqual(ctx.exception.code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

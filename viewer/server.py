@@ -18,6 +18,7 @@ import webbrowser
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import formatdate
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -34,6 +35,8 @@ DEFAULT_DOTENV_PATHS = (VIEWER_DIR / ".env", REPO_ROOT / ".env")
 
 ISSUE_STATUSES = ("new", "classified", "in-progress", "in review", "accepted")
 ISSUE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+BYTE_RANGE_RE = re.compile(r"^bytes=\s*(\d*)-(\d*)$", re.IGNORECASE)
+STREAM_CHUNK_BYTES = 65_536
 MAX_JSON_BODY_BYTES = 1_048_576
 
 CARTO_STYLES = {
@@ -507,7 +510,8 @@ class GeoJSONViewerHandler(BaseHTTPRequestHandler):
             for key, value in extra_headers.items():
                 self.send_header(key, value)
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def _send_json(self, payload: dict, status: HTTPStatus = HTTPStatus.OK) -> None:
         body = json.dumps(payload).encode("utf-8")
@@ -757,6 +761,86 @@ class GeoJSONViewerHandler(BaseHTTPRequestHandler):
 
         self._send_bytes(data, "application/json; charset=utf-8")
 
+    def _serve_pmtiles(self) -> None:
+        path = self.server.pmtiles_path
+        if self.server.mode != "pmtiles" or path is None or not path.is_file():
+            self._send_json(
+                {"error": "PMTiles archive not available"},
+                status=HTTPStatus.NOT_FOUND,
+            )
+            return
+
+        try:
+            fp = path.open("rb")
+        except OSError as exc:
+            self._send_json(
+                {"error": f"Failed to open PMTiles archive: {exc}"},
+                status=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
+            return
+
+        with fp:
+            stat = os.fstat(fp.fileno())
+            file_size = stat.st_size
+            etag = compute_file_etag(stat)
+            common_headers = {
+                "Accept-Ranges": "bytes",
+                "ETag": etag,
+                "Last-Modified": formatdate(stat.st_mtime, usegmt=True),
+                "Cache-Control": "no-cache",
+            }
+
+            if_none_match = self.headers.get("If-None-Match")
+            if if_none_match and etag_matches(if_none_match, etag):
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                for key, value in common_headers.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                return
+
+            range_header = self.headers.get("Range")
+            if range_header is None:
+                status = HTTPStatus.OK
+                start = 0
+                length = file_size
+                extra_headers = common_headers
+            else:
+                parsed = parse_byte_range(range_header, file_size)
+                if parsed is None:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{file_size}")
+                    self.send_header("Content-Length", "0")
+                    for key, value in common_headers.items():
+                        self.send_header(key, value)
+                    self.end_headers()
+                    return
+                start, end = parsed
+                length = end - start + 1
+                status = HTTPStatus.PARTIAL_CONTENT
+                extra_headers = {
+                    **common_headers,
+                    "Content-Range": f"bytes {start}-{end}/{file_size}",
+                }
+
+            self.send_response(status)
+            self.send_header("Content-Type", "application/vnd.pmtiles")
+            self.send_header("Content-Length", str(length))
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+
+            if self.command == "HEAD" or length == 0:
+                return
+
+            fp.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = fp.read(min(STREAM_CHUNK_BYTES, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+
     def _serve_carto_tile(self, route: str) -> None:
         match = CARTO_TILE_RE.match(route)
         if not match:
@@ -813,6 +897,9 @@ class GeoJSONViewerHandler(BaseHTTPRequestHandler):
             cache_control="public, max-age=86400",
         )
 
+    def do_HEAD(self) -> None:  # noqa: N802
+        self.do_GET()
+
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         route = parsed.path
@@ -825,6 +912,8 @@ class GeoJSONViewerHandler(BaseHTTPRequestHandler):
             self._serve_meta()
         elif route == "/api/geojson":
             self._serve_geojson()
+        elif route == "/api/pmtiles":
+            self._serve_pmtiles()
         elif route == "/api/overlay":
             self._serve_overlay()
         elif route == "/api/issues":
@@ -873,6 +962,47 @@ class ViewerTarget:
 def compute_file_etag(stat: os.stat_result) -> str:
     """Return a strong ETag derived from file size and mtime in nanoseconds."""
     return f'"{stat.st_size:x}-{stat.st_mtime_ns:x}"'
+
+
+def _strip_weak_etag(tag: str) -> str:
+    cleaned = tag.strip()
+    if cleaned.startswith("W/"):
+        cleaned = cleaned[2:].strip()
+    return cleaned
+
+
+def etag_matches(if_none_match: str, etag: str) -> bool:
+    """Return True if *if_none_match* matches *etag* using RFC 9110 weak comparison."""
+    target = _strip_weak_etag(etag)
+    for candidate in if_none_match.split(","):
+        cleaned = candidate.strip()
+        if cleaned == "*" or _strip_weak_etag(cleaned) == target:
+            return True
+    return False
+
+
+def parse_byte_range(header: str, file_size: int) -> tuple[int, int] | None:
+    """Parse a single HTTP ``Range`` header into an inclusive ``(start, end)`` byte range."""
+    match = BYTE_RANGE_RE.match(header.strip())
+    if not match:
+        return None
+    start_s, end_s = match.groups()
+    if (not start_s and not end_s) or file_size <= 0:
+        return None
+    if not start_s:
+        suffix = int(end_s)
+        if suffix <= 0:
+            return None
+        return (max(0, file_size - suffix), file_size - 1)
+    start = int(start_s)
+    if start >= file_size:
+        return None
+    if not end_s:
+        return (start, file_size - 1)
+    end = int(end_s)
+    if start > end:
+        return None
+    return (start, min(end, file_size - 1))
 
 
 def resolve_geojson_path(raw_path: str) -> Path:
