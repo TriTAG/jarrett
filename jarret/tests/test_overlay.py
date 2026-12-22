@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import json
 
-from ..config import BandConfig, JarrettConfig, OverlayConfig, OutputConfig, parse_config
+from ..config import (
+    BandConfig,
+    JarrettConfig,
+    OutputConfig,
+    OverlayConfig,
+    parse_config,
+)
 from ..overlay import (
     DEFAULT_BASEMAP_URL,
     DEFAULT_GLYPHS_FALLBACK,
