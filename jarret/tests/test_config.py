@@ -15,11 +15,14 @@ from ..config import (
     OverlayConfig,
     PackagerConfig,
     RoundaboutFilter,
+    RouteShieldStyle,
     RouteStyleRule,
+    StationLabelStyle,
     TopologyConfig,
     load_config,
     parse_config,
 )
+from ..route_groups import RouteGroupConfig
 
 
 def test_parse_empty_config_uses_defaults():
@@ -274,3 +277,98 @@ def test_topology_dimensions_mutual_exclusion_and_legacy_floats():
     ml = load_config(repo_root / "examples" / "metrolinx.toml")
     assert type(ml.topology.thickness) is float
     assert ml.topology.thickness == 50.0
+
+
+def test_route_groups_station_label_shield_and_route_rule_groups():
+    cfg = parse_config(
+        {
+            "route_groups": {
+                "ion": {"routes": ["301", "302"]},
+                "rail": {"route_types": [2], "exclude_routes": ["UP"]},
+                "rapid": {"include": ["ion", "rail"], "exclude": []},
+            },
+            "stations": {
+                "routes": ["ion"],
+                "min_spacing": 48.0,
+                "priority": ["Central Station"],
+                "route_weights": {"rapid": 3.0},
+            },
+            "style": {
+                "station_label": {
+                    "strip_patterns": [r"\s+Station$"],
+                    "name_overrides": {"Central Station": "Central"},
+                    "font_size": 12.0,
+                    "hub_font_size": 14.0,
+                    "text_color": "0f172a",
+                    "halo_color": "#f8fafc",
+                    "halo_width": 2.0,
+                    "max_width": 12.0,
+                },
+                "route_shield": {
+                    "label_overrides": {"301": "ION"},
+                    "font_size": 9.5,
+                    "spacing": 250.0,
+                    "casing_color": "ffffff",
+                    "casing_width": 1.5,
+                    "padding": 2.5,
+                },
+                "route_rules": [
+                    {"groups": ["rapid"], "width_multiplier": 2.0},
+                    {"routes": ["7"], "color": "0070cc"},
+                    {"groups": ["ion"], "routes": ["301"], "width": 6.0},
+                ],
+            },
+        }
+    )
+    assert cfg.route_groups == {
+        "ion": RouteGroupConfig(routes=("301", "302")),
+        "rail": RouteGroupConfig(route_types=(2,), exclude_routes=("UP",)),
+        "rapid": RouteGroupConfig(include=("ion", "rail")),
+    }
+    assert cfg.stations.min_spacing == 48.0
+    assert cfg.stations.priority == ("Central Station",)
+    assert cfg.stations.route_weights == {"rapid": 3.0}
+    assert cfg.style.station_label == StationLabelStyle(
+        strip_patterns=(r"\s+Station$",),
+        name_overrides={"Central Station": "Central"},
+        font_size=12.0,
+        hub_font_size=14.0,
+        text_color="#0f172a",
+        halo_color="#f8fafc",
+        halo_width=2.0,
+        max_width=12.0,
+    )
+    assert cfg.style.route_shield == RouteShieldStyle(
+        label_overrides={"301": "ION"},
+        font_size=9.5,
+        spacing=250.0,
+        casing_color="#ffffff",
+        casing_width=1.5,
+        padding=2.5,
+    )
+    assert cfg.style.route_rules == (
+        RouteStyleRule(groups=("rapid",), width_multiplier=2.0),
+        RouteStyleRule(routes=("7",), color="0070cc"),
+        RouteStyleRule(groups=("ion",), routes=("301",), width=6.0),
+    )
+
+    with pytest.raises(ConfigError, match="Cannot redefine reserved"):
+        parse_config({"route_groups": {"all": {"routes": ["1"]}}})
+    with pytest.raises(ConfigError, match="positive selector"):
+        parse_config({"route_groups": {"bad": {"exclude_routes": ["1"]}}})
+    with pytest.raises(ConfigError, match="cycle"):
+        parse_config(
+            {"route_groups": {"a": {"include": ["b"]}, "b": {"include": ["a"]}}}
+        )
+    with pytest.raises(ConfigError, match="Invalid regex"):
+        parse_config({"style": {"station_label": {"strip_patterns": ["["]}}})
+    with pytest.raises(ConfigError, match="non-empty list"):
+        parse_config({"style": {"route_rules": [{"groups": [], "width": 5.0}]}})
+    with pytest.raises(ConfigError, match="groups"):
+        parse_config({"style": {"route_rules": [{"width": 5.0}]}})
+    with pytest.raises(ConfigError, match="Unknown Route Group"):
+        parse_config({"style": {"route_rules": [{"groups": ["nope"], "width": 5.0}]}})
+    with pytest.raises(ConfigError, match="Unknown Route Group"):
+        parse_config({"stations": {"route_weights": {"nope": 2.0}}})
+    with pytest.raises(ConfigError, match="Unknown Route Group"):
+        parse_config({"route_groups": {}, "stations": {"routes": ["nope"]}})

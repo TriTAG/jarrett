@@ -10,7 +10,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .route_groups import match_route_pattern, validate_route_pattern
+from .route_groups import (
+    ALL_ROUTES_GROUP,
+    RouteGroupConfig,
+    match_route_pattern,
+    validate_route_groups,
+    validate_route_pattern,
+)
 
 DEFAULT_CONFIG_FILENAME = "jarrett.toml"
 DEFAULT_STATION_DIR_PATTERN = (
@@ -114,6 +120,28 @@ def _expect_int_tuple(value: object, name: str) -> tuple[int, ...]:
     ):
         raise ConfigError(f"Expected a list of integers for {name}")
     return tuple(value)
+
+
+def _expect_str_dict(value: object, name: str) -> dict[str, str]:
+    table = _expect_table(value, name)
+    if not all(isinstance(k, str) for k in table):
+        raise ConfigError(f"Expected string keys in {name}")
+    return {k: _expect_str(v, f"{name}.{k}") for k, v in table.items()}
+
+
+def _expect_float_dict(value: object, name: str) -> dict[str, float]:
+    table = _expect_table(value, name)
+    if not all(isinstance(k, str) for k in table):
+        raise ConfigError(f"Expected string keys in {name}")
+    return {k: _expect_nonneg_float(v, f"{name}.{k}") for k, v in table.items()}
+
+
+def _validate_regex(pattern: str, name: str) -> str:
+    try:
+        re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        raise ConfigError(f"Invalid regex in {name}: {exc}") from exc
+    return pattern
 
 
 def _normalize_hex_bare(value: object, name: str) -> str:
@@ -264,7 +292,7 @@ class GraphConfig:
 
 @dataclass(frozen=True)
 class StationsConfig:
-    """Station Catalog selection and placement options."""
+    """Station Catalog selection, placement, and Station Thinning options."""
 
     routes: tuple[str, ...] = ()
     extra: tuple[str, ...] = ()
@@ -272,6 +300,9 @@ class StationsConfig:
     along_route: tuple[str, ...] = ()
     directional_suffix_pattern: str = DEFAULT_STATION_DIR_PATTERN
     connecting_bus_suffix_pattern: str = DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN
+    min_spacing: float | None = None
+    priority: tuple[str, ...] = ()
+    route_weights: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -286,13 +317,40 @@ class StationMarkerStyle:
 
 
 @dataclass(frozen=True)
+class StationLabelStyle:
+    """Label formatting and provisional MapLibre typography settings."""
+
+    strip_patterns: tuple[str, ...] = ()
+    name_overrides: Mapping[str, str] = field(default_factory=dict)
+    font_size: float = 11.0
+    hub_font_size: float = 13.0
+    text_color: str = "#1e293b"
+    halo_color: str = "#ffffff"
+    halo_width: float = 1.5
+    max_width: float = 10.0
+
+
+@dataclass(frozen=True)
+class RouteShieldStyle:
+    """Route Shield text overrides and provisional MapLibre styling settings."""
+
+    label_overrides: Mapping[str, str] = field(default_factory=dict)
+    font_size: float = 10.0
+    spacing: float = 300.0
+    casing_color: str = "#ffffff"
+    casing_width: float = 1.0
+    padding: float = 2.0
+
+
+@dataclass(frozen=True)
 class RouteStyleRule:
-    """A declarative Route Style Rule matching routes by ID/range and/or GTFS route_type.
+    """A declarative Route Style Rule matching Route Groups (or legacy inline predicates).
 
     See https://gtfs.org/documentation/schedule/reference/#routestxt for standard
     GTFS ``route_type`` values (e.g. 0=Tram/Light rail, 1=Subway, 2=Rail, 3=Bus).
     """
 
+    groups: tuple[str, ...] = ()
     routes: tuple[str, ...] = ()
     route_types: tuple[int, ...] = ()
     width: float | None = None
@@ -304,7 +362,7 @@ class RouteStyleRule:
         route_identifiers: Sequence[str],
         route_type: int | None = None,
     ) -> bool:
-        """Return True if all configured predicates on this rule match the route."""
+        """Return True if all configured legacy inline predicates match the route."""
         if self.routes:
             if not any(
                 match_route_pattern(ident, pat)
@@ -320,7 +378,7 @@ class RouteStyleRule:
 
 @dataclass(frozen=True)
 class StyleConfig:
-    """Visual layout, stroke styling, Station Marker styling, and Route Style Rules."""
+    """Visual layout, stroke styling, Station Marker/Label/Shield styling, and Route Style Rules."""
 
     thickness: float = 3.0
     spacing: float = 1.0
@@ -329,6 +387,8 @@ class StyleConfig:
     zoom: int = 15
     fallback_color: str = "666666"
     station_marker: StationMarkerStyle = field(default_factory=StationMarkerStyle)
+    station_label: StationLabelStyle = field(default_factory=StationLabelStyle)
+    route_shield: RouteShieldStyle = field(default_factory=RouteShieldStyle)
     route_rules: tuple[RouteStyleRule, ...] = ()
 
 
@@ -339,6 +399,7 @@ class JarrettConfig:
     inputs: InputsConfig = field(default_factory=InputsConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
     cache: CacheConfig = field(default_factory=CacheConfig)
+    route_groups: Mapping[str, RouteGroupConfig] = field(default_factory=dict)
     topology: TopologyConfig = field(default_factory=TopologyConfig)
     graph: GraphConfig = field(default_factory=GraphConfig)
     stations: StationsConfig = field(default_factory=StationsConfig)
@@ -490,6 +551,39 @@ def _parse_cache(raw: Mapping[str, object], base_dir: Path | None) -> CacheConfi
     )
 
 
+def _parse_route_groups(raw: Mapping[str, object]) -> dict[str, RouteGroupConfig]:
+    groups: dict[str, RouteGroupConfig] = {}
+    for name, value in raw.items():
+        if not isinstance(name, str):
+            raise ConfigError("Route Group names under [route_groups] must be strings")
+        section = f"[route_groups.{name}]"
+        table = _expect_table(value, section)
+        _check_keys(
+            table,
+            {
+                "routes",
+                "route_types",
+                "include",
+                "exclude",
+                "exclude_routes",
+                "exclude_route_types",
+            },
+            section,
+        )
+        groups[name] = RouteGroupConfig(
+            routes=_expect_str_tuple(table.get("routes", []), f"{section}.routes"),
+            route_types=_expect_int_tuple(table.get("route_types", []), f"{section}.route_types"),
+            include=_expect_str_tuple(table.get("include", []), f"{section}.include"),
+            exclude=_expect_str_tuple(table.get("exclude", []), f"{section}.exclude"),
+            exclude_routes=_expect_str_tuple(table.get("exclude_routes", []), f"{section}.exclude_routes"),
+            exclude_route_types=_expect_int_tuple(
+                table.get("exclude_route_types", []), f"{section}.exclude_route_types"
+            ),
+        )
+    validate_route_groups(groups)
+    return groups
+
+
 def _parse_dim_value(value: object, name: str, key: str) -> float:
     return (
         _expect_nonneg_float(value, name)
@@ -555,15 +649,6 @@ def _parse_graph(raw: Mapping[str, object]) -> GraphConfig:
     return GraphConfig(manual_interlines=tuple(pairs))
 
 
-def _expect_station_regex(raw: Mapping[str, object], key: str, default: str) -> str:
-    pattern = _expect_str(raw.get(key, default), f"stations.{key}")
-    try:
-        re.compile(pattern, re.IGNORECASE)
-    except re.error as exc:
-        raise ConfigError(f"Invalid regex in stations.{key}: {exc}") from exc
-    return pattern
-
-
 def _parse_stations(raw: Mapping[str, object]) -> StationsConfig:
     _check_keys(
         raw,
@@ -574,24 +659,44 @@ def _parse_stations(raw: Mapping[str, object]) -> StationsConfig:
             "along_route",
             "directional_suffix_pattern",
             "connecting_bus_suffix_pattern",
+            "min_spacing",
+            "priority",
+            "route_weights",
         },
         "[stations]",
     )
-    dir_pattern = _expect_station_regex(
-        raw, "directional_suffix_pattern", DEFAULT_STATION_DIR_PATTERN
+    dir_pattern = _validate_regex(
+        _expect_str(
+            raw.get("directional_suffix_pattern", DEFAULT_STATION_DIR_PATTERN),
+            "stations.directional_suffix_pattern",
+        ),
+        "stations.directional_suffix_pattern",
     )
-    bus_pattern = _expect_station_regex(
-        raw, "connecting_bus_suffix_pattern", DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN
+    bus_pattern = _validate_regex(
+        _expect_str(
+            raw.get("connecting_bus_suffix_pattern", DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN),
+            "stations.connecting_bus_suffix_pattern",
+        ),
+        "stations.connecting_bus_suffix_pattern",
     )
     return StationsConfig(
         routes=_expect_str_tuple(raw.get("routes", []), "stations.routes"),
         extra=_expect_str_tuple(raw.get("extra", []), "stations.extra"),
         circular=_expect_str_tuple(raw.get("circular", []), "stations.circular"),
-        along_route=_expect_str_tuple(
-            raw.get("along_route", []), "stations.along_route"
-        ),
+        along_route=_expect_str_tuple(raw.get("along_route", []), "stations.along_route"),
         directional_suffix_pattern=dir_pattern,
         connecting_bus_suffix_pattern=bus_pattern,
+        min_spacing=(
+            _expect_positive_float(raw["min_spacing"], "stations.min_spacing")
+            if "min_spacing" in raw
+            else None
+        ),
+        priority=_expect_str_tuple(raw.get("priority", []), "stations.priority"),
+        route_weights=(
+            _expect_float_dict(raw["route_weights"], "stations.route_weights")
+            if "route_weights" in raw
+            else {}
+        ),
     )
 
 
@@ -605,18 +710,73 @@ def _parse_station_marker_style(raw: Mapping[str, object]) -> StationMarkerStyle
         stroke_color=_normalize_hex_hash(
             raw.get("stroke_color", "#1e293b"), "style.station_marker.stroke_color"
         ),
-        stroke_width=_expect_float(
+        stroke_width=_expect_nonneg_float(
             raw.get("stroke_width", 2.0), "style.station_marker.stroke_width"
         ),
-        stroke_opacity=_expect_float(
+        stroke_opacity=_expect_nonneg_float(
             raw.get("stroke_opacity", 1.0), "style.station_marker.stroke_opacity"
         ),
         fill_color=_normalize_hex_hash(
             raw.get("fill_color", "#ffffff"), "style.station_marker.fill_color"
         ),
-        fill_opacity=_expect_float(
+        fill_opacity=_expect_nonneg_float(
             raw.get("fill_opacity", 1.0), "style.station_marker.fill_opacity"
         ),
+    )
+
+
+def _parse_station_label_style(raw: Mapping[str, object]) -> StationLabelStyle:
+    sec = "style.station_label"
+    _check_keys(
+        raw,
+        {
+            "strip_patterns",
+            "name_overrides",
+            "font_size",
+            "hub_font_size",
+            "text_color",
+            "halo_color",
+            "halo_width",
+            "max_width",
+        },
+        f"[{sec}]",
+    )
+    patterns = tuple(
+        _validate_regex(pat, f"{sec}.strip_patterns[{idx}]")
+        for idx, pat in enumerate(
+            _expect_str_tuple(raw.get("strip_patterns", []), f"{sec}.strip_patterns")
+        )
+    )
+    return StationLabelStyle(
+        strip_patterns=patterns,
+        name_overrides=_expect_str_dict(raw["name_overrides"], f"{sec}.name_overrides")
+        if "name_overrides" in raw
+        else {},
+        font_size=_expect_positive_float(raw.get("font_size", 11.0), f"{sec}.font_size"),
+        hub_font_size=_expect_positive_float(raw.get("hub_font_size", 13.0), f"{sec}.hub_font_size"),
+        text_color=_normalize_hex_hash(raw.get("text_color", "#1e293b"), f"{sec}.text_color"),
+        halo_color=_normalize_hex_hash(raw.get("halo_color", "#ffffff"), f"{sec}.halo_color"),
+        halo_width=_expect_nonneg_float(raw.get("halo_width", 1.5), f"{sec}.halo_width"),
+        max_width=_expect_positive_float(raw.get("max_width", 10.0), f"{sec}.max_width"),
+    )
+
+
+def _parse_route_shield_style(raw: Mapping[str, object]) -> RouteShieldStyle:
+    sec = "style.route_shield"
+    _check_keys(
+        raw,
+        {"label_overrides", "font_size", "spacing", "casing_color", "casing_width", "padding"},
+        f"[{sec}]",
+    )
+    return RouteShieldStyle(
+        label_overrides=_expect_str_dict(raw["label_overrides"], f"{sec}.label_overrides")
+        if "label_overrides" in raw
+        else {},
+        font_size=_expect_positive_float(raw.get("font_size", 10.0), f"{sec}.font_size"),
+        spacing=_expect_positive_float(raw.get("spacing", 300.0), f"{sec}.spacing"),
+        casing_color=_normalize_hex_hash(raw.get("casing_color", "#ffffff"), f"{sec}.casing_color"),
+        casing_width=_expect_nonneg_float(raw.get("casing_width", 1.0), f"{sec}.casing_width"),
+        padding=_expect_nonneg_float(raw.get("padding", 2.0), f"{sec}.padding"),
     )
 
 
@@ -625,22 +785,24 @@ def _parse_route_rule(raw: object, idx: int) -> RouteStyleRule:
     table = _expect_table(raw, section)
     _check_keys(
         table,
-        {"routes", "route_types", "width", "width_multiplier", "color"},
+        {"groups", "routes", "route_types", "width", "width_multiplier", "color"},
         section,
     )
+    has_groups = "groups" in table
+    groups = _expect_str_tuple(table["groups"], f"{section}.groups") if has_groups else ()
+    if has_groups and not groups:
+        raise ConfigError(f"{section}.groups must be a non-empty list of Route Group names")
     routes = _expect_str_tuple(table.get("routes", []), f"{section}.routes")
     for pat in routes:
         validate_route_pattern(pat, f"{section}.routes")
-    route_types = _expect_int_tuple(
-        table.get("route_types", []), f"{section}.route_types"
-    )
-    width = (
-        _expect_float(table["width"], f"{section}.width")
-        if "width" in table
-        else None
-    )
+    route_types = _expect_int_tuple(table.get("route_types", []), f"{section}.route_types")
+    if not has_groups and "routes" not in table and "route_types" not in table:
+        raise ConfigError(
+            f"{section} must specify 'groups' (or legacy 'routes'/'route_types')"
+        )
+    width = _expect_positive_float(table["width"], f"{section}.width") if "width" in table else None
     width_multiplier = (
-        _expect_float(table["width_multiplier"], f"{section}.width_multiplier")
+        _expect_positive_float(table["width_multiplier"], f"{section}.width_multiplier")
         if "width_multiplier" in table
         else None
     )
@@ -648,20 +810,13 @@ def _parse_route_rule(raw: object, idx: int) -> RouteStyleRule:
         raise ConfigError(
             f"{section} cannot specify both 'width' and 'width_multiplier'"
         )
-    if width is not None and width <= 0:
-        raise ConfigError(f"{section}.width must be positive")
-    if width_multiplier is not None and width_multiplier <= 0:
-        raise ConfigError(f"{section}.width_multiplier must be positive")
-    color = (
-        _normalize_hex_bare(table["color"], f"{section}.color")
-        if "color" in table
-        else None
-    )
+    color = _normalize_hex_bare(table["color"], f"{section}.color") if "color" in table else None
     if width is None and width_multiplier is None and color is None:
         raise ConfigError(
             f"{section} must set at least one of 'width', 'width_multiplier', or 'color'"
         )
     return RouteStyleRule(
+        groups=groups,
         routes=routes,
         route_types=route_types,
         width=width,
@@ -681,31 +836,41 @@ def _parse_style(raw: Mapping[str, object]) -> StyleConfig:
             "zoom",
             "fallback_color",
             "station_marker",
+            "station_label",
+            "route_shield",
             "route_rules",
         },
         "[style]",
     )
     station_marker = (
-        _parse_station_marker_style(
-            _expect_table(raw["station_marker"], "[style.station_marker]")
-        )
+        _parse_station_marker_style(_expect_table(raw["station_marker"], "[style.station_marker]"))
         if "station_marker" in raw
         else StationMarkerStyle()
+    )
+    station_label = (
+        _parse_station_label_style(_expect_table(raw["station_label"], "[style.station_label]"))
+        if "station_label" in raw
+        else StationLabelStyle()
+    )
+    route_shield = (
+        _parse_route_shield_style(_expect_table(raw["route_shield"], "[style.route_shield]"))
+        if "route_shield" in raw
+        else RouteShieldStyle()
     )
     rules_raw = raw.get("route_rules", [])
     if not isinstance(rules_raw, list):
         raise ConfigError("Expected a list of tables for [[style.route_rules]]")
     route_rules = tuple(_parse_route_rule(r, i) for i, r in enumerate(rules_raw))
     return StyleConfig(
-        thickness=_expect_float(raw.get("thickness", 3.0), "style.thickness"),
-        spacing=_expect_float(raw.get("spacing", 1.0), "style.spacing"),
-        min_radius=_expect_float(raw.get("min_radius", 10.0), "style.min_radius"),
-        max_angle=_expect_float(raw.get("max_angle", 20.0), "style.max_angle"),
+        thickness=_expect_positive_float(raw.get("thickness", 3.0), "style.thickness"),
+        spacing=_expect_nonneg_float(raw.get("spacing", 1.0), "style.spacing"),
+        min_radius=_expect_nonneg_float(raw.get("min_radius", 10.0), "style.min_radius"),
+        max_angle=_expect_positive_float(raw.get("max_angle", 20.0), "style.max_angle"),
         zoom=_expect_int(raw.get("zoom", 15), "style.zoom"),
-        fallback_color=_normalize_hex_bare(
-            raw.get("fallback_color", "666666"), "style.fallback_color"
-        ),
+        fallback_color=_normalize_hex_bare(raw.get("fallback_color", "666666"), "style.fallback_color"),
         station_marker=station_marker,
+        station_label=station_label,
+        route_shield=route_shield,
         route_rules=route_rules,
     )
 
@@ -732,6 +897,31 @@ def _has_legacy_config_markers(data: Mapping[str, object]) -> bool:
     return False
 
 
+def _check_group_refs(
+    refs: tuple[str, ...] | Mapping[str, float],
+    known_groups: set[str],
+    context: str,
+) -> None:
+    for ref in refs:
+        if ref not in known_groups:
+            raise ConfigError(f"Unknown Route Group {ref!r} in {context}")
+
+
+def _validate_consumer_group_refs(
+    route_groups: Mapping[str, RouteGroupConfig],
+    style: StyleConfig,
+    stations: StationsConfig,
+    *,
+    validate_station_routes: bool,
+) -> None:
+    known = {ALL_ROUTES_GROUP, *route_groups.keys()}
+    for idx, rule in enumerate(style.route_rules):
+        _check_group_refs(rule.groups, known, f"style.route_rules[{idx}].groups")
+    if validate_station_routes:
+        _check_group_refs(stations.routes, known, "stations.routes")
+    _check_group_refs(stations.route_weights, known, "stations.route_weights")
+
+
 def parse_config(
     data: Mapping[str, object],
     base_dir: Path | None = None,
@@ -739,21 +929,44 @@ def parse_config(
     """Validate a parsed TOML mapping and return a :class:`JarrettConfig`."""
     _check_keys(
         data,
-        {"inputs", "output", "cache", "topology", "graph", "stations", "style"},
+        {"inputs", "output", "cache", "route_groups", "topology", "graph", "stations", "style"},
         "top-level config",
     )
     raw_topology = _expect_table(data.get("topology", {}), "[topology]")
+    raw_stations = _expect_table(data.get("stations", {}), "[stations]")
+    raw_style = _expect_table(data.get("style", {}), "[style]")
     legacy_topology = _has_legacy_config_markers(data) and not any(
         isinstance(k, str) and k.endswith("_m") for k in raw_topology
     )
+    inputs = _parse_inputs(_expect_table(data.get("inputs", {}), "[inputs]"), base_dir)
+    output = _parse_output(_expect_table(data.get("output", {}), "[output]"), base_dir)
+    cache = _parse_cache(_expect_table(data.get("cache", {}), "[cache]"), base_dir)
+    route_groups = _parse_route_groups(
+        _expect_table(data.get("route_groups", {}), "[route_groups]")
+    )
+    topology = _parse_topology(raw_topology, legacy_floats=legacy_topology)
+    graph = _parse_graph(_expect_table(data.get("graph", {}), "[graph]"))
+    stations = _parse_stations(raw_stations)
+    style = _parse_style(raw_style)
+    # Expand-step compatibility: legacy TOML files (e.g. jarrett.toml) pass raw
+    # route IDs in stations.routes without declaring Route Groups.
+    validate_station_routes = (
+        "route_groups" in data
+        or "route_weights" in raw_stations
+        or any(bool(rule.groups) for rule in style.route_rules)
+    )
+    _validate_consumer_group_refs(
+        route_groups, style, stations, validate_station_routes=validate_station_routes
+    )
     return JarrettConfig(
-        inputs=_parse_inputs(_expect_table(data.get("inputs", {}), "[inputs]"), base_dir),
-        output=_parse_output(_expect_table(data.get("output", {}), "[output]"), base_dir),
-        cache=_parse_cache(_expect_table(data.get("cache", {}), "[cache]"), base_dir),
-        topology=_parse_topology(raw_topology, legacy_floats=legacy_topology),
-        graph=_parse_graph(_expect_table(data.get("graph", {}), "[graph]")),
-        stations=_parse_stations(_expect_table(data.get("stations", {}), "[stations]")),
-        style=_parse_style(_expect_table(data.get("style", {}), "[style]")),
+        inputs=inputs,
+        output=output,
+        cache=cache,
+        route_groups=route_groups,
+        topology=topology,
+        graph=graph,
+        stations=stations,
+        style=style,
     )
 
 
