@@ -9,6 +9,7 @@ from .gtfs import (
     get_stop_bounding_box,
     resolve_route_ids,
 )
+from .route_groups import ResolvedRouteGroups
 from .scene import (
     MapScene,
     build_scene,
@@ -19,10 +20,11 @@ from .util import utm_projector_for_schedule as make_utm_projector
 
 
 class SimpleMap():
-    def __init__(self, transitGraph, thickness=3, spacing=1, minRadius=10,
-                 zoom=15, maxAngle=20., stationRoutes=None, circularStations=None,
+    def __init__(self, transitGraph, thickness=3, spacing=1, minRadius=3.0,
+                 reference_zoom=14.0, maxAngle=20., stationRoutes=None, circularStations=None,
                  alongRouteStations=None, extraStations=None, style=None,
-                 directionalSuffixPattern=None, stations: StationsConfig | None = None):
+                 directionalSuffixPattern=None, stations: StationsConfig | None = None,
+                 route_groups: ResolvedRouteGroups | None = None):
         self.graph = transitGraph.clone_graph()
         self.schedule = transitGraph.schedule
         if style is None:
@@ -31,9 +33,9 @@ class SimpleMap():
                 spacing=spacing,
                 min_radius=minRadius,
                 max_angle=maxAngle,
-                zoom=zoom,
             )
         self.style = style
+        self.reference_zoom = float(reference_zoom)
         if stations is None:
             stations = StationsConfig(
                 routes=tuple(str(r) for r in stationRoutes) if stationRoutes else (),
@@ -76,7 +78,13 @@ class SimpleMap():
         )
         bb = get_stop_bounding_box(self.schedule)
         latitude = (bb[0] + bb[2]) / 2.0
-        self.config = LayoutConfig.from_style(style, route_meta, latitude)
+        self.config = LayoutConfig.from_style(
+            style,
+            route_meta,
+            latitude,
+            reference_zoom=self.reference_zoom,
+            route_groups=route_groups,
+        )
         self.route_colors = self.config.route_colors
         self.pixelSize = self.config.pixel_size
         self.thickness = self.config.thickness

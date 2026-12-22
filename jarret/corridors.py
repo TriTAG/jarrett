@@ -12,6 +12,7 @@ from shapely.geometry import LineString, Point
 
 from .config import StationMarkerStyle, StyleConfig
 from .graph import junction_route_pairs
+from .route_groups import ResolvedRouteGroups
 from .util import firstNode, fullEdge, getDirection
 from .util import tangent_at_dist as _tangent_at_dist
 
@@ -19,30 +20,30 @@ from .util import tangent_at_dist as _tangent_at_dist
 def resolve_route_styles(
     route_metadata: Mapping[str, Mapping[str, object]],
     style: StyleConfig,
+    *,
+    route_groups: ResolvedRouteGroups | None = None,
 ) -> tuple[dict[str, float], dict[str, str]]:
     """Evaluate cascading Route Style Rules for every route in *route_metadata*.
 
     Returns ``(route_widths, route_colors)`` keyed by ``route_id`` (colors without leading ``#``).
     Rules are applied in order on top of base defaults (last-match-wins per property).
     """
+    groups = (
+        ResolvedRouteGroups.from_metadata({}, route_metadata)
+        if route_groups is None
+        else route_groups
+    )
+    rule_members = [(rule, groups.members(rule.groups)) for rule in style.route_rules]
+
     widths: dict[str, float] = {}
     colors: dict[str, str] = {}
     for route_id, info in route_metadata.items():
-        identifiers: list[str] = []
-        short_name = info.get("route_short_name")
-        if short_name is not None:
-            identifiers.append(str(short_name))
-        if route_id not in identifiers:
-            identifiers.append(route_id)
-        route_type = info.get("route_type")
-        route_type_int = route_type if isinstance(route_type, int) else None
-
         width = float(style.thickness)
         gtfs_color = info.get("route_color")
         color = str(gtfs_color) if gtfs_color else style.fallback_color
 
-        for rule in style.route_rules:
-            if rule.matches(identifiers, route_type=route_type_int):
+        for rule, members in rule_members:
+            if route_id in members:
                 if rule.width is not None:
                     width = float(rule.width)
                 elif rule.width_multiplier is not None:
@@ -57,7 +58,7 @@ def resolve_route_styles(
 
 def pixel_size_for_zoom(latitude: float, reference_zoom: float) -> float:
     """Return ground metres per 512 px tile pixel at *latitude* and *reference_zoom*."""
-    return 156543.03392 * math.cos(math.radians(latitude)) / (2.0 ** reference_zoom)
+    return 78271.516964 * math.cos(math.radians(latitude)) / (2.0 ** reference_zoom)
 
 
 @dataclass(frozen=True)
@@ -81,16 +82,19 @@ class LayoutConfig:
         route_metadata: Mapping[str, Mapping[str, object]],
         latitude: float,
         *,
-        reference_zoom: float | None = None,
+        reference_zoom: float = 14.0,
+        route_groups: ResolvedRouteGroups | None = None,
     ) -> "LayoutConfig":
         """Resolve *style* and *route_metadata* into ground-metre layout parameters."""
-        zoom = style.zoom if reference_zoom is None else reference_zoom
-        route_widths, route_colors = resolve_route_styles(route_metadata, style)
+        pixel_size = pixel_size_for_zoom(latitude, reference_zoom)
+        route_widths, route_colors = resolve_route_styles(
+            route_metadata, style, route_groups=route_groups
+        )
         return cls(
             thickness=style.thickness,
             spacing=style.spacing,
-            pixel_size=pixel_size_for_zoom(latitude, zoom),
-            min_radius=style.min_radius,
+            pixel_size=pixel_size,
+            min_radius=style.min_radius * pixel_size,
             max_angle=math.radians(style.max_angle),
             route_widths=route_widths,
             route_colors=route_colors,

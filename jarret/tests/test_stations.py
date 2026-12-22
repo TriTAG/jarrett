@@ -14,6 +14,7 @@ from ..config import RouteStyleRule, StationsConfig, StyleConfig, load_config
 from ..corridors import LayoutConfig
 from ..graph import TransitGraph
 from ..gtfs import get_parent_stations
+from ..route_groups import ResolvedRouteGroups, RouteGroupConfig
 from ..scene import build_scene
 from ..stations import (
     StationCatalog,
@@ -254,10 +255,16 @@ def test_single_route_station_renders_circular_marker():
     )
 
     tg = TransitGraph(G, paths, feed)
-    grt_style = StyleConfig(
-        route_rules=(RouteStyleRule(routes=("301",), width_multiplier=2.0),)
+    groups = ResolvedRouteGroups.from_metadata(
+        {"ion": RouteGroupConfig(routes=("301",))},
+        {"301": {"route_id": "301", "route_short_name": "301", "route_type": 0}},
     )
-    scene = SimpleMap(tg, stationRoutes=["301"], style=grt_style).build_scene()
+    grt_style = StyleConfig(
+        route_rules=(RouteStyleRule(groups=("ion",), width_multiplier=2.0),)
+    )
+    scene = SimpleMap(
+        tg, stationRoutes=["301"], style=grt_style, route_groups=groups
+    ).build_scene()
     assert len(scene.stations) == 1
     minx, miny, maxx, maxy = scene.stations[0].polygon.bounds
     # Single-line station should be circular (x-span ~= y-span)
@@ -387,10 +394,16 @@ def test_single_route_spur_promotes_to_adjacent_corridor_at_corner():
     )
 
     tg = TransitGraph(G, paths, feed)
-    grt_style = StyleConfig(
-        route_rules=(RouteStyleRule(routes=("301",), width_multiplier=2.0),)
+    groups = ResolvedRouteGroups.from_metadata(
+        {"ion": RouteGroupConfig(routes=("301",))},
+        {"301": {"route_id": "301", "route_short_name": "301", "route_type": 0}},
     )
-    scene = SimpleMap(tg, stationRoutes=["301"], style=grt_style).build_scene()
+    grt_style = StyleConfig(
+        route_rules=(RouteStyleRule(groups=("ion",), width_multiplier=2.0),)
+    )
+    scene = SimpleMap(
+        tg, stationRoutes=["301"], style=grt_style, route_groups=groups
+    ).build_scene()
     assert len(scene.stations) == 1
     st = scene.stations[0]
     assert set(st.routes) == {"16", "301", "7"}
@@ -476,10 +489,16 @@ def test_same_name_gtfs_bus_stops_bridge_separated_bus_corridor():
     )
 
     tg = TransitGraph(G, paths, feed)
-    grt_style = StyleConfig(
-        route_rules=(RouteStyleRule(routes=("301",), width_multiplier=2.0),)
+    groups = ResolvedRouteGroups.from_metadata(
+        {"ion": RouteGroupConfig(routes=("301",))},
+        {"301": {"route_id": "301", "route_short_name": "301", "route_type": 0}},
     )
-    scene = SimpleMap(tg, stationRoutes=["301"], style=grt_style).build_scene()
+    grt_style = StyleConfig(
+        route_rules=(RouteStyleRule(groups=("ion",), width_multiplier=2.0),)
+    )
+    scene = SimpleMap(
+        tg, stationRoutes=["301"], style=grt_style, route_groups=groups
+    ).build_scene()
     assert len(scene.stations) == 1
     st = scene.stations[0]
     assert set(st.routes) == {"301", "9", "91"}
@@ -576,10 +595,16 @@ def test_dangling_route_overshoot_past_station_is_clipped_into_pill():
     )
 
     tg = TransitGraph(G, paths, feed)
-    grt_style = StyleConfig(
-        route_rules=(RouteStyleRule(routes=("301",), width_multiplier=2.0),)
+    groups = ResolvedRouteGroups.from_metadata(
+        {"ion": RouteGroupConfig(routes=("301",))},
+        {"301": {"route_id": "301", "route_short_name": "301", "route_type": 0}},
     )
-    scene = SimpleMap(tg, stationRoutes=["301"], style=grt_style).build_scene()
+    grt_style = StyleConfig(
+        route_rules=(RouteStyleRule(groups=("ion",), width_multiplier=2.0),)
+    )
+    scene = SimpleMap(
+        tg, stationRoutes=["301"], style=grt_style, route_groups=groups
+    ).build_scene()
 
     assert len(scene.stations) == 1
     poly = scene.stations[0].polygon
@@ -764,10 +789,16 @@ def test_clip_station_overshoots_shifts_nearby_interline_into_pill():
     feed.stop_times.loc[feed.stop_times["trip_id"] == "t_4", "departure_time"] = "08:10:00"
 
     tg = TransitGraph(G, paths, feed)
-    grt_style = StyleConfig(
-        route_rules=(RouteStyleRule(routes=("301",), width_multiplier=2.0),)
+    groups = ResolvedRouteGroups.from_metadata(
+        {"ion": RouteGroupConfig(routes=("301",))},
+        {"301": {"route_id": "301", "route_short_name": "301", "route_type": 0}},
     )
-    scene = SimpleMap(tg, stationRoutes=["301"], style=grt_style).build_scene()
+    grt_style = StyleConfig(
+        route_rules=(RouteStyleRule(groups=("ion",), width_multiplier=2.0),)
+    )
+    scene = SimpleMap(
+        tg, stationRoutes=["301"], style=grt_style, route_groups=groups
+    ).build_scene()
 
     assert len(scene.stations) == 1
     assert "4" in scene.stations[0].routes
