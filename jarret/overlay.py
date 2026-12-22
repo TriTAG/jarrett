@@ -319,7 +319,7 @@ def _build_band_layers(
                             "icon-halo-width": float(shield_style.casing_width),
                             "text-color": ["get", "text_color"],
                         },
-                        "metadata": {"jarrett:kind": "shield", "jarrett:band": band.name},
+                        "metadata": {"jarrett:kind": "shields", "jarrett:band": band.name},
                     },
                     band.min_zoom,
                     band.max_zoom,
