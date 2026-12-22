@@ -1,0 +1,434 @@
+"""PMTiles v3 archive packaging behind a reversible TilePackager seam."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import os
+import shutil
+import struct
+import subprocess
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+from .config import BandConfig
+from .scene import MapScene
+
+_PMTILES_MAGIC = b"PMTiles"
+_PMTILES_HEADER_SIZE = 127
+_PMTILES_VERSION = 3
+_HEADER_STRUCT = struct.Struct("<BQQQQQQQQQQQBBBBBBiiiiBii")
+
+_COMPRESSION_NONE = 1
+_COMPRESSION_GZIP = 2
+
+
+@dataclass(frozen=True)
+class BandArtifact:
+    """One rendered Zoom Band's Map Scene paired with its disjoint integer tile zoom range."""
+
+    band: BandConfig
+    scene: MapScene
+    tile_min_zoom: int
+    tile_max_zoom: int
+
+
+@dataclass(frozen=True)
+class ArchiveMetadata:
+    """Metadata embedded under the ``"jarrett"`` key in a PMTiles v3 archive."""
+
+    bands: Sequence[Mapping[str, object]]
+    routes: Sequence[Mapping[str, object]]
+    bounds: tuple[float, float, float, float] | None = None
+
+    def to_metadata_dict(self) -> dict[str, object]:
+        """Return the JSON-serializable ``"jarrett"`` archive metadata payload."""
+        return {
+            "version": 1,
+            "bands": [dict(band) for band in self.bands],
+            "routes": [dict(route) for route in self.routes],
+        }
+
+
+class TilePackager(Protocol):
+    """Port separating Map Scene serialization from tile archive generation."""
+
+    def package(
+        self,
+        artifacts: Sequence[BandArtifact],
+        output_path: Path,
+        metadata: ArchiveMetadata,
+    ) -> Path:
+        """Package *artifacts* into a PMTiles v3 archive at *output_path*."""
+        ...
+
+
+class FakePackager:
+    """In-memory test adapter recording packaged artifacts and archive metadata."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[list[BandArtifact], Path, ArchiveMetadata]] = []
+        self.artifacts: list[BandArtifact] | None = None
+        self.output_path: Path | None = None
+        self.metadata: ArchiveMetadata | None = None
+
+    def package(
+        self,
+        artifacts: Sequence[BandArtifact],
+        output_path: Path,
+        metadata: ArchiveMetadata,
+    ) -> Path:
+        artifact_list = list(artifacts)
+        out = Path(output_path)
+        self.calls.append((artifact_list, out, metadata))
+        self.artifacts = artifact_list
+        self.output_path = out
+        self.metadata = metadata
+        return out
+
+
+def compute_band_tile_zooms(
+    bands: Sequence[BandConfig],
+    max_tile_zoom: int,
+) -> list[tuple[int, int]]:
+    """Return disjoint inclusive integer ``(tile_min_zoom, tile_max_zoom)`` ranges per band.
+
+    Non-top bands span ``[min_zoom, max_zoom - 1]``; the top band spans
+    ``[min_zoom, min(max_zoom, max_tile_zoom)]`` so MapLibre overzooms above ``max_tile_zoom``.
+    """
+    if not bands:
+        raise ValueError("At least one Zoom Band is required")
+    ranges: list[tuple[int, int]] = []
+    last_idx = len(bands) - 1
+    for idx, band in enumerate(bands):
+        tile_min = int(band.min_zoom)
+        tile_max = (
+            min(int(band.max_zoom), int(max_tile_zoom))
+            if idx == last_idx
+            else int(band.max_zoom) - 1
+        )
+        if tile_min > tile_max:
+            raise ValueError(
+                f"Band {band.name!r} has empty tile zoom range [{tile_min}, {tile_max}]"
+            )
+        ranges.append((tile_min, tile_max))
+    return ranges
+
+
+def build_band_metadata(
+    bands: Sequence[BandConfig],
+    max_tile_zoom: int,
+) -> list[dict[str, object]]:
+    """Return serialized Zoom Band descriptors shared by PMTiles metadata and overlay specs."""
+    zooms = compute_band_tile_zooms(bands, max_tile_zoom)
+    last_idx = len(bands) - 1
+    entries: list[dict[str, object]] = []
+    for idx, (band, (tile_min, tile_max)) in enumerate(zip(bands, zooms)):
+        entries.append(
+            {
+                "name": band.name,
+                "min_zoom": int(band.min_zoom),
+                "max_zoom": int(band.max_zoom),
+                "reference_zoom": float(band.reference_zoom),
+                "tile_min_zoom": tile_min,
+                "tile_max_zoom": tile_max,
+                "overzoom": idx == last_idx and int(band.max_zoom) > tile_max,
+            }
+        )
+    return entries
+
+
+def _pipe_delimited(values: Sequence[str]) -> str:
+    if not values:
+        return ""
+    return "|" + "|".join(str(v) for v in values) + "|"
+
+
+def _serialize_routes(scene: MapScene, band_name: str) -> list[dict[str, object]]:
+    features: list[dict[str, object]] = []
+    for stroke in scene.strokes:
+        coords = [list(scene.utm(*c, inverse=True)) for c in stroke.geometry.coords]
+        features.append(
+            {
+                "type": "Feature",
+                "properties": {
+                    "kind": "stroke",
+                    "band": band_name,
+                    "route": str(stroke.route),
+                    "stroke": stroke.stroke_color,
+                    "stroke-width": float(stroke.stroke_width),
+                    "stroke-opacity": float(stroke.stroke_opacity),
+                    "junction": False,
+                    "angles": "",
+                },
+                "geometry": {"type": "LineString", "coordinates": coords},
+            }
+        )
+    for curve in scene.junctions:
+        coords = [list(scene.utm(*c, inverse=True)) for c in curve.geometry.coords]
+        props: dict[str, object] = {
+            "kind": "junction",
+            "band": band_name,
+            "route": str(curve.route),
+            "stroke": curve.stroke_color,
+            "stroke-width": float(curve.stroke_width),
+            "stroke-opacity": float(curve.stroke_opacity),
+            "junction": True,
+            "angles": curve.angles,
+        }
+        if curve.interline is not None:
+            props["interline"] = f"{curve.interline[0]}<->{curve.interline[1]}"
+        features.append(
+            {
+                "type": "Feature",
+                "properties": props,
+                "geometry": {"type": "LineString", "coordinates": coords},
+            }
+        )
+    return features
+
+
+def _serialize_stations(scene: MapScene, band_name: str) -> list[dict[str, object]]:
+    features: list[dict[str, object]] = []
+    for station in scene.stations:
+        ring = [list(scene.utm(*c, inverse=True)) for c in station.polygon.exterior.coords]
+        routes = [str(r) for r in station.routes]
+        station_routes = [str(r) for r in station.station_routes]
+        stop_ids = [str(s) for s in station.stop_ids]
+        features.append(
+            {
+                "type": "Feature",
+                "properties": {
+                    "kind": "station",
+                    "band": band_name,
+                    "name": station.name,
+                    "routes_pipe": _pipe_delimited(routes),
+                    "routes_json": json.dumps(routes, separators=(",", ":")),
+                    "station_routes_json": json.dumps(station_routes, separators=(",", ":")),
+                    "stop_ids_json": json.dumps(stop_ids, separators=(",", ":")),
+                    "stroke": station.stroke_color,
+                    "stroke-width": float(station.stroke_width),
+                    "stroke-opacity": float(station.stroke_opacity),
+                    "fill": station.fill_color,
+                    "fill-opacity": float(station.fill_opacity),
+                },
+                "geometry": {"type": "Polygon", "coordinates": [ring]},
+            }
+        )
+    return features
+
+
+# Buffer groups drive separate tippecanoe invocations merged via tile-join.
+# Downstream tickets add (64, ("shields",)) and (128, ("labels",)) here and in LAYER_SERIALIZERS.
+BUFFER_GROUPS: tuple[tuple[int, tuple[str, ...]], ...] = (
+    (32, ("routes", "stations")),
+)
+
+LAYER_SERIALIZERS: dict[str, Callable[[MapScene, str], list[dict[str, object]]]] = {
+    "routes": _serialize_routes,
+    "stations": _serialize_stations,
+}
+
+
+def serialize_scene_layers(
+    scene: MapScene,
+    band_name: str,
+) -> dict[str, list[dict[str, object]]]:
+    """Serialize *scene* into kind-split MVT-safe GeoJSON feature lists with scalar properties."""
+    return {
+        layer_name: serializer(scene, band_name)
+        for layer_name, serializer in LAYER_SERIALIZERS.items()
+    }
+
+
+def _default_run_command(cmd: Sequence[str]) -> None:
+    subprocess.run(list(cmd), check=True)
+
+
+class TippecanoePackager:
+    """Production TilePackager adapter backed by ``tippecanoe`` and ``tile-join``."""
+
+    def __init__(
+        self,
+        detail: int = 12,
+        *,
+        runner: Callable[[list[str]], None] | None = None,
+    ) -> None:
+        if detail < 1:
+            raise ValueError(f"detail must be >= 1, got {detail!r}")
+        self.detail = int(detail)
+        self._runner = runner if runner is not None else _default_run_command
+
+    def _require_binary(self, name: str) -> str:
+        resolved = shutil.which(name)
+        if resolved is None:
+            raise RuntimeError(
+                f"Required binary '{name}' was not found on PATH. "
+                "Install tippecanoe (which provides both tippecanoe and tile-join) to package "
+                ".pmtiles archives, or export single-band GeoJSON instead (--output <path>.geojson)."
+            )
+        return resolved
+
+    def _write_geojsonseq(self, path: Path, features: Sequence[Mapping[str, object]]) -> None:
+        with open(path, "w", encoding="utf-8") as fp:
+            for feat in features:
+                fp.write(json.dumps(feat, separators=(",", ":")))
+                fp.write("\n")
+
+    def package(
+        self,
+        artifacts: Sequence[BandArtifact],
+        output_path: Path,
+        metadata: ArchiveMetadata,
+    ) -> Path:
+        if not artifacts:
+            raise ValueError("Cannot package zero Zoom Band artifacts")
+        tippecanoe_bin = self._require_binary("tippecanoe")
+        tile_join_bin = self._require_binary("tile-join")
+
+        out_path = Path(output_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        part_paths: list[Path] = []
+
+        with tempfile.TemporaryDirectory(prefix="jarrett-pmtiles-") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            for idx, artifact in enumerate(artifacts):
+                band_layers = serialize_scene_layers(artifact.scene, artifact.band.name)
+                for buffer_px, layer_names in BUFFER_GROUPS:
+                    layer_args: list[str] = []
+                    for layer_name in layer_names:
+                        feats = band_layers.get(layer_name, ())
+                        if not feats:
+                            continue
+                        seq_path = tmp_dir / f"b{idx}_{artifact.band.name}_{layer_name}.geojsonseq"
+                        self._write_geojsonseq(seq_path, feats)
+                        layer_args.append(f"--named-layer={layer_name}:{seq_path}")
+                    if not layer_args:
+                        continue
+                    part_path = tmp_dir / f"b{idx}_{artifact.band.name}_buf{buffer_px}.pmtiles"
+                    cmd = [
+                        tippecanoe_bin,
+                        "--no-line-simplification",
+                        "--no-tiny-polygon-reduction",
+                        "--no-tile-size-limit",
+                        "--no-feature-limit",
+                        "--drop-rate=1",
+                        f"--full-detail={self.detail}",
+                        f"--low-detail={self.detail}",
+                        f"--minimum-detail={self.detail}",
+                        f"--buffer={buffer_px}",
+                        f"--minimum-zoom={artifact.tile_min_zoom}",
+                        f"--maximum-zoom={artifact.tile_max_zoom}",
+                        "--force",
+                        f"--output={part_path}",
+                        *layer_args,
+                    ]
+                    self._runner(cmd)
+                    part_paths.append(part_path)
+
+            if not part_paths:
+                raise ValueError("Cannot package empty scenes into PMTiles")
+
+            tmp_joined = out_path.with_name(f".{out_path.stem}.tmp.pmtiles")
+            try:
+                join_cmd = [
+                    tile_join_bin,
+                    "--no-tile-size-limit",
+                    "--force",
+                    f"--output={tmp_joined}",
+                    *(str(p) for p in part_paths),
+                ]
+                self._runner(join_cmd)
+                inject_pmtiles_metadata(tmp_joined, metadata.to_metadata_dict())
+                os.replace(tmp_joined, out_path)
+            except BaseException:
+                if tmp_joined.exists():
+                    tmp_joined.unlink()
+                raise
+
+        return out_path
+
+
+def inject_pmtiles_metadata(
+    path: str | Path,
+    jarrett_metadata: Mapping[str, object],
+) -> None:
+    """Merge *jarrett_metadata* under the ``"jarrett"`` key in a PMTiles v3 archive.
+
+    Updates only the JSON metadata block and shifts any subsequent section offsets
+    (e.g. ``leaf_dirs_offset``, ``tile_data_offset``) in the 127-byte header without
+    re-encoding tiles.
+    """
+    archive_path = Path(path)
+    raw = archive_path.read_bytes()
+    if (
+        len(raw) < _PMTILES_HEADER_SIZE
+        or raw[:7] != _PMTILES_MAGIC
+        or raw[7] != _PMTILES_VERSION
+    ):
+        raise ValueError(f"{archive_path} is not a valid PMTiles v3 archive")
+
+    fields = list(_HEADER_STRUCT.unpack(raw[7:_PMTILES_HEADER_SIZE]))
+    root_off, root_len = fields[1], fields[2]
+    meta_off, meta_len = fields[3], fields[4]
+    leaf_off = fields[5]
+    tile_off = fields[7]
+    internal_comp = fields[13]
+
+    if meta_len > 0:
+        old_meta_end = meta_off + meta_len
+        if meta_off < _PMTILES_HEADER_SIZE or old_meta_end > len(raw):
+            raise ValueError(f"{archive_path} has out-of-bounds metadata offsets")
+        meta_payload = raw[meta_off:old_meta_end]
+        if internal_comp == _COMPRESSION_GZIP:
+            meta_bytes = gzip.decompress(meta_payload)
+        elif internal_comp == _COMPRESSION_NONE:
+            meta_bytes = meta_payload
+        else:
+            raise ValueError(
+                f"Unsupported PMTiles internal compression code: {internal_comp}"
+            )
+        metadata = json.loads(meta_bytes.decode("utf-8"))
+        if not isinstance(metadata, dict):
+            raise ValueError(f"{archive_path} metadata JSON must be an object")
+    else:
+        if internal_comp not in (_COMPRESSION_GZIP, _COMPRESSION_NONE):
+            raise ValueError(
+                f"Unsupported PMTiles internal compression code: {internal_comp}"
+            )
+        meta_off = max(_PMTILES_HEADER_SIZE, root_off + root_len)
+        old_meta_end = meta_off
+        metadata = {}
+
+    metadata["jarrett"] = dict(jarrett_metadata)
+    encoded = json.dumps(metadata, separators=(",", ":")).encode("utf-8")
+    new_meta_payload = (
+        gzip.compress(encoded, mtime=0) if internal_comp == _COMPRESSION_GZIP else encoded
+    )
+    delta = len(new_meta_payload) - meta_len
+
+    # Shift offsets for sections located at or after the replaced metadata block.
+    if root_off >= old_meta_end:
+        fields[1] = root_off + delta
+    if leaf_off >= old_meta_end:
+        fields[5] = leaf_off + delta
+    if tile_off >= old_meta_end:
+        fields[7] = tile_off + delta
+    fields[3] = meta_off
+    fields[4] = len(new_meta_payload)
+
+    new_header = _PMTILES_MAGIC + _HEADER_STRUCT.pack(*fields)
+    updated = new_header + raw[_PMTILES_HEADER_SIZE:meta_off] + new_meta_payload + raw[old_meta_end:]
+
+    fd, tmp_name = tempfile.mkstemp(dir=archive_path.parent, suffix=".pmtiles.tmp")
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(updated)
+        os.replace(tmp_name, archive_path)
+    except BaseException:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
