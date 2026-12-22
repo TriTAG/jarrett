@@ -298,15 +298,19 @@ def _build_band_layers(
                             "icon-padding": padding,
                             "text-field": ["get", "label"],
                             "text-font": ["Noto Sans Bold"],
-                            "text-size": [
-                                "interpolate",
-                                ["linear"],
-                                ["zoom"],
-                                int(band.min_zoom),
-                                round(font_size * 0.85, 2),
-                                int(band.max_zoom),
-                                font_size,
-                            ],
+                            "text-size": (
+                                [
+                                    "interpolate",
+                                    ["linear"],
+                                    ["zoom"],
+                                    int(band.min_zoom),
+                                    round(font_size * 0.85, 2),
+                                    int(band.max_zoom),
+                                    font_size,
+                                ]
+                                if int(band.min_zoom) < int(band.max_zoom)
+                                else font_size
+                            ),
                             "text-rotation-alignment": "viewport",
                             "text-pitch-alignment": "viewport",
                             "text-allow-overlap": False,
@@ -349,25 +353,34 @@ def _build_band_layers(
                                 ["literal", ["Noto Sans Bold"]],
                                 ["literal", ["Noto Sans Regular"]],
                             ],
-                            "text-size": [
-                                "interpolate",
-                                ["linear"],
-                                ["zoom"],
-                                int(band.min_zoom),
+                            "text-size": (
                                 [
-                                    "case",
-                                    ["==", ["get", "is_hub"], True],
-                                    round(hub_font_size * 0.9, 2),
-                                    round(font_size * 0.9, 2),
-                                ],
-                                int(band.max_zoom),
-                                [
+                                    "interpolate",
+                                    ["linear"],
+                                    ["zoom"],
+                                    int(band.min_zoom),
+                                    [
+                                        "case",
+                                        ["==", ["get", "is_hub"], True],
+                                        round(hub_font_size * 0.9, 2),
+                                        round(font_size * 0.9, 2),
+                                    ],
+                                    int(band.max_zoom),
+                                    [
+                                        "case",
+                                        ["==", ["get", "is_hub"], True],
+                                        round(hub_font_size, 2),
+                                        round(font_size, 2),
+                                    ],
+                                ]
+                                if int(band.min_zoom) < int(band.max_zoom)
+                                else [
                                     "case",
                                     ["==", ["get", "is_hub"], True],
                                     round(hub_font_size, 2),
                                     round(font_size, 2),
-                                ],
-                            ],
+                                ]
+                            ),
                             "text-max-width": float(label_style.max_width),
                             "text-justify": "auto",
                             "text-variable-anchor-offset": build_label_anchor_offset_expression(
