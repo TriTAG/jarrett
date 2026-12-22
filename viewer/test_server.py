@@ -82,12 +82,24 @@ class GeoJSONViewerServerTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             self.assertIn("text/html", resp.headers["Content-Type"])
             body = resp.read().decode("utf-8")
-            self.assertIn("leaflet.js", body)
+            self.assertIn("maplibre-gl.js", body)
+            self.assertIn("pmtiles.js", body)
+            self.assertIn("/static/jarrett-overlay.js", body)
             self.assertIn("/static/app.js", body)
+            self.assertNotIn("leaflet.js", body)
             self.assertIn("legacy-junction-colors-checkbox", body)
+            self.assertIn("show-labels-checkbox", body)
+            self.assertIn("show-shields-checkbox", body)
+            self.assertIn("show-basemap-transit-checkbox", body)
+            self.assertIn("zoom-hud", body)
             self.assertIn("flag-issue-btn", body)
             self.assertIn("show-issues-checkbox", body)
             self.assertIn("issue-status-filter", body)
+            self.assertIn('option value="original" selected', body)
+
+        with urlopen(f"{base_url}/static/jarrett-overlay.js") as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("javascript", resp.headers["Content-Type"])
 
         with urlopen(f"{base_url}/static/app.js") as resp:
             self.assertEqual(resp.status, 200)

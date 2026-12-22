@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GeoJSON Map Viewer</title>
+  <title>Jarrett Map Viewer</title>
   <link
     rel="stylesheet"
-    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
-    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
-    crossorigin=""
+    href="https://unpkg.com/maplibre-gl@5.2.0/dist/maplibre-gl.css"
+    integrity="sha384-Nq6PQ+9vJPvw7U/VfDELyrWoGQMsy0gi6QShhaSrGzkpF5KkM40csg2leky+YMTd"
+    crossorigin="anonymous"
   />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
@@ -17,7 +17,7 @@
     <aside id="sidebar" aria-label="Map controls">
       <div class="sidebar-header">
         <div>
-          <h1 id="file-title">GeoJSON Viewer</h1>
+          <h1 id="file-title">Jarrett Map Viewer</h1>
           <p id="file-meta" class="muted">Loading…</p>
         </div>
         <button id="toggle-sidebar-btn" class="icon-btn" title="Collapse sidebar" aria-label="Collapse sidebar">
@@ -57,10 +57,13 @@
         <label class="field">
           <span>Basemap</span>
           <select id="basemap-select">
-            <option value="positron" selected>Light (CartoDB Positron)</option>
-            <option value="voyager">Voyager (CartoDB)</option>
-            <option value="dark">Dark (CartoDB Dark Matter)</option>
-            <option value="osm">OpenStreetMap</option>
+            <option value="positron" selected>OpenFreeMap Positron</option>
+            <option value="dark">OpenFreeMap Dark</option>
+            <option value="liberty">OpenFreeMap Liberty</option>
+            <option value="osm">OpenStreetMap (Raster)</option>
+            <option value="carto-positron">CARTO Positron (Proxy)</option>
+            <option value="carto-voyager">CARTO Voyager (Proxy)</option>
+            <option value="carto-dark">CARTO Dark Matter (Proxy)</option>
             <option value="none">None (Blank Canvas)</option>
           </select>
         </label>
@@ -68,8 +71,8 @@
         <label class="field">
           <span>Color Mode</span>
           <select id="color-mode-select">
-            <option value="route" selected>Distinct Color by Route</option>
-            <option value="original">Original GeoJSON Stroke</option>
+            <option value="original" selected>Original Styled Colors</option>
+            <option value="route">Distinct Color by Route</option>
             <option value="width">Highlight by Stroke Width</option>
           </select>
         </label>
@@ -77,6 +80,11 @@
         <label class="checkbox-row compact">
           <input id="legacy-junction-colors-checkbox" type="checkbox" />
           <span>Highlight curves &amp; corners (legacy debug colors)</span>
+        </label>
+
+        <label class="checkbox-row compact">
+          <input id="show-basemap-transit-checkbox" type="checkbox" />
+          <span>Show basemap transit POIs</span>
         </label>
 
         <label class="field">
@@ -112,15 +120,27 @@
           aria-label="Filter routes"
         />
 
-        <label class="checkbox-row compact">
-          <input id="show-junctions-checkbox" type="checkbox" checked />
-          <span>Show curves &amp; corners (<span id="junction-count">0</span>)</span>
-        </label>
+        <div class="layer-toggles">
+          <label class="checkbox-row compact">
+            <input id="show-junctions-checkbox" type="checkbox" checked />
+            <span>Show curves &amp; corners <span id="junction-count-wrap">(<span id="junction-count">0</span>)</span></span>
+          </label>
 
-        <label class="checkbox-row compact">
-          <input id="show-stations-checkbox" type="checkbox" checked />
-          <span>Show stations (<span id="station-count">0</span>)</span>
-        </label>
+          <label class="checkbox-row compact">
+            <input id="show-stations-checkbox" type="checkbox" checked />
+            <span>Show stations <span id="station-count-wrap">(<span id="station-count">0</span>)</span></span>
+          </label>
+
+          <label class="checkbox-row compact">
+            <input id="show-labels-checkbox" type="checkbox" checked />
+            <span>Show station labels</span>
+          </label>
+
+          <label class="checkbox-row compact">
+            <input id="show-shields-checkbox" type="checkbox" checked />
+            <span>Show route shields</span>
+          </label>
+        </div>
 
         <div id="route-list" class="route-list" role="list"></div>
       </section>
@@ -187,7 +207,7 @@
       </div>
 
       <div class="sidebar-footer muted">
-        Tip: Click a feature to inspect properties, or drag &amp; drop any <code>.geojson</code> file onto the map.
+        Tip: Click a feature to inspect properties, or drag &amp; drop any <code>.pmtiles</code> or <code>.geojson</code> file onto the map.
       </div>
     </aside>
 
@@ -197,6 +217,14 @@
 
     <main id="map-container">
       <div id="map"></div>
+
+      <div id="zoom-hud" class="zoom-hud" aria-label="Zoom and Zoom Band status">
+        <span id="hud-zoom" class="hud-zoom">z 12.00</span>
+        <span id="hud-band" class="hud-band hidden"></span>
+        <span id="hud-overzoom" class="hud-overzoom hidden" title="Magnifying tiles past archive max zoom">overzoom</span>
+      </div>
+
+      <div id="map-tooltip" class="map-tooltip hidden" role="tooltip"></div>
 
       <div id="status-toast" class="toast hidden" role="status" aria-live="polite"></div>
 
@@ -230,6 +258,8 @@
             <div id="issue-form-bbox" class="bbox-readout">Not selected</div>
           </div>
 
+          <div id="issue-form-zoom-context" class="muted"></div>
+
           <label class="field">
             <span>Description *</span>
             <textarea id="issue-form-description" rows="3" required placeholder="Describe the map issue…"></textarea>
@@ -255,13 +285,14 @@
         <div class="inspector-header">
           <h3 id="detail-title">Issue</h3>
           <div class="inline-actions">
-            <button id="detail-zoom-btn" class="btn btn-sm" type="button" title="Zoom to issue bounding box">Zoom</button>
+            <button id="detail-zoom-btn" class="btn btn-sm" type="button" title="Zoom to issue bounding box and zoom level">Zoom</button>
             <button id="close-detail-btn" class="icon-btn" title="Close" aria-label="Close issue details">&times;</button>
           </div>
         </div>
         <div class="issue-drawer-body">
           <div id="detail-meta" class="muted"></div>
           <div id="detail-bbox" class="bbox-readout"></div>
+          <div id="detail-zoom-band" class="muted hidden"></div>
 
           <label class="field">
             <span>Description</span>
@@ -315,20 +346,27 @@
           <h3 id="inspector-title">Feature</h3>
           <button id="close-inspector-btn" class="icon-btn" title="Close" aria-label="Close inspector">&times;</button>
         </div>
+        <div id="inspector-picker" class="inspector-picker hidden" role="listbox" aria-label="Overlapping features"></div>
         <div id="inspector-body" class="inspector-body"></div>
       </section>
 
       <div id="drop-overlay" class="drop-overlay hidden">
-        <div class="drop-card">Drop GeoJSON file to view on map</div>
+        <div class="drop-card">Drop .pmtiles or .geojson file to view on map</div>
       </div>
     </main>
   </div>
 
   <script
-    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
-    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
-    crossorigin=""
+    src="https://unpkg.com/maplibre-gl@5.2.0/dist/maplibre-gl.js"
+    integrity="sha384-VMpBpZqwtNOdABxFshfUPnyuqncfZtE0j1evmoWakxTDQ+me3EE4G48K/+dSDxSX"
+    crossorigin="anonymous"
   ></script>
+  <script
+    src="https://unpkg.com/pmtiles@4.3.0/dist/pmtiles.js"
+    integrity="sha384-sbRi6hoEcyvy8Ae92XrinfKW1tLhIVWAeyb4DMQF50X4w93ICW9vjK0bHudXP/dJ"
+    crossorigin="anonymous"
+  ></script>
+  <script src="/static/jarrett-overlay.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>
