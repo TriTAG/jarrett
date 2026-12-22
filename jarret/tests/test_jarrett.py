@@ -68,22 +68,59 @@ roads = "roads.geojson"
 exclude_shapes = ["260006", "123"]
 
 [output]
+pmtiles = "from_config.pmtiles"
 geojson = "from_config.geojson"
 
 [cache]
-topology_file = "topo.pickle"
+topology_dir = "topo_cache"
 gtfs_dir = "gtfs_cache"
+
+[[bands]]
+name = "regional"
+min_zoom = 9
+max_zoom = 11
+reference_zoom = 10
+
+[[bands]]
+name = "urban"
+min_zoom = 11
+max_zoom = 17
+reference_zoom = 14
 """,
         encoding="utf-8",
     )
 
     # Auto-discovers ./jarrett.toml in cwd and applies CLI overrides on top.
-    args = parse_args(["--output", "override.geojson", "--feeds", "https://example.com/cli.zip"])
+    args = parse_args(
+        [
+            "--output",
+            "override.geojson",
+            "--feeds",
+            "https://example.com/cli.zip",
+            "--cache-dir",
+            "custom_cache",
+            "--band",
+            "regional",
+        ]
+    )
     cfg = resolve_runtime_config(args, cwd=tmp_path)
     assert cfg.inputs.feeds == ("https://example.com/cli.zip",)
     assert cfg.inputs.exclude_shapes == ("260006", "123")
     assert cfg.output.geojson == "override.geojson"
+    assert cfg.output.pmtiles is None
+    assert cfg.cache.topology_dir == "custom_cache"
     assert cfg.inputs.roads == str(tmp_path / "roads.geojson")
+
+    # --output with .pmtiles infers PMTiles-only output.
+    pm_cfg = resolve_runtime_config(parse_args(["--output", "out.pmtiles"]), cwd=tmp_path)
+    assert pm_cfg.output.pmtiles == "out.pmtiles"
+    assert pm_cfg.output.geojson is None
+
+    # Unsupported extension or unknown band raises ConfigError.
+    with pytest.raises(ConfigError, match="Unsupported output extension"):
+        resolve_runtime_config(parse_args(["--output", "out.svg"]), cwd=tmp_path)
+    with pytest.raises(ConfigError, match="Unknown band"):
+        resolve_runtime_config(parse_args(["--band", "missing"]), cwd=tmp_path)
 
     # Without config file and without --feeds, raises ConfigError.
     empty_dir = tmp_path / "empty"
@@ -95,6 +132,13 @@ gtfs_dir = "gtfs_cache"
     cli_only = resolve_runtime_config(parse_args(["--feeds", "local.zip"]), cwd=empty_dir)
     assert cli_only.inputs.feeds == ("local.zip",)
     assert cli_only.inputs.roads is None
+
+
+def test_main_pmtiles_output_reports_not_yet_implemented(tmp_path):
+    from ..jarrett import main
+
+    with pytest.raises(NotImplementedError, match="#35"):
+        main(["--feeds", "local.zip", "--output", str(tmp_path / "map.pmtiles")])
 
 
 def test_merge_colinear_passthroughs_merges_gentle_stub_and_keeps_corners():
