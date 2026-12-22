@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import math
+
 import networkx as nx
 from shapely.geometry import LineString
 
 from ..topology import (
     EdgeLineage,
     canonical_edge,
+    collapseMultiPortalTerminals,
+    collapseParallelTransitBypasses,
+    collapseRoundabouts,
+    collapseTerminalStations,
     directed_orientation,
     mergeColinearPassthroughs,
+    unpinchParallelCorridorBridges,
 )
 
 
@@ -81,3 +88,200 @@ def test_edge_lineage_tracks_colinear_and_stairstep_merges():
     mergeColinearPassthroughs(gs, spaths, lineage=s_lineage)
     for a, b in ((1, 2), (2, 3), (3, 4), (4, 5)):
         assert s_lineage.resolve(canonical_edge(a, b, 0)) == ((canonical_edge(1, 5, 0), 1),)
+
+
+def _add_bi_edge(g: nx.MultiDiGraph, coords: dict[int, tuple[float, float]], u: int, v: int) -> None:
+    ls = LineString([coords[u], coords[v]])
+    rev = LineString([coords[v], coords[u]])
+    g.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+    g.add_edge(v, u, key=0, geom=rev, length=rev.length, terminal=False)
+
+
+def _roundabout_ring(cx: float, cy: float, r: float = 20.0) -> list[LineString]:
+    pts = [
+        (cx + r * math.cos(2 * math.pi * i / 16), cy + r * math.sin(2 * math.pi * i / 16))
+        for i in range(17)
+    ]
+    return [LineString(pts)]
+
+
+def test_edge_lineage_tracks_terminal_station_collapse():
+    g = nx.MultiDiGraph()
+    coords = {
+        10: (0.0, 150.0),
+        1: (0.0, 50.0),
+        3: (15.0, 20.0),
+        4: (15.0, -20.0),
+        2: (0.0, -50.0),
+        5: (-15.0, -20.0),
+        6: (-15.0, 20.0),
+        20: (0.0, -150.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(10, 1), (1, 3), (3, 4), (4, 2), (2, 5), (5, 6), (6, 1), (2, 20)]:
+        _add_bi_edge(g, coords, u, v)
+
+    paths = {
+        "rA_in": [(10, 1, 0), (1, 3, 0), (3, 4, 0), (4, 2, 0), (2, 5, 0)],
+        "rA_out": [(5, 6, 0), (6, 1, 0), (1, 10, 0)],
+        "rB_in": [(20, 2, 0), (2, 5, 0), (5, 6, 0), (6, 1, 0), (1, 3, 0)],
+        "rB_out": [(3, 4, 0), (4, 2, 0), (2, 20, 0)],
+        "rC_in": [(20, 2, 0), (2, 4, 0)],
+        "rC_out": [(4, 3, 0), (3, 1, 0), (1, 10, 0)],
+    }
+    lineage = EdgeLineage()
+    cg, cpaths = collapseTerminalStations(g, paths, minRoutes=3, lineage=lineage)
+    hub = next(n for n in cg.nodes if n not in {10, 1, 2, 20})
+
+    # External approaches untouched.
+    assert lineage.resolve(canonical_edge(10, 1, 0)) is None
+    # Internal edge (1, 3, 0) maps to live portal-hub edges.
+    targets_13 = lineage.resolve(canonical_edge(1, 3, 0))
+    assert targets_13
+    assert any(edge == canonical_edge(1, hub, 0) for edge, _ in targets_13)
+    for edge, ori in targets_13:
+        assert cg.has_edge(edge[0], edge[1], key=edge[2])
+        assert ori in (-1, 1)
+    assert cpaths["rA_in"][-1] == (1, hub, 0)
+
+
+def test_edge_lineage_tracks_multi_portal_terminal_collapse():
+    g = nx.MultiDiGraph()
+    coords = {
+        100: (-300.0, 0.0),
+        101: (0.0, 300.0),
+        102: (-100.0, -300.0),
+        103: (300.0, 0.0),
+        1: (-90.0, 0.0),
+        2: (-10.0, 80.0),
+        3: (-60.0, -80.0),
+        4: (100.0, -15.0),
+        10: (-25.0, 10.0),
+        11: (25.0, 10.0),
+        12: (0.0, -30.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [
+        (100, 1), (101, 2), (102, 3), (103, 4),
+        (1, 2), (2, 4), (4, 12), (12, 3), (3, 1),
+        (1, 10), (10, 11), (11, 4), (10, 12),
+    ]:
+        _add_bi_edge(g, coords, u, v)
+
+    paths = {
+        "w1": [(100, 1, 0), (1, 10, 0)],
+        "n1": [(101, 2, 0), (2, 1, 0), (1, 10, 0)],
+        "s1": [(102, 3, 0), (3, 12, 0)],
+        "e1": [(103, 4, 0), (4, 11, 0)],
+        "e2": [(103, 4, 0), (4, 11, 0)],
+    }
+    lineage = EdgeLineage()
+    cg, cpaths = collapseMultiPortalTerminals(
+        g, paths, minRoutes=4, minPortals=4, localRadius=250.0, maxCyclePerimeter=900.0, lineage=lineage
+    )
+    w_node, m_node, e_node = sorted(n for n in cg.nodes if n not in coords)
+    # w1 maps (1, 10, 0) -> (1, w_node, 0), (w_node, m_node, 0); n1 also routes through (2, w_node, 0).
+    targets_1_10 = lineage.resolve(canonical_edge(1, 10, 0))
+    assert targets_1_10 == (
+        (canonical_edge(1, w_node, 0), directed_orientation(1, 10) * directed_orientation(1, w_node)),
+        (canonical_edge(w_node, m_node, 0), directed_orientation(1, 10) * directed_orientation(w_node, m_node)),
+        (canonical_edge(2, w_node, 0), directed_orientation(1, 10) * directed_orientation(2, w_node)),
+    )
+    # Unused internal edge (10, 11, 0) is recorded as deleted.
+    assert lineage.resolve(canonical_edge(10, 11, 0)) == ()
+    assert cpaths["e1"][-1] == (e_node, m_node, 0)
+
+
+def test_edge_lineage_tracks_consecutive_roundabout_collapses():
+    g = nx.MultiDiGraph()
+    coords = {
+        100: (-200.0, 0.0),
+        1: (-20.0, 5.0),
+        2: (20.0, -5.0),
+        3: (180.0, 5.0),
+        4: (220.0, -5.0),
+        101: (400.0, 0.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(100, 1), (1, 2), (2, 3), (3, 4), (4, 101)]:
+        _add_bi_edge(g, coords, u, v)
+    rbs = _roundabout_ring(0.0, 0.0, r=20.0) + _roundabout_ring(200.0, 0.0, r=20.0)
+    paths = {"s1": [(100, 1, 0), (1, 2, 0), (2, 3, 0), (3, 4, 0), (4, 101, 0)]}
+
+    lineage = EdgeLineage()
+    cg, cpaths = collapseRoundabouts(g, paths, rbs, bufferRadius=15.0, lineage=lineage)
+    h1 = cpaths["s1"][0][1]
+    h2 = cpaths["s1"][1][1]
+    # Connecting edge (2, 3, 0) composed through both RB1 and RB2 collapses to (h1, h2, 0).
+    assert lineage.resolve(canonical_edge(2, 3, 0)) == (
+        (canonical_edge(h1, h2, 0), directed_orientation(2, 3) * directed_orientation(h1, h2)),
+    )
+    assert lineage.resolve(canonical_edge(100, 1, 0)) == (
+        (canonical_edge(100, h1, 0), directed_orientation(100, 1) * directed_orientation(100, h1)),
+    )
+    assert lineage.resolve(canonical_edge(4, 101, 0)) == (
+        (canonical_edge(h2, 101, 0), directed_orientation(4, 101) * directed_orientation(h2, 101)),
+    )
+    assert cg.has_edge(h1, h2, 0)
+
+
+def test_edge_lineage_tracks_unpinch_parallel_corridor_bridges():
+    g = nx.MultiDiGraph()
+    coords = {
+        1: (-200.0, 15.0),
+        2: (-15.0, 15.0),
+        3: (-4.0, 0.0),
+        4: (4.0, 0.0),
+        5: (15.0, 15.0),
+        6: (200.0, 15.0),
+        7: (-200.0, -15.0),
+        8: (-15.0, -15.0),
+        9: (15.0, -15.0),
+        10: (200.0, -15.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (7, 8), (8, 3), (4, 9), (9, 10)]:
+        _add_bi_edge(g, coords, u, v)
+    paths = {
+        "wb": [(6, 5, 0), (5, 4, 0), (4, 3, 0), (3, 2, 0), (2, 1, 0)],
+        "eb": [(7, 8, 0), (8, 3, 0), (3, 4, 0), (4, 9, 0), (9, 10, 0)],
+    }
+    lineage = EdgeLineage()
+    unpinchParallelCorridorBridges(g, paths, lineage=lineage)
+
+    assert lineage.resolve(canonical_edge(2, 3, 0)) == ((canonical_edge(2, 5, 0), 1),)
+    assert lineage.resolve(canonical_edge(4, 5, 0)) == ((canonical_edge(2, 5, 0), 1),)
+    assert lineage.resolve(canonical_edge(8, 3, 0)) == ((canonical_edge(8, 9, 0), -1),)
+    assert lineage.resolve(canonical_edge(4, 9, 0)) == ((canonical_edge(8, 9, 0), 1),)
+    bridge_targets = dict(lineage.resolve(canonical_edge(3, 4, 0)))
+    assert set(bridge_targets.keys()) == {canonical_edge(2, 5, 0), canonical_edge(8, 9, 0)}
+
+
+def test_edge_lineage_tracks_parallel_transit_bypass_collapse():
+    g = nx.MultiDiGraph()
+    coords = {
+        1: (-100.0, 0.0),
+        2: (0.0, 0.0),
+        3: (160.0, 0.0),
+        4: (260.0, 0.0),
+        5: (0.0, -25.0),
+        6: (160.0, -25.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(1, 2), (2, 3), (3, 4), (2, 5), (5, 6), (6, 3)]:
+        _add_bi_edge(g, coords, u, v)
+    paths = {
+        "r6": [(1, 2, 0), (2, 3, 0), (3, 4, 0)],
+        "r22": [(1, 2, 0), (2, 3, 0), (3, 4, 0)],
+        "r301": [(1, 2, 0), (2, 5, 0), (5, 6, 0), (6, 3, 0), (3, 4, 0)],
+    }
+    lineage = EdgeLineage()
+    collapseParallelTransitBypasses(g, paths, lineage=lineage)
+
+    # Bypass edge (5, 6, 0) reroutes onto (2, 3, 0) with parallel orientation.
+    assert lineage.resolve(canonical_edge(5, 6, 0)) == ((canonical_edge(2, 3, 0), 1),)

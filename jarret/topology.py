@@ -386,7 +386,28 @@ def pruneSpuriousReversals(paths, G, routeLines, maxDistToTurnaround=40.0, minTu
     return cleaned
 
 
-def unpinchParallelCorridorBridges(G, paths, maxBridgeLength=30.0, minParallelDot=0.85):
+def _record_run_lineage(
+    step_map: dict[CanonicalEdge, list[tuple[CanonicalEdge, int]]],
+    old_edges: Sequence[tuple[int, int, int]],
+    repl_edges: Sequence[tuple[int, int, int]],
+) -> None:
+    """Append replacement lineage entries for every directed edge in *old_edges*."""
+    for u, v, k in old_edges:
+        old_c = canonical_edge(u, v, k)
+        old_dir = directed_orientation(u, v)
+        bucket = step_map.setdefault(old_c, [])
+        for ra, rb, rk in repl_edges:
+            bucket.append((canonical_edge(ra, rb, rk), old_dir * directed_orientation(ra, rb)))
+
+
+def unpinchParallelCorridorBridges(
+    G,
+    paths,
+    maxBridgeLength=30.0,
+    minParallelDot=0.85,
+    *,
+    lineage: EdgeLineage | None = None,
+):
     """Unpinch short spurious bridge edges fusing two parallel divided-highway carriageways.
 
     When two degree-3 nodes ``u`` and ``v`` are joined by a short bridge edge and every
@@ -488,6 +509,26 @@ def unpinchParallelCorridorBridges(G, paths, maxBridgeLength=30.0, minParallelDo
             ls_rev = LineString(list(reversed(ls.coords)))
             G.add_edge(dst, src, key=0, geom=ls_rev, length=ls_rev.length, terminal=False)
 
+        if lineage is not None:
+            step: dict[CanonicalEdge, list[tuple[CanonicalEdge, int]]] = {}
+            for a_end, b_end in ((a1, b1), (a2, b2)):
+                new_c = canonical_edge(a_end, b_end, 0)
+                new_dir = directed_orientation(a_end, b_end)
+                for old_a, old_b in ((a_end, u), (v, b_end)):
+                    keys = set(G[old_a].get(old_b, ())) | set(G[old_b].get(old_a, ()))
+                    for ok in keys:
+                        step.setdefault(canonical_edge(old_a, old_b, ok), []).append(
+                            (new_c, directed_orientation(old_a, old_b) * new_dir)
+                        )
+            uv_keys = set(G[u].get(v, ())) | set(G[v].get(u, ()))
+            uv_dir = directed_orientation(u, v)
+            for ok in uv_keys:
+                step[canonical_edge(u, v, ok)] = [
+                    (canonical_edge(a1, b1, 0), uv_dir * directed_orientation(a1, b1)),
+                    (canonical_edge(a2, b2, 0), uv_dir * directed_orientation(a2, b2)),
+                ]
+            lineage.compose_step(step)
+
         replace_fwd = {(a1, u, v, b1): (a1, b1, 0), (a2, u, v, b2): (a2, b2, 0)}
         replace_rev = {(b1, v, u, a1): (b1, a1, 0), (b2, v, u, a2): (b2, a2, 0)}
         for sid, path in cleaned_paths.items():
@@ -523,6 +564,8 @@ def collapseParallelTransitBypasses(
     maxLength=300.0,
     maxMidDist=45.0,
     minMultiRatio=0.5,
+    *,
+    lineage: EdgeLineage | None = None,
 ):
     """Merge short single-route parallel bypasses onto their adjacent multi-route street.
 
@@ -545,15 +588,6 @@ def collapseParallelTransitBypasses(
             a, b = (u, v) if u < v else (v, u)
             if U.has_edge(a, b):
                 U[a][b]["routes"].add(r)
-
-    def _cancel_backtracks(seq):
-        stack = []
-        for edge in seq:
-            if stack and stack[-1][0] == edge[1] and stack[-1][1] == edge[0]:
-                stack.pop()
-            else:
-                stack.append(edge)
-        return stack
 
     candidates = [
         (u, v, d)
@@ -613,18 +647,52 @@ def collapseParallelTransitBypasses(
         if not valid_alt:
             continue
 
+        used_repl: list[tuple[CanonicalEdge, int]] = []
+        used_repl_seen: set[CanonicalEdge] = set()
+        uv_dir = directed_orientation(u, v)
         for sid, p in cleaned_paths.items():
             if not any((a, b) in ((u, v), (v, u)) for a, b, _ in p):
                 continue
             new_p = []
+            from_repl: list[bool] = []
             for a, b, k in p:
                 if (a, b) == (u, v):
                     new_p.extend(alt_edges_fwd)
+                    from_repl.extend([True] * len(alt_edges_fwd))
                 elif (a, b) == (v, u):
                     new_p.extend(alt_edges_rev)
+                    from_repl.extend([True] * len(alt_edges_rev))
                 else:
                     new_p.append((a, b, k))
-            cleaned_paths[sid] = _cancel_backtracks(new_p)
+                    from_repl.append(False)
+            # Cancel backtracks while remembering which surviving edges came from alt.
+            stack: list[tuple[int, int, int]] = []
+            stack_repl: list[bool] = []
+            for edge, is_repl in zip(new_p, from_repl):
+                if stack and stack[-1][0] == edge[1] and stack[-1][1] == edge[0]:
+                    stack.pop()
+                    stack_repl.pop()
+                else:
+                    stack.append(edge)
+                    stack_repl.append(is_repl)
+            cleaned_paths[sid] = stack
+            if lineage is not None:
+                for (ra, rb, rk), is_repl in zip(stack, stack_repl):
+                    if not is_repl:
+                        continue
+                    rc = canonical_edge(ra, rb, rk)
+                    if rc not in used_repl_seen:
+                        used_repl_seen.add(rc)
+                        used_repl.append((rc, uv_dir * directed_orientation(ra, rb)))
+
+        if lineage is not None:
+            uv_keys = set(G[u].get(v, ())) | set(G[v].get(u, ()))
+            if not used_repl:
+                used_repl = [
+                    (canonical_edge(ra, rb, rk), uv_dir * directed_orientation(ra, rb))
+                    for ra, rb, rk in alt_edges_fwd
+                ]
+            lineage.compose_step({canonical_edge(u, v, ok): used_repl for ok in uv_keys})
 
         for a, b in ((u, v), (v, u)):
             if G.has_edge(a, b):
@@ -1031,6 +1099,8 @@ def collapseTerminalStations(
     spurRadius=60.0,
     minOffsetForT=25.0,
     minStemLength=160.0,
+    *,
+    lineage: EdgeLineage | None = None,
 ):
     """Collapse two-sided multi-route terminal loops into a central hub or T-stub.
 
@@ -1225,6 +1295,11 @@ def collapseTerminalStations(
                     hub, junc, key=0, geom=ls_hj, length=ls_hj.length, terminal=False
                 )
 
+            step_map: dict[CanonicalEdge, list[tuple[CanonicalEdge, int]]] = (
+                {canonical_edge(u, v, k): [] for u, v, k in internal_edges}
+                if lineage is not None
+                else {}
+            )
             for sid, path in cleaned_paths.items():
                 if not path:
                     continue
@@ -1244,33 +1319,40 @@ def collapseTerminalStations(
                         starts_in = idx == 0
                         ends_in = j == m
                         if starts_in and ends_in:
-                            pass
+                            repl = []
                         elif starts_in:
-                            if use_t:
-                                new_p.append((hub, junc, 0))
-                                new_p.append((junc, run_end, 0))
-                            else:
-                                new_p.append((hub, run_end, 0))
+                            repl = (
+                                [(hub, junc, 0), (junc, run_end, 0)]
+                                if use_t
+                                else [(hub, run_end, 0)]
+                            )
                         elif ends_in:
-                            if use_t:
-                                new_p.append((run_start, junc, 0))
-                                new_p.append((junc, hub, 0))
-                            else:
-                                new_p.append((run_start, hub, 0))
+                            repl = (
+                                [(run_start, junc, 0), (junc, hub, 0)]
+                                if use_t
+                                else [(run_start, hub, 0)]
+                            )
                         else:
-                            if use_t:
-                                new_p.append((run_start, junc, 0))
-                                new_p.append((junc, hub, 0))
-                                new_p.append((hub, junc, 0))
-                                new_p.append((junc, run_end, 0))
-                            else:
-                                new_p.append((run_start, hub, 0))
-                                new_p.append((hub, run_end, 0))
+                            repl = (
+                                [
+                                    (run_start, junc, 0),
+                                    (junc, hub, 0),
+                                    (hub, junc, 0),
+                                    (junc, run_end, 0),
+                                ]
+                                if use_t
+                                else [(run_start, hub, 0), (hub, run_end, 0)]
+                            )
+                        if lineage is not None:
+                            _record_run_lineage(step_map, path[idx:j], repl)
+                        new_p.extend(repl)
                         idx = j
                     else:
                         new_p.append((u, v, k))
                         idx += 1
                 cleaned_paths[sid] = new_p
+            if lineage is not None:
+                lineage.compose_step(step_map)
 
     return G, cleaned_paths
 
@@ -1289,6 +1371,8 @@ def collapseMultiPortalTerminals(
     spurRadius=60.0,
     platformHalfLength=100.0,
     closePortalDist=55.0,
+    *,
+    lineage: EdgeLineage | None = None,
 ):
     """Collapse multi-portal all-terminating transit hubs into a mated parallel platform.
 
@@ -1661,6 +1745,11 @@ def collapseMultiPortalTerminals(
                         _add_bi_edge(p, end_node)
                         portal_route[p] = [(p, end_node, 0), (end_node, m_node, 0)]
 
+            step_map: dict[CanonicalEdge, list[tuple[CanonicalEdge, int]]] = (
+                {canonical_edge(u, v, k): [] for u, v, k in internal_edges}
+                if lineage is not None
+                else {}
+            )
             for sid, path in cleaned_paths.items():
                 if not path or not any(u in zcomp or v in zcomp for u, v, _ in path):
                     continue
@@ -1678,30 +1767,45 @@ def collapseMultiPortalTerminals(
                         starts_in = idx == 0
                         ends_in = j == m
                         if starts_in and not ends_in and run_end in portal_route:
-                            new_p.extend(
+                            repl = [
                                 (b, a, k0)
                                 for a, b, k0 in reversed(portal_route[run_end])
-                            )
+                            ]
                         elif ends_in and not starts_in and run_start in portal_route:
-                            new_p.extend(portal_route[run_start])
+                            repl = list(portal_route[run_start])
                         elif not starts_in and not ends_in:
                             if run_start in portal_route and run_end in portal_route:
-                                new_p.extend(portal_route[run_start])
-                                new_p.extend(
+                                repl = list(portal_route[run_start]) + [
                                     (b, a, k0)
                                     for a, b, k0 in reversed(portal_route[run_end])
-                                )
+                                ]
+                            else:
+                                repl = []
+                        else:
+                            repl = []
+                        if lineage is not None:
+                            _record_run_lineage(step_map, path[idx:j], repl)
+                        new_p.extend(repl)
                         idx = j
                     else:
                         new_p.append((u, v, k))
                         idx += 1
                 cleaned_paths[sid] = new_p
+            if lineage is not None:
+                lineage.compose_step(step_map)
 
     return G, cleaned_paths
 
 
 def collapseRoundabouts(
-    G, paths, roundabouts, bufferRadius=15.0, maxApproaches=4, flareMargin=15.0
+    G,
+    paths,
+    roundabouts,
+    bufferRadius=15.0,
+    maxApproaches=4,
+    flareMargin=15.0,
+    *,
+    lineage: EdgeLineage | None = None,
 ):
     """Collapse roundabout Voronoi skeleton interiors into single hub intersections.
 
@@ -1837,6 +1941,15 @@ def collapseRoundabouts(
         cx, cy = float(filled.centroid.x), float(filled.centroid.y)
         hub = next_id
         next_id += 1
+        step_map: dict[CanonicalEdge, list[tuple[CanonicalEdge, int]]] = (
+            {
+                canonical_edge(u, v, k): []
+                for u, v, k in G.edges(keys=True)
+                if u in in_all or v in in_all
+            }
+            if lineage is not None
+            else {}
+        )
         G.remove_nodes_from(in_all)
         G.add_node(hub, x=cx, y=cy)
 
@@ -1866,6 +1979,13 @@ def collapseRoundabouts(
                     while j < m and p[j][1] in in_all:
                         j += 1
                     exit_node = p[j][1]
+                    if lineage is not None:
+                        _record_run_lineage(step_map, [p[i]], [(entry, hub, 0)])
+                        _record_run_lineage(step_map, [p[j]], [(hub, exit_node, 0)])
+                        if j > i + 1:
+                            _record_run_lineage(
+                                step_map, p[i + 1 : j], [(entry, hub, 0), (hub, exit_node, 0)]
+                            )
                     new_p.append((entry, hub, 0))
                     new_p.append((hub, exit_node, 0))
                     i = j + 1
@@ -1873,6 +1993,8 @@ def collapseRoundabouts(
                     new_p.append(p[i])
                     i += 1
             cleaned_paths[sid] = new_p
+        if lineage is not None:
+            lineage.compose_step(step_map)
 
     return G, cleaned_paths
 
