@@ -156,6 +156,70 @@ def _resolve_pixel_size(
     return REFERENCE_PIXEL_SIZE_M
 
 
+def _first_lon_lat(geom: dict[str, Any]) -> tuple[float, float]:
+    coords = geom.get("coordinates") or []
+    if geom.get("type") == "Point" and len(coords) >= 2:
+        return float(coords[0]), float(coords[1])
+    if geom.get("type") == "LineString" and coords and len(coords[0]) >= 2:
+        return float(coords[0][0]), float(coords[0][1])
+    return 0.0, 0.0
+
+
+def _audit_overlay_metadata(
+    features: list[dict[str, Any]],
+) -> tuple[list[FeatureAnomaly], dict[str, int]]:
+    """Flag missing or blank required metadata on Route Shield and station label features."""
+    meta_anomalies: list[FeatureAnomaly] = []
+    meta_counts: dict[str, int] = {}
+    for idx, feat in enumerate(features):
+        props = feat.get("properties") or {}
+        geom = feat.get("geometry") or {}
+        kind = props.get("kind")
+        if kind == "shield":
+            missing = [
+                key
+                for key in ("label", "color", "text_color")
+                if not isinstance(props.get(key), str) or not props[key].strip()
+            ]
+            if missing:
+                lon, lat = _first_lon_lat(geom)
+                meta_anomalies.append(
+                    FeatureAnomaly(
+                        index=idx,
+                        is_junction=False,
+                        route=props.get("route"),
+                        chord_m=0.0,
+                        path_m=0.0,
+                        lon=lon,
+                        lat=lat,
+                        reasons=(f"invalid_shield_metadata({','.join(missing)})",),
+                    )
+                )
+                meta_counts["invalid_shield_metadata"] = (
+                    meta_counts.get("invalid_shield_metadata", 0) + 1
+                )
+        elif kind == "station" and geom.get("type") == "Point":
+            name = props.get("name")
+            if not isinstance(name, str) or not name.strip():
+                lon, lat = _first_lon_lat(geom)
+                meta_anomalies.append(
+                    FeatureAnomaly(
+                        index=idx,
+                        is_junction=False,
+                        route=None,
+                        chord_m=0.0,
+                        path_m=0.0,
+                        lon=lon,
+                        lat=lat,
+                        reasons=("invalid_label_metadata(name)",),
+                    )
+                )
+                meta_counts["invalid_label_metadata"] = (
+                    meta_counts.get("invalid_label_metadata", 0) + 1
+                )
+    return meta_anomalies, meta_counts
+
+
 def audit_geojson_data(
     geojson: dict[str, Any],
     *,
@@ -178,15 +242,16 @@ def audit_geojson_data(
         if (feat.get("geometry") or {}).get("type") == "LineString"
         and (feat.get("properties") or {}).get("kind") != "shield"
     ]
+    meta_anomalies, meta_counts = _audit_overlay_metadata(features)
     if not line_features:
         px = _resolve_pixel_size(geojson, 43.45, pixel_size, reference_zoom)
         return {
             "total_features": len(features),
             "pixel_size": round(px, 4),
             "scale": round(max(1.0, px / REFERENCE_PIXEL_SIZE_M), 4),
-            "counts": {},
+            "counts": meta_counts,
             "severe_count": 0,
-            "anomalies": [],
+            "anomalies": [asdict(a) for a in meta_anomalies],
             "clusters": [],
         }
 
@@ -446,6 +511,10 @@ def audit_geojson_data(
         }
         for c in clusters
     ]
+
+    anomalies.extend(meta_anomalies)
+    for key, val in meta_counts.items():
+        counts[key] = counts.get(key, 0) + val
 
     return {
         "total_features": len(features),
