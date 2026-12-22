@@ -1,5 +1,6 @@
 import copy
 import math
+from collections.abc import Collection
 from itertools import combinations, cycle
 
 import networkx as nx
@@ -83,11 +84,23 @@ def build_topology_projection(graph):
 class TransitGraph():
     """Representation of transit routes to help facilitate mapping."""
 
-    def __init__(self, graph, paths, schedule, manual_interlines=()):
+    def __init__(
+        self,
+        graph,
+        paths,
+        schedule,
+        manual_interlines=(),
+        allowed_routes: Collection[str] | None = None,
+    ):
         """Construct graph from topology, matched routes, and schedule."""
         self.graph = nx.Graph()
         self.schedule = schedule
         self.manual_interlines = tuple(manual_interlines)
+        self.allowed_routes = (
+            None
+            if allowed_routes is None
+            else frozenset(str(r) for r in allowed_routes)
+        )
         print('build graph')
         self._buildGraph(graph)
         print('map trips to graph')
@@ -141,6 +154,8 @@ class TransitGraph():
             if not shape_id or shape_id not in paths:
                 continue
             route = str(trip.route_id)
+            if self.allowed_routes is not None and route not in self.allowed_routes:
+                continue
             trip_id = str(trip.trip_id)
             lastNode = None
             for (u, v, i) in paths[shape_id]:
@@ -218,6 +233,8 @@ class TransitGraph():
         blocks = {}
         for trip in self.schedule.trips.itertuples(index=False):
             if pd.isna(trip.block_id) or str(trip.block_id).strip() == '':
+                continue
+            if self.allowed_routes is not None and str(trip.route_id) not in self.allowed_routes:
                 continue
             shape_id = None if pd.isna(trip.shape_id) else str(trip.shape_id)
             if not shape_id or shape_id not in paths or not paths[shape_id]:
@@ -469,6 +486,10 @@ class TransitGraph():
             ids_b = resolve_route_ids(self.schedule, [ref_b])
             for ra in ids_a:
                 for rb in ids_b:
+                    if self.allowed_routes is not None and (
+                        ra not in self.allowed_routes or rb not in self.allowed_routes
+                    ):
+                        continue
                     if ra != rb:
                         pair = (ra, rb) if ra < rb else (rb, ra)
                         resolved_pairs.add(pair)
@@ -506,6 +527,8 @@ class TransitGraph():
         blocks = {}
         for trip in self.schedule.trips.itertuples(index=False):
             if pd.isna(trip.block_id) or str(trip.block_id).strip() == '':
+                continue
+            if self.allowed_routes is not None and str(trip.route_id) not in self.allowed_routes:
                 continue
             shape_id = None if pd.isna(trip.shape_id) else str(trip.shape_id)
             if not shape_id or shape_id not in paths:
