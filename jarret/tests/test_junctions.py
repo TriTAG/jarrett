@@ -1077,3 +1077,70 @@ def test_resolve_branch_crossings_preserves_s_bend_curvature_radius():
     assert _min_polyline_radius(c203["pts"]) >= 7.0, (
         f"Expected cusp-free curvature radius >= 7m for 203, got {_min_polyline_radius(c203['pts']):.2f}m"
     )
+
+
+def test_junction_curve_construction_scales_proportionally_with_pixel_size():
+    """Doubling pixel_size and coordinates doubles fallback Bezier and corridor fillet geometry."""
+    import pytest
+
+    from ..junctions import round_corridor_corners
+
+    def _fallback_curve(scale: float) -> list[tuple[float, float]]:
+        px = 3.47 * scale
+        cfg = LayoutConfig(
+            thickness=3.0,
+            spacing=1.0,
+            pixel_size=px,
+            min_radius=0.5 * px,  # below 0.35 * S so fallback handle floor governs
+            max_angle=math.radians(20.0),
+        )
+        # Use tangents perpendicular to chord (dotA == dotB == 0 in [-0.2, 0.1])
+        # so the fallback handle floor max(radius, 0.35 * S) governs both endpoints.
+        ptA = np.array([0.0, 0.0])
+        ptB = np.array([10.0 * scale, 10.0 * scale])
+        inv = 1.0 / math.sqrt(2.0)
+        dA = np.array([inv, -inv])   # tA = (-inv, inv)
+        dB = np.array([inv, -inv])   # tB = (inv, -inv)
+        pts, fb = build_junction_points(
+            ptA,
+            dA,
+            ptB,
+            dB,
+            cfg.min_radius,
+            True,
+            math.pi / 2.0,
+            cfg.max_angle,
+            slot_width=cfg.total_thickness,
+        )
+        assert fb is True
+        return [(float(p[0]), float(p[1])) for p in pts]
+
+    pts_1x = _fallback_curve(1.0)
+    pts_2x = _fallback_curve(2.0)
+    assert len(pts_1x) == len(pts_2x)
+    for (x1, y1), (x2, y2) in zip(pts_1x, pts_2x):
+        assert x2 == pytest.approx(2.0 * x1, abs=1e-6)
+        assert y2 == pytest.approx(2.0 * y1, abs=1e-6)
+
+    def _short_fillet(scale: float) -> list[tuple[float, float]]:
+        px = 3.47 * scale
+        cfg = LayoutConfig(
+            thickness=3.0,
+            spacing=1.0,
+            pixel_size=px,
+            min_radius=2.9 * px,
+            max_angle=math.radians(20.0),
+        )
+        # Segment length 2.0*scale makes endpoint_margin (0.08*S ~= 1.11*scale) govern the setback
+        # while still exceeding min_setback (0.04*S ~= 0.555*scale) so an arc is emitted.
+        geom = LineString([(0.0, 0.0), (2.0 * scale, 0.0), (2.0 * scale, 2.0 * scale)])
+        return list(round_corridor_corners(geom, (0.0,), cfg).coords)
+
+    f1 = _short_fillet(1.0)
+    f2 = _short_fillet(2.0)
+    assert len(f1) > 3
+    assert len(f1) == len(f2)
+    for (x1, y1), (x2, y2) in zip(f1, f2):
+        assert x2 == pytest.approx(2.0 * x1, abs=1e-6)
+        assert y2 == pytest.approx(2.0 * y1, abs=1e-6)
+
