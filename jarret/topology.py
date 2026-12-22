@@ -565,6 +565,9 @@ def collapseParallelTransitBypasses(
     maxMidDist=45.0,
     minMultiRatio=0.5,
     *,
+    altLenSlack=60.0,
+    straightenMinChord=20.0,
+    straightenMaxPerp=15.0,
     lineage: EdgeLineage | None = None,
 ):
     """Merge short single-route parallel bypasses onto their adjacent multi-route street.
@@ -606,7 +609,7 @@ def collapseParallelTransitBypasses(
             alt_len = nx.shortest_path_length(U_tmp, u, v, weight="length")
         except nx.NetworkXNoPath:
             continue
-        if alt_len > d["length"] * 1.6 + 60.0:
+        if alt_len > d["length"] * 1.6 + altLenSlack:
             continue
 
         alt_coords = []
@@ -715,7 +718,7 @@ def collapseParallelTransitBypasses(
                 p_b = np.array([G.nodes[chain[-1]]["x"], G.nodes[chain[-1]]["y"]], dtype=float)
                 chord = p_b - p_a
                 chord_len = float(np.linalg.norm(chord))
-                if chord_len > 20.0:
+                if chord_len > straightenMinChord:
                     u_c = chord / chord_len
                     projs = []
                     ok = True
@@ -724,7 +727,7 @@ def collapseParallelTransitBypasses(
                         rel = pm - p_a
                         t_m = float(np.dot(rel, u_c))
                         perp = float(np.linalg.norm(rel - t_m * u_c))
-                        if perp > 15.0 or t_m <= 1.0 or t_m >= chord_len - 1.0:
+                        if perp > straightenMaxPerp or t_m <= 1.0 or t_m >= chord_len - 1.0:
                             ok = False
                             break
                         projs.append((mid_n, t_m))
@@ -2008,18 +2011,93 @@ def normalize_topology(
     raw_linestrings=None,
     clean_linestrings=None,
     roundabouts=None,
+    pixel_size: float | None = None,
+    track_lineage: bool = False,
 ):
-    """Run the full post-matching Road Topology normalization pipeline in order."""
+    """Run the full post-matching Road Topology normalization pipeline in order.
+
+    When *pixel_size* (m/px) is supplied, visual-clutter thresholds scale with
+    screen pixels (with upper caps) while physical-infrastructure thresholds
+    (terminal complexes and roundabouts) remain fixed in ground metres.
+    When *track_lineage* is ``True``, returns ``(G, paths, EdgeLineage)``.
+    """
+    lineage = EdgeLineage() if track_lineage else None
+    if pixel_size is None:
+        rev_max_dist, rev_min_len = 40.0, 80.0
+        micro_min_len, micro_max_len, micro_lat_jog = 15.0, 40.0, 6.0
+        stair_total, stair_seg, stair_perp = 450.0, 150.0, 40.0
+        unpinch_max_len = 30.0
+        bypass_min, bypass_max, bypass_mid = 50.0, 300.0, 45.0
+        bypass_slack, bypass_chord, bypass_perp = 60.0, 20.0, 15.0
+    else:
+        px = float(pixel_size)
+        rev_max_dist = min(11.5 * px, 250.0)
+        rev_min_len = min(23.0 * px, 500.0)
+        micro_min_len = min(4.3 * px, 94.0)
+        micro_max_len = min(11.5 * px, 250.0)
+        micro_lat_jog = min(1.7 * px, 38.0)
+        stair_total = min(130.0 * px, 2500.0)
+        stair_seg = min(43.0 * px, 1000.0)
+        stair_perp = min(11.5 * px, 250.0)
+        unpinch_max_len = min(8.6 * px, 200.0)
+        bypass_min = 14.5 * px
+        bypass_max = min(86.0 * px, 2000.0)
+        bypass_mid = min(13.0 * px, 300.0)
+        bypass_slack = 17.0 * px
+        bypass_chord = 5.8 * px
+        bypass_perp = 4.3 * px
+
     if clean_linestrings is not None:
-        paths = pruneSpuriousReversals(paths, G, clean_linestrings)
-    G, paths = mergeColinearPassthroughs(G, paths, mergeMicroStubs=False)
+        paths = pruneSpuriousReversals(
+            paths,
+            G,
+            clean_linestrings,
+            maxDistToTurnaround=rev_max_dist,
+            minTurnaroundLength=rev_min_len,
+        )
+    G, paths = mergeColinearPassthroughs(
+        G,
+        paths,
+        mergeMicroStubs=False,
+        stairstepMaxTotalLen=stair_total,
+        stairstepMaxSegLen=stair_seg,
+        stairstepMaxPerpDev=stair_perp,
+        lineage=lineage,
+    )
     if raw_linestrings is not None and clean_linestrings is not None:
-        G, paths = prunePathEndDefects(G, paths, raw_linestrings, clean_linestrings)
-    G, paths = collapseTerminalStations(G, paths, schedule)
-    G, paths = collapseMultiPortalTerminals(G, paths, schedule)
+        G, paths = prunePathEndDefects(
+            G, paths, raw_linestrings, clean_linestrings, lineage=lineage
+        )
+    G, paths = collapseTerminalStations(G, paths, schedule, lineage=lineage)
+    G, paths = collapseMultiPortalTerminals(G, paths, schedule, lineage=lineage)
     if roundabouts:
-        G, paths = collapseRoundabouts(G, paths, roundabouts)
-    G, paths = unpinchParallelCorridorBridges(G, paths)
-    G, paths = collapseParallelTransitBypasses(G, paths, schedule)
-    G, paths = mergeColinearPassthroughs(G, paths)
+        G, paths = collapseRoundabouts(G, paths, roundabouts, lineage=lineage)
+    G, paths = unpinchParallelCorridorBridges(
+        G, paths, maxBridgeLength=unpinch_max_len, lineage=lineage
+    )
+    G, paths = collapseParallelTransitBypasses(
+        G,
+        paths,
+        schedule,
+        minLength=bypass_min,
+        maxLength=bypass_max,
+        maxMidDist=bypass_mid,
+        altLenSlack=bypass_slack,
+        straightenMinChord=bypass_chord,
+        straightenMaxPerp=bypass_perp,
+        lineage=lineage,
+    )
+    G, paths = mergeColinearPassthroughs(
+        G,
+        paths,
+        microMinLen=micro_min_len,
+        microMaxLen=micro_max_len,
+        microLatJog=micro_lat_jog,
+        stairstepMaxTotalLen=stair_total,
+        stairstepMaxSegLen=stair_seg,
+        stairstepMaxPerpDev=stair_perp,
+        lineage=lineage,
+    )
+    if track_lineage:
+        return G, paths, lineage
     return G, paths

@@ -16,6 +16,7 @@ from ..topology import (
     collapseTerminalStations,
     directed_orientation,
     mergeColinearPassthroughs,
+    normalize_topology,
     unpinchParallelCorridorBridges,
 )
 
@@ -285,3 +286,180 @@ def test_edge_lineage_tracks_parallel_transit_bypass_collapse():
 
     # Bypass edge (5, 6, 0) reroutes onto (2, 3, 0) with parallel orientation.
     assert lineage.resolve(canonical_edge(5, 6, 0)) == ((canonical_edge(2, 3, 0), 1),)
+
+
+def test_normalize_topology_tracks_composed_lineage_and_backwards_compat():
+    # Bypass 2--5--6--3 sits parallel to 2--9--3 (degree-2 node 9 is later merged after bypass collapse
+    # only when node 9 is pinned? No — node 9 merges on pass 1 into 2--3; use a tiny micro-stub or
+    # a 3-edge chain so bypass collapse feeds straight into a subsequent colinear merge).
+    g = nx.MultiDiGraph()
+    coords = {
+        1: (-100.0, 0.0),
+        2: (0.0, 0.0),
+        3: (160.0, 0.0),
+        4: (260.0, 0.0),
+        5: (0.0, -25.0),
+        6: (160.0, -25.0),
+        7: (0.0, 40.0),
+        8: (360.0, 0.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(1, 2), (2, 3), (3, 4), (4, 8), (2, 5), (5, 6), (6, 3), (2, 7)]:
+        _add_bi_edge(g, coords, u, v)
+
+    straight = LineString([coords[1], coords[8]])
+    clean_lines = {"r6": straight, "r22": straight, "r301": straight}
+    paths = {
+        "r6": [(1, 2, 0), (2, 7, 0), (7, 2, 0), (2, 3, 0), (3, 4, 0), (4, 8, 0)],
+        "r22": [(1, 2, 0), (2, 3, 0), (3, 4, 0), (4, 8, 0)],
+        "r301": [(1, 2, 0), (2, 5, 0), (5, 6, 0), (6, 3, 0), (3, 4, 0), (4, 8, 0)],
+    }
+
+    # Backwards-compatible default returns 2-tuple.
+    ng2, np2 = normalize_topology(
+        g, paths, raw_linestrings=clean_lines, clean_linestrings=clean_lines
+    )
+    assert np2["r301"] == [(1, 2, 0), (2, 3, 0), (3, 8, 0)]
+    assert ng2.has_edge(2, 3, 0) and ng2.has_edge(3, 8, 0)
+
+    # With track_lineage=True, returns 3-tuple and composes bypass collapse + colinear merge.
+    ng, npaths, lineage = normalize_topology(
+        g, paths, raw_linestrings=clean_lines, clean_linestrings=clean_lines, track_lineage=True
+    )
+    assert npaths["r6"] == npaths["r22"] == npaths["r301"] == [(1, 2, 0), (2, 3, 0), (3, 8, 0)]
+    assert lineage.resolve(canonical_edge(5, 6, 0)) == ((canonical_edge(2, 3, 0), 1),)
+    assert lineage.resolve(canonical_edge(3, 4, 0)) == ((canonical_edge(3, 8, 0), 1),)
+    assert lineage.resolve(canonical_edge(4, 8, 0)) == ((canonical_edge(3, 8, 0), 1),)
+    assert ng.has_edge(2, 3, 0) and ng.has_edge(3, 8, 0)
+
+    # Unpinch followed by colinear merge composes lineage across distinct passes.
+    gu = nx.MultiDiGraph()
+    ucoords = {
+        1: (-200.0, 15.0),
+        2: (-15.0, 15.0),
+        3: (-4.0, 0.0),
+        4: (4.0, 0.0),
+        5: (15.0, 15.0),
+        6: (200.0, 15.0),
+        7: (-200.0, -15.0),
+        8: (-15.0, -15.0),
+        9: (15.0, -15.0),
+        10: (200.0, -15.0),
+    }
+    for nid, (x, y) in ucoords.items():
+        gu.add_node(nid, x=x, y=y)
+    for u, v in [(1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (7, 8), (8, 3), (4, 9), (9, 10)]:
+        _add_bi_edge(gu, ucoords, u, v)
+    upaths = {
+        "wb": [(6, 5, 0), (5, 4, 0), (4, 3, 0), (3, 2, 0), (2, 1, 0)],
+        "eb": [(7, 8, 0), (8, 3, 0), (3, 4, 0), (4, 9, 0), (9, 10, 0)],
+    }
+    ngu, nupaths, ulineage = normalize_topology(gu, upaths, track_lineage=True)
+    assert nupaths["wb"] == [(6, 1, 0)]
+    assert nupaths["eb"] == [(7, 10, 0)]
+    assert ulineage.resolve(canonical_edge(2, 3, 0)) == ((canonical_edge(1, 6, 0), 1),)
+    assert ulineage.resolve(canonical_edge(8, 3, 0)) == ((canonical_edge(7, 10, 0), -1),)
+    assert ngu.has_edge(1, 6, 0) and ngu.has_edge(7, 10, 0)
+
+
+def test_normalize_topology_scales_visual_clutter_with_caps_at_z8():
+    # Coarse regional band pixel_size ≈ 222 m (z_ML = 8 at 43.5 deg lat).
+    px_z8 = 222.0
+    px_z14 = 3.47
+
+    def _pinch_graph(bridge_len: float):
+        half = bridge_len / 2.0
+        g = nx.MultiDiGraph()
+        coords = {
+            1: (-500.0, 100.0),
+            2: (-100.0, 100.0),
+            3: (-half, 0.0),
+            4: (half, 0.0),
+            5: (100.0, 100.0),
+            6: (500.0, 100.0),
+            7: (-500.0, -100.0),
+            8: (-100.0, -100.0),
+            9: (100.0, -100.0),
+            10: (500.0, -100.0),
+        }
+        for nid, (x, y) in coords.items():
+            g.add_node(nid, x=x, y=y)
+        for u, v in [(1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (7, 8), (8, 3), (4, 9), (9, 10)]:
+            _add_bi_edge(g, coords, u, v)
+        paths = {
+            "wb": [(6, 5, 0), (5, 4, 0), (4, 3, 0), (3, 2, 0), (2, 1, 0)],
+            "eb": [(7, 8, 0), (8, 3, 0), (3, 4, 0), (4, 9, 0), (9, 10, 0)],
+        }
+        return g, paths
+
+    # 180m bridge: kept at z_ML=14 (30m cap), unpinched at z_ML=8 (200m cap).
+    g180, p180 = _pinch_graph(180.0)
+    ng14, _ = normalize_topology(g180, p180, pixel_size=px_z14)
+    assert 3 in ng14 and 4 in ng14
+    ng8, _ = normalize_topology(g180, p180, pixel_size=px_z8)
+    assert 3 not in ng8 and 4 not in ng8
+
+    # 240m bridge: exceeds 200m upper cap even at z_ML=8, so stays intact.
+    g240, p240 = _pinch_graph(240.0)
+    ng240, _ = normalize_topology(g240, p240, pixel_size=px_z8)
+    assert 3 in ng240 and 4 in ng240
+
+
+def test_normalize_topology_keeps_physical_thresholds_fixed_at_z8():
+    px_z8 = 222.0
+
+    # Two-sided terminal loop with perimeter ~760m (> fixed 400m maxCyclePerimeter) and
+    # >30 deg corners so mergeColinearPassthroughs does not simplify its bays.
+    # If physical thresholds scaled by px_z8/3.47 (~64x), it would falsely collapse.
+    g = nx.MultiDiGraph()
+    coords = {
+        10: (0.0, 400.0),
+        1: (0.0, 120.0),
+        3: (100.0, 50.0),
+        4: (100.0, -50.0),
+        2: (0.0, -120.0),
+        5: (-100.0, -50.0),
+        6: (-100.0, 50.0),
+        20: (0.0, -400.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(10, 1), (1, 3), (3, 4), (4, 2), (2, 5), (5, 6), (6, 1), (2, 20)]:
+        _add_bi_edge(g, coords, u, v)
+    paths = {
+        "rA_in": [(10, 1, 0), (1, 3, 0), (3, 4, 0), (4, 2, 0), (2, 5, 0)],
+        "rA_out": [(5, 6, 0), (6, 1, 0), (1, 10, 0)],
+        "rB_in": [(20, 2, 0), (2, 5, 0), (5, 6, 0), (6, 1, 0), (1, 3, 0)],
+        "rB_out": [(3, 4, 0), (4, 2, 0), (2, 20, 0)],
+        "rC_in": [(20, 2, 0), (2, 4, 0)],
+        "rC_out": [(4, 3, 0), (3, 1, 0), (1, 10, 0)],
+    }
+    ng, _ = normalize_topology(g, paths, pixel_size=px_z8)
+    for interior in (3, 4, 5, 6):
+        assert interior in ng
+    assert set(ng.nodes) == set(g.nodes)
+
+    # Roundabout of radius 20m: node at (70, 0) is 50m outside ring (> fixed 15m buffer + 15m flare).
+    gr = nx.MultiDiGraph()
+    rcoords = {
+        100: (-300.0, 0.0),
+        1: (-70.0, 0.0),
+        2: (70.0, 0.0),
+        3: (0.0, -70.0),
+        101: (300.0, 0.0),
+        102: (0.0, -300.0),
+    }
+    for nid, (x, y) in rcoords.items():
+        gr.add_node(nid, x=x, y=y)
+    for u, v in [(100, 1), (1, 2), (2, 101), (1, 3), (3, 2), (3, 102)]:
+        _add_bi_edge(gr, rcoords, u, v)
+    rpaths = {
+        "ew": [(100, 1, 0), (1, 2, 0), (2, 101, 0)],
+        "s": [(100, 1, 0), (1, 3, 0), (3, 102, 0)],
+        "es": [(101, 2, 0), (2, 3, 0), (3, 102, 0)],
+    }
+    ngr, _ = normalize_topology(
+        gr, rpaths, roundabouts=_roundabout_ring(0.0, 0.0, r=20.0), pixel_size=px_z8
+    )
+    assert 1 in ngr and 2 in ngr and 3 in ngr
