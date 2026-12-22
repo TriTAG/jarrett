@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 
 import networkx as nx
 import numpy as np
@@ -11,6 +12,77 @@ from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
 from .util import getDirection
+
+CanonicalEdge = tuple[int, int, int]
+
+
+def canonical_edge(u: int, v: int, key: int = 0) -> CanonicalEdge:
+    """Return the canonical undirected edge key ``(min(u, v), max(u, v), key)``."""
+    return (u, v, key) if u <= v else (v, u, key)
+
+
+def directed_orientation(u: int, v: int) -> int:
+    """Return ``+1`` when ``(u, v)`` aligns with canonical ``(min, max)`` order, else ``-1``."""
+    return 1 if u <= v else -1
+
+
+def _dedup_lineage_targets(
+    targets: Sequence[tuple[CanonicalEdge, int]],
+) -> tuple[tuple[CanonicalEdge, int], ...]:
+    seen: set[CanonicalEdge] = set()
+    out: list[tuple[CanonicalEdge, int]] = []
+    for edge, ori in targets:
+        if edge not in seen:
+            seen.add(edge)
+            out.append((edge, ori))
+    return tuple(out)
+
+
+class EdgeLineage:
+    """Composable mapping from original canonical edges to post-normalization edges."""
+
+    def __init__(
+        self,
+        mapping: Mapping[CanonicalEdge, Sequence[tuple[CanonicalEdge, int]]] | None = None,
+    ) -> None:
+        self._mapping: dict[CanonicalEdge, tuple[tuple[CanonicalEdge, int], ...]] = {}
+        if mapping is not None:
+            for edge, targets in mapping.items():
+                self._mapping[edge] = _dedup_lineage_targets(targets)
+
+    def resolve(self, edge: CanonicalEdge) -> tuple[tuple[CanonicalEdge, int], ...] | None:
+        """Return replacement ``(new_edge, rel_orientation)`` entries, ``()`` if deleted, or ``None`` if untouched."""
+        return self._mapping.get(edge)
+
+    @property
+    def mapping(self) -> dict[CanonicalEdge, tuple[tuple[CanonicalEdge, int], ...]]:
+        """Return a shallow copy of the lineage dictionary."""
+        return dict(self._mapping)
+
+    def compose_step(
+        self,
+        step: Mapping[CanonicalEdge, Sequence[tuple[CanonicalEdge, int]]],
+    ) -> None:
+        """Compose one graph rewrite *step* onto this lineage in place."""
+        if not step:
+            return
+        normalized = {
+            edge: _dedup_lineage_targets(targets) for edge, targets in step.items()
+        }
+        updated: dict[CanonicalEdge, tuple[tuple[CanonicalEdge, int], ...]] = {}
+        for orig, targets in self._mapping.items():
+            expanded: list[tuple[CanonicalEdge, int]] = []
+            for cur, ori in targets:
+                if cur in normalized:
+                    for nxt, nxt_ori in normalized[cur]:
+                        expanded.append((nxt, ori * nxt_ori))
+                else:
+                    expanded.append((cur, ori))
+            updated[orig] = _dedup_lineage_targets(expanded)
+        for edge, targets in normalized.items():
+            if edge not in updated:
+                updated[edge] = targets
+        self._mapping = updated
 
 
 def _build_shape_to_routes(schedule) -> dict[str, set[str]]:
@@ -193,6 +265,8 @@ def prunePathEndDefects(
     rawLinestrings,
     cleanedLinestrings=None,
     maxCutSnapDist=60.0,
+    *,
+    lineage: EdgeLineage | None = None,
 ):
     """Trim matched paths corresponding to end-defects removed by :func:`pruneShapeEndDefects`.
 
@@ -270,11 +344,14 @@ def prunePathEndDefects(
             for p in cleaned_paths.values()
             for u, v, ek in p
         }
-        for u, v, ek in dropped_undir - used_undir:
+        removed_edges = dropped_undir - used_undir
+        for u, v, ek in removed_edges:
             if G.has_edge(u, v, key=ek):
                 G.remove_edge(u, v, key=ek)
             if G.has_edge(v, u, key=ek):
                 G.remove_edge(v, u, key=ek)
+        if lineage is not None and removed_edges:
+            lineage.compose_step({canonical_edge(u, v, ek): () for u, v, ek in removed_edges})
         G.remove_nodes_from(list(nx.isolates(G)))
 
     return G, cleaned_paths
@@ -685,6 +762,7 @@ def _merge_stairstep_chains(
     max_dev_ratio=0.18,
     max_length_ratio=1.25,
     cos_span=math.cos(math.radians(45.0)),
+    lineage: EdgeLineage | None = None,
 ):
     """Merge short Voronoi stair-step degree-2 chains with small chord deviation."""
     free = {
@@ -749,12 +827,15 @@ def _merge_stairstep_chains(
         total_len = 0.0
         coords = []
         geoms = []
+        chain_edges = []
         valid = True
         for a, b in zip(chain[:-1], chain[1:]):
             if not G.has_edge(a, b) or not G.has_edge(b, a) or len(G[a][b]) != 1 or len(G[b][a]) != 1:
                 valid = False
                 break
-            g = G[a][b][next(iter(G[a][b]))]["geom"]
+            k_ab = next(iter(G[a][b]))
+            chain_edges.append((a, b, k_ab))
+            g = G[a][b][k_ab]["geom"]
             geoms.append(g)
             total_len += g.length
             coords.extend(list(g.coords) if not coords else list(g.coords)[1:])
@@ -801,6 +882,15 @@ def _merge_stairstep_chains(
         ls_rev = LineString(list(reversed(coords)))
         G.add_edge(n0, nm, key=0, geom=ls_fwd, length=ls_fwd.length, terminal=False)
         G.add_edge(nm, n0, key=0, geom=ls_rev, length=ls_rev.length, terminal=False)
+        if lineage is not None:
+            new_c = canonical_edge(n0, nm, 0)
+            new_dir = directed_orientation(n0, nm)
+            lineage.compose_step(
+                {
+                    canonical_edge(a, b, k_ab): [(new_c, directed_orientation(a, b) * new_dir)]
+                    for a, b, k_ab in chain_edges
+                }
+            )
         _replace_chain_in_paths(cleaned_paths, node_to_sids, chain)
         for mid in chain[1:-1]:
             G.remove_node(mid)
@@ -812,7 +902,19 @@ def _merge_stairstep_chains(
 
 
 def mergeColinearPassthroughs(
-    G, paths, maxTurnDeg=30.0, maxSpanDeg=45.0, mergeMicroStubs=True
+    G,
+    paths,
+    maxTurnDeg=30.0,
+    maxSpanDeg=45.0,
+    mergeMicroStubs=True,
+    *,
+    microMinLen=15.0,
+    microMaxLen=40.0,
+    microLatJog=6.0,
+    stairstepMaxTotalLen=450.0,
+    stairstepMaxSegLen=150.0,
+    stairstepMaxPerpDev=40.0,
+    lineage: EdgeLineage | None = None,
 ):
     """Strip unused terminal stubs and merge gentle degree-2 pass-through nodes.
 
@@ -827,6 +929,8 @@ def mergeColinearPassthroughs(
         for u, v, k, d in G.edges(keys=True, data=True)
         if d.get("terminal")
     ]
+    if lineage is not None and term_edges:
+        lineage.compose_step({canonical_edge(u, v, k): () for u, v, k in term_edges})
     G.remove_edges_from(term_edges)
     G.remove_nodes_from(list(nx.isolates(G)))
 
@@ -849,8 +953,10 @@ def mergeColinearPassthroughs(
                 if G.has_edge(n1, n2) or G.has_edge(n2, n1):
                     continue
 
-                g1 = G[n1][w][next(iter(G[n1][w]))]["geom"]
-                g2 = G[w][n2][next(iter(G[w][n2]))]["geom"]
+                k1 = next(iter(G[n1][w]))
+                k2 = next(iter(G[w][n2]))
+                g1 = G[n1][w][k1]["geom"]
+                g2 = G[w][n2][k2]["geom"]
                 _, d1_in = getDirection(g1, False)
                 _, d2_in = getDirection(g2, True)
                 dot_turn = float(np.dot(-d1_in, d2_in))
@@ -861,10 +967,10 @@ def mergeColinearPassthroughs(
                     max_len = max(g1.length, g2.length)
                     lat_jog = min_len * math.sqrt(max(0.0, 1.0 - dot_turn * dot_turn))
                     if not (
-                        min_len < 15.0
-                        and max_len >= 40.0
+                        min_len < microMinLen
+                        and max_len >= microMaxLen
                         and dot_turn >= cos_span
-                        and lat_jog < 6.0
+                        and lat_jog < microLatJog
                     ):
                         continue
                 _, d1_start = getDirection(g1, True)
@@ -877,6 +983,19 @@ def mergeColinearPassthroughs(
                 ls_21 = LineString(list(reversed(coords_12)))
                 G.add_edge(n1, n2, key=0, geom=ls_12, length=ls_12.length, terminal=False)
                 G.add_edge(n2, n1, key=0, geom=ls_21, length=ls_21.length, terminal=False)
+                if lineage is not None:
+                    new_c = canonical_edge(n1, n2, 0)
+                    new_dir = directed_orientation(n1, n2)
+                    lineage.compose_step(
+                        {
+                            canonical_edge(n1, w, k1): [
+                                (new_c, directed_orientation(n1, w) * new_dir)
+                            ],
+                            canonical_edge(w, n2, k2): [
+                                (new_c, directed_orientation(w, n2) * new_dir)
+                            ],
+                        }
+                    )
                 _replace_chain_in_paths(cleaned_paths, node_to_sids, [n1, w, n2])
                 G.remove_node(w)
                 used_nodes.discard(w)
@@ -890,7 +1009,11 @@ def mergeColinearPassthroughs(
         pinned,
         used_nodes,
         node_to_sids,
+        max_total_len=stairstepMaxTotalLen,
+        max_seg_len=stairstepMaxSegLen,
+        max_perp_dev=stairstepMaxPerpDev,
         cos_span=cos_span,
+        lineage=lineage,
     ):
         _merge_colinear_pass()
 
