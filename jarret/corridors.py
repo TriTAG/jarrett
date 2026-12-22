@@ -16,7 +16,7 @@ from shapely.geometry import LineString, Point
 from .config import StationMarkerStyle, StyleConfig
 from .graph import junction_route_pairs
 from .route_groups import ResolvedRouteGroups
-from .topology import CanonicalEdge, canonical_edge
+from .topology import CanonicalEdge, _build_shape_to_routes, canonical_edge
 from .util import firstNode, fullEdge, getDirection
 from .util import tangent_at_dist as _tangent_at_dist
 
@@ -174,6 +174,22 @@ def _route_mean_lateral_side(
     if den <= 1e-9:
         return None
     return num / den
+
+
+def build_fine_edge_routes(
+    paths: Mapping[str, list[tuple[int, int, int]]],
+    schedule,
+) -> dict[CanonicalEdge, frozenset[str]]:
+    """Map each canonical ``G_fine`` edge to the set of route IDs traversing it."""
+    shape_to_routes = _build_shape_to_routes(schedule)
+    edge_routes: dict[CanonicalEdge, set[str]] = {}
+    for sid, path in paths.items():
+        routes = shape_to_routes.get(sid)
+        if not routes:
+            continue
+        for u, v, k in path:
+            edge_routes.setdefault(canonical_edge(u, v, k), set()).update(routes)
+    return {ce: frozenset(rs) for ce, rs in edge_routes.items()}
 
 
 def record_fine_orders(

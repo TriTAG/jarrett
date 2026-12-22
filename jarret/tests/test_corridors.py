@@ -830,3 +830,59 @@ def test_record_fine_orders_preserves_prior_and_records_non_nested_route():
     assert prior_orders[fe_shared] == {("A", "B"): 1, ("A", "C"): 0, ("B", "C"): 0}
     assert prior_orders[fe_only_ac] == {("A", "C"): 1}
 
+
+def test_simple_map_coarse_to_fine_flag_propagates_order_via_provenance():
+    """coarse_to_fine cascade reverses band iteration and propagates coarse orders down to G_fine."""
+    from ..transitmap import SimpleMap
+
+    coarse_g = nx.MultiDiGraph()
+    fine_g = nx.MultiDiGraph()
+    ls = LineString([(0.0, 0.0), (200.0, 0.0)])
+    for g, (u, v) in ((coarse_g, (10, 20)), (fine_g, (1, 2))):
+        g.add_node(u, x=0.0, y=0.0)
+        g.add_node(v, x=200.0, y=0.0)
+        g.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g.add_edge(v, u, key=0, geom=LineString(list(reversed(ls.coords))), length=ls.length, terminal=False)
+
+    sched = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in ("A", "B")]),
+        trips=pd.DataFrame([
+            {"route_id": "A", "trip_id": "tA", "shape_id": "sA"},
+            {"route_id": "B", "trip_id": "tB", "shape_id": "sB"},
+        ]),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    tg_coarse = TransitGraph(coarse_g, {"sA": [(10, 20, 0)], "sB": [(10, 20, 0)]}, sched)
+    tg_fine = TransitGraph(fine_g, {"sA": [(1, 2, 0)], "sB": [(1, 2, 0)]}, sched)
+    prov = ProvenanceMap({(1, 2, 0): (ProvenanceTarget((10, 20, 0), -1, 200.0),)})
+    fine_routes = {(1, 2, 0): frozenset({"A", "B"})}
+
+    prior_orders: dict = {}
+    # Coarse band solves first with a prior pinning ["B", "A"] (p=0); orientation -1 flips to p=1 on G_fine.
+    m_coarse = SimpleMap(
+        tg_coarse,
+        order_priors=OrderingPriors(
+            fine_orders=prior_orders,
+            fine_graph=fine_g,
+            provenance=prov,
+            fine_edge_routes=fine_routes,
+            chain_priors={0: {("A", "B"): (0, 1.25)}},
+        ),
+    )
+    assert m_coarse.corridor_orders[(10, 20, 0)] == {("A", "B"): 0}
+    m_coarse.record_fine_orders(prior_orders)
+    assert prior_orders[(1, 2, 0)] == {("A", "B"): 1}
+
+    # Fine band runs second with identity provenance (provenance=None) and inherits ["A", "B"] (p=1).
+    m_fine = SimpleMap(
+        tg_fine,
+        order_priors=OrderingPriors(
+            fine_orders=prior_orders,
+            fine_graph=fine_g,
+            provenance=None,
+            fine_edge_routes=fine_routes,
+        ),
+    )
+    assert m_fine.corridor_orders[(1, 2, 0)] == {("A", "B"): 1}
+

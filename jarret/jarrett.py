@@ -21,7 +21,7 @@ from .config import (
     RoundaboutFilter,
     load_config,
 )
-from .corridors import resolve_route_styles
+from .corridors import OrderingPriors, build_fine_edge_routes, resolve_route_styles
 from .graph import TransitGraph
 from .gtfs import (
     DEFAULT_CACHE_DIR,
@@ -337,7 +337,44 @@ def resolve_runtime_config(
     return cfg
 
 
-def main(argv=None, *, packager: TilePackager | None = None):
+def _select_layout_bands(
+    cfg: JarrettConfig,
+    *,
+    want_pmtiles: bool,
+    geojson_band_name: str,
+    cascade_direction: str = "fine_to_coarse",
+):
+    """Return Zoom Bands in ordering-cascade order, including ancestors for ``--band`` exports."""
+    if cascade_direction == "fine_to_coarse":
+        reverse = True
+    elif cascade_direction == "coarse_to_fine":
+        reverse = False
+    else:
+        raise ValueError(
+            f"Unsupported cascade_direction {cascade_direction!r}; "
+            "expected 'fine_to_coarse' or 'coarse_to_fine'."
+        )
+    ordered = sorted(
+        (cfg.resolve_band(b) for b in cfg.bands),
+        key=lambda rb: (rb.band.reference_zoom, rb.band.min_zoom, rb.band.max_zoom),
+        reverse=reverse,
+    )
+    if want_pmtiles:
+        return ordered
+    for idx, rb in enumerate(ordered):
+        if rb.band.name == geojson_band_name:
+            return ordered[: idx + 1]
+    return [cfg.resolve_band(geojson_band_name)]
+
+
+def main(
+    argv=None,
+    *,
+    packager: TilePackager | None = None,
+    cascade_direction: str = "fine_to_coarse",
+    w_consistency: float = 1.25,
+    w_geo: float = 0.5,
+):
     """Run the GTFS -> multi-scale Road Topology -> SimpleMap PMTiles and/or GeoJSON pipeline."""
     args = parse_args(argv)
     try:
@@ -375,6 +412,13 @@ def main(argv=None, *, packager: TilePackager | None = None):
         if want_pmtiles
         else [cfg.resolve_band(geojson_band_name)]
     )
+    layout_bands = _select_layout_bands(
+        cfg,
+        want_pmtiles=want_pmtiles,
+        geojson_band_name=geojson_band_name,
+        cascade_direction=cascade_direction,
+    )
+    output_band_names = {rb.band.name for rb in resolved_bands}
 
     schedule, linestrings, _, roundabouts = getScheduleAndShapes(
         feeds=cfg.inputs.feeds,
@@ -410,7 +454,7 @@ def main(argv=None, *, packager: TilePackager | None = None):
         roundabouts=roundabouts,
         latitude=latitude,
         cache_dir=cfg.cache.topology_dir,
-        target_bands=tuple(rb.band.name for rb in resolved_bands),
+        target_bands=tuple(rb.band.name for rb in layout_bands),
         recompute_all=args.full_run,
         recompute_bands=args.recompute_bands,
     )
@@ -423,19 +467,30 @@ def main(argv=None, *, packager: TilePackager | None = None):
             utm_projector_for_schedule(schedule),
         )
 
+    fine_edge_routes = build_fine_edge_routes(fine_bt.paths, schedule)
+    prior_fine_orders: dict[tuple[int, int, int], dict[tuple[str, str], int]] = {}
     scenes_by_band = {}
     all_allowed_routes: set[str] = set()
-    for resolved_band in resolved_bands:
+    for resolved_band in layout_bands:
         band = resolved_band.band
         band_bt = band_bts[band.name]
         allowed_routes = route_groups.members(band.routes)
-        all_allowed_routes.update(allowed_routes)
+        if band.name in output_band_names:
+            all_allowed_routes.update(allowed_routes)
         TG = TransitGraph(
             band_bt.graph,
             band_bt.paths,
             schedule,
             manual_interlines=cfg.graph.manual_interlines,
             allowed_routes=allowed_routes,
+        )
+        order_priors = OrderingPriors(
+            fine_orders=prior_fine_orders,
+            fine_graph=fine_bt.graph,
+            provenance=band_bt.provenance,
+            fine_edge_routes=fine_edge_routes,
+            w_consistency=w_consistency,
+            w_geo=w_geo,
         )
         M = SimpleMap(
             TG,
@@ -445,8 +500,11 @@ def main(argv=None, *, packager: TilePackager | None = None):
             route_groups=route_groups,
             band_name=band.name,
             shields=band.shields,
+            order_priors=order_priors,
         )
-        scenes_by_band[band.name] = M.build_scene()
+        M.record_fine_orders(prior_fine_orders)
+        if band.name in output_band_names:
+            scenes_by_band[band.name] = M.build_scene()
 
     if want_pmtiles:
         tile_zooms = compute_band_tile_zooms(cfg.bands, cfg.output.max_tile_zoom)

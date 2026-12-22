@@ -375,6 +375,84 @@ shields = "all"
     assert isinstance(props["sort_key"], float)
 
 
+def test_main_band_export_cascades_to_match_full_pmtiles_build_and_cascade_direction(tmp_path, monkeypatch):
+    import json
+
+    from .. import jarrett as cli_mod
+    from ..jarrett import main
+    from ..packager import FakePackager
+    from ..transitmap import SimpleMap as RealSimpleMap
+
+    _stub_pipeline_io(monkeypatch, tmp_path)
+    cfg_path = tmp_path / "cascade.toml"
+    pmtiles_path = tmp_path / "out" / "full.pmtiles"
+    single_geojson = tmp_path / "out" / "city.geojson"
+    cache_dir = tmp_path / "cache"
+    cfg_path.write_text(
+        f"""
+[inputs]
+feeds = ["local.zip"]
+
+[output]
+pmtiles = "{pmtiles_path.as_posix()}"
+max_tile_zoom = 14
+
+[cache]
+topology_dir = "{cache_dir.as_posix()}"
+
+[[bands]]
+name = "city"
+min_zoom = 11
+max_zoom = 13
+reference_zoom = 12
+routes = ["all"]
+
+[[bands]]
+name = "urban"
+min_zoom = 13
+max_zoom = 17
+reference_zoom = 14
+routes = ["all"]
+""",
+        encoding="utf-8",
+    )
+
+    seen_calls: list[tuple[str | None, bool]] = []
+
+    class SpySimpleMap(RealSimpleMap):
+        def __init__(self, *args, **kwargs):
+            priors = kwargs.get("order_priors")
+            has_prior_orders = bool(priors is not None and priors.fine_orders)
+            seen_calls.append((kwargs.get("band_name"), has_prior_orders))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "SimpleMap", SpySimpleMap)
+
+    # 1. Default fine_to_coarse cascade: urban solves first (no priors), then city receives priors.
+    packager = FakePackager()
+    main(["--config", str(cfg_path)], packager=packager)
+    assert seen_calls == [("urban", False), ("city", True)]
+    assert [a.band.name for a in packager.artifacts] == ["city", "urban"]
+    full_city_geo = packager.artifacts[0].scene.to_geojson()
+
+    # 2. --band city GeoJSON export cascades urban -> city so output matches PMTiles city band identically.
+    seen_calls.clear()
+    main(["--config", str(cfg_path), "--band", "city", "--output", str(single_geojson)])
+    assert seen_calls == [("urban", False), ("city", True)]
+    single_geo = json.loads(single_geojson.read_text(encoding="utf-8"))
+    assert single_geo["features"] == full_city_geo["features"]
+
+    # 3. Internal coarse_to_fine flag reverses cascade order (city first, then urban with priors).
+    seen_calls.clear()
+    packager_rev = FakePackager()
+    main(["--config", str(cfg_path)], packager=packager_rev, cascade_direction="coarse_to_fine")
+    assert seen_calls == [("city", False), ("urban", True)]
+
+    # 4. Invalid cascade_direction raises ValueError.
+    with pytest.raises(ValueError, match="cascade_direction"):
+        main(["--config", str(cfg_path)], packager=FakePackager(), cascade_direction="sideways")
+
+
 def test_merge_colinear_passthroughs_merges_gentle_stub_and_keeps_corners():
     g = nx.MultiDiGraph()
     pts = {
