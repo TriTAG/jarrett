@@ -7,6 +7,7 @@ import json
 import os
 import pickle
 import sys
+import warnings
 from dataclasses import replace
 from pathlib import Path
 
@@ -20,8 +21,16 @@ from .config import (
     RoundaboutFilter,
     load_config,
 )
+from .corridors import pixel_size_for_zoom
 from .graph import TransitGraph
-from .gtfs import DEFAULT_CACHE_DIR, get_shape_points, load_feeds
+from .gtfs import (
+    DEFAULT_CACHE_DIR,
+    get_route_metadata,
+    get_shape_points,
+    get_stop_bounding_box,
+    load_feeds,
+)
+from .route_groups import ResolvedRouteGroups
 from .topology import normalize_topology, pruneShapeEndDefects
 from .transitmap import SimpleMap
 from .util import utm_projector_for_schedule
@@ -211,12 +220,17 @@ def parse_args(argv=None):
     parser.add_argument(
         "--output",
         default=None,
-        help="Override output GeoJSON path.",
+        help="Override output path (format inferred from .geojson or .pmtiles extension).",
     )
     parser.add_argument(
-        "--cache-file",
+        "--band",
         default=None,
-        help="Override pickle file path for caching topology and matched paths.",
+        help="Zoom Band name to render for single-band GeoJSON export (defaults to finest band).",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        default=None,
+        help="Override directory for caching topology and matched paths.",
     )
     parser.add_argument(
         "--gtfs-cache",
@@ -231,7 +245,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--full-run",
         action="store_true",
-        help="Recompute topology and matched routes instead of reading the cache file.",
+        help="Recompute topology and matched routes instead of reading the cache directory.",
     )
     parser.add_argument(
         "--debug-dir",
@@ -264,15 +278,26 @@ def resolve_runtime_config(
 
     output = cfg.output
     if args.output is not None:
-        output = replace(output, geojson=args.output)
+        ext = Path(args.output).suffix.lower()
+        if ext in (".geojson", ".json"):
+            output = replace(output, geojson=args.output, pmtiles=None)
+        elif ext == ".pmtiles":
+            output = replace(output, pmtiles=args.output, geojson=None)
+        else:
+            raise ConfigError(
+                f"Unsupported output extension for {args.output!r}; "
+                "expected .geojson or .pmtiles."
+            )
 
     cache = cfg.cache
-    if args.cache_file is not None:
-        cache = replace(cache, topology_file=args.cache_file)
+    if args.cache_dir is not None:
+        cache = replace(cache, topology_dir=args.cache_dir)
     if args.gtfs_cache is not None:
         cache = replace(cache, gtfs_dir=args.gtfs_cache)
 
     cfg = replace(cfg, inputs=inputs, output=output, cache=cache)
+    if args.band is not None:
+        cfg.resolve_band(args.band)
     if not cfg.inputs.feeds:
         raise ConfigError(
             f"No GTFS feeds configured. Pass --config <file>, create ./{DEFAULT_CONFIG_FILENAME}, "
@@ -303,13 +328,36 @@ def _load_topology_cache(path: str | os.PathLike[str]):
 
 
 def main(argv=None):
-    """Run the GTFS -> topology -> SimpleMap GeoJSON generation pipeline."""
+    """Run the GTFS -> topology -> SimpleMap single-band GeoJSON generation pipeline."""
     args = parse_args(argv)
     try:
         cfg = resolve_runtime_config(args)
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
+
+    if cfg.output.pmtiles is not None and cfg.output.geojson is None:
+        raise NotImplementedError(
+            "PMTiles output is not yet implemented (see TriTAG/jarrett#35); "
+            "pass --output <path>.geojson or set [output].geojson."
+        )
+    if cfg.output.geojson is None:
+        print(
+            "Configuration error: No output configured; pass --output <path>.geojson "
+            "or set [output].geojson.",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    if cfg.output.pmtiles is not None:
+        print(
+            "Warning: skipping output.pmtiles (PMTiles packaging lands in TriTAG/jarrett#35); "
+            f"writing GeoJSON to {cfg.output.geojson}.",
+            file=sys.stderr,
+        )
+
+    band_name = args.band if args.band is not None else cfg.bands[-1].name
+    resolved_band = cfg.resolve_band(band_name)
+    band = resolved_band.band
 
     schedule, linestrings, terminals, roundabouts = getScheduleAndShapes(
         feeds=cfg.inputs.feeds,
@@ -323,6 +371,17 @@ def main(argv=None):
         excluded = set(cfg.inputs.exclude_shapes)
         linestrings = {k: v for k, v in linestrings.items() if k not in excluded}
 
+    route_meta = get_route_metadata(schedule)
+    route_groups = ResolvedRouteGroups.from_metadata(cfg.route_groups, route_meta)
+    for nesting_warning in route_groups.check_nesting_warnings(cfg.bands):
+        warnings.warn(nesting_warning, UserWarning, stacklevel=2)
+        print(f"Warning: {nesting_warning}", file=sys.stderr)
+
+    bb = get_stop_bounding_box(schedule)
+    latitude = (bb[0] + bb[2]) / 2.0
+    pixel_size = pixel_size_for_zoom(latitude, band.reference_zoom)
+    topo_m = resolved_band.topology.resolve_metres(pixel_size)
+
     raw_linestrings = linestrings
     linestrings = pruneShapeEndDefects(raw_linestrings)
     terminals = [
@@ -334,24 +393,27 @@ def main(argv=None):
         }
     ]
 
-    if args.full_run or not os.path.exists(cfg.cache.topology_file):
+    cache_dir = Path(cfg.cache.topology_dir)
+    cache_path = cache_dir / f"topology_{band.name}.pickle"
+    if args.full_run or not cache_path.exists():
         G, shapePaths = getTopologyAndRoutes(
             linestrings,
             terminals,
             roundabouts,
             args.debug_dir,
-            thickness=cfg.topology.thickness,
-            minInnerPerimeter=cfg.topology.min_inner_perimeter,
-            turnThreshold=cfg.topology.turn_threshold,
-            scope=cfg.topology.scope,
-            mergeGap=cfg.topology.merge_gap,
-            increment=cfg.topology.increment,
+            thickness=topo_m.thickness,
+            minInnerPerimeter=topo_m.min_inner_perimeter,
+            turnThreshold=topo_m.turn_threshold,
+            scope=topo_m.scope,
+            mergeGap=topo_m.merge_gap,
+            increment=topo_m.increment,
             utm=utm_projector_for_schedule(schedule),
         )
-        with open(cfg.cache.topology_file, "wb") as fp:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with open(cache_path, "wb") as fp:
             pickle.dump((G, shapePaths), fp)
     else:
-        G, shapePaths = _load_topology_cache(cfg.cache.topology_file)
+        G, shapePaths = _load_topology_cache(cache_path)
 
     G, shapePaths = normalize_topology(
         G,
@@ -361,16 +423,21 @@ def main(argv=None):
         clean_linestrings=linestrings,
         roundabouts=roundabouts,
     )
+    allowed_routes = route_groups.members(band.routes)
     TG = TransitGraph(
         G,
         shapePaths,
         schedule,
         manual_interlines=cfg.graph.manual_interlines,
+        allowed_routes=allowed_routes,
     )
     M = SimpleMap(
         TG,
-        style=cfg.style,
-        stations=cfg.stations,
+        style=resolved_band.style,
+        stations=resolved_band.stations,
+        reference_zoom=band.reference_zoom,
+        route_groups=route_groups,
+        band_name=band.name,
     )
     M.renderAsJson(cfg.output.geojson)
 
