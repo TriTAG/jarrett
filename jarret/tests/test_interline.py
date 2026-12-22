@@ -471,9 +471,9 @@ def test_filtered_middle_block_trip_does_not_create_spurious_block_or_interline_
     """Filtering out B from A->B->A or A->B->C blocks must not fabricate links across B."""
     utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
     ox, oy = utm17(-80.49, 43.45)
-    coords = {1: (ox - 120.0, oy), 2: (ox, oy), 3: (ox + 120.0, oy)}
-    g = _make_utm_graph(coords, [(1, 2), (2, 3)])
-    paths = {"w": [(1, 2, 0)], "e": [(2, 3, 0)]}
+    coords = {1: (ox - 120.0, oy), 2: (ox, oy), 3: (ox + 120.0, oy), 4: (ox, oy + 120.0)}
+    g = _make_utm_graph(coords, [(1, 2), (2, 3), (4, 2)])
+    paths = {"w": [(1, 2, 0)], "e": [(2, 3, 0)], "n": [(4, 2, 0)]}
     schedule = _make_schedule(
         utm17,
         ox,
@@ -484,10 +484,12 @@ def test_filtered_middle_block_trip_does_not_create_spurious_block_or_interline_
             {"route_id": "C", "route_color": "0000AA"},
         ],
         trips=[
-            # Block 1: A -> B -> A at node 2; removing B must NOT link A to A.
+            # Block 1: A -> B -> A at node 2; removing B must NOT link A to A via _linkBlocks.
             {"route_id": "A", "trip_id": "tA1", "shape_id": "w", "block_id": "b_aba"},
             {"route_id": "B", "trip_id": "tB1", "shape_id": "e", "block_id": "b_aba"},
             {"route_id": "A", "trip_id": "tA2", "shape_id": "e", "block_id": "b_aba"},
+            # Extra unblocked route A arrival on branch n->2 so _linkHeadToTailEnds does not pair w->e.
+            {"route_id": "A", "trip_id": "tA_extra", "shape_id": "n", "block_id": "b_extra"},
             # Block 2: A -> B -> C at node 2; removing B must NOT interline A with C.
             {"route_id": "A", "trip_id": "tA3", "shape_id": "w", "block_id": "b_abc"},
             {"route_id": "B", "trip_id": "tB2", "shape_id": "e", "block_id": "b_abc"},
@@ -497,6 +499,7 @@ def test_filtered_middle_block_trip_does_not_create_spurious_block_or_interline_
             {"trip_id": "tA1", "arrival_time": "08:00:00", "departure_time": "08:00:00"},
             {"trip_id": "tB1", "arrival_time": "08:15:00", "departure_time": "08:15:00"},
             {"trip_id": "tA2", "arrival_time": "08:30:00", "departure_time": "08:30:00"},
+            {"trip_id": "tA_extra", "arrival_time": "08:45:00", "departure_time": "08:45:00"},
             {"trip_id": "tA3", "arrival_time": "09:00:00", "departure_time": "09:00:00"},
             {"trip_id": "tB2", "arrival_time": "09:15:00", "departure_time": "09:15:00"},
             {"trip_id": "tC1", "arrival_time": "09:30:00", "departure_time": "09:30:00"},

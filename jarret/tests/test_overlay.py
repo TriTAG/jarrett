@@ -365,19 +365,19 @@ def test_overlay_skips_label_layer_when_band_labels_is_none():
 
 
 def test_overlay_single_zoom_band_omits_degenerate_text_size_interpolate():
-    cfg = parse_config(
-        {
-            "bands": [
-                {
-                    "name": "single",
-                    "min_zoom": 14,
-                    "max_zoom": 14,
-                    "reference_zoom": 14.0,
-                    "labels": "all",
-                    "shields": "all",
-                }
-            ]
-        }
+    from ..config import BandConfig, JarrettConfig
+
+    cfg = JarrettConfig(
+        bands=(
+            BandConfig(
+                name="single",
+                min_zoom=14,
+                max_zoom=14,
+                reference_zoom=14.0,
+                labels="all",
+                shields="all",
+            ),
+        )
     )
     spec = build_overlay_spec(cfg, [cfg.resolve_band(b) for b in cfg.bands], [], None)
     by_id = {layer["id"]: layer for layer in spec["layers"]["over_labels"]}
