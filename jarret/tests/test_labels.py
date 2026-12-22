@@ -266,3 +266,128 @@ def test_build_station_labels_formats_merged_couplet_marker():
     assert len(labels) == 1
     assert labels[0].raw_name == "King Station / Queen Station"
     assert labels[0].name == "King /\nQueen Station"
+
+
+def test_build_scene_and_simple_map_emit_label_points_in_geojson():
+    import json
+
+    import pyproj
+
+    from ..config import StationsConfig, StyleConfig
+    from ..corridors import LayoutConfig
+    from ..scene import build_scene
+    from ..stations import StationCatalog, StationRecord
+    from ..tests.test_multiscale_stations import (
+        _make_scene_corridor_graph,
+        _make_simple_map_fixture,
+    )
+
+    utm = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    g = _make_scene_corridor_graph()
+    cfg = LayoutConfig(
+        thickness=3.0,
+        spacing=1.0,
+        pixel_size=3.5,
+        route_colors={"301": "006BB7", "7": "DC2626"},
+    )
+    catalog = StationCatalog(
+        stations=(
+            StationRecord(
+                name="Main Station",
+                stop_ids=["s1"],
+                station_routes=["301"],
+                x=540400.0,
+                y=4810000.0,
+                sort_key=2.0,
+                is_hub=False,
+            ),
+            StationRecord(
+                name="Central Hub",
+                stop_ids=["s2"],
+                station_routes=["301"],
+                x=540700.0,
+                y=4810000.0,
+                sort_key=0.0,
+                is_hub=True,
+            ),
+        ),
+        _stops_by_key={},
+    )
+    label_style = StationLabelStyle(strip_patterns=(r"\bStation\b",))
+
+    scene = build_scene(
+        g,
+        cfg,
+        utm,
+        station_catalog=catalog,
+        stations=StationsConfig(),
+        label_style=label_style,
+        label_mode="all",
+        band_name="urban",
+    )
+    assert len(scene.labels) == len(scene.stations) == 2
+    by_raw = {lbl.raw_name: lbl for lbl in scene.labels}
+    assert by_raw["Main Station"].name == "Main"
+    assert by_raw["Main Station"].anchor_class == "ew"
+    assert by_raw["Central Hub"].is_hub is True
+
+    scene.reference_zoom = 14.0
+    scene.pixel_size = 3.5
+    geojson = scene.to_geojson()
+    label_feats = [
+        f
+        for f in geojson["features"]
+        if f["geometry"]["type"] == "Point" and f["properties"].get("kind") == "station"
+    ]
+    assert len(label_feats) == 2
+    main_props = next(f["properties"] for f in label_feats if f["properties"]["raw_name"] == "Main Station")
+    assert main_props["name"] == "Main"
+    assert main_props["band"] == "urban"
+    assert main_props["is_hub"] is False
+    assert main_props["anchor_class"] == "ew"
+    assert main_props["clearance_px"] > 0.0
+    assert main_props["sort_key"] == 2.0
+    assert main_props["routes"] == ["301", "7"]
+    assert main_props["routes_pipe"] == "|301|7|"
+    assert json.loads(main_props["routes_json"]) == ["301", "7"]
+
+    # Priority mode filters non-hub labels without dropping Station Marker polygons.
+    prio_scene = build_scene(
+        g,
+        cfg,
+        utm,
+        station_catalog=catalog,
+        stations=StationsConfig(),
+        label_style=label_style,
+        label_mode="priority",
+        band_name="metro",
+    )
+    assert len(prio_scene.stations) == 2
+    assert [lbl.raw_name for lbl in prio_scene.labels] == ["Central Hub"]
+
+    # SimpleMap forwards labels mode and style.station_label.
+    from ..graph import TransitGraph
+    from ..transitmap import SimpleMap
+
+    feed, g_sm, paths = _make_simple_map_fixture()
+    tg = TransitGraph(g_sm, paths, feed)
+    sm = SimpleMap(
+        tg,
+        style=StyleConfig(station_label=StationLabelStyle(strip_patterns=(r"\bStation\b",))),
+        stations=StationsConfig(routes=("all",)),
+        reference_zoom=14.0,
+        band_name="urban",
+        labels="all",
+    )
+    sm_scene = sm.build_scene()
+    assert len(sm_scene.labels) == len(sm_scene.stations) > 0
+    assert all("Station" not in lbl.name for lbl in sm_scene.labels)
+    sm_none = SimpleMap(
+        tg,
+        style=StyleConfig(),
+        stations=StationsConfig(routes=("all",)),
+        reference_zoom=14.0,
+        band_name="region",
+        labels="none",
+    ).build_scene()
+    assert sm_none.labels == []
