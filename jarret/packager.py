@@ -221,15 +221,40 @@ def _serialize_stations(scene: MapScene, band_name: str) -> list[dict[str, objec
     return features
 
 
+def _serialize_shields(scene: MapScene, band_name: str) -> list[dict[str, object]]:
+    features: list[dict[str, object]] = []
+    for shield in scene.shields:
+        coords = [list(scene.utm(*c, inverse=True)) for c in shield.geometry.coords]
+        features.append(
+            {
+                "type": "Feature",
+                "properties": {
+                    "kind": "shield",
+                    "band": shield.band or band_name,
+                    "route": str(shield.route),
+                    "label": str(shield.label),
+                    "color": str(shield.color),
+                    "text_color": str(shield.text_color),
+                    "stroke-width": float(shield.stroke_width),
+                    "sort_key": float(shield.sort_key),
+                },
+                "geometry": {"type": "LineString", "coordinates": coords},
+            }
+        )
+    return features
+
+
 # Buffer groups drive separate tippecanoe invocations merged via tile-join.
-# Downstream tickets add (64, ("shields",)) and (128, ("labels",)) here and in LAYER_SERIALIZERS.
+# Downstream tickets add (128, ("labels",)) here and in LAYER_SERIALIZERS.
 BUFFER_GROUPS: tuple[tuple[int, tuple[str, ...]], ...] = (
     (32, ("routes", "stations")),
+    (64, ("shields",)),
 )
 
 LAYER_SERIALIZERS: dict[str, Callable[[MapScene, str], list[dict[str, object]]]] = {
     "routes": _serialize_routes,
     "stations": _serialize_stations,
+    "shields": _serialize_shields,
 }
 
 
