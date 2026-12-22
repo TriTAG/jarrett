@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .route_groups import match_route_pattern, validate_route_pattern
 
 DEFAULT_CONFIG_FILENAME = "jarrett.toml"
 DEFAULT_STATION_DIR_PATTERN = (
@@ -17,8 +20,15 @@ DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN = (
     r"\s*(?:\(\s*bus\s*\)|[-–]?\s*(?:GO(?:/UP)?(?:\s+Bus(?:\s+Terminal)?)?"
     r"|Bus\s+Terminal|Terminal(?:\s+\d+)?|Bus|GO(?:/UP)?))\s*$"
 )
-_NUMERIC_RANGE_RE = re.compile(r"^(\d+)-(\d+)$")
 _HEX_COLOR_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
+_TOPOLOGY_DIM_FIELDS = (
+    "thickness",
+    "min_inner_perimeter",
+    "scope",
+    "merge_gap",
+    "increment",
+)
+_NONNEG_DIM_FIELDS = frozenset({"merge_gap"})
 
 
 class ConfigError(ValueError):
@@ -57,6 +67,12 @@ def _expect_str(value: object, name: str) -> str:
     return value
 
 
+def _expect_bool(value: object, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"Expected a boolean for {name}, got {type(value).__name__}")
+    return value
+
+
 def _expect_int(value: object, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ConfigError(f"Expected an integer for {name}, got {type(value).__name__}")
@@ -66,7 +82,24 @@ def _expect_int(value: object, name: str) -> int:
 def _expect_float(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"Expected a number for {name}, got {type(value).__name__}")
-    return float(value)
+    result = float(value)
+    if not math.isfinite(result):
+        raise ConfigError(f"Expected a finite number for {name}, got {value!r}")
+    return result
+
+
+def _expect_positive_float(value: object, name: str) -> float:
+    result = _expect_float(value, name)
+    if result <= 0:
+        raise ConfigError(f"{name} must be positive, got {result!r}")
+    return result
+
+
+def _expect_nonneg_float(value: object, name: str) -> float:
+    result = _expect_float(value, name)
+    if result < 0:
+        raise ConfigError(f"{name} must be non-negative, got {result!r}")
+    return result
 
 
 def _expect_str_tuple(value: object, name: str) -> tuple[str, ...]:
@@ -92,6 +125,30 @@ def _normalize_hex_bare(value: object, name: str) -> str:
 
 def _normalize_hex_hash(value: object, name: str) -> str:
     return "#" + _normalize_hex_bare(value, name)
+
+
+def _dim_to_metres(value: float | Dimension, pixel_size: float) -> float:
+    return value.to_metres(pixel_size) if isinstance(value, Dimension) else float(value)
+
+
+@dataclass(frozen=True)
+class Dimension:
+    """A spatial parameter expressed in either screen pixels (``"px"``) or ground metres (``"m"``)."""
+
+    value: float
+    unit: str = "px"
+
+    def __post_init__(self) -> None:
+        if self.unit not in ("px", "m"):
+            raise ConfigError(f"Dimension unit must be 'px' or 'm', got {self.unit!r}")
+        if not math.isfinite(self.value):
+            raise ConfigError(f"Dimension value must be finite, got {self.value!r}")
+
+    def to_metres(self, pixel_size: float) -> float:
+        """Convert this dimension to ground metres at *pixel_size* (m/px)."""
+        if self.unit == "m":
+            return float(self.value)
+        return float(self.value) * float(pixel_size)
 
 
 @dataclass(frozen=True)
@@ -126,30 +183,76 @@ class InputsConfig:
 
 
 @dataclass(frozen=True)
-class OutputConfig:
-    """Map output paths."""
+class PackagerConfig:
+    """Options passed to the tile packager backend (e.g. ``tippecanoe``)."""
 
-    geojson: str = "test.geojson"
+    detail: int = 12
+
+
+@dataclass(frozen=True)
+class OverlayConfig:
+    """Options for the generated MapLibre overlay spec JSON."""
+
+    path: str | None = None
+    basemap: str = "positron"
+    glyphs_fallback: str | None = None
+    before_layer: str | None = None
+    hide_basemap_transit: bool = True
+
+
+@dataclass(frozen=True)
+class OutputConfig:
+    """Multi-zoom PMTiles and/or single-band GeoJSON output settings."""
+
+    pmtiles: str | None = None
+    geojson: str | None = "test.geojson"
+    max_tile_zoom: int = 15
+    packager: PackagerConfig = field(default_factory=PackagerConfig)
+    overlay: OverlayConfig = field(default_factory=OverlayConfig)
 
 
 @dataclass(frozen=True)
 class CacheConfig:
-    """Local cache paths for Road Topology pickles and downloaded GTFS archives."""
+    """Local cache directories for Road Topology artifacts and downloaded GTFS archives."""
 
-    topology_file: str = "jarret.pickle"
+    topology_dir: str = ".topology_cache"
     gtfs_dir: str = ".gtfs_cache"
+    topology_file: str = "jarret.pickle"
+
+
+@dataclass(frozen=True)
+class ResolvedTopologyConfig:
+    """Road Topology parameters resolved to ground metres (``turn_threshold`` in degrees)."""
+
+    thickness: float
+    min_inner_perimeter: float
+    turn_threshold: float
+    scope: float
+    merge_gap: float
+    increment: float
 
 
 @dataclass(frozen=True)
 class TopologyConfig:
     """Parameters for Road Topology construction and GTFS shape map-matching."""
 
-    thickness: float = 8.0
-    min_inner_perimeter: float = 150.0
+    thickness: float | Dimension = 8.0
+    min_inner_perimeter: float | Dimension = 150.0
     turn_threshold: float = 10.0
-    scope: float = 35.0
-    merge_gap: float = 20.0
-    increment: float = 50.0
+    scope: float | Dimension = 35.0
+    merge_gap: float | Dimension = 20.0
+    increment: float | Dimension = 50.0
+
+    def resolve_metres(self, pixel_size: float) -> ResolvedTopologyConfig:
+        """Convert all spatial parameters to ground metres at *pixel_size* (m/px)."""
+        return ResolvedTopologyConfig(
+            thickness=_dim_to_metres(self.thickness, pixel_size),
+            min_inner_perimeter=_dim_to_metres(self.min_inner_perimeter, pixel_size),
+            turn_threshold=float(self.turn_threshold),
+            scope=_dim_to_metres(self.scope, pixel_size),
+            merge_gap=_dim_to_metres(self.merge_gap, pixel_size),
+            increment=_dim_to_metres(self.increment, pixel_size),
+        )
 
 
 @dataclass(frozen=True)
@@ -204,7 +307,7 @@ class RouteStyleRule:
         """Return True if all configured predicates on this rule match the route."""
         if self.routes:
             if not any(
-                _match_route_pattern(ident, pat)
+                match_route_pattern(ident, pat)
                 for ident in route_identifiers
                 for pat in self.routes
             ):
@@ -213,18 +316,6 @@ class RouteStyleRule:
             if route_type is None or route_type not in self.route_types:
                 return False
         return True
-
-
-def _match_route_pattern(identifier: str, pattern: str) -> bool:
-    ident = str(identifier)
-    if ident == pattern:
-        return True
-    m = _NUMERIC_RANGE_RE.match(pattern)
-    if m and ident.isdigit():
-        lo, hi = int(m.group(1)), int(m.group(2))
-        val = int(ident)
-        return lo <= val <= hi
-    return False
 
 
 @dataclass(frozen=True)
@@ -311,52 +402,138 @@ def _parse_inputs(raw: Mapping[str, object], base_dir: Path | None) -> InputsCon
 
 
 def _parse_output(raw: Mapping[str, object], base_dir: Path | None) -> OutputConfig:
-    _check_keys(raw, {"geojson"}, "[output]")
-    geojson = _resolve_path(
-        _expect_str(raw.get("geojson", "test.geojson"), "output.geojson"),
-        base_dir,
+    _check_keys(
+        raw,
+        {"pmtiles", "geojson", "max_tile_zoom", "packager", "overlay"},
+        "[output]",
     )
-    return OutputConfig(geojson=geojson)
+    pmtiles = (
+        _resolve_path(_expect_str(raw["pmtiles"], "output.pmtiles"), base_dir)
+        if "pmtiles" in raw
+        else None
+    )
+    if "geojson" in raw:
+        geojson: str | None = _resolve_path(
+            _expect_str(raw["geojson"], "output.geojson"), base_dir
+        )
+    elif pmtiles is None:
+        geojson = _resolve_path("test.geojson", base_dir)
+    else:
+        geojson = None
+    max_tile_zoom = _expect_int(raw.get("max_tile_zoom", 15), "output.max_tile_zoom")
+    if max_tile_zoom < 0:
+        raise ConfigError("output.max_tile_zoom must be non-negative")
+
+    packager = PackagerConfig()
+    if "packager" in raw:
+        pk_raw = _expect_table(raw["packager"], "[output.packager]")
+        _check_keys(pk_raw, {"detail"}, "[output.packager]")
+        detail = _expect_int(pk_raw.get("detail", 12), "output.packager.detail")
+        if detail < 1:
+            raise ConfigError("output.packager.detail must be >= 1")
+        packager = PackagerConfig(detail=detail)
+
+    overlay = OverlayConfig()
+    if "overlay" in raw:
+        ov_raw = _expect_table(raw["overlay"], "[output.overlay]")
+        _check_keys(
+            ov_raw,
+            {"path", "basemap", "glyphs_fallback", "before_layer", "hide_basemap_transit"},
+            "[output.overlay]",
+        )
+        overlay = OverlayConfig(
+            path=(
+                _resolve_path(_expect_str(ov_raw["path"], "output.overlay.path"), base_dir)
+                if "path" in ov_raw
+                else None
+            ),
+            basemap=_expect_str(ov_raw.get("basemap", "positron"), "output.overlay.basemap"),
+            glyphs_fallback=(
+                _expect_str(ov_raw["glyphs_fallback"], "output.overlay.glyphs_fallback")
+                if "glyphs_fallback" in ov_raw
+                else None
+            ),
+            before_layer=(
+                _expect_str(ov_raw["before_layer"], "output.overlay.before_layer")
+                if "before_layer" in ov_raw
+                else None
+            ),
+            hide_basemap_transit=_expect_bool(
+                ov_raw.get("hide_basemap_transit", True),
+                "output.overlay.hide_basemap_transit",
+            ),
+        )
+    return OutputConfig(
+        pmtiles=pmtiles,
+        geojson=geojson,
+        max_tile_zoom=max_tile_zoom,
+        packager=packager,
+        overlay=overlay,
+    )
 
 
 def _parse_cache(raw: Mapping[str, object], base_dir: Path | None) -> CacheConfig:
-    _check_keys(raw, {"topology_file", "gtfs_dir"}, "[cache]")
-    topology_file = _resolve_path(
-        _expect_str(raw.get("topology_file", "jarret.pickle"), "cache.topology_file"),
-        base_dir,
+    _check_keys(raw, {"topology_dir", "topology_file", "gtfs_dir"}, "[cache]")
+    return CacheConfig(
+        topology_dir=_resolve_path(
+            _expect_str(raw.get("topology_dir", ".topology_cache"), "cache.topology_dir"),
+            base_dir,
+        ),
+        gtfs_dir=_resolve_path(
+            _expect_str(raw.get("gtfs_dir", ".gtfs_cache"), "cache.gtfs_dir"),
+            base_dir,
+        ),
+        topology_file=_resolve_path(
+            _expect_str(raw.get("topology_file", "jarret.pickle"), "cache.topology_file"),
+            base_dir,
+        ),
     )
-    gtfs_dir = _resolve_path(
-        _expect_str(raw.get("gtfs_dir", ".gtfs_cache"), "cache.gtfs_dir"),
-        base_dir,
-    )
-    return CacheConfig(topology_file=topology_file, gtfs_dir=gtfs_dir)
 
 
-def _parse_topology(raw: Mapping[str, object]) -> TopologyConfig:
-    _check_keys(
-        raw,
-        {
-            "thickness",
-            "min_inner_perimeter",
-            "turn_threshold",
-            "scope",
-            "merge_gap",
-            "increment",
-        },
-        "[topology]",
+def _parse_dim_value(value: object, name: str, key: str) -> float:
+    return (
+        _expect_nonneg_float(value, name)
+        if key in _NONNEG_DIM_FIELDS
+        else _expect_positive_float(value, name)
     )
-    return TopologyConfig(
-        thickness=_expect_float(raw.get("thickness", 8.0), "topology.thickness"),
-        min_inner_perimeter=_expect_float(
-            raw.get("min_inner_perimeter", 150.0), "topology.min_inner_perimeter"
-        ),
-        turn_threshold=_expect_float(
-            raw.get("turn_threshold", 10.0), "topology.turn_threshold"
-        ),
-        scope=_expect_float(raw.get("scope", 35.0), "topology.scope"),
-        merge_gap=_expect_float(raw.get("merge_gap", 20.0), "topology.merge_gap"),
-        increment=_expect_float(raw.get("increment", 50.0), "topology.increment"),
+
+
+def _parse_dimension_fields(raw: Mapping[str, object], section: str) -> dict[str, Dimension]:
+    allowed = {"turn_threshold"}
+    for key in _TOPOLOGY_DIM_FIELDS:
+        allowed.update((key, f"{key}_m"))
+    _check_keys(raw, allowed, section)
+    parsed: dict[str, Dimension] = {}
+    for key in _TOPOLOGY_DIM_FIELDS:
+        m_key = f"{key}_m"
+        if key in raw and m_key in raw:
+            raise ConfigError(f"Cannot specify both {key!r} and {m_key!r} in {section}")
+        if key in raw:
+            parsed[key] = Dimension(_parse_dim_value(raw[key], f"{section}.{key}", key), "px")
+        elif m_key in raw:
+            parsed[key] = Dimension(_parse_dim_value(raw[m_key], f"{section}.{m_key}", key), "m")
+    return parsed
+
+
+def _parse_topology(
+    raw: Mapping[str, object], *, legacy_floats: bool = False
+) -> TopologyConfig:
+    dims = _parse_dimension_fields(raw, "[topology]")
+    defaults = TopologyConfig()
+    kwargs: dict[str, object] = {}
+    for key in _TOPOLOGY_DIM_FIELDS:
+        dim = dims.get(key)
+        if dim is None:
+            kwargs[key] = getattr(defaults, key)
+        elif legacy_floats:
+            kwargs[key] = dim.value
+        else:
+            kwargs[key] = dim
+    kwargs["turn_threshold"] = _expect_positive_float(
+        raw.get("turn_threshold", defaults.turn_threshold),
+        "topology.turn_threshold",
     )
+    return TopologyConfig(**kwargs)
 
 
 def _parse_graph(raw: Mapping[str, object]) -> GraphConfig:
@@ -453,9 +630,7 @@ def _parse_route_rule(raw: object, idx: int) -> RouteStyleRule:
     )
     routes = _expect_str_tuple(table.get("routes", []), f"{section}.routes")
     for pat in routes:
-        m = _NUMERIC_RANGE_RE.match(pat)
-        if m and int(m.group(1)) > int(m.group(2)):
-            raise ConfigError(f"Invalid numeric range {pat!r} in {section}.routes")
+        validate_route_pattern(pat, f"{section}.routes")
     route_types = _expect_int_tuple(
         table.get("route_types", []), f"{section}.route_types"
     )
@@ -535,6 +710,28 @@ def _parse_style(raw: Mapping[str, object]) -> StyleConfig:
     )
 
 
+def _has_legacy_config_markers(data: Mapping[str, object]) -> bool:
+    """Return True when *data* uses pre-multi-zoom keys without bands/route_groups."""
+    if "route_groups" in data or "bands" in data:
+        return False
+    cache = data.get("cache")
+    if isinstance(cache, Mapping) and "topology_file" in cache:
+        return True
+    style = data.get("style")
+    if isinstance(style, Mapping):
+        if "zoom" in style:
+            return True
+        rules = style.get("route_rules")
+        if isinstance(rules, list) and any(
+            isinstance(r, Mapping)
+            and ("routes" in r or "route_types" in r)
+            and "groups" not in r
+            for r in rules
+        ):
+            return True
+    return False
+
+
 def parse_config(
     data: Mapping[str, object],
     base_dir: Path | None = None,
@@ -545,11 +742,15 @@ def parse_config(
         {"inputs", "output", "cache", "topology", "graph", "stations", "style"},
         "top-level config",
     )
+    raw_topology = _expect_table(data.get("topology", {}), "[topology]")
+    legacy_topology = _has_legacy_config_markers(data) and not any(
+        isinstance(k, str) and k.endswith("_m") for k in raw_topology
+    )
     return JarrettConfig(
         inputs=_parse_inputs(_expect_table(data.get("inputs", {}), "[inputs]"), base_dir),
         output=_parse_output(_expect_table(data.get("output", {}), "[output]"), base_dir),
         cache=_parse_cache(_expect_table(data.get("cache", {}), "[cache]"), base_dir),
-        topology=_parse_topology(_expect_table(data.get("topology", {}), "[topology]")),
+        topology=_parse_topology(raw_topology, legacy_floats=legacy_topology),
         graph=_parse_graph(_expect_table(data.get("graph", {}), "[graph]")),
         stations=_parse_stations(_expect_table(data.get("stations", {}), "[stations]")),
         style=_parse_style(_expect_table(data.get("style", {}), "[style]")),

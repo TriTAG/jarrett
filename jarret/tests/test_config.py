@@ -10,9 +10,13 @@ import pytest
 from ..config import (
     DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN,
     ConfigError,
+    Dimension,
     JarrettConfig,
+    OverlayConfig,
+    PackagerConfig,
     RoundaboutFilter,
     RouteStyleRule,
+    TopologyConfig,
     load_config,
     parse_config,
 )
@@ -154,3 +158,119 @@ def test_checked_in_grt_jarrett_toml_loads_cleanly():
     assert cfg.style.route_rules[0].matches(["204"])
     assert cfg.style.route_rules[0].matches(["301"])
     assert not cfg.style.route_rules[0].matches(["6"])
+
+
+def test_dimension_validation_and_to_metres():
+    assert Dimension(2.5, "px").to_metres(4.0) == 10.0
+    assert Dimension(50.0, "m").to_metres(4.0) == 50.0
+    with pytest.raises(ConfigError, match="unit"):
+        Dimension(1.0, "km")
+    with pytest.raises(ConfigError, match="finite"):
+        Dimension(float("nan"), "px")
+
+
+def test_output_packager_overlay_and_cache_topology_dir(tmp_path):
+    default_cfg = parse_config({})
+    assert default_cfg.output.pmtiles is None
+    assert default_cfg.output.geojson == "test.geojson"
+    assert default_cfg.output.max_tile_zoom == 15
+    assert default_cfg.output.packager == PackagerConfig(detail=12)
+    assert default_cfg.output.overlay == OverlayConfig()
+    assert default_cfg.cache.topology_dir == ".topology_cache"
+    assert default_cfg.cache.topology_file == "jarret.pickle"
+
+    pmtiles_only = parse_config({"output": {"pmtiles": "out/map.pmtiles"}})
+    assert pmtiles_only.output.pmtiles == "out/map.pmtiles"
+    assert pmtiles_only.output.geojson is None
+
+    sub = tmp_path / "run"
+    sub.mkdir()
+    cfg_file = sub / "jarrett.toml"
+    cfg_file.write_text(
+        """
+[output]
+pmtiles = "out/map.pmtiles"
+geojson = "out/map.geojson"
+max_tile_zoom = 14
+
+[output.packager]
+detail = 13
+
+[output.overlay]
+path = "out/map.overlay.json"
+basemap = "dark"
+glyphs_fallback = "https://fonts.example.com/{fontstack}/{range}.pbf"
+before_layer = "place_label"
+hide_basemap_transit = false
+
+[cache]
+topology_dir = "cache/topo"
+topology_file = "legacy.pickle"
+gtfs_dir = "cache/gtfs"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_file)
+    assert cfg.output.pmtiles == os.path.normpath(str(sub / "out/map.pmtiles"))
+    assert cfg.output.geojson == os.path.normpath(str(sub / "out/map.geojson"))
+    assert cfg.output.max_tile_zoom == 14
+    assert cfg.output.packager == PackagerConfig(detail=13)
+    assert cfg.output.overlay == OverlayConfig(
+        path=os.path.normpath(str(sub / "out/map.overlay.json")),
+        basemap="dark",
+        glyphs_fallback="https://fonts.example.com/{fontstack}/{range}.pbf",
+        before_layer="place_label",
+        hide_basemap_transit=False,
+    )
+    assert cfg.cache.topology_dir == os.path.normpath(str(sub / "cache/topo"))
+    assert cfg.cache.topology_file == os.path.normpath(str(sub / "legacy.pickle"))
+
+    with pytest.raises(ConfigError, match="detail"):
+        parse_config({"output": {"packager": {"detail": 0}}})
+    with pytest.raises(ConfigError, match="non-negative"):
+        parse_config({"output": {"max_tile_zoom": -1}})
+    with pytest.raises(ConfigError, match="boolean"):
+        parse_config({"output": {"overlay": {"hide_basemap_transit": "yes"}}})
+
+
+def test_topology_dimensions_mutual_exclusion_and_legacy_floats():
+    cfg = parse_config(
+        {
+            "topology": {
+                "thickness": 2.3,
+                "min_inner_perimeter_m": 150.0,
+                "turn_threshold": 12.0,
+                "scope": 10.0,
+                "merge_gap": 0.0,
+                "increment_m": 50.0,
+            }
+        }
+    )
+    assert cfg.topology == TopologyConfig(
+        thickness=Dimension(2.3, "px"),
+        min_inner_perimeter=Dimension(150.0, "m"),
+        turn_threshold=12.0,
+        scope=Dimension(10.0, "px"),
+        merge_gap=Dimension(0.0, "px"),
+        increment=Dimension(50.0, "m"),
+    )
+    resolved = cfg.topology.resolve_metres(pixel_size=4.0)
+    assert resolved.thickness == pytest.approx(9.2)
+    assert resolved.min_inner_perimeter == 150.0
+    assert resolved.turn_threshold == 12.0
+    assert resolved.scope == 40.0
+    assert resolved.merge_gap == 0.0
+    assert resolved.increment == 50.0
+
+    with pytest.raises(ConfigError, match="Cannot specify both 'thickness' and 'thickness_m'"):
+        parse_config({"topology": {"thickness": 2.3, "thickness_m": 8.0}})
+
+    # Legacy configs with style.zoom / cache.topology_file preserve raw float values.
+    repo_root = Path(__file__).resolve().parents[2]
+    grt = load_config(repo_root / "jarrett.toml")
+    assert type(grt.topology.thickness) is float
+    assert grt.topology.thickness == 8.0
+    assert grt.topology.resolve_metres(pixel_size=4.0).thickness == 8.0
+    ml = load_config(repo_root / "examples" / "metrolinx.toml")
+    assert type(ml.topology.thickness) is float
+    assert ml.topology.thickness == 50.0
