@@ -16,6 +16,7 @@ import tomllib
 import uuid
 import webbrowser
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -459,8 +460,21 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
         carto_api_key: str | None = None,
         config_path: Path | None = None,
         issues_dir: Path = DEFAULT_ISSUES_DIR,
+        *,
+        target: ViewerTarget | None = None,
     ):
-        self.geojson_path = geojson_path
+        resolved_target = target if target is not None else resolve_target(geojson_path)
+        self.mode = resolved_target.mode
+        self.target_path = resolved_target.path
+        self.geojson_path: Path | None = (
+            resolved_target.path if resolved_target.mode == "geojson" else None
+        )
+        self.pmtiles_path: Path | None = (
+            resolved_target.path if resolved_target.mode == "pmtiles" else None
+        )
+        self.overlay_path: Path | None = (
+            resolved_target.overlay_path if resolved_target.mode == "pmtiles" else None
+        )
         self.static_dir = static_dir.resolve()
         self.carto_api_key = carto_api_key
         self.config_path = config_path.resolve() if config_path is not None else None
@@ -523,22 +537,35 @@ class GeoJSONViewerHandler(BaseHTTPRequestHandler):
         self._send_bytes(target.read_bytes(), content_type)
 
     def _serve_meta(self) -> None:
-        path = self.server.geojson_path
+        path = self.server.target_path
         exists = path.is_file()
         stat = path.stat() if exists else None
         config_rel = format_repo_relative_path(self.server.config_path)
-        geojson_rel = format_repo_relative_path(path)
-        map_id = config_rel or geojson_rel or path.name
+        target_rel = format_repo_relative_path(path)
+        geojson_rel = format_repo_relative_path(self.server.geojson_path)
+        pmtiles_rel = format_repo_relative_path(self.server.pmtiles_path)
+        overlay_path = self.server.overlay_path
+        overlay_exists = bool(
+            self.server.mode == "pmtiles" and overlay_path is not None and overlay_path.is_file()
+        )
+        map_id = config_rel or target_rel or path.name
         self._send_json(
             {
+                "mode": self.server.mode,
                 "path": str(path),
                 "name": path.name,
                 "exists": exists,
                 "size_bytes": stat.st_size if stat else 0,
                 "mtime": stat.st_mtime if stat else None,
+                "etag": compute_file_etag(stat) if stat else None,
                 "carto_key_configured": bool(self.server.carto_api_key),
                 "config": config_rel,
                 "geojson": geojson_rel,
+                "pmtiles": pmtiles_rel,
+                "pmtiles_url": "/api/pmtiles" if self.server.mode == "pmtiles" else None,
+                "overlay": format_repo_relative_path(overlay_path),
+                "overlay_url": "/api/overlay" if self.server.mode == "pmtiles" else None,
+                "overlay_exists": overlay_exists,
                 "map_id": map_id,
                 "issues_dir": format_repo_relative_path(self.server.issues_dir),
                 "issue_statuses": list(ISSUE_STATUSES),
@@ -620,8 +647,9 @@ class GeoJSONViewerHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         config_rel = format_repo_relative_path(self.server.config_path)
+        target_rel = format_repo_relative_path(self.server.target_path)
         geojson_rel = format_repo_relative_path(self.server.geojson_path)
-        default_map = config_rel or geojson_rel or self.server.geojson_path.name
+        default_map = config_rel or target_rel or self.server.target_path.name
         try:
             with self.server.issues_lock:
                 record = create_issue_record(
@@ -683,9 +711,9 @@ class GeoJSONViewerHandler(BaseHTTPRequestHandler):
 
     def _serve_geojson(self) -> None:
         path = self.server.geojson_path
-        if not path.is_file():
+        if path is None or not path.is_file():
             self._send_json(
-                {"error": f"GeoJSON file not found: {path}"},
+                {"error": f"GeoJSON file not found: {path}" if path else "Server is in PMTiles mode"},
                 status=HTTPStatus.NOT_FOUND,
             )
             return
@@ -708,6 +736,26 @@ class GeoJSONViewerHandler(BaseHTTPRequestHandler):
                 "X-GeoJSON-Mtime": str(stat.st_mtime),
             },
         )
+
+    def _serve_overlay(self) -> None:
+        overlay_path = self.server.overlay_path
+        if self.server.mode != "pmtiles" or overlay_path is None or not overlay_path.is_file():
+            self._send_json(
+                {"error": "Overlay spec not available"},
+                status=HTTPStatus.NOT_FOUND,
+            )
+            return
+
+        try:
+            data = overlay_path.read_bytes()
+        except OSError as exc:
+            self._send_json(
+                {"error": f"Failed to read overlay spec: {exc}"},
+                status=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
+            return
+
+        self._send_bytes(data, "application/json; charset=utf-8")
 
     def _serve_carto_tile(self, route: str) -> None:
         match = CARTO_TILE_RE.match(route)
@@ -777,6 +825,8 @@ class GeoJSONViewerHandler(BaseHTTPRequestHandler):
             self._serve_meta()
         elif route == "/api/geojson":
             self._serve_geojson()
+        elif route == "/api/overlay":
+            self._serve_overlay()
         elif route == "/api/issues":
             self._serve_list_issues(parsed.query)
         elif route.startswith("/api/issues/"):
@@ -811,12 +861,57 @@ class GeoJSONViewerHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
 
+@dataclass(frozen=True)
+class ViewerTarget:
+    """Resolved target archive or GeoJSON file served by the local viewer."""
+
+    mode: str
+    path: Path
+    overlay_path: Path | None = None
+
+
+def compute_file_etag(stat: os.stat_result) -> str:
+    """Return a strong ETag derived from file size and mtime in nanoseconds."""
+    return f'"{stat.st_size:x}-{stat.st_mtime_ns:x}"'
+
+
 def resolve_geojson_path(raw_path: str) -> Path:
     return Path(os.path.expanduser(raw_path)).resolve()
 
 
-def resolve_geojson_from_config(config_path: str | Path) -> Path:
-    """Read ``[output].geojson`` from a jarrett TOML config file."""
+def resolve_target(
+    raw_path: str | Path,
+    *,
+    overlay_path: str | Path | None = None,
+    mode: str | None = None,
+) -> ViewerTarget:
+    """Resolve a direct ``.pmtiles`` or ``.geojson`` path into a ``ViewerTarget``."""
+    resolved = resolve_geojson_path(str(raw_path))
+    if mode is None:
+        detected_mode = "pmtiles" if resolved.suffix.lower() == ".pmtiles" else "geojson"
+    elif mode in ("pmtiles", "geojson"):
+        detected_mode = mode
+    else:
+        raise ValueError(f"Unsupported viewer mode: {mode!r}")
+
+    if detected_mode == "pmtiles":
+        resolved_overlay = (
+            resolve_geojson_path(str(overlay_path))
+            if overlay_path is not None
+            else resolved.with_suffix(".overlay.json")
+        )
+        return ViewerTarget(mode="pmtiles", path=resolved, overlay_path=resolved_overlay)
+    return ViewerTarget(mode="geojson", path=resolved, overlay_path=None)
+
+
+def _resolve_config_relative_path(raw_value: str, base_dir: Path) -> Path:
+    path = Path(os.path.expanduser(raw_value))
+    if not path.is_absolute():
+        path = base_dir / path
+    return path.resolve()
+
+
+def _load_config_output_table(config_path: str | Path) -> tuple[Path, Mapping[str, object]]:
     cfg_path = Path(os.path.expanduser(str(config_path))).resolve()
     if not cfg_path.is_file():
         raise FileNotFoundError(f"Config file not found: {cfg_path}")
@@ -829,14 +924,46 @@ def resolve_geojson_from_config(config_path: str | Path) -> Path:
     output_table = data.get("output", {})
     if not isinstance(output_table, Mapping):
         raise ValueError(f"Expected a table for [output] in '{cfg_path}'")
+    return cfg_path, output_table
+
+
+def resolve_target_from_config(config_path: str | Path) -> ViewerTarget:
+    """Resolve the viewer target from ``[output]``, preferring ``pmtiles`` over ``geojson``."""
+    cfg_path, output_table = _load_config_output_table(config_path)
+
+    pmtiles_raw = output_table.get("pmtiles")
+    if pmtiles_raw is not None:
+        if not isinstance(pmtiles_raw, str) or not pmtiles_raw.strip():
+            raise ValueError(f"Expected a non-empty string for output.pmtiles in '{cfg_path}'")
+        pmtiles_path = _resolve_config_relative_path(pmtiles_raw, cfg_path.parent)
+        overlay_table = output_table.get("overlay", {})
+        if not isinstance(overlay_table, Mapping):
+            raise ValueError(f"Expected a table for [output.overlay] in '{cfg_path}'")
+        overlay_raw = overlay_table.get("path")
+        if overlay_raw is not None:
+            if not isinstance(overlay_raw, str) or not overlay_raw.strip():
+                raise ValueError(
+                    f"Expected a non-empty string for output.overlay.path in '{cfg_path}'"
+                )
+            overlay_path = _resolve_config_relative_path(overlay_raw, cfg_path.parent)
+        else:
+            overlay_path = pmtiles_path.with_suffix(".overlay.json")
+        return ViewerTarget(mode="pmtiles", path=pmtiles_path, overlay_path=overlay_path)
+
     geojson_raw = output_table.get("geojson", "test.geojson")
     if not isinstance(geojson_raw, str) or not geojson_raw.strip():
         raise ValueError(f"Expected a non-empty string for output.geojson in '{cfg_path}'")
+    geojson_path = _resolve_config_relative_path(geojson_raw, cfg_path.parent)
+    return ViewerTarget(mode="geojson", path=geojson_path, overlay_path=None)
 
-    geojson_path = Path(os.path.expanduser(geojson_raw))
-    if not geojson_path.is_absolute():
-        geojson_path = cfg_path.parent / geojson_path
-    return geojson_path.resolve()
+
+def resolve_geojson_from_config(config_path: str | Path) -> Path:
+    """Read ``[output].geojson`` from a jarrett TOML config file."""
+    cfg_path, output_table = _load_config_output_table(config_path)
+    geojson_raw = output_table.get("geojson", "test.geojson")
+    if not isinstance(geojson_raw, str) or not geojson_raw.strip():
+        raise ValueError(f"Expected a non-empty string for output.geojson in '{cfg_path}'")
+    return _resolve_config_relative_path(geojson_raw, cfg_path.parent)
 
 
 def create_server(
@@ -847,8 +974,10 @@ def create_server(
     carto_api_key: str | None = None,
     config_path: str | Path | None = None,
     issues_dir: str | Path = DEFAULT_ISSUES_DIR,
+    overlay_path: str | Path | None = None,
+    mode: str | None = None,
 ) -> ReusableThreadingHTTPServer:
-    resolved = resolve_geojson_path(str(geojson_path))
+    target = resolve_target(geojson_path, overlay_path=overlay_path, mode=mode)
     resolved_config = (
         Path(os.path.expanduser(str(config_path))).resolve()
         if config_path is not None
@@ -858,11 +987,12 @@ def create_server(
     return ReusableThreadingHTTPServer(
         (host, port),
         GeoJSONViewerHandler,
-        geojson_path=resolved,
+        geojson_path=target.path,
         static_dir=static_dir,
         carto_api_key=carto_api_key,
         config_path=resolved_config,
         issues_dir=resolved_issues_dir,
+        target=target,
     )
 
 
@@ -926,10 +1056,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        geojson_target: str | Path = (
-            resolve_geojson_from_config(args.config)
+        target = (
+            resolve_target_from_config(args.config)
             if args.config is not None
-            else args.file
+            else resolve_target(args.file)
         )
         carto_api_key = resolve_carto_api_key(key_file=args.carto_key_file)
     except (FileNotFoundError, ValueError) as exc:
@@ -937,18 +1067,22 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     server = create_server(
-        geojson_target,
+        target.path,
         host=args.host,
         port=args.port,
         carto_api_key=carto_api_key,
         config_path=args.config,
         issues_dir=args.issues_dir,
+        overlay_path=target.overlay_path,
+        mode=target.mode,
     )
     actual_host, actual_port = server.server_address[:2]
     url = f"http://{actual_host}:{actual_port}"
 
-    print(f"GeoJSON Map Viewer listening on {url}")
-    print(f"Serving file: {server.geojson_path}")
+    print(f"Jarrett Map Viewer listening on {url} (mode: {server.mode})")
+    print(f"Serving file: {server.target_path}")
+    if server.overlay_path is not None:
+        print(f"Overlay spec: {server.overlay_path}")
     print(f"Issues directory: {server.issues_dir}")
     if carto_api_key:
         print("CARTO basemaps: enabled (key proxied server-side)")
@@ -957,7 +1091,7 @@ def main(argv: list[str] | None = None) -> int:
             "CARTO basemaps: no key configured (defaulting to OpenStreetMap; "
             "set CARTO_API_KEY, viewer/.env, or --carto-key-file to enable CARTO)"
         )
-    if not server.geojson_path.is_file():
+    if not server.target_path.is_file():
         print("Warning: target file does not currently exist; reload once created.", file=sys.stderr)
     print("Press Ctrl+C to stop.")
 

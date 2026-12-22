@@ -45,6 +45,7 @@ class GeoJSONViewerServerTests(unittest.TestCase):
         carto_api_key: str | None = None,
         config_path: Path | None = None,
         issues_dir: Path | None = None,
+        overlay_path: Path | None = None,
     ):
         kwargs = {
             "host": "127.0.0.1",
@@ -54,6 +55,8 @@ class GeoJSONViewerServerTests(unittest.TestCase):
         }
         if issues_dir is not None:
             kwargs["issues_dir"] = issues_dir
+        if overlay_path is not None:
+            kwargs["overlay_path"] = overlay_path
         httpd = viewer_server.create_server(geojson_path, **kwargs)
         port = httpd.server_address[1]
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -424,6 +427,98 @@ class GeoJSONViewerServerTests(unittest.TestCase):
             with self.assertRaises(HTTPError) as ctx:
                 self._json_request(f"{base_url}/api/issues/does-not-exist")
             self.assertEqual(ctx.exception.code, 404)
+
+    def test_pmtiles_target_autodetect_meta_and_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pmtiles_path = root / "network.pmtiles"
+            pmtiles_path.write_bytes(b"PMTiles\x03" + bytes(range(100)))
+            overlay_spec = {"version": 1, "pmtiles": "/api/pmtiles", "bands": []}
+            overlay_path = root / "network.overlay.json"
+            overlay_path.write_text(json.dumps(overlay_spec), encoding="utf-8")
+
+            base_url = self._start_server(pmtiles_path)
+
+            with urlopen(f"{base_url}/api/meta") as resp:
+                self.assertEqual(resp.status, 200)
+                meta = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(meta["mode"], "pmtiles")
+                self.assertTrue(meta["exists"])
+                self.assertEqual(meta["name"], "network.pmtiles")
+                self.assertEqual(meta["pmtiles_url"], "/api/pmtiles")
+                self.assertEqual(meta["overlay_url"], "/api/overlay")
+                self.assertTrue(meta["overlay_exists"])
+                self.assertIsNone(meta["geojson"])
+                self.assertIsInstance(meta["etag"], str)
+                self.assertTrue(meta["etag"])
+
+            with urlopen(f"{base_url}/api/overlay") as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("application/json", resp.headers["Content-Type"])
+                self.assertEqual(json.loads(resp.read().decode("utf-8")), overlay_spec)
+
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(f"{base_url}/api/geojson")
+            self.assertEqual(ctx.exception.code, 404)
+
+            # Removing companion overlay returns overlay_exists=False and 404 on /api/overlay
+            overlay_path.unlink()
+            with urlopen(f"{base_url}/api/meta") as resp:
+                meta = json.loads(resp.read().decode("utf-8"))
+                self.assertFalse(meta["overlay_exists"])
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(f"{base_url}/api/overlay")
+            self.assertEqual(ctx.exception.code, 404)
+
+    def test_geojson_meta_includes_mode_and_rejects_pmtiles_and_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            geo_path = Path(td) / "sample.geojson"
+            geo_path.write_text(json.dumps(SAMPLE_GEOJSON), encoding="utf-8")
+            base_url = self._start_server(geo_path)
+
+            with urlopen(f"{base_url}/api/meta") as resp:
+                meta = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(meta["mode"], "geojson")
+                self.assertIsNone(meta["pmtiles_url"])
+                self.assertIsNone(meta["overlay_url"])
+                self.assertFalse(meta["overlay_exists"])
+                self.assertIsInstance(meta["etag"], str)
+
+            for endpoint in ("/api/pmtiles", "/api/overlay"):
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(f"{base_url}{endpoint}")
+                self.assertEqual(ctx.exception.code, 404)
+
+    def test_resolve_target_from_config_prefers_pmtiles_and_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_dir = Path(td) / "examples"
+            cfg_dir.mkdir()
+
+            both_cfg = cfg_dir / "both.toml"
+            both_cfg.write_text(
+                '[output]\npmtiles = "out/map.pmtiles"\ngeojson = "out/map.geojson"\n',
+                encoding="utf-8",
+            )
+            target = viewer_server.resolve_target_from_config(both_cfg)
+            self.assertEqual(target.mode, "pmtiles")
+            self.assertEqual(target.path, (cfg_dir / "out/map.pmtiles").resolve())
+            self.assertEqual(target.overlay_path, (cfg_dir / "out/map.overlay.json").resolve())
+
+            custom_ov_cfg = cfg_dir / "custom_ov.toml"
+            custom_ov_cfg.write_text(
+                '[output]\npmtiles = "map.pmtiles"\n\n[output.overlay]\npath = "custom/ov.json"\n',
+                encoding="utf-8",
+            )
+            target = viewer_server.resolve_target_from_config(custom_ov_cfg)
+            self.assertEqual(target.mode, "pmtiles")
+            self.assertEqual(target.overlay_path, (cfg_dir / "custom/ov.json").resolve())
+
+            geo_cfg = cfg_dir / "geo.toml"
+            geo_cfg.write_text('[output]\ngeojson = "sample.geojson"\n', encoding="utf-8")
+            target = viewer_server.resolve_target_from_config(geo_cfg)
+            self.assertEqual(target.mode, "geojson")
+            self.assertEqual(target.path, (cfg_dir / "sample.geojson").resolve())
+            self.assertIsNone(target.overlay_path)
 
 
 if __name__ == "__main__":
