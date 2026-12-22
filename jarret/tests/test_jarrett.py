@@ -134,11 +134,172 @@ reference_zoom = 14
     assert cli_only.inputs.roads is None
 
 
-def test_main_pmtiles_output_reports_not_yet_implemented(tmp_path):
-    from ..jarrett import main
+def _make_tiny_feed():
+    import gtfs_kit as gk
+    import pandas as pd
 
-    with pytest.raises(NotImplementedError, match="#35"):
-        main(["--feeds", "local.zip", "--output", str(tmp_path / "map.pmtiles")])
+    return gk.Feed(
+        dist_units="m",
+        agency=pd.DataFrame(
+            [{"agency_id": "a1", "agency_name": "Test", "agency_url": "https://example.com", "agency_timezone": "America/Toronto"}]
+        ),
+        routes=pd.DataFrame(
+            [
+                {"route_id": "r7", "route_short_name": "7", "route_type": 3, "route_color": "0055AA"},
+                {"route_id": "r301", "route_short_name": "301", "route_type": 0, "route_color": "00A651"},
+            ]
+        ),
+        trips=pd.DataFrame(
+            [
+                {"route_id": "r7", "service_id": "s1", "trip_id": "t7", "shape_id": "sh7", "direction_id": 0},
+                {"route_id": "r301", "service_id": "s1", "trip_id": "t301", "shape_id": "sh301", "direction_id": 0},
+            ]
+        ),
+        stops=pd.DataFrame(
+            [
+                {"stop_id": "st1", "stop_name": "Stop 1", "stop_lat": 43.45, "stop_lon": -80.50},
+                {"stop_id": "st2", "stop_name": "Stop 2", "stop_lat": 43.46, "stop_lon": -80.49},
+            ]
+        ),
+        stop_times=pd.DataFrame(
+            [
+                {"trip_id": "t7", "arrival_time": "08:00:00", "departure_time": "08:00:00", "stop_id": "st1", "stop_sequence": 1},
+                {"trip_id": "t7", "arrival_time": "08:05:00", "departure_time": "08:05:00", "stop_id": "st2", "stop_sequence": 2},
+                {"trip_id": "t301", "arrival_time": "08:00:00", "departure_time": "08:00:00", "stop_id": "st1", "stop_sequence": 1},
+                {"trip_id": "t301", "arrival_time": "08:05:00", "departure_time": "08:05:00", "stop_id": "st2", "stop_sequence": 2},
+            ]
+        ),
+        shapes=pd.DataFrame(
+            [
+                {"shape_id": "sh7", "shape_pt_lat": 43.45, "shape_pt_lon": -80.50, "shape_pt_sequence": 1},
+                {"shape_id": "sh7", "shape_pt_lat": 43.46, "shape_pt_lon": -80.49, "shape_pt_sequence": 2},
+                {"shape_id": "sh301", "shape_pt_lat": 43.45, "shape_pt_lon": -80.50, "shape_pt_sequence": 1},
+                {"shape_id": "sh301", "shape_pt_lat": 43.46, "shape_pt_lon": -80.49, "shape_pt_sequence": 2},
+            ]
+        ),
+    )
+
+
+def _stub_pipeline_io(monkeypatch, tmp_path):
+    from .. import jarrett as cli_mod
+    from ..util import utm_projector_for_schedule
+
+    feed = _make_tiny_feed()
+    utm = utm_projector_for_schedule(feed)
+    p1 = utm(-80.50, 43.45)
+    p2 = utm(-80.49, 43.46)
+    ls = LineString([p1, p2])
+    raw_lines = {"sh7": ls, "sh301": ls}
+
+    topo_calls: list[float] = []
+
+    def fake_get_schedule_and_shapes(**_kwargs):
+        return feed, dict(raw_lines), [], []
+
+    def fake_get_topology_and_routes(route_lines, _terminals, _supp, *_args, **kwargs):
+        topo_calls.append(kwargs.get("thickness"))
+        g = nx.MultiDiGraph()
+        g.add_node(1, x=p1[0], y=p1[1], terminal=True)
+        g.add_node(2, x=p2[0], y=p2[1], terminal=True)
+        g.add_edge(1, 2, key=0, geom=ls, length=ls.length, terminal=False)
+        g.add_edge(2, 1, key=0, geom=LineString([p2, p1]), length=ls.length, terminal=False)
+        paths = {sid: [(1, 2, 0)] for sid in route_lines}
+        return g, paths
+
+    monkeypatch.setattr(cli_mod, "getScheduleAndShapes", fake_get_schedule_and_shapes)
+    monkeypatch.setattr(cli_mod, "getTopologyAndRoutes", fake_get_topology_and_routes)
+    return topo_calls
+
+
+def test_main_supports_pmtiles_only_geojson_only_dual_and_extension_inference(tmp_path, monkeypatch):
+    import json
+
+    from ..jarrett import main
+    from ..packager import FakePackager
+
+    topo_calls = _stub_pipeline_io(monkeypatch, tmp_path)
+    cfg_path = tmp_path / "jarrett.toml"
+    pmtiles_path = tmp_path / "out" / "map.pmtiles"
+    geojson_path = tmp_path / "out" / "map.geojson"
+    cache_dir = tmp_path / "cache"
+    cfg_path.write_text(
+        f"""
+[inputs]
+feeds = ["local.zip"]
+
+[output]
+pmtiles = "{pmtiles_path.as_posix()}"
+geojson = "{geojson_path.as_posix()}"
+max_tile_zoom = 14
+
+[cache]
+topology_dir = "{cache_dir.as_posix()}"
+
+[route_groups.rail]
+route_types = [0]
+
+[[bands]]
+name = "city"
+min_zoom = 11
+max_zoom = 13
+reference_zoom = 12
+routes = ["rail"]
+
+[[bands]]
+name = "urban"
+min_zoom = 13
+max_zoom = 17
+reference_zoom = 14
+routes = ["all"]
+""",
+        encoding="utf-8",
+    )
+
+    # 1. Dual output: writes PMTiles (via FakePackager), .overlay.json, and GeoJSON.
+    dual_packager = FakePackager()
+    main(["--config", str(cfg_path), "--band", "city"], packager=dual_packager)
+
+    assert dual_packager.output_path == pmtiles_path
+    assert [a.band.name for a in dual_packager.artifacts] == ["city", "urban"]
+    assert len(topo_calls) == 2
+    assert {s.route for s in dual_packager.artifacts[0].scene.strokes} == {"r301"}
+    assert {s.route for s in dual_packager.artifacts[1].scene.strokes} == {"r301", "r7"}
+    assert [(a.tile_min_zoom, a.tile_max_zoom) for a in dual_packager.artifacts] == [
+        (11, 12),
+        (13, 14),
+    ]
+    assert dual_packager.metadata.bounds == (-80.50, 43.45, -80.49, 43.46)
+    assert [r["route_id"] for r in dual_packager.metadata.routes] == ["r301", "r7"]
+
+    overlay_path = pmtiles_path.with_suffix(".overlay.json")
+    assert overlay_path.exists()
+    overlay = json.loads(overlay_path.read_text(encoding="utf-8"))
+    assert overlay["pmtiles"] == "map.pmtiles"
+    assert overlay["bounds"] == [-80.50, 43.45, -80.49, 43.46]
+    assert [b["name"] for b in overlay["bands"]] == ["city", "urban"]
+
+    assert geojson_path.exists()
+    geo = json.loads(geojson_path.read_text(encoding="utf-8"))
+    assert geo["jarrett"]["band"] == "city"
+
+    # 2. Extension-inferred --output .pmtiles writes PMTiles + overlay only.
+    geojson_path.unlink()
+    pm_only_out = tmp_path / "only" / "net.pmtiles"
+    pm_packager = FakePackager()
+    main(["--config", str(cfg_path), "--output", str(pm_only_out)], packager=pm_packager)
+    assert pm_packager.output_path == pm_only_out
+    assert pm_only_out.with_suffix(".overlay.json").exists()
+    assert not geojson_path.exists()
+
+    # 3. Extension-inferred --output .geojson writes GeoJSON only (no packager or overlay).
+    geo_only_out = tmp_path / "only" / "single.geojson"
+    geo_packager = FakePackager()
+    main(["--config", str(cfg_path), "--output", str(geo_only_out)], packager=geo_packager)
+    assert geo_packager.calls == []
+    assert geo_only_out.exists()
+    assert not geo_only_out.with_suffix(".overlay.json").exists()
+    single_geo = json.loads(geo_only_out.read_text(encoding="utf-8"))
+    assert single_geo["jarrett"]["band"] == "urban"
 
 
 def test_merge_colinear_passthroughs_merges_gentle_stub_and_keeps_corners():
