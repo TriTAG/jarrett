@@ -12,7 +12,9 @@ from shapely.geometry import LineString
 
 from ..corridors import (
     LayoutConfig,
+    OrderingPriors,
     _contract_degree2_chains,
+    extract_corridor_orders,
     separate_parallel_corridors,
     sort_routes,
 )
@@ -480,4 +482,111 @@ def test_separate_parallel_corridors_scales_proportionally_with_pixel_size():
     for (x1, y1), (x2, y2) in zip(coords_1x, coords_2x):
         assert x2 == pytest.approx(2.0 * x1, abs=1e-6)
         assert y2 == pytest.approx(2.0 * y1, abs=1e-6)
+
+
+def test_sort_routes_soft_priors_preserve_order_on_symmetrical_corridor():
+    """Soft priors pin a symmetrical corridor to either orientation with zero extra penalty."""
+    coords = {1: (0.0, 0.0), 2: (200.0, 0.0)}
+    G = nx.MultiDiGraph()
+    for nid, (x, y) in coords.items():
+        G.add_node(nid, x=x, y=y)
+    ls = LineString([coords[1], coords[2]])
+    G.add_edge(1, 2, key=0, geom=ls, length=ls.length, terminal=False)
+    G.add_edge(2, 1, key=0, geom=LineString([coords[2], coords[1]]), length=ls.length, terminal=False)
+
+    paths = {"sA": [(1, 2, 0)], "sB": [(1, 2, 0)]}
+    routes = ["A", "B"]
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in routes]),
+        trips=pd.DataFrame([
+            {"route_id": "A", "trip_id": "tA", "shape_id": "sA"},
+            {"route_id": "B", "trip_id": "tB", "shape_id": "sB"},
+        ]),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    cfg = _make_config(routes)
+    e12 = fullEdge((1, (1, 2, 0)))
+
+    for p_ref, expected_seq in ((0, ["B", "A"]), (1, ["A", "B"])):
+        tg = TransitGraph(G, paths, schedule)
+        priors = OrderingPriors(chain_priors={0: {("A", "B"): (p_ref, 1.25)}})
+        obj = sort_routes(tg.graph, cfg, order_priors=priors)
+        assert obj == pytest.approx(0.0)
+        assert tg.graph.edges[e12]["sequence"] == expected_seq
+        orders = extract_corridor_orders(tg.graph)
+        assert orders[(1, 2, 0)] == {("A", "B"): p_ref}
+
+
+def test_sort_routes_soft_priors_feasible_under_transitivity_conflict_and_yields_to_crossing():
+    """Cyclic priors stay feasible (1 violated pair) and real junction crossings outweigh w_consistency=1.25."""
+    coords = {1: (0.0, 0.0), 2: (200.0, 0.0)}
+    G = nx.MultiDiGraph()
+    for nid, (x, y) in coords.items():
+        G.add_node(nid, x=x, y=y)
+    ls = LineString([coords[1], coords[2]])
+    G.add_edge(1, 2, key=0, geom=ls, length=ls.length, terminal=False)
+    G.add_edge(2, 1, key=0, geom=LineString([coords[2], coords[1]]), length=ls.length, terminal=False)
+
+    routes = ["A", "B", "C"]
+    paths = {f"s{r}": [(1, 2, 0)] for r in routes}
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in routes]),
+        trips=pd.DataFrame([{"route_id": r, "trip_id": f"t{r}", "shape_id": f"s{r}"} for r in routes]),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    tg = TransitGraph(G, paths, schedule)
+    cyclic_priors = OrderingPriors(
+        chain_priors={
+            0: {
+                ("A", "B"): (1, 1.25),
+                ("B", "C"): (1, 1.25),
+                ("A", "C"): (0, 1.25),  # conflicts with A < B < C
+            }
+        }
+    )
+    obj = sort_routes(tg.graph, _make_config(routes), order_priors=cyclic_priors)
+    seq = tg.graph.edges[fullEdge((1, (1, 2, 0)))]["sequence"]
+    assert set(seq) == {"A", "B", "C"}
+    assert obj == pytest.approx(1.25)
+
+    # Real junction crossing beats w_consistency=1.25: B is forced south of A at node 2's wide split.
+    coords_j = {
+        1: (0.0, 0.0),
+        2: (100.0, 0.0),
+        10: (-80.0, 80.0),
+        11: (-80.0, -80.0),
+        20: (180.0, 80.0),
+        21: (180.0, -80.0),
+    }
+    Gj = nx.MultiDiGraph()
+    for nid, (x, y) in coords_j.items():
+        Gj.add_node(nid, x=x, y=y)
+    for u, v in ((10, 1), (11, 1), (1, 2), (2, 20), (2, 21)):
+        seg = LineString([coords_j[u], coords_j[v]])
+        Gj.add_edge(u, v, key=0, geom=seg, length=seg.length, terminal=False)
+        Gj.add_edge(v, u, key=0, geom=LineString([coords_j[v], coords_j[u]]), length=seg.length, terminal=False)
+
+    paths_j = {
+        "pA": [(10, 1, 0), (1, 2, 0), (2, 20, 0)],
+        "pB": [(11, 1, 0), (1, 2, 0), (2, 21, 0)],
+    }
+    sched_j = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in ("A", "B")]),
+        trips=pd.DataFrame([
+            {"route_id": "A", "trip_id": "tA", "shape_id": "pA"},
+            {"route_id": "B", "trip_id": "tB", "shape_id": "pB"},
+        ]),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    tg_j = TransitGraph(Gj, paths_j, sched_j)
+    # Without prior, B sits south (index 0) and A sits north (index 1) -> sequence ["B", "A"].
+    # Wait: branch penalties at both ends total 2 * 0.5 + 0.5 = 1.5 (with node indicators y_1, y_2),
+    # which is > 1.25! So opposing prior p_ref=1 (["A", "B"]) must yield to ["B", "A"].
+    opposing = OrderingPriors(chain_priors={0: {("A", "B"): (1, 1.25)}})
+    obj_j = sort_routes(tg_j.graph, _make_config(["A", "B"]), order_priors=opposing)
+    assert tg_j.graph.edges[fullEdge((1, (1, 2, 0)))]["sequence"] == ["B", "A"]
+    assert obj_j == pytest.approx(1.25)
 

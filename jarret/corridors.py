@@ -1,8 +1,11 @@
 """Corridor layout: route ordering (ILP), transverse offsets, and parallel corridor separation."""
+from __future__ import annotations
+
 import math
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from itertools import combinations, count, product
+from typing import TYPE_CHECKING
 
 import networkx as nx
 import numpy as np
@@ -13,8 +16,58 @@ from shapely.geometry import LineString, Point
 from .config import StationMarkerStyle, StyleConfig
 from .graph import junction_route_pairs
 from .route_groups import ResolvedRouteGroups
+from .topology import CanonicalEdge, canonical_edge
 from .util import firstNode, fullEdge, getDirection
 from .util import tangent_at_dist as _tangent_at_dist
+
+if TYPE_CHECKING:
+    from .multiscale import ProvenanceMap
+
+
+@dataclass(frozen=True)
+class OrderingPriors:
+    """Reference pairwise route orderings on ``G_fine`` edges plus per-chain soft priors."""
+
+    fine_orders: Mapping[CanonicalEdge, Mapping[tuple[str, str], int]] = field(
+        default_factory=dict
+    )
+    fine_graph: object | None = None
+    provenance: ProvenanceMap | None = None
+    fine_edge_routes: Mapping[CanonicalEdge, Collection[str]] | None = None
+    w_consistency: float = 1.25
+    w_geo: float = 0.5
+    chain_priors: Mapping[int, Mapping[tuple[str, str], tuple[int, float]]] | None = None
+    geo_priors: Mapping[int, Mapping[tuple[str, str], tuple[int, float]]] | None = None
+
+    def for_chain(self, cid: int) -> dict[tuple[str, str], tuple[int, float]]:
+        """Return merged ``(r1, r2) -> (p_ref, weight)`` soft priors for chain *cid*."""
+        merged: dict[tuple[str, str], tuple[int, float]] = {}
+        if self.geo_priors:
+            merged.update(self.geo_priors.get(cid, ()))
+        if self.chain_priors:
+            merged.update(self.chain_priors.get(cid, ()))
+        return merged
+
+
+def extract_corridor_orders(graph) -> dict[CanonicalEdge, dict[tuple[str, str], int]]:
+    """Extract canonical pairwise route orders ``(r1, r2) -> 0|1`` for every corridor edge."""
+    orders: dict[CanonicalEdge, dict[tuple[str, str], int]] = {}
+    for edge in graph.edges:
+        data = graph.edges[edge]
+        if data.get("junction"):
+            continue
+        seq = data.get("sequence")
+        if not seq or len(seq) < 2:
+            continue
+        canon = fullEdge(edge[0])
+        ek = canon[0][1]
+        ce = canonical_edge(ek[0], ek[1], ek[2])
+        pos = {r: idx for idx, r in enumerate(seq)}
+        orders[ce] = {
+            (r1, r2): (1 if pos[r1] < pos[r2] else 0)
+            for r1, r2 in combinations(sorted(pos), 2)
+        }
+    return orders
 
 
 def resolve_route_styles(
@@ -262,7 +315,13 @@ def _add_lop_chain_vars(problem, cid, routes):
     return p_map
 
 
-def sort_routes(graph, config: LayoutConfig, time_limit=30):
+def sort_routes(
+    graph,
+    config: LayoutConfig,
+    time_limit=30,
+    *,
+    order_priors: OrderingPriors | None = None,
+):
     """Order routes on every corridor edge via LOP ILP to minimize junction crossings."""
     edge_routes = {}
     for edge in graph.edges:
@@ -320,6 +379,18 @@ def sort_routes(graph, config: LayoutConfig, time_limit=30):
             ch = chains[cid]
             if not ch.is_cycle:
                 pre_vars[cid] = _add_lop_chain_vars(problem, cid, ch.routes)
+                if order_priors is not None:
+                    p_edge = pre_vars[cid]
+                    for (r1, r2), (p_ref, w_eff) in order_priors.for_chain(cid).items():
+                        if w_eff <= 0.0:
+                            continue
+                        if r1 > r2:
+                            r1, r2 = r2, r1
+                            p_ref = 1 - p_ref
+                        var = p_edge.get((r1, r2))
+                        if var is None:
+                            continue
+                        crossings.append(w_eff * (1 - var) if p_ref == 1 else w_eff * var)
 
         c_ctr = count()
         node_ind = {}
@@ -790,8 +861,14 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
         )
 
 
-def layout_corridors(graph, config: LayoutConfig, time_limit=30):
+def layout_corridors(
+    graph,
+    config: LayoutConfig,
+    time_limit=30,
+    *,
+    order_priors: OrderingPriors | None = None,
+):
     """Run full corridor layout: route ordering, transverse offsets, and parallel separation."""
-    sort_routes(graph, config, time_limit=time_limit)
+    sort_routes(graph, config, time_limit=time_limit, order_priors=order_priors)
     find_offsets(graph, config)
     separate_parallel_corridors(graph, config)
