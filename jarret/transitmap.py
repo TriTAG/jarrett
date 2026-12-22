@@ -24,13 +24,68 @@ from .scene import (
     MapScene,
     build_scene,
 )
-from .stations import StationCatalog
+from .stations import StationCatalog, merge_couplet_stations, thin_stations
 from .topology import CanonicalEdge
 from .trimming import trim_and_collapse_edges
 from .util import utm_projector_for_schedule as make_utm_projector
 
 if TYPE_CHECKING:
     from .multiscale import ProvenanceMap
+
+
+def prepare_band_station_catalog(
+    station_catalog: StationCatalog,
+    config: LayoutConfig,
+    stations: StationsConfig,
+    drawn_routes: Collection[str],
+    *,
+    resolved_groups: ResolvedRouteGroups | None = None,
+    provenance=None,
+    fine_graph=None,
+    coarse_graph=None,
+    fine_paths=None,
+    prev_band_survivors: Collection[str] | None = None,
+    manual_station_override: bool = False,
+    route_weights: Mapping[str, float] | None = None,
+    schedule=None,
+) -> StationCatalog:
+    """Apply band visibility, Couplet Station Merge, and Station Thinning in order."""
+    catalog = station_catalog
+    if catalog.stations:
+        catalog = catalog.filter_for_band(drawn_routes)
+    if provenance is not None and catalog.stations:
+        max_thick = max(
+            (config.route_line_thickness(r) for r in drawn_routes),
+            default=config.thickness,
+        )
+        marker_len_m = (max_thick + 2.0 * config.spacing) * config.pixel_size
+        catalog = merge_couplet_stations(
+            catalog,
+            fine_graph,
+            coarse_graph,
+            provenance,
+            marker_len_m,
+            fine_paths=fine_paths,
+            schedule=schedule,
+        )
+    min_spacing_m = (
+        float(stations.min_spacing) * config.pixel_size
+        if stations.min_spacing is not None
+        else None
+    )
+    eff_weights = route_weights if route_weights is not None else stations.route_weights
+    return thin_stations(
+        catalog,
+        coarse_graph if coarse_graph is not None else fine_graph,
+        min_spacing_m,
+        priority_names=stations.priority,
+        circular_names=stations.circular,
+        route_weights=eff_weights,
+        resolved_groups=resolved_groups,
+        allowed_routes=drawn_routes,
+        prev_band_survivors=prev_band_survivors,
+        manual_override=manual_station_override,
+    )
 
 
 class SimpleMap():
@@ -41,7 +96,15 @@ class SimpleMap():
                  route_groups: ResolvedRouteGroups | None = None,
                  band_name: str | None = None,
                  shields: str | tuple[str, ...] = "all",
-                 order_priors: OrderingPriors | None = None):
+                 order_priors: OrderingPriors | None = None,
+                 station_catalog: StationCatalog | None = None,
+                 provenance=None,
+                 fine_graph=None,
+                 coarse_graph=None,
+                 fine_paths=None,
+                 prev_band_survivors: Collection[str] | None = None,
+                 manual_station_override: bool = False,
+                 route_weights: Mapping[str, float] | None = None):
         self.graph = transitGraph.clone_graph()
         self.schedule = transitGraph.schedule
         if style is None:
@@ -68,6 +131,15 @@ class SimpleMap():
         else:
             self.shield_routes = resolved_groups.members(tuple(shields))
         self.utm = make_utm_projector(self.schedule)
+        bb = get_stop_bounding_box(self.schedule)
+        latitude = (bb[0] + bb[2]) / 2.0
+        self.config = LayoutConfig.from_style(
+            style,
+            route_meta,
+            latitude,
+            reference_zoom=self.reference_zoom,
+            route_groups=route_groups,
+        )
         if stations is None:
             stations = StationsConfig(
                 routes=(),
@@ -98,13 +170,17 @@ class SimpleMap():
                 if stationRoutes
                 else ()
             )
-            self.station_catalog = StationCatalog.from_schedule(
-                self.schedule,
-                self.utm,
-                station_routes=self.stationRoutes,
-                extra_stations=stations.extra,
-                directional_suffix_pattern=stations.directional_suffix_pattern,
-                connecting_bus_suffix_pattern=stations.connecting_bus_suffix_pattern,
+            base_catalog = (
+                station_catalog
+                if station_catalog is not None
+                else StationCatalog.from_schedule(
+                    self.schedule,
+                    self.utm,
+                    station_routes=self.stationRoutes,
+                    extra_stations=stations.extra,
+                    directional_suffix_pattern=stations.directional_suffix_pattern,
+                    connecting_bus_suffix_pattern=stations.connecting_bus_suffix_pattern,
+                )
             )
         else:
             self.stations = stations
@@ -113,24 +189,43 @@ class SimpleMap():
                 if stations.routes
                 else ()
             )
-            self.station_catalog = StationCatalog.from_config(
-                self.schedule,
-                self.utm,
-                self.stations,
-                route_groups=resolved_groups,
+            base_catalog = (
+                station_catalog
+                if station_catalog is not None
+                else StationCatalog.from_config(
+                    self.schedule,
+                    self.utm,
+                    self.stations,
+                    route_groups=resolved_groups,
+                )
             )
+        drawn_routes = {
+            r
+            for edge in self.graph.edges
+            if not self.graph.edges[edge]["junction"]
+            for r in self.graph.edges[edge]["routes"]
+        }
+        self.station_catalog = prepare_band_station_catalog(
+            base_catalog,
+            self.config,
+            self.stations,
+            drawn_routes,
+            resolved_groups=resolved_groups,
+            provenance=provenance,
+            fine_graph=fine_graph,
+            coarse_graph=coarse_graph,
+            fine_paths=fine_paths,
+            prev_band_survivors=prev_band_survivors,
+            manual_station_override=manual_station_override,
+            route_weights=route_weights,
+            schedule=self.schedule,
+        )
+        self.surviving_station_names: tuple[str, ...] = tuple(
+            st.name for st in self.station_catalog.stations
+        )
         self.extraStations = self.stations.extra
         self.circularStations = {name.strip().lower() for name in self.stations.circular if name.strip()}
         self.alongRouteStations = {name.strip().lower() for name in self.stations.along_route if name.strip()}
-        bb = get_stop_bounding_box(self.schedule)
-        latitude = (bb[0] + bb[2]) / 2.0
-        self.config = LayoutConfig.from_style(
-            style,
-            route_meta,
-            latitude,
-            reference_zoom=self.reference_zoom,
-            route_groups=route_groups,
-        )
         self.route_colors = self.config.route_colors
         self.pixelSize = self.config.pixel_size
         self.thickness = self.config.thickness
@@ -144,9 +239,13 @@ class SimpleMap():
                 self.graph.edges[edge]['sequence'] = []
                 self.graph.edges[edge]['width'] = 0
                 self.graph.edges[edge]['geom'] = self.graph.edges[edge]['geom'].simplify(self.config.total_thickness / 2.)
-        if self.stationRoutes and self.alongRouteStations:
+        if self.station_catalog.stations and self.alongRouteStations:
+            effective_along = set(self.alongRouteStations)
+            for st in self.station_catalog.stations:
+                if any(part.strip().lower() in self.alongRouteStations for part in st.merged_names):
+                    effective_along.add(st.name.strip().lower())
             align_along_route_station_terminals(
-                self.graph, self.station_catalog, self.alongRouteStations
+                self.graph, self.station_catalog, effective_along
             )
         self.order_priors = order_priors
         layout_corridors(self.graph, self.config, order_priors=order_priors)
