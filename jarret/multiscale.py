@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import pickle
 import re
@@ -15,10 +16,19 @@ from typing import NamedTuple
 
 import network_topology as nt
 import networkx as nx
-from shapely.geometry import LineString
+import numpy as np
+from shapely.geometry import LineString, Point
 
-from .config import ResolvedTopologyConfig
-from .topology import CanonicalEdge, EdgeLineage
+from .config import JarrettConfig, ResolvedTopologyConfig
+from .corridors import pixel_size_for_zoom
+from .topology import (
+    CanonicalEdge,
+    EdgeLineage,
+    _build_shape_to_routes,
+    canonical_edge,
+    directed_orientation,
+    normalize_topology,
+)
 
 TOPOLOGY_CACHE_VERSION = 1
 _BAND_SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
@@ -296,3 +306,388 @@ class TopologyCache:
                     entry.unlink()
                     removed += 1
         return removed
+
+
+@dataclass(frozen=True)
+class _FineEdgeSpan:
+    fine_edge: CanonicalEdge
+    dir_sign: int
+    s_start: float
+    s_end: float
+    geom: LineString
+
+
+def _unit_tangent(geom: LineString, dist: float) -> np.ndarray:
+    length = float(geom.length)
+    if length <= 1e-9:
+        return np.array([1.0, 0.0], dtype=float)
+    eps = min(2.0, length * 0.1)
+    d0 = max(0.0, min(length, dist) - eps)
+    d1 = min(length, max(0.0, dist) + eps)
+    if d1 - d0 <= 1e-9:
+        d0, d1 = 0.0, length
+    p0 = geom.interpolate(d0)
+    p1 = geom.interpolate(d1)
+    dx, dy = float(p1.x - p0.x), float(p1.y - p0.y)
+    norm = math.hypot(dx, dy)
+    if norm <= 1e-9:
+        return np.array([1.0, 0.0], dtype=float)
+    return np.array([dx / norm, dy / norm], dtype=float)
+
+
+def _oriented_edge_geom(G: nx.MultiDiGraph, u: int, v: int, k: int) -> LineString:
+    if G.has_edge(u, v, key=k):
+        return G[u][v][k]["geom"]
+    rev_geom = G[v][u][k]["geom"]
+    return LineString(list(reversed(rev_geom.coords)))
+
+
+def _build_fine_polyline_and_spans(
+    G_fine: nx.MultiDiGraph,
+    path: Sequence[tuple[int, int, int]],
+) -> tuple[LineString | None, list[_FineEdgeSpan]]:
+    coords: list[tuple[float, float]] = []
+    spans: list[_FineEdgeSpan] = []
+    s_cur = 0.0
+    for u, v, k in path:
+        geom = _oriented_edge_geom(G_fine, u, v, k)
+        edge_len = float(geom.length)
+        if edge_len <= 1e-9:
+            continue
+        pts = [(float(x), float(y)) for x, y in geom.coords]
+        if not coords:
+            coords.extend(pts)
+        else:
+            if math.hypot(pts[0][0] - coords[-1][0], pts[0][1] - coords[-1][1]) <= 1e-6:
+                coords.extend(pts[1:])
+            else:
+                coords.extend(pts)
+        spans.append(
+            _FineEdgeSpan(
+                fine_edge=canonical_edge(u, v, k),
+                dir_sign=directed_orientation(u, v),
+                s_start=s_cur,
+                s_end=s_cur + edge_len,
+                geom=geom,
+            )
+        )
+        s_cur += edge_len
+    if len(coords) < 2 or s_cur <= 1e-9:
+        return None, []
+    return LineString(coords), spans
+
+
+def _interp_monotonic(anchors: Sequence[tuple[float, float]], s: float) -> float:
+    if s <= anchors[0][0]:
+        return anchors[0][1]
+    if s >= anchors[-1][0]:
+        return anchors[-1][1]
+    for (s0, c0), (s1, c1) in zip(anchors[:-1], anchors[1:]):
+        if s0 <= s <= s1:
+            if s1 - s0 <= 1e-9:
+                return c1
+            t = (s - s0) / (s1 - s0)
+            return c0 + t * (c1 - c0)
+    return anchors[-1][1]
+
+
+def _project_provenance(
+    G_coarse_raw: nx.MultiDiGraph,
+    detailed_matches: Mapping[str, nt.MatchedRoute],
+    shape_spans: Mapping[str, list[_FineEdgeSpan]],
+) -> ProvenanceMap:
+    # Deduplicate across shapes by taking max overlap per (fine_edge, coarse_edge, orientation)
+    # so multiple shapes sharing a fine edge never inflate overlap_m.
+    agg: dict[tuple[CanonicalEdge, CanonicalEdge, int], float] = {}
+    for sid, mr in detailed_matches.items():
+        cpath = mr.path
+        spans = shape_spans.get(sid)
+        if not cpath or not spans:
+            continue
+
+        coarse_geoms: list[LineString] = []
+        coarse_cum: list[float] = [0.0]
+        for cu, cv, ck in cpath:
+            cg = _oriented_edge_geom(G_coarse_raw, cu, cv, ck)
+            coarse_geoms.append(cg)
+            coarse_cum.append(coarse_cum[-1] + float(cg.length))
+        coarse_total = coarse_cum[-1]
+        if coarse_total <= 1e-9:
+            continue
+
+        shape_total = spans[-1].s_end
+        raw_anchors: list[tuple[float, float]] = []
+        for sm in mr.sample_matches:
+            if sm.path_index is None or not (0 <= sm.path_index < len(cpath)):
+                continue
+            seg_len = float(coarse_geoms[sm.path_index].length)
+            local_off = max(0.0, min(seg_len, float(sm.offset)))
+            raw_anchors.append((float(sm.sample_distance), coarse_cum[sm.path_index] + local_off))
+        raw_anchors.sort(key=lambda pair: pair[0])
+
+        anchors: list[tuple[float, float]] = []
+        prev_c = 0.0
+        for s_val, c_val in raw_anchors:
+            clamped_c = max(prev_c, c_val)
+            prev_c = clamped_c
+            if anchors and abs(s_val - anchors[-1][0]) <= 1e-9:
+                anchors[-1] = (s_val, clamped_c)
+            else:
+                anchors.append((s_val, clamped_c))
+        if not anchors:
+            anchors = [(0.0, 0.0), (shape_total, coarse_total)]
+        else:
+            if anchors[0][0] > 0.0:
+                anchors.insert(0, (0.0, 0.0))
+            if anchors[-1][0] < shape_total:
+                anchors.append((shape_total, coarse_total))
+
+        for span in spans:
+            c0 = _interp_monotonic(anchors, span.s_start)
+            c1 = _interp_monotonic(anchors, span.s_end)
+            if c1 < c0:
+                c0, c1 = c1, c0
+            t_fine_walk = _unit_tangent(span.geom, 0.5 * float(span.geom.length))
+            for idx, (cu, cv, ck) in enumerate(cpath):
+                seg_lo = coarse_cum[idx]
+                seg_hi = coarse_cum[idx + 1]
+                ov_lo = max(c0, seg_lo)
+                ov_hi = min(c1, seg_hi)
+                ov = ov_hi - ov_lo
+                if ov <= 1e-3:
+                    continue
+                local_mid = 0.5 * (ov_lo + ov_hi) - seg_lo
+                t_coarse_walk = _unit_tangent(coarse_geoms[idx], local_mid)
+                walk_sign = 1 if float(np.dot(t_fine_walk, t_coarse_walk)) >= 0.0 else -1
+                coarse_c = canonical_edge(cu, cv, ck)
+                ori = span.dir_sign * directed_orientation(cu, cv) * walk_sign
+                key = (span.fine_edge, coarse_c, ori)
+                if ov > agg.get(key, 0.0):
+                    agg[key] = ov
+
+    grouped: dict[CanonicalEdge, list[ProvenanceTarget]] = {}
+    for (fine_c, coarse_c, ori), ov in agg.items():
+        grouped.setdefault(fine_c, []).append(
+            ProvenanceTarget(coarse_edge=coarse_c, orientation=ori, overlap_m=ov)
+        )
+    return ProvenanceMap(grouped)
+
+
+def _derive_coarse_band(
+    band_name: str,
+    G_fine: nx.MultiDiGraph,
+    paths_fine: Mapping[str, list[tuple[int, int, int]]],
+    band_shape_ids: Sequence[str],
+    roundabouts: Sequence[LineString],
+    topo_m: ResolvedTopologyConfig,
+    band_pixel_size: float,
+    schedule,
+) -> tuple[nx.MultiDiGraph, dict[str, list[tuple[int, int, int]]], ProvenanceMap]:
+    band_fine_paths = {sid: paths_fine[sid] for sid in band_shape_ids if paths_fine.get(sid)}
+    if not band_fine_paths:
+        return nx.MultiDiGraph(), {}, ProvenanceMap({})
+
+    used_fine_edges: dict[CanonicalEdge, LineString] = {}
+    terminal_xys: set[tuple[float, float]] = set()
+    fine_polylines: dict[str, LineString] = {}
+    shape_spans: dict[str, list[_FineEdgeSpan]] = {}
+
+    for sid, fpath in band_fine_paths.items():
+        start_n = fpath[0][0]
+        end_n = fpath[-1][1]
+        terminal_xys.add((float(G_fine.nodes[start_n]["x"]), float(G_fine.nodes[start_n]["y"])))
+        terminal_xys.add((float(G_fine.nodes[end_n]["x"]), float(G_fine.nodes[end_n]["y"])))
+        for u, v, k in fpath:
+            ce = canonical_edge(u, v, k)
+            if ce not in used_fine_edges:
+                g = _oriented_edge_geom(G_fine, u, v, k)
+                if directed_orientation(u, v) == -1:
+                    g = LineString(list(reversed(g.coords)))
+                used_fine_edges[ce] = g
+        poly, spans = _build_fine_polyline_and_spans(G_fine, fpath)
+        if poly is not None:
+            fine_polylines[sid] = poly
+            shape_spans[sid] = spans
+
+    if not used_fine_edges or not fine_polylines:
+        return nx.MultiDiGraph(), {}, ProvenanceMap({})
+
+    topo_input = [used_fine_edges[ce] for ce in sorted(used_fine_edges)] + list(roundabouts)
+    terminals = [Point(xy) for xy in sorted(terminal_xys)]
+    G_coarse_raw = nt.getNetworkTopology(
+        topo_input,
+        thickness=topo_m.thickness,
+        minInnerPerimeter=topo_m.min_inner_perimeter,
+        splitAtTeriminals=terminals,
+        turnThreshold=topo_m.turn_threshold,
+        mergeGap=topo_m.merge_gap,
+    )
+    detailed = nt.match_routes_detailed(
+        fine_polylines,
+        G_coarse_raw,
+        increment=topo_m.increment,
+        scope=topo_m.scope,
+    )
+    raw_provenance = _project_provenance(G_coarse_raw, detailed, shape_spans)
+    raw_paths = {sid: mr.path for sid, mr in detailed.items()}
+    G_b, paths_b, lineage = normalize_topology(
+        G_coarse_raw,
+        raw_paths,
+        schedule,
+        raw_linestrings=fine_polylines,
+        clean_linestrings=fine_polylines,
+        roundabouts=roundabouts,
+        pixel_size=band_pixel_size,
+        track_lineage=True,
+    )
+    provenance_b = raw_provenance.compose(lineage)
+    return G_b, paths_b, provenance_b
+
+
+def _filter_shapes_for_routes(
+    linestrings: Mapping[str, LineString],
+    shape_to_routes: Mapping[str, set[str]],
+    allowed_routes: Collection[str],
+) -> dict[str, LineString]:
+    allowed = set(allowed_routes)
+    return {
+        sid: ls
+        for sid, ls in linestrings.items()
+        if shape_to_routes.get(sid, set()) & allowed
+    }
+
+
+def build_multiscale_topologies(
+    cfg: JarrettConfig,
+    *,
+    route_groups,
+    schedule,
+    clean_linestrings: Mapping[str, LineString],
+    raw_linestrings: Mapping[str, LineString] | None = None,
+    roundabouts: Sequence[LineString] = (),
+    latitude: float,
+    cache_dir: str | os.PathLike[str] | None = None,
+    target_bands: Collection[str] | None = None,
+    recompute_all: bool = False,
+    recompute_bands: bool = False,
+) -> tuple[BandTopology, dict[str, BandTopology]]:
+    """Build or load ``G_fine`` (over all bands' route union) and derived coarser band topologies.
+
+    Returns ``(fine_topology, band_topologies)`` where ``fine_topology`` holds the
+    normalized union base graph/paths (``provenance=None``) and ``band_topologies``
+    maps each requested band name to its :class:`BandTopology`.
+    """
+    raw_map = clean_linestrings if raw_linestrings is None else raw_linestrings
+    shape_to_routes = _build_shape_to_routes(schedule)
+
+    finest_band = max(cfg.bands, key=lambda b: (b.reference_zoom, b.min_zoom, b.max_zoom))
+    band_route_sets = {b.name: route_groups.members(b.routes) for b in cfg.bands}
+    union_routes: frozenset[str] = frozenset().union(*band_route_sets.values())
+
+    union_clean = _filter_shapes_for_routes(clean_linestrings, shape_to_routes, union_routes)
+    union_raw = _filter_shapes_for_routes(raw_map, shape_to_routes, union_routes)
+
+    finest_resolved = cfg.resolve_band(finest_band)
+    fine_px = pixel_size_for_zoom(latitude, finest_band.reference_zoom)
+    fine_topo_m = finest_resolved.topology.resolve_metres(fine_px)
+    fine_hash = compute_fine_hash(union_clean, union_raw, roundabouts, fine_topo_m, union_routes)
+
+    cache = TopologyCache(cache_dir if cache_dir is not None else cfg.cache.topology_dir)
+    cached_fine = None if recompute_all else cache.load_fine(fine_hash)
+    if cached_fine is not None:
+        G_fine, paths_fine = cached_fine
+    elif not union_clean:
+        G_fine, paths_fine = nx.MultiDiGraph(), {}
+        cache.save_fine(fine_hash, G_fine, paths_fine)
+    else:
+        terminals = [
+            Point(xy)
+            for xy in sorted(
+                {
+                    (float(coord[0]), float(coord[1]))
+                    for ls in union_clean.values()
+                    for coord in (ls.coords[0], ls.coords[-1])
+                }
+            )
+        ]
+        topo_input = [union_clean[sid] for sid in sorted(union_clean)] + list(roundabouts)
+        G_fine_raw = nt.getNetworkTopology(
+            topo_input,
+            thickness=fine_topo_m.thickness,
+            minInnerPerimeter=fine_topo_m.min_inner_perimeter,
+            splitAtTeriminals=terminals,
+            turnThreshold=fine_topo_m.turn_threshold,
+            mergeGap=fine_topo_m.merge_gap,
+        )
+        paths_fine_raw = nt.getMatchedRoutes(
+            union_clean,
+            G_fine_raw,
+            increment=fine_topo_m.increment,
+            scope=fine_topo_m.scope,
+        )
+        G_fine, paths_fine = normalize_topology(
+            G_fine_raw,
+            paths_fine_raw,
+            schedule,
+            raw_linestrings=union_raw,
+            clean_linestrings=union_clean,
+            roundabouts=roundabouts,
+            pixel_size=fine_px,
+            track_lineage=False,
+        )
+        cache.save_fine(fine_hash, G_fine, paths_fine)
+
+    fine_topology = BandTopology(
+        band_name=finest_band.name,
+        graph=G_fine,
+        paths=paths_fine,
+        provenance=None,
+    )
+
+    selected = (
+        [b for b in cfg.bands if b.name in set(target_bands)]
+        if target_bands is not None
+        else list(cfg.bands)
+    )
+    band_topologies: dict[str, BandTopology] = {}
+    for band in selected:
+        b_routes = band_route_sets[band.name]
+        b_shape_ids = [
+            sid for sid in sorted(union_clean) if shape_to_routes.get(sid, set()) & b_routes
+        ]
+        if band.name == finest_band.name:
+            band_topologies[band.name] = BandTopology(
+                band_name=band.name,
+                graph=G_fine,
+                paths={sid: paths_fine[sid] for sid in b_shape_ids if sid in paths_fine},
+                provenance=None,
+            )
+            continue
+
+        b_resolved = cfg.resolve_band(band)
+        b_px = pixel_size_for_zoom(latitude, band.reference_zoom)
+        b_topo_m = b_resolved.topology.resolve_metres(b_px)
+        b_hash = compute_band_hash(fine_hash, b_topo_m, b_routes)
+        cached_band = None if (recompute_all or recompute_bands) else cache.load_band(band.name, b_hash)
+        if cached_band is not None:
+            G_b, paths_b, prov_b = cached_band
+        else:
+            G_b, paths_b, prov_b = _derive_coarse_band(
+                band.name,
+                G_fine,
+                paths_fine,
+                b_shape_ids,
+                roundabouts,
+                b_topo_m,
+                b_px,
+                schedule,
+            )
+            cache.save_band(band.name, b_hash, G_b, paths_b, prov_b)
+        band_topologies[band.name] = BandTopology(
+            band_name=band.name,
+            graph=G_b,
+            paths=paths_b,
+            provenance=prov_b,
+        )
+
+    return fine_topology, band_topologies
