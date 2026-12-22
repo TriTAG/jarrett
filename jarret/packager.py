@@ -101,15 +101,24 @@ def compute_band_tile_zooms(
     """
     if not bands:
         raise ValueError("At least one Zoom Band is required")
+    max_tz = int(max_tile_zoom)
+    if max_tz < int(bands[-1].min_zoom):
+        raise ValueError(
+            f"max_tile_zoom ({max_tz}) must be >= highest band min_zoom ({int(bands[-1].min_zoom)})"
+        )
     ranges: list[tuple[int, int]] = []
     last_idx = len(bands) - 1
     for idx, band in enumerate(bands):
         tile_min = int(band.min_zoom)
         tile_max = (
-            min(int(band.max_zoom), int(max_tile_zoom))
+            min(int(band.max_zoom), max_tz)
             if idx == last_idx
             else int(band.max_zoom) - 1
         )
+        if idx != last_idx and tile_max > max_tz:
+            raise ValueError(
+                f"Band {band.name!r} tile_max_zoom ({tile_max}) exceeds max_tile_zoom ({max_tz})"
+            )
         if tile_min > tile_max:
             raise ValueError(
                 f"Band {band.name!r} has empty tile zoom range [{tile_min}, {tile_max}]"
@@ -298,7 +307,13 @@ def serialize_scene_layers(
 
 
 def _default_run_command(cmd: Sequence[str]) -> None:
-    subprocess.run(list(cmd), check=True)
+    result = subprocess.run(list(cmd), check=False, capture_output=True, text=True)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        msg = f"Command {cmd[0]!r} failed with exit code {result.returncode}"
+        if detail:
+            msg = f"{msg}: {detail}"
+        raise RuntimeError(msg)
 
 
 class TippecanoePackager:
@@ -385,7 +400,13 @@ class TippecanoePackager:
             if not part_paths:
                 raise ValueError("Cannot package empty scenes into PMTiles")
 
-            tmp_joined = out_path.with_name(f".{out_path.stem}.tmp.pmtiles")
+            with tempfile.NamedTemporaryFile(
+                dir=out_path.parent,
+                prefix=f".{out_path.stem}.",
+                suffix=".tmp.pmtiles",
+                delete=False,
+            ) as tmp_fp:
+                tmp_joined = Path(tmp_fp.name)
             try:
                 join_cmd = [
                     tile_join_bin,

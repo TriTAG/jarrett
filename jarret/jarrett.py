@@ -7,6 +7,7 @@ import json
 import os
 import pickle
 import sys
+import tempfile
 import warnings
 from dataclasses import replace
 from pathlib import Path
@@ -412,6 +413,10 @@ def main(
             file=sys.stderr,
         )
 
+    if not cfg.bands:
+        print("Configuration error: No Zoom Bands configured.", file=sys.stderr)
+        raise SystemExit(2)
+
     geojson_band_name = args.band if args.band is not None else cfg.bands[-1].name
     resolved_bands = (
         [cfg.resolve_band(b) for b in cfg.bands]
@@ -442,7 +447,6 @@ def main(
     route_groups = ResolvedRouteGroups.from_metadata(cfg.route_groups, route_meta)
     for nesting_warning in route_groups.check_nesting_warnings(cfg.bands):
         warnings.warn(nesting_warning, UserWarning, stacklevel=2)
-        print(f"Warning: {nesting_warning}", file=sys.stderr)
 
     bb = get_stop_bounding_box(schedule)
     latitude = (bb[0] + bb[2]) / 2.0
@@ -632,8 +636,24 @@ def main(
     if want_geojson:
         geojson_path = Path(cfg.output.geojson)
         geojson_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(geojson_path, "w", encoding="utf-8") as fp:
-            json.dump(scenes_by_band[geojson_band_name].to_geojson(), fp)
+        payload = scenes_by_band[geojson_band_name].to_geojson()
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=geojson_path.parent,
+                prefix=f".{geojson_path.stem}.",
+                suffix=".tmp.geojson",
+                delete=False,
+            ) as fp:
+                tmp_path = Path(fp.name)
+                json.dump(payload, fp)
+            os.replace(tmp_path, geojson_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink()
 
 
 def _routes_in_paths(schedule, paths, allowed_routes) -> set[str]:
