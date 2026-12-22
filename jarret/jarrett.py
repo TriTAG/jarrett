@@ -21,7 +21,7 @@ from .config import (
     RoundaboutFilter,
     load_config,
 )
-from .corridors import pixel_size_for_zoom, resolve_route_styles
+from .corridors import resolve_route_styles
 from .graph import TransitGraph
 from .gtfs import (
     DEFAULT_CACHE_DIR,
@@ -30,6 +30,7 @@ from .gtfs import (
     get_stop_bounding_box,
     load_feeds,
 )
+from .multiscale import TopologyCache, build_multiscale_topologies
 from .overlay import (
     build_overlay_spec,
     build_route_catalog,
@@ -45,7 +46,7 @@ from .packager import (
     compute_band_tile_zooms,
 )
 from .route_groups import ResolvedRouteGroups
-from .topology import normalize_topology, pruneShapeEndDefects
+from .topology import pruneShapeEndDefects
 from .transitmap import SimpleMap
 from .util import utm_projector_for_schedule
 
@@ -259,7 +260,17 @@ def parse_args(argv=None):
     parser.add_argument(
         "--full-run",
         action="store_true",
-        help="Recompute topology and matched routes instead of reading the cache directory.",
+        help="Recompute G_fine and derived band topologies instead of reading the cache directory.",
+    )
+    parser.add_argument(
+        "--recompute-bands",
+        action="store_true",
+        help="Reuse cached G_fine while recomputing derived coarser band topologies.",
+    )
+    parser.add_argument(
+        "--clean-cache",
+        action="store_true",
+        help="Remove cached fine_*.pickle and band_*.pickle files from the topology cache directory.",
     )
     parser.add_argument(
         "--debug-dir",
@@ -312,7 +323,13 @@ def resolve_runtime_config(
     cfg = replace(cfg, inputs=inputs, output=output, cache=cache)
     if args.band is not None:
         cfg.resolve_band(args.band)
-    if not cfg.inputs.feeds:
+    clean_only = (
+        args.clean_cache
+        and args.output is None
+        and not args.full_run
+        and not args.recompute_bands
+    )
+    if not clean_only and not cfg.inputs.feeds:
         raise ConfigError(
             f"No GTFS feeds configured. Pass --config <file>, create ./{DEFAULT_CONFIG_FILENAME}, "
             "or pass --feeds <url-or-path>."
@@ -320,80 +337,20 @@ def resolve_runtime_config(
     return cfg
 
 
-class _LegacyTopologyUnpickler(pickle.Unpickler):
-    """Unpickler that aliases removed network_topology cache classes."""
-
-    def find_class(self, module: str, name: str):
-        try:
-            return super().find_class(module, name)
-        except (AttributeError, ModuleNotFoundError):
-            if module == "network_topology.match" and name == "SequenceCache":
-                return dict
-            raise
-
-
-def _load_topology_cache(path: str | os.PathLike[str]):
-    """Load cached `(G, shapePaths)` and drop stale matcher caches if present."""
-    with open(path, "rb") as fp:
-        G, shape_paths = _LegacyTopologyUnpickler(fp).load()
-    if hasattr(G, "graph") and isinstance(G.graph, dict):
-        G.graph.pop("path_cache", None)
-    return G, shape_paths
-
-
-def _load_or_build_band_topology(
-    cache_dir: Path,
-    band_name: str,
-    linestrings,
-    raw_linestrings,
-    terminals,
-    roundabouts,
-    schedule,
-    topo_m,
-    *,
-    full_run: bool,
-    debug_dir: str | None,
-):
-    """Load or build and normalize the Road Topology for a single Zoom Band."""
-    cache_path = cache_dir / f"topology_{band_name}.pickle"
-    if full_run or not cache_path.exists():
-        G, shapePaths = getTopologyAndRoutes(
-            linestrings,
-            terminals,
-            roundabouts,
-            debug_dir,
-            thickness=topo_m.thickness,
-            minInnerPerimeter=topo_m.min_inner_perimeter,
-            turnThreshold=topo_m.turn_threshold,
-            scope=topo_m.scope,
-            mergeGap=topo_m.merge_gap,
-            increment=topo_m.increment,
-            utm=utm_projector_for_schedule(schedule),
-        )
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        with open(cache_path, "wb") as fp:
-            pickle.dump((G, shapePaths), fp)
-    else:
-        G, shapePaths = _load_topology_cache(cache_path)
-
-    return normalize_topology(
-        G,
-        shapePaths,
-        schedule,
-        raw_linestrings=raw_linestrings,
-        clean_linestrings=linestrings,
-        roundabouts=roundabouts,
-    )
-
-
 def main(argv=None, *, packager: TilePackager | None = None):
-    """Run the GTFS -> topology -> SimpleMap multi-band PMTiles and/or GeoJSON pipeline."""
+    """Run the GTFS -> multi-scale Road Topology -> SimpleMap PMTiles and/or GeoJSON pipeline."""
     args = parse_args(argv)
     try:
         cfg = resolve_runtime_config(args)
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
+
+    if args.clean_cache:
+        removed = TopologyCache(cfg.cache.topology_dir).clean()
+        print(f"Removed {removed} cached topology file(s) from {cfg.cache.topology_dir}.")
+        if args.output is None and not args.full_run and not args.recompute_bands:
+            return
 
     if cfg.output.pmtiles is None and cfg.output.geojson is None:
         print(
@@ -419,7 +376,7 @@ def main(argv=None, *, packager: TilePackager | None = None):
         else [cfg.resolve_band(geojson_band_name)]
     )
 
-    schedule, linestrings, terminals, roundabouts = getScheduleAndShapes(
+    schedule, linestrings, _, roundabouts = getScheduleAndShapes(
         feeds=cfg.inputs.feeds,
         roadsPath=cfg.inputs.roads,
         roundaboutFilter=cfg.inputs.roundabouts,
@@ -443,39 +400,39 @@ def main(argv=None, *, packager: TilePackager | None = None):
 
     raw_linestrings = linestrings
     linestrings = pruneShapeEndDefects(raw_linestrings)
-    terminals = [
-        Point(p)
-        for p in {
-            coord
-            for ls in linestrings.values()
-            for coord in (ls.coords[0], ls.coords[-1])
-        }
-    ]
 
-    cache_dir = Path(cfg.cache.topology_dir)
+    fine_bt, band_bts = build_multiscale_topologies(
+        cfg,
+        route_groups=route_groups,
+        schedule=schedule,
+        clean_linestrings=linestrings,
+        raw_linestrings=raw_linestrings,
+        roundabouts=roundabouts,
+        latitude=latitude,
+        cache_dir=cfg.cache.topology_dir,
+        target_bands=tuple(rb.band.name for rb in resolved_bands),
+        recompute_all=args.full_run,
+        recompute_bands=args.recompute_bands,
+    )
+    if args.debug_dir:
+        _write_debug_topology(
+            args.debug_dir,
+            fine_bt.graph,
+            fine_bt.paths,
+            linestrings,
+            utm_projector_for_schedule(schedule),
+        )
+
     scenes_by_band = {}
     all_allowed_routes: set[str] = set()
     for resolved_band in resolved_bands:
         band = resolved_band.band
-        pixel_size = pixel_size_for_zoom(latitude, band.reference_zoom)
-        topo_m = resolved_band.topology.resolve_metres(pixel_size)
-        G, shapePaths = _load_or_build_band_topology(
-            cache_dir,
-            band.name,
-            linestrings,
-            raw_linestrings,
-            terminals,
-            roundabouts,
-            schedule,
-            topo_m,
-            full_run=args.full_run,
-            debug_dir=args.debug_dir,
-        )
+        band_bt = band_bts[band.name]
         allowed_routes = route_groups.members(band.routes)
         all_allowed_routes.update(allowed_routes)
         TG = TransitGraph(
-            G,
-            shapePaths,
+            band_bt.graph,
+            band_bt.paths,
             schedule,
             manual_interlines=cfg.graph.manual_interlines,
             allowed_routes=allowed_routes,
@@ -529,6 +486,30 @@ def main(argv=None, *, packager: TilePackager | None = None):
         geojson_path.parent.mkdir(parents=True, exist_ok=True)
         with open(geojson_path, "w", encoding="utf-8") as fp:
             json.dump(scenes_by_band[geojson_band_name].to_geojson(), fp)
+
+
+def _write_debug_topology(debug_dir, G, paths, route_lines, utm) -> None:
+    """Write normalized base topology and matched paths to *debug_dir* as GeoJSON/pickles."""
+    os.makedirs(debug_dir, exist_ok=True)
+    with open(os.path.join(debug_dir, "topology.pickle"), "wb") as fp:
+        pickle.dump({"G": G, "linestrings": route_lines}, fp)
+    features = []
+    for u, v, i, data in G.edges(data=True, keys=True):
+        coord_list = [list(utm(x, y, inverse=True)) for x, y in data["geom"].coords]
+        features.append(
+            {
+                "type": "Feature",
+                "properties": {
+                    "stroke-opacity": 0.25,
+                    "stroke": "#F00" if G[u][v][i].get("terminal") else "#00F",
+                },
+                "geometry": {"type": "LineString", "coordinates": coord_list},
+            }
+        )
+    with open(os.path.join(debug_dir, "topology.geojson"), "w", encoding="utf-8") as fp:
+        json.dump({"type": "FeatureCollection", "features": features}, fp)
+    with open(os.path.join(debug_dir, "paths.pickle"), "wb") as fp:
+        pickle.dump(paths, fp)
 
 
 if __name__ == "__main__":

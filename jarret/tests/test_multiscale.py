@@ -348,3 +348,118 @@ def test_build_multiscale_topologies_handles_empty_band_routes(tmp_path):
     assert len(band_bts["region"].graph.edges) == 0
     assert band_bts["region"].paths == {}
     assert band_bts["region"].provenance == ProvenanceMap({})
+
+
+def test_cli_flags_clean_cache_recompute_bands_and_full_run(tmp_path, monkeypatch):
+    from .. import jarrett as jarrett_mod
+
+    cache_dir = tmp_path / "topo_cache"
+    cache_dir.mkdir()
+    stale_fine = cache_dir / "fine_deadbeef.pickle"
+    stale_band = cache_dir / "band_region_cafebabe.pickle"
+    keep_file = cache_dir / "keep.txt"
+    stale_fine.write_bytes(b"old")
+    stale_band.write_bytes(b"old")
+    keep_file.write_text("keep", encoding="utf-8")
+
+    # --clean-cache without --output or --feeds wipes cache artifacts and exits cleanly.
+    jarrett_mod.main(["--clean-cache", "--cache-dir", str(cache_dir)])
+    assert not stale_fine.exists()
+    assert not stale_band.exists()
+    assert keep_file.exists()
+
+    # --recompute-bands and --full-run are forwarded into build_multiscale_topologies.
+    recorded: list[dict[str, object]] = []
+
+    def fake_build(cfg, **kwargs):
+        recorded.append(kwargs)
+        bt = BandTopology("region", nx.MultiDiGraph(), {}, ProvenanceMap({}))
+        return bt, {"region": bt}
+
+    class FakeScene:
+        def to_geojson(self):
+            return {"type": "FeatureCollection", "features": []}
+
+    class FakeMap:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def build_scene(self):
+            return FakeScene()
+
+    monkeypatch.setattr(
+        jarrett_mod,
+        "getScheduleAndShapes",
+        lambda **kwargs: (
+            _make_schedule([("s1", "r1")]),
+            {"s1": LineString([(0.0, 0.0), (500.0, 0.0)])},
+            [],
+            [],
+        ),
+    )
+    monkeypatch.setattr(
+        jarrett_mod,
+        "get_route_metadata",
+        lambda schedule: {"r1": {"route_id": "r1", "route_short_name": "1", "route_type": 3}},
+    )
+    monkeypatch.setattr(jarrett_mod, "get_stop_bounding_box", lambda schedule: (43.4, -80.6, 43.6, -80.4))
+    monkeypatch.setattr(jarrett_mod, "build_multiscale_topologies", fake_build)
+    monkeypatch.setattr(jarrett_mod, "TransitGraph", lambda *args, **kwargs: object())
+    monkeypatch.setattr(jarrett_mod, "SimpleMap", FakeMap)
+
+    cfg_path = tmp_path / "cfg.toml"
+    cfg_path.write_text(
+        f"""
+[inputs]
+feeds = ["local.zip"]
+
+[cache]
+topology_dir = "{cache_dir}"
+
+[[bands]]
+name = "region"
+min_zoom = 9
+max_zoom = 11
+reference_zoom = 10
+
+[[bands]]
+name = "urban"
+min_zoom = 11
+max_zoom = 17
+reference_zoom = 14
+""",
+        encoding="utf-8",
+    )
+
+    out_geojson = tmp_path / "out.geojson"
+    jarrett_mod.main(
+        [
+            "--config",
+            str(cfg_path),
+            "--output",
+            str(out_geojson),
+            "--band",
+            "region",
+            "--recompute-bands",
+        ]
+    )
+    assert len(recorded) == 1
+    assert recorded[0]["target_bands"] == ("region",)
+    assert recorded[0]["recompute_bands"] is True
+    assert recorded[0]["recompute_all"] is False
+
+    jarrett_mod.main(
+        [
+            "--config",
+            str(cfg_path),
+            "--output",
+            str(out_geojson),
+            "--band",
+            "region",
+            "--full-run",
+        ]
+    )
+    assert len(recorded) == 2
+    assert recorded[1]["recompute_all"] is True
+    assert recorded[1]["recompute_bands"] is False
+
