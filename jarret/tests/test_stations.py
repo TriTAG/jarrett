@@ -8,12 +8,19 @@ import gtfs_kit as gk
 import networkx as nx
 import pandas as pd
 import pyproj
+import pytest
 from shapely.geometry import LineString, Point
 
-from ..config import RouteStyleRule, StationsConfig, StyleConfig, load_config
-from ..corridors import LayoutConfig
+from ..config import (
+    ConfigError,
+    RouteStyleRule,
+    StationsConfig,
+    StyleConfig,
+    load_config,
+)
+from ..corridors import LayoutConfig, pixel_size_for_zoom
 from ..graph import TransitGraph
-from ..gtfs import get_parent_stations
+from ..gtfs import get_parent_stations, get_route_metadata
 from ..route_groups import ResolvedRouteGroups, RouteGroupConfig
 from ..scene import build_scene
 from ..stations import (
@@ -888,8 +895,11 @@ def test_station_config_from_toml_and_custom_directional_suffix(tmp_path):
 [inputs]
 feeds = ["feed.zip"]
 
-[stations]
+[route_groups.ion]
 routes = ["301", "302"]
+
+[stations]
+routes = ["ion"]
 extra = ["The Boardwalk Station", "King/University"]
 circular = ["Central Station", "King/University"]
 along_route = ["University Of Waterloo Station"]
@@ -898,7 +908,7 @@ directional_suffix_pattern = '\s*\((?:nord|sud)\)\s*$'
         encoding="utf-8",
     )
     cfg = load_config(cfg_file)
-    assert cfg.stations.routes == ("301", "302")
+    assert cfg.stations.routes == ("ion",)
     assert cfg.stations.extra == ("The Boardwalk Station", "King/University")
     assert cfg.stations.circular == ("Central Station", "King/University")
     assert cfg.stations.along_route == ("University Of Waterloo Station",)
@@ -919,7 +929,8 @@ directional_suffix_pattern = '\s*\((?:nord|sud)\)\s*$'
             "7": [(539900.0, 4810000.0), (540100.0, 4810000.0)],
         },
     )
-    catalog = StationCatalog.from_config(feed, _UTM17, cfg.stations)
+    groups = ResolvedRouteGroups.from_metadata(cfg.route_groups, get_route_metadata(feed))
+    catalog = StationCatalog.from_config(feed, _UTM17, cfg.stations, route_groups=groups)
     assert len(catalog.stations) == 1
     assert catalog.stations[0].name == "Gare Centrale"
     assert catalog.connecting_routes_for(catalog.stations[0]) == {"301", "7"}
@@ -1044,8 +1055,11 @@ def test_custom_connecting_bus_suffix_pattern_from_toml(tmp_path):
 [inputs]
 feeds = ["feed.zip"]
 
-[stations]
+[route_groups.ion]
 routes = ["301"]
+
+[stations]
+routes = ["ion"]
 connecting_bus_suffix_pattern = '\s+(?:Shuttle|Coach)\s*$'
 """,
         encoding="utf-8",
@@ -1065,9 +1079,44 @@ connecting_bus_suffix_pattern = '\s+(?:Shuttle|Coach)\s*$'
             "8": [(539900.0, 4810000.0), (540100.0, 4810000.0)],
         },
     )
-    catalog = StationCatalog.from_config(feed, _UTM17, cfg.stations)
+    groups = ResolvedRouteGroups.from_metadata(cfg.route_groups, get_route_metadata(feed))
+    catalog = StationCatalog.from_config(feed, _UTM17, cfg.stations, route_groups=groups)
     assert len(catalog.stations) == 1
     assert catalog.connecting_routes_for(catalog.stations[0]) == {"301", "8"}
+
+
+def test_station_catalog_strict_route_groups_and_scene_band_metadata():
+    G = nx.MultiDiGraph()
+    G.add_edge(1, 2, key=0, geom=LineString([(540000.0, 4810000.0), (540400.0, 4810000.0)]))
+    G.add_edge(2, 1, key=0, geom=LineString([(540400.0, 4810000.0), (540000.0, 4810000.0)]))
+    paths = {"s_301": [(1, 2, 0)]}
+    lat, lon = _to_wgs84(540200.0, 4810000.0)
+    feed = _make_feed(
+        stops_rows=[{"stop_id": "s1", "stop_name": "Laurier Station", "stop_lat": lat, "stop_lon": lon}],
+        route_ids=["301"],
+        trip_stops={"301": ["s1"]},
+        shapes_by_route={"301": [(540000.0, 4810000.0), (540400.0, 4810000.0)]},
+    )
+
+    with pytest.raises(ConfigError, match="Unknown Route Group"):
+        StationCatalog.from_config(feed, _UTM17, StationsConfig(routes=("301",)))
+
+    groups = ResolvedRouteGroups.from_metadata(
+        {"ion": RouteGroupConfig(routes=("301",))}, get_route_metadata(feed)
+    )
+    tg = TransitGraph(G, paths, feed)
+    scene = SimpleMap(
+        tg,
+        stations=StationsConfig(routes=("ion",)),
+        route_groups=groups,
+        reference_zoom=12.0,
+        band_name="city",
+    ).build_scene()
+    geojson = scene.to_geojson()
+    assert geojson["jarrett"]["version"] == 1
+    assert geojson["jarrett"]["band"] == "city"
+    assert geojson["jarrett"]["reference_zoom"] == 12.0
+    assert abs(geojson["jarrett"]["pixel_size"] - pixel_size_for_zoom(lat, 12.0)) < 1e-6
 
 
 def _make_direct_bus_station_catalog(

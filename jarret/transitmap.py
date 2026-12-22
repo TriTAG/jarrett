@@ -24,7 +24,8 @@ class SimpleMap():
                  reference_zoom=14.0, maxAngle=20., stationRoutes=None, circularStations=None,
                  alongRouteStations=None, extraStations=None, style=None,
                  directionalSuffixPattern=None, stations: StationsConfig | None = None,
-                 route_groups: ResolvedRouteGroups | None = None):
+                 route_groups: ResolvedRouteGroups | None = None,
+                 band_name: str | None = None):
         self.graph = transitGraph.clone_graph()
         self.schedule = transitGraph.schedule
         if style is None:
@@ -36,9 +37,12 @@ class SimpleMap():
             )
         self.style = style
         self.reference_zoom = float(reference_zoom)
+        self.band_name = band_name
+        route_meta = get_route_metadata(self.schedule)
+        self.utm = make_utm_projector(self.schedule)
         if stations is None:
             stations = StationsConfig(
-                routes=tuple(str(r) for r in stationRoutes) if stationRoutes else (),
+                routes=(),
                 extra=(
                     tuple(str(s).strip() for s in extraStations if str(s).strip())
                     if extraStations
@@ -60,22 +64,41 @@ class SimpleMap():
                     else DEFAULT_STATION_DIR_PATTERN
                 ),
             )
-        self.stations = stations
-        self.stationRoutes = (
-            tuple(resolve_route_ids(self.schedule, list(stations.routes)))
-            if stations.routes
-            else ()
-        )
-        self.extraStations = stations.extra
-        self.circularStations = {name.strip().lower() for name in stations.circular if name.strip()}
-        self.alongRouteStations = {name.strip().lower() for name in stations.along_route if name.strip()}
-        route_meta = get_route_metadata(self.schedule)
-        self.utm = make_utm_projector(self.schedule)
-        self.station_catalog = StationCatalog.from_config(
-            self.schedule,
-            self.utm,
-            self.stations,
-        )
+            self.stations = stations
+            self.stationRoutes = (
+                tuple(resolve_route_ids(self.schedule, [str(r) for r in stationRoutes]))
+                if stationRoutes
+                else ()
+            )
+            self.station_catalog = StationCatalog.from_schedule(
+                self.schedule,
+                self.utm,
+                station_routes=self.stationRoutes,
+                extra_stations=stations.extra,
+                directional_suffix_pattern=stations.directional_suffix_pattern,
+                connecting_bus_suffix_pattern=stations.connecting_bus_suffix_pattern,
+            )
+        else:
+            self.stations = stations
+            resolved_groups = (
+                ResolvedRouteGroups.from_metadata({}, route_meta)
+                if route_groups is None
+                else route_groups
+            )
+            self.stationRoutes = (
+                tuple(sorted(resolved_groups.members(stations.routes)))
+                if stations.routes
+                else ()
+            )
+            self.station_catalog = StationCatalog.from_config(
+                self.schedule,
+                self.utm,
+                self.stations,
+                route_groups=resolved_groups,
+            )
+        self.extraStations = self.stations.extra
+        self.circularStations = {name.strip().lower() for name in self.stations.circular if name.strip()}
+        self.alongRouteStations = {name.strip().lower() for name in self.stations.along_route if name.strip()}
         bb = get_stop_bounding_box(self.schedule)
         latitude = (bb[0] + bb[2]) / 2.0
         self.config = LayoutConfig.from_style(
@@ -107,13 +130,17 @@ class SimpleMap():
 
     def build_scene(self) -> MapScene:
         """Build the planar (UTM) MapScene containing Route Strokes, Junction Curves, and Station Markers."""
-        return build_scene(
+        scene = build_scene(
             self.graph,
             self.config,
             self.utm,
             station_catalog=self.station_catalog,
             stations=self.stations,
         )
+        scene.band_name = self.band_name
+        scene.reference_zoom = self.reference_zoom
+        scene.pixel_size = self.config.pixel_size
+        return scene
 
     def renderAsJson(self, filename):
         data = self.build_scene().to_geojson()
