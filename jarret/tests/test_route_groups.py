@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from ..config import ConfigError
@@ -119,3 +120,18 @@ def test_check_nesting_warnings_flags_routes_dropped_in_finer_bands():
     assert "regional" in warnings[0]
     assert "urban" in warnings[0]
     assert "GO_LW" in warnings[0]
+
+
+def test_route_groups_accept_numpy_integral_route_types():
+    metadata = {
+        "bus_np": {"route_id": "bus_np", "route_short_name": "10", "route_type": np.int64(3)},
+        "rail_np": {"route_id": "rail_np", "route_short_name": "R1", "route_type": np.int64(2)},
+        "bool_bad": {"route_id": "bool_bad", "route_short_name": "X", "route_type": True},
+    }
+    groups = {
+        "buses": RouteGroupConfig(route_types=(3,)),
+        "non_bus": RouteGroupConfig(include=("all",), exclude_route_types=(3,)),
+    }
+    resolved = ResolvedRouteGroups.from_metadata(groups, metadata)
+    assert resolved.members(("buses",)) == frozenset({"bus_np"})
+    assert resolved.members(("non_bus",)) == frozenset({"rail_np", "bool_bad"})
