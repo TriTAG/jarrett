@@ -13,7 +13,7 @@ import pyproj
 from shapely.geometry import LineString, Point
 
 from ..audit import audit_geojson_data
-from ..config import RouteStyleRule, StyleConfig
+from ..config import ConfigError, RouteStyleRule, StyleConfig
 from ..corridors import (
     LayoutConfig,
     pixel_size_for_zoom,
@@ -31,6 +31,7 @@ from ..junctions import (
     oriented_offset_curve,
     resolve_branch_crossings,
 )
+from ..route_groups import ResolvedRouteGroups, RouteGroupConfig
 from ..topology import mergeColinearPassthroughs, pruneSpuriousReversals
 from ..transitmap import SimpleMap
 from ..trimming import (
@@ -321,10 +322,18 @@ def test_branch_convergence_straight_and_right_turn_does_not_self_cross():
         stop_times=pd.DataFrame(),
     )
 
-    style = StyleConfig(
-        route_rules=(RouteStyleRule(routes=("7", "200-299", "301"), width_multiplier=2.0),)
+    groups = ResolvedRouteGroups.from_metadata(
+        {"rapid": RouteGroupConfig(routes=("7", "200-299", "301"))},
+        {"7": {}, "201": {}, "204": {}, "301": {}},
     )
-    geojson = SimpleMap(TransitGraph(G, paths, schedule), style=style).build_scene().to_geojson()
+    style = StyleConfig(
+        route_rules=(RouteStyleRule(groups=("rapid",), width_multiplier=2.0),)
+    )
+    geojson = (
+        SimpleMap(TransitGraph(G, paths, schedule), style=style, route_groups=groups)
+        .build_scene()
+        .to_geojson()
+    )
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 
@@ -402,10 +411,18 @@ def test_branch_convergence_straight_and_wide_turning_bundle_does_not_self_cross
         stop_times=pd.DataFrame(),
     )
 
-    style = StyleConfig(
-        route_rules=(RouteStyleRule(routes=("7", "200-299", "301"), width_multiplier=2.0),)
+    groups = ResolvedRouteGroups.from_metadata(
+        {"rapid": RouteGroupConfig(routes=("7", "200-299", "301"))},
+        {"7": {}, "201": {}, "204": {}, "301": {}},
     )
-    geojson = SimpleMap(TransitGraph(G, paths, schedule), style=style).build_scene().to_geojson()
+    style = StyleConfig(
+        route_rules=(RouteStyleRule(groups=("rapid",), width_multiplier=2.0),)
+    )
+    geojson = (
+        SimpleMap(TransitGraph(G, paths, schedule), style=style, route_groups=groups)
+        .build_scene()
+        .to_geojson()
+    )
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 
@@ -450,14 +467,23 @@ def test_route_style_rules_cascading_widths_and_colors():
     style = StyleConfig(
         thickness=3.0,
         spacing=1.0,
+        min_radius=3.0,
         fallback_color="666666",
         route_rules=(
-            RouteStyleRule(route_types=(0, 1, 2), width_multiplier=2.5, color="ff0000"),
-            RouteStyleRule(routes=("7", "200-299", "301"), width_multiplier=2.0),
-            RouteStyleRule(routes=("7",), width=7.5),
+            RouteStyleRule(groups=("rail",), width_multiplier=2.5, color="ff0000"),
+            RouteStyleRule(groups=("rapid",), width_multiplier=2.0),
+            RouteStyleRule(groups=("king",), width=7.5),
         ),
     )
-    widths, colors = resolve_route_styles(meta, style)
+    groups = ResolvedRouteGroups.from_metadata(
+        {
+            "rail": RouteGroupConfig(route_types=(0, 1, 2)),
+            "rapid": RouteGroupConfig(routes=("7", "200-299", "301")),
+            "king": RouteGroupConfig(routes=("7",)),
+        },
+        meta,
+    )
+    widths, colors = resolve_route_styles(meta, style, route_groups=groups)
     cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=2.0, route_widths=widths)
 
     assert cfg.route_line_thickness("7") == 7.5
@@ -473,16 +499,37 @@ def test_route_style_rules_cascading_widths_and_colors():
     assert colors["201"] == "666666"
     assert colors["6"] == "112233"
 
-    resolved = LayoutConfig.from_style(style, meta, latitude=43.45)
-    assert math.isclose(resolved.pixel_size, pixel_size_for_zoom(43.45, style.zoom))
+    # Canonical 512 px MapLibre numbering: z_ML=14 matches legacy z_256=15; z_ML=12 matches z_256=13.
+    legacy_grt_px = 156543.03392 * math.cos(math.radians(43.45)) / (2.0 ** 15)
+    legacy_metrolinx_px = 156543.03392 * math.cos(math.radians(43.7)) / (2.0 ** 13)
+    assert math.isclose(pixel_size_for_zoom(43.45, 14), legacy_grt_px, rel_tol=1e-6)
+    assert math.isclose(pixel_size_for_zoom(43.7, 12), legacy_metrolinx_px, rel_tol=1e-6)
+
+    resolved = LayoutConfig.from_style(style, meta, latitude=43.45, route_groups=groups)
+    assert math.isclose(resolved.pixel_size, pixel_size_for_zoom(43.45, 14.0))
+    assert math.isclose(resolved.min_radius, style.min_radius * resolved.pixel_size)
     assert math.isclose(resolved.max_angle, math.radians(style.max_angle))
     assert resolved.route_line_thickness("7") == 7.5
     assert resolved.route_hex_color("opaque_ion") == "#ff0000"
     assert resolved.route_hex_color("unknown_route") == "#666666"
     assert resolved.station_marker == style.station_marker
 
-    zoomed_out = LayoutConfig.from_style(style, meta, latitude=43.45, reference_zoom=13)
+    zoomed_out = LayoutConfig.from_style(
+        style, meta, latitude=43.45, reference_zoom=12, route_groups=groups
+    )
     assert math.isclose(zoomed_out.pixel_size, resolved.pixel_size * 4.0)
+    assert math.isclose(zoomed_out.min_radius, style.min_radius * zoomed_out.pixel_size)
+
+    try:
+        resolve_route_styles(
+            meta,
+            StyleConfig(route_rules=(RouteStyleRule(groups=("missing",), width=5.0),)),
+            route_groups=groups,
+        )
+    except ConfigError as exc:
+        assert "missing" in str(exc)
+    else:
+        raise AssertionError("Expected ConfigError for unknown Route Group")
 
 
 def test_obtuse_bend_with_offset_shift_does_not_overtrim_one_leg():
@@ -583,10 +630,18 @@ def test_obtuse_crossing_maintains_clearance_around_turning_corner():
         stop_times=pd.DataFrame(),
     )
 
-    style = StyleConfig(
-        route_rules=(RouteStyleRule(routes=("7", "200-299", "301"), width_multiplier=2.0),)
+    groups = ResolvedRouteGroups.from_metadata(
+        {"rapid": RouteGroupConfig(routes=("7", "200-299", "301"))},
+        {"7": {}, "201": {}, "204": {}, "301": {}},
     )
-    geojson = SimpleMap(TransitGraph(G, paths, schedule), style=style).build_scene().to_geojson()
+    style = StyleConfig(
+        route_rules=(RouteStyleRule(groups=("rapid",), width_multiplier=2.0),)
+    )
+    geojson = (
+        SimpleMap(TransitGraph(G, paths, schedule), style=style, route_groups=groups)
+        .build_scene()
+        .to_geojson()
+    )
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 
@@ -674,10 +729,18 @@ def test_pinched_middle_route_widens_smaller_turning_corner():
         stop_times=pd.DataFrame(),
     )
 
-    style = StyleConfig(
-        route_rules=(RouteStyleRule(routes=("7", "200-299", "301"), width_multiplier=2.0),)
+    groups = ResolvedRouteGroups.from_metadata(
+        {"rapid": RouteGroupConfig(routes=("7", "200-299", "301"))},
+        {"7": {}, "201": {}, "204": {}, "301": {}},
     )
-    geojson = SimpleMap(TransitGraph(G, paths, schedule), style=style).build_scene().to_geojson()
+    style = StyleConfig(
+        route_rules=(RouteStyleRule(groups=("rapid",), width_multiplier=2.0),)
+    )
+    geojson = (
+        SimpleMap(TransitGraph(G, paths, schedule), style=style, route_groups=groups)
+        .build_scene()
+        .to_geojson()
+    )
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 
@@ -756,10 +819,18 @@ def test_opposite_turning_corners_widen_smaller_bundle_without_middle_route():
         stop_times=pd.DataFrame(),
     )
 
-    style = StyleConfig(
-        route_rules=(RouteStyleRule(routes=("7", "200-299", "301"), width_multiplier=2.0),)
+    groups = ResolvedRouteGroups.from_metadata(
+        {"rapid": RouteGroupConfig(routes=("7", "200-299", "301"))},
+        {"7": {}, "201": {}, "204": {}, "301": {}},
     )
-    geojson = SimpleMap(TransitGraph(G, paths, schedule), style=style).build_scene().to_geojson()
+    style = StyleConfig(
+        route_rules=(RouteStyleRule(groups=("rapid",), width_multiplier=2.0),)
+    )
+    geojson = (
+        SimpleMap(TransitGraph(G, paths, schedule), style=style, route_groups=groups)
+        .build_scene()
+        .to_geojson()
+    )
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0, f"Unexpected anomalies: {report['anomalies']}"
 
@@ -1915,12 +1986,16 @@ def test_short_s_curve_bridge_between_adjacent_intersections_collapses():
         ),
         stop_times=pd.DataFrame(),
     )
+    groups = ResolvedRouteGroups.from_metadata(
+        {"rapid": RouteGroupConfig(routes=("205", "301"))},
+        {"205": {}, "3": {}, "301": {}},
+    )
     style = StyleConfig(
         route_rules=(
-            RouteStyleRule(routes=("205", "301"), width_multiplier=2.0),
+            RouteStyleRule(groups=("rapid",), width_multiplier=2.0),
         )
     )
-    m = SimpleMap(TransitGraph(G, paths, schedule), style=style)
+    m = SimpleMap(TransitGraph(G, paths, schedule), style=style, route_groups=groups)
     scene = m.build_scene()
 
     juncs_205 = [jc for jc in scene.junctions if jc.route == "205"]
@@ -1980,12 +2055,16 @@ def test_long_corridor_between_offset_shifts_does_not_collapse():
         ),
         stop_times=pd.DataFrame(),
     )
+    groups = ResolvedRouteGroups.from_metadata(
+        {"rapid": RouteGroupConfig(routes=("205", "301"))},
+        {"205": {}, "3": {}, "301": {}},
+    )
     style = StyleConfig(
         route_rules=(
-            RouteStyleRule(routes=("205", "301"), width_multiplier=2.0),
+            RouteStyleRule(groups=("rapid",), width_multiplier=2.0),
         )
     )
-    m = SimpleMap(TransitGraph(G, paths, schedule), style=style)
+    m = SimpleMap(TransitGraph(G, paths, schedule), style=style, route_groups=groups)
     scene = m.build_scene()
 
     juncs_205 = [jc for jc in scene.junctions if jc.route == "205"]

@@ -150,6 +150,9 @@ class MapScene:
     junctions: list[JunctionCurve]
     stations: list[StationMarker]
     utm: pyproj.Proj
+    band_name: str | None = None
+    reference_zoom: float | None = None
+    pixel_size: float | None = None
 
     def to_geojson(self):
         """Project this planar scene to WGS84 and return a GeoJSON FeatureCollection dict."""
@@ -213,7 +216,19 @@ class MapScene:
                 }
             )
 
-        return {"type": "FeatureCollection", "features": features}
+        collection = {"type": "FeatureCollection", "features": features}
+        if (
+            self.band_name is not None
+            or self.reference_zoom is not None
+            or self.pixel_size is not None
+        ):
+            collection["jarrett"] = {
+                "version": 1,
+                "band": self.band_name,
+                "reference_zoom": self.reference_zoom,
+                "pixel_size": self.pixel_size,
+            }
+        return collection
 
 
 def _line_pts(item):

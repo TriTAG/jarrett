@@ -19,26 +19,36 @@ exclude = [
 ]
 
 [output]
+pmtiles = "grt.pmtiles"
 geojson = "test.geojson"
+max_tile_zoom = 15
 
 [cache]
-topology_file = "jarret.pickle"
+topology_dir = ".topology_cache"
 gtfs_dir = ".gtfs_cache"
 
+[route_groups.ion]
+routes = ["301", "302"]
+
+[route_groups.rapid]
+include = ["ion"]
+routes = ["7", "200-299"]
+
+# Spatial parameters are authored in px at Reference Zoom (turn_threshold in degrees).
 [topology]
-thickness = 8.0
-min_inner_perimeter = 150.0
+thickness = 2.3
+min_inner_perimeter = 43.0
 turn_threshold = 10.0
-scope = 35.0
-merge_gap = 20.0
-increment = 50.0
+scope = 10.0
+merge_gap = 5.8
+increment = 14.5
 
 [graph]
 # Connect ION light rail (301) and ION bus (302) where their termini meet.
 manual_interlines = [["301", "302"]]
 
 [stations]
-routes = ["301", "302"]
+routes = ["ion"]
 extra = [
     "The Boardwalk Station",
     "Conestoga College Doon",
@@ -51,12 +61,14 @@ along_route = ["University Of Waterloo Station"]
 # Optional regex stripped from stop names when grouping stops into stations:
 # directional_suffix_pattern = '\s*[-–]\s*(?:northbound|southbound|eastbound|westbound|inbound|outbound)\s*$'
 
+[stations.route_weights]
+rapid = 3.0
+
 [style]
 thickness = 3.0
 spacing = 1.0
-min_radius = 10.0
+min_radius = 2.9
 max_angle = 20.0
-zoom = 15
 fallback_color = "666666"
 
 [style.station_marker]
@@ -66,11 +78,38 @@ stroke_opacity = 1.0
 fill_color = "#ffffff"
 fill_opacity = 1.0
 
+[style.station_label]
+strip_patterns = ['\s+Station$']
+
 # Cascading Route Style Rules (evaluated in order; last matching rule wins per property).
-# Supported predicates:
-#   - routes: exact route_short_name / route_id values or inclusive numeric ranges (e.g. "200-299")
-#   - route_types: GTFS route_type integers; see https://gtfs.org/documentation/schedule/reference/#routestxt
-# Supported properties: width (px) OR width_multiplier, and optional color (hex).
 [[style.route_rules]]
-routes = ["7", "200-299", "301", "302"]
+groups = ["rapid"]
 width_multiplier = 2.0
+
+[[bands]]
+name = "regional"
+min_zoom = 9
+max_zoom = 11
+reference_zoom = 10
+routes = ["ion"]
+labels = "priority"
+
+[bands.stations]
+min_spacing = 48.0
+
+[[bands]]
+name = "city"
+min_zoom = 11
+max_zoom = 13
+reference_zoom = 12
+routes = ["rapid"]
+
+[bands.stations]
+min_spacing = 36.0
+
+[[bands]]
+name = "urban"
+min_zoom = 13
+max_zoom = 17
+reference_zoom = 14
+routes = ["all"]

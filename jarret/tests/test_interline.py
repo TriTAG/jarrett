@@ -414,3 +414,54 @@ def test_same_route_bidirectional_ends_link_before_cross_route_interline():
     junc = tg.graph.edges[(2, (1, 2, 0)), (2, (2, 3, 0))]
     assert "55" in junc["routes"], "Route 55 should connect to itself across the hub"
     assert not junc.get("interlines"), "Route 55 must not be hijacked into a 55<->50 interline"
+
+
+def test_allowed_routes_filters_trips_and_drops_interlines_with_absent_partners():
+    """Filtering trips to allowed_routes keeps shared shapes and drops inferred/manual Interlines with absent partners."""
+    utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm17(-80.49, 43.45)
+    coords = {1: (ox - 120.0, oy), 2: (ox, oy), 3: (ox + 120.0, oy)}
+    g = _make_utm_graph(coords, [(1, 2), (2, 3)])
+    paths = {
+        "shared_w": [(1, 2, 0)],
+        "east": [(2, 3, 0)],
+    }
+    schedule = _make_schedule(
+        utm17,
+        ox,
+        oy,
+        routes=[
+            {"route_id": "301", "route_color": "006BB7"},
+            {"route_id": "302", "route_color": "003366"},
+            {"route_id": "7", "route_color": "009900"},
+        ],
+        trips=[
+            # 301 and 7 share shape "shared_w"; 301 and 302 meet at node 2 via both block_id and manual interline.
+            {"route_id": "301", "trip_id": "t301", "shape_id": "shared_w", "block_id": "blk1"},
+            {"route_id": "7", "trip_id": "t7", "shape_id": "shared_w", "block_id": "blk2"},
+            {"route_id": "302", "trip_id": "t302", "shape_id": "east", "block_id": "blk1"},
+        ],
+        stop_times=[
+            {"trip_id": "t301", "arrival_time": "08:00:00", "departure_time": "08:00:00"},
+            {"trip_id": "t7", "arrival_time": "08:05:00", "departure_time": "08:05:00"},
+            {"trip_id": "t302", "arrival_time": "08:15:00", "departure_time": "08:15:00"},
+        ],
+    )
+
+    # Full route set preserves both routes on the shared edge and the 301<->302 interline.
+    tg_all = TransitGraph(g, paths, schedule, manual_interlines=[("301", "302")])
+    junc_all = tg_all.graph.edges[(2, (1, 2, 0)), (2, (2, 3, 0))]
+    assert junc_all["interlines"]
+    assert set(tg_all.graph.edges[(1, (1, 2, 0)), (2, (1, 2, 0))]["routes"]) == {"301", "7"}
+
+    # Band containing only 301 keeps the shared shape for 301, excludes 7 and 302, and drops the interline.
+    tg_301 = TransitGraph(
+        g, paths, schedule, manual_interlines=[("301", "302")], allowed_routes={"301"}
+    )
+    edge_w = tg_301.graph.edges[(1, (1, 2, 0)), (2, (1, 2, 0))]
+    edge_e = tg_301.graph.edges[(2, (2, 3, 0)), (3, (2, 3, 0))]
+    junc_301 = tg_301.graph.edges[(2, (1, 2, 0)), (2, (2, 3, 0))]
+    assert set(edge_w["routes"]) == {"301"}
+    assert edge_e["routes"] == {}
+    assert not junc_301["interlines"]
+    assert tg_301._is_dangling_end("301", (2, (1, 2, 0)))
