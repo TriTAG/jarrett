@@ -36,6 +36,8 @@
     "poi_transit",
     "rail_station",
   ]);
+  const ROAD_SHIELD_LAYER_ID_RE =
+    /(?:^|[-_])(?:highway[-_]?shield|road[-_]?shield|shield)(?:[-_]|$)/i;
 
   const protocolRegistry = new WeakMap();
 
@@ -156,6 +158,27 @@
   }
 
   /**
+   * Return true for basemap highway/road shield symbol layers so regional road
+   * number badges do not render on top of transit lines.
+   */
+  function isBasemapRoadShieldLayer(layer) {
+    if (!layer || typeof layer !== "object") return false;
+    if (layer.type !== "symbol") return false;
+    const id = typeof layer.id === "string" ? layer.id : "";
+    return ROAD_SHIELD_LAYER_ID_RE.test(id);
+  }
+
+  /**
+   * Return true for basemap street-name symbol layers so road names do not draw
+   * across transit lines and station markers.
+   */
+  function isBasemapStreetLabelLayer(layer) {
+    if (!layer || typeof layer !== "object") return false;
+    if (layer.type !== "symbol") return false;
+    return layer["source-layer"] === "transportation_name";
+  }
+
+  /**
    * Find the anchor layer ID before which `routes` and `stations` are spliced.
    * Returns `null` when no symbol layer exists (raster or blank basemaps).
    */
@@ -213,6 +236,18 @@
         : interleave.hide_basemap_transit !== undefined
           ? Boolean(interleave.hide_basemap_transit)
           : true;
+    const hideBasemapRoadShields =
+      opts.hideBasemapRoadShields !== undefined
+        ? Boolean(opts.hideBasemapRoadShields)
+        : interleave.hide_basemap_road_shields !== undefined
+          ? Boolean(interleave.hide_basemap_road_shields)
+          : true;
+    const streetNamesBelowOverlay =
+      opts.streetNamesBelowOverlay !== undefined
+        ? Boolean(opts.streetNamesBelowOverlay)
+        : interleave.street_names_below_overlay !== undefined
+          ? Boolean(interleave.street_names_below_overlay)
+          : true;
     const explicitBeforeLayer =
       opts.beforeLayer !== undefined ? opts.beforeLayer : interleave.before_layer;
 
@@ -244,7 +279,9 @@
     }
 
     const baseLayers = style.layers.map(function (layer) {
-      if (hideBasemapTransit && isBasemapTransitLayer(layer)) {
+      const hideTransit = hideBasemapTransit && isBasemapTransitLayer(layer);
+      const hideRoadShield = hideBasemapRoadShields && isBasemapRoadShieldLayer(layer);
+      if (hideTransit || hideRoadShield) {
         const layout = Object.assign({}, layer.layout || {}, { visibility: "none" });
         return Object.assign({}, layer, { layout: layout });
       }
@@ -273,9 +310,17 @@
       : -1;
     let mergedLayers;
     if (anchorIdx >= 0) {
-      mergedLayers = baseLayers
-        .slice(0, anchorIdx)
-        .concat(underLabels, baseLayers.slice(anchorIdx), overLabels);
+      const below = baseLayers.slice(0, anchorIdx);
+      const above = baseLayers.slice(anchorIdx);
+      if (streetNamesBelowOverlay) {
+        const movedStreetNames = above.filter(isBasemapStreetLabelLayer);
+        const remainingAbove = above.filter(function (l) {
+          return !isBasemapStreetLabelLayer(l);
+        });
+        mergedLayers = below.concat(movedStreetNames, underLabels, remainingAbove, overLabels);
+      } else {
+        mergedLayers = below.concat(underLabels, above, overLabels);
+      }
     } else {
       mergedLayers = baseLayers.concat(underLabels, overLabels);
     }
@@ -291,6 +336,8 @@
     registerPmtilesProtocol,
     registerShieldSprite,
     isBasemapTransitLayer,
+    isBasemapRoadShieldLayer,
+    isBasemapStreetLabelLayer,
     findBeforeLayer,
     composeStyle,
   };
