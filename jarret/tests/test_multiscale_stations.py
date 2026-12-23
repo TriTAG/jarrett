@@ -8,14 +8,27 @@ import pandas as pd
 import pyproj
 from shapely.geometry import LineString
 
+from ..config import (
+    BandConfig,
+    BandStationMarkerOverride,
+    BandStyleOverride,
+    JarrettConfig,
+    StationsConfig,
+    StyleConfig,
+)
+from ..corridors import LayoutConfig
+from ..graph import TransitGraph
 from ..multiscale import ProvenanceMap, ProvenanceTarget
+from ..overlay import build_line_width_expression, build_overlay_spec
 from ..route_groups import ResolvedRouteGroups, RouteGroupConfig
+from ..scene import StationMarker, build_scene
 from ..stations import (
     StationCatalog,
     StationRecord,
     merge_couplet_stations,
     thin_stations,
 )
+from ..transitmap import SimpleMap
 
 _UTM17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
 
@@ -536,4 +549,357 @@ def test_thin_stations_disconnected_falls_back_to_euclidean():
     )
     res = thin_stations(catalog, g, min_spacing_m=100.0)
     assert [s.name for s in res.stations] == ["First"]
+
+
+def _make_scene_corridor_graph():
+    e1 = (0, 1, 0)
+    g = nx.Graph()
+    g.add_node((0, e1), order=[])
+    g.add_node((1, e1), order=[])
+    g.add_edge(
+        (0, e1),
+        (1, e1),
+        junction=False,
+        geom=LineString([(540000.0, 4810000.0), (541000.0, 4810000.0)]),
+        sequence=["301", "7"],
+        offsets={"301": -7.0, "7": 7.0},
+        width=14.0,
+    )
+    return g
+
+
+def test_build_scene_skips_empty_markers_and_attaches_marker_metadata():
+    g = _make_scene_corridor_graph()
+    cfg = LayoutConfig(
+        thickness=3.0,
+        spacing=1.0,
+        pixel_size=3.5,
+        route_colors={"301": "006BB7", "7": "DC2626"},
+    )
+    catalog = StationCatalog(
+        stations=(
+            StationRecord(
+                name="Hidden Only",
+                stop_ids=["s0"],
+                station_routes=["99"],
+                x=540200.0,
+                y=4810000.0,
+            ),
+            StationRecord(
+                name="Main Pill",
+                stop_ids=["s1", "s2"],
+                station_routes=["301", "99"],
+                x=540500.0,
+                y=4810000.0,
+                merged_names=("Main N", "Main S"),
+                sort_key=2.0,
+                is_hub=False,
+            ),
+            StationRecord(
+                name="Hub A / Hub B",
+                stop_ids=["s3"],
+                station_routes=["301"],
+                x=540800.0,
+                y=4810000.0,
+                merged_names=("Hub A", "Hub B"),
+                sort_key=0.0,
+                is_hub=True,
+            ),
+        ),
+        _stops_by_key={
+            "main pill": ((540500.0, 4810000.0, ("301", "7", "99")),),
+        },
+    )
+    scene = build_scene(
+        g,
+        cfg,
+        _UTM17,
+        station_catalog=catalog,
+        stations=StationsConfig(circular=("Hub A",)),
+    )
+    by_name = {m.name: m for m in scene.stations}
+    assert set(by_name) == {"Main Pill", "Hub A / Hub B"}
+
+    pill = by_name["Main Pill"]
+    assert pill.station_routes == ["301"]
+    assert "99" not in pill.routes
+    assert pill.marker_kind == "pill"
+    assert pill.corridor_angle_deg == 0.0
+    assert pill.pill_half_len_m > 0.0
+    assert pill.sort_key == 2.0
+    assert pill.is_hub is False
+    assert pill.merged_names == ("Main N", "Main S")
+
+    hub = by_name["Hub A / Hub B"]
+    assert hub.marker_kind == "circle"
+    assert hub.is_hub is True
+    assert hub.sort_key == 0.0
+    assert hub.pill_half_len_m > 0.0
+    assert hub.merged_names == ("Hub A", "Hub B")
+
+    # Backwards-compatible defaults on StationMarker.
+    default_marker = StationMarker(
+        name="D",
+        polygon=pill.polygon,
+        stop_ids=["1"],
+        station_routes=["301"],
+        routes=["301"],
+    )
+    assert default_marker.marker_kind == "pill"
+    assert default_marker.corridor_angle_deg == 0.0
+    assert default_marker.pill_half_len_m == 0.0
+    assert default_marker.is_hub is False
+    assert default_marker.sort_key == 0.0
+    assert default_marker.merged_names == ()
+
+
+def test_build_scene_hidden_station_leaves_zero_geometry_trace():
+    # Route 7 terminates 25m past the hidden station (inside overshoot clip range).
+    # When hidden (no drawn station matches), route 7 must NOT be clipped.
+    e1 = (0, 1, 0)
+    e2 = (2, 3, 0)
+    g = nx.Graph()
+    g.add_node((0, e1), order=[])
+    g.add_node((1, e1), order=[])
+    g.add_node((2, e2), order=[])
+    g.add_node((3, e2), order=[])
+    g.add_edge(
+        (0, e1),
+        (1, e1),
+        junction=False,
+        geom=LineString([(540000.0, 4810000.0), (541000.0, 4810000.0)]),
+        sequence=["301"],
+        offsets={"301": 0.0},
+        width=14.0,
+    )
+    g.add_edge(
+        (2, e2),
+        (3, e2),
+        junction=False,
+        geom=LineString([(540500.0, 4810200.0), (540500.0, 4809975.0)]),
+        sequence=["7"],
+        offsets={"7": 0.0},
+        width=14.0,
+    )
+    cfg = LayoutConfig(
+        thickness=3.0,
+        spacing=1.0,
+        pixel_size=3.5,
+        route_colors={"301": "006BB7", "7": "DC2626"},
+    )
+    baseline = build_scene(g, cfg, _UTM17, station_catalog=None, stations=StationsConfig())
+    empty_cat = StationCatalog(
+        stations=(
+            StationRecord(
+                name="Hidden Hub",
+                stop_ids=["s1"],
+                station_routes=["99"],
+                x=540500.0,
+                y=4810000.0,
+            ),
+        ),
+        _stops_by_key={"hidden hub": ((540500.0, 4810000.0, ("7", "99")),)},
+    )
+    with_hidden = build_scene(g, cfg, _UTM17, station_catalog=empty_cat, stations=StationsConfig())
+
+    assert with_hidden.stations == []
+    assert [list(s.geometry.coords) for s in with_hidden.strokes] == [
+        list(s.geometry.coords) for s in baseline.strokes
+    ]
+    assert [list(j.geometry.coords) for j in with_hidden.junctions] == [
+        list(j.geometry.coords) for j in baseline.junctions
+    ]
+
+
+def _make_simple_map_fixture():
+    lat0, lon0 = _to_wgs84(540000.0, 4810000.0)
+    lat1, lon1 = _to_wgs84(540300.0, 4810000.0)
+    lat2, lon2 = _to_wgs84(541000.0, 4810000.0)
+    feed = _make_feed(
+        stops_rows=[
+            {"stop_id": "s0", "stop_name": "Alpha Station", "stop_lat": lat0, "stop_lon": lon0},
+            {"stop_id": "s1", "stop_name": "Beta Station", "stop_lat": lat1, "stop_lon": lon1},
+            {"stop_id": "s2", "stop_name": "Gamma Station", "stop_lat": lat2, "stop_lon": lon2},
+        ],
+        route_ids=[("301", "301", 0)],
+        trips_rows=[
+            {"route_id": "301", "service_id": "w", "trip_id": "t0", "shape_id": "sh0", "direction_id": 0},
+        ],
+        stop_times_rows=[
+            {"trip_id": "t0", "stop_id": "s0", "stop_sequence": 1, "arrival_time": "08:00:00", "departure_time": "08:00:00"},
+            {"trip_id": "t0", "stop_id": "s1", "stop_sequence": 2, "arrival_time": "08:02:00", "departure_time": "08:02:00"},
+            {"trip_id": "t0", "stop_id": "s2", "stop_sequence": 3, "arrival_time": "08:06:00", "departure_time": "08:06:00"},
+        ],
+    )
+    g = _make_line_graph({1: (540000.0, 4810000.0), 2: (541000.0, 4810000.0)}, [(1, 2)])
+    paths = {"sh0": [(1, 2, 0)]}
+    return feed, g, paths
+
+
+def test_simple_map_exposes_surviving_station_names_and_thins_with_prev_survivors():
+    feed, g, paths = _make_simple_map_fixture()
+    tg = TransitGraph(g, paths, feed)
+    # Alpha (term) and Beta (mid, 300m away); at z=12 (~13.8 m/px), min_spacing=30 px -> ~415 m.
+    st_cfg = StationsConfig(routes=("all",), min_spacing=30.0)
+    m = SimpleMap(
+        tg,
+        style=StyleConfig(),
+        stations=st_cfg,
+        reference_zoom=12.0,
+        coarse_graph=g,
+        prev_band_survivors=("Alpha Station", "Gamma Station"),
+    )
+    assert set(m.surviving_station_names) == {"Alpha Station", "Gamma Station"}
+    scene = m.build_scene()
+    assert {s.name for s in scene.stations} == {"Alpha Station", "Gamma Station"}
+    # Both Alpha and Gamma are termini; sort_key is populated deterministically.
+    assert sorted(s.sort_key for s in scene.stations) == [0.0, 1.0]
+
+
+def test_jarrett_main_cascades_station_thinning_outward_and_matches_single_band(tmp_path, monkeypatch):
+    import json
+
+    from .. import jarrett as cli_mod
+    from ..packager import FakePackager
+    from ..util import utm_projector_for_schedule
+
+    # Stations along 2000m corridor:
+    #   S0 (x=0, terminus)
+    #   S1 (x=250, mid, seq 2)
+    #   S2 (x=500, mid, seq 3)
+    #   S3 (x=2000, terminus)
+    # Finer band (z=14, ~3.47 m/px) with min_spacing=100 px (~347 m):
+    #   keeps S0 (term), S3 (term), drops S1 (250m from S0), keeps S2 (500m from S0).
+    # Coarser band (z=12, ~13.8 m/px) with min_spacing=5 px (~69 m):
+    #   without nesting S1 would pop back in; WITH nesting S1 stays dropped!
+    # Manual override band (z=10) sets stations.routes=["all"] explicitly -> bypasses nesting -> S1 returns!
+    lat0, lon0 = _to_wgs84(540000.0, 4810000.0)
+    lat1, lon1 = _to_wgs84(540250.0, 4810000.0)
+    lat2, lon2 = _to_wgs84(540500.0, 4810000.0)
+    lat3, lon3 = _to_wgs84(542000.0, 4810000.0)
+    feed = _make_feed(
+        stops_rows=[
+            {"stop_id": "s0", "stop_name": "S0", "stop_lat": lat0, "stop_lon": lon0},
+            {"stop_id": "s1", "stop_name": "S1", "stop_lat": lat1, "stop_lon": lon1},
+            {"stop_id": "s2", "stop_name": "S2", "stop_lat": lat2, "stop_lon": lon2},
+            {"stop_id": "s3", "stop_name": "S3", "stop_lat": lat3, "stop_lon": lon3},
+        ],
+        route_ids=[("301", "301", 0)],
+        trips_rows=[
+            {"route_id": "301", "service_id": "w", "trip_id": "t0", "shape_id": "sh0", "direction_id": 0},
+        ],
+        stop_times_rows=[
+            {"trip_id": "t0", "stop_id": "s0", "stop_sequence": 1, "arrival_time": "08:00:00", "departure_time": "08:00:00"},
+            {"trip_id": "t0", "stop_id": "s1", "stop_sequence": 2, "arrival_time": "08:01:00", "departure_time": "08:01:00"},
+            {"trip_id": "t0", "stop_id": "s2", "stop_sequence": 3, "arrival_time": "08:02:00", "departure_time": "08:02:00"},
+            {"trip_id": "t0", "stop_id": "s3", "stop_sequence": 4, "arrival_time": "08:06:00", "departure_time": "08:06:00"},
+        ],
+    )
+    utm = utm_projector_for_schedule(feed)
+    p0 = utm(lon0, lat0)
+    p3 = utm(lon3, lat3)
+    raw_lines = {"sh0": LineString([p0, p3])}
+    monkeypatch.setattr(
+        cli_mod, "getScheduleAndShapes", lambda **_kwargs: (feed, dict(raw_lines), [], [])
+    )
+
+    cfg_path = tmp_path / "cascade.toml"
+    pmtiles_path = tmp_path / "out" / "map.pmtiles"
+    geojson_path = tmp_path / "out" / "city.geojson"
+    cache_dir = tmp_path / "cache"
+    cfg_path.write_text(
+        f"""
+[inputs]
+feeds = ["local.zip"]
+
+[output]
+pmtiles = "{pmtiles_path.as_posix()}"
+geojson = "{geojson_path.as_posix()}"
+max_tile_zoom = 15
+
+[cache]
+topology_dir = "{cache_dir.as_posix()}"
+
+[stations]
+routes = ["all"]
+
+[[bands]]
+name = "manual_region"
+min_zoom = 9
+max_zoom = 11
+reference_zoom = 10
+
+[bands.stations]
+routes = ["all"]
+min_spacing = 1.0
+
+[[bands]]
+name = "city"
+min_zoom = 11
+max_zoom = 13
+reference_zoom = 12
+
+[bands.stations]
+min_spacing = 5.0
+
+[[bands]]
+name = "urban"
+min_zoom = 13
+max_zoom = 17
+reference_zoom = 14
+
+[bands.stations]
+min_spacing = 100.0
+""",
+        encoding="utf-8",
+    )
+
+    packager = FakePackager()
+    cli_mod.main(["--config", str(cfg_path), "--band", "city"], packager=packager)
+    by_band = {a.band.name: a.scene for a in packager.artifacts}
+
+    assert {s.name for s in by_band["urban"].stations} == {"S0", "S2", "S3"}
+    assert {s.name for s in by_band["city"].stations} == {"S0", "S2", "S3"}
+    assert {s.name for s in by_band["manual_region"].stations} == {"S0", "S1", "S2", "S3"}
+
+    # Single-band GeoJSON-only run for "city" must match the archive identically!
+    single_geo = tmp_path / "out" / "single_city.geojson"
+    cli_mod.main(["--config", str(cfg_path), "--output", str(single_geo), "--band", "city"])
+    geo = json.loads(single_geo.read_text(encoding="utf-8"))
+    geo_stations = {
+        f["properties"]["name"]
+        for f in geo["features"]
+        if f["properties"].get("station")
+    }
+    assert geo_stations == {"S0", "S2", "S3"}
+
+
+def test_overlay_station_marker_outline_follows_route_stroke_width_curve():
+    cfg = JarrettConfig(
+        style=StyleConfig(),
+        bands=(
+            BandConfig(
+                name="city",
+                min_zoom=11,
+                max_zoom=13,
+                reference_zoom=12.0,
+                style=BandStyleOverride(
+                    station_marker=BandStationMarkerOverride(stroke_width=3.5)
+                ),
+            ),
+            BandConfig(name="urban", min_zoom=13, max_zoom=17, reference_zoom=14.0),
+        ),
+    )
+    resolved = [cfg.resolve_band(b) for b in cfg.bands]
+    assert resolved[0].style.station_marker.stroke_width == 3.5
+    assert resolved[1].style.station_marker.stroke_width == 2.0
+    spec = build_overlay_spec(cfg, resolved, [], None, pmtiles_ref="x.pmtiles")
+    outlines = {
+        layer["metadata"]["jarrett:band"]: layer
+        for layer in spec["layers"]["under_labels"]
+        if layer["metadata"]["jarrett:kind"] == "stations-outline"
+    }
+    assert outlines["city"]["paint"]["line-width"] == build_line_width_expression(11, 12.0)
+    assert outlines["urban"]["paint"]["line-width"] == build_line_width_expression(13, 14.0)
+
 

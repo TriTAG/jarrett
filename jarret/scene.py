@@ -1,4 +1,5 @@
 """Planar (UTM) Map Scene representation, station placement, and GeoJSON export."""
+import math
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
 
@@ -144,6 +145,12 @@ class StationMarker:
     stroke_opacity: float = 1
     fill_color: str = "#ffffff"
     fill_opacity: float = 1
+    marker_kind: str = "pill"
+    corridor_angle_deg: float = 0.0
+    pill_half_len_m: float = 0.0
+    is_hub: bool = False
+    sort_key: float = 0.0
+    merged_names: tuple[str, ...] = ()
 
 
 @dataclass
@@ -500,6 +507,18 @@ def _shift_interline_handoff_to_station(
     return True
 
 
+def _corridor_angle_deg(t_vec) -> float:
+    return math.degrees(math.atan2(float(t_vec[1]), float(t_vec[0]))) % 180.0
+
+
+def _station_matches_name_set(station: StationRecord, names: set[str]) -> bool:
+    if not names:
+        return False
+    if station.name.lower() in names:
+        return True
+    return any(part.lower() in names for part in station.merged_names)
+
+
 def _build_along_route_station(
     graph,
     station: StationRecord,
@@ -510,6 +529,9 @@ def _build_along_route_station(
     seg_geoms,
     line_items,
     config: LayoutConfig,
+    *,
+    drawn_routes: set[str] | None = None,
+    is_hub: bool = False,
 ):
     """Build a station pill running along the station's route across perpendicular buses."""
     slot_w = config.total_thickness
@@ -534,6 +556,8 @@ def _build_along_route_station(
         r_line = merged
 
     gtfs_connecting = station_catalog.connecting_routes_for(station, max_dist=250.0)
+    if drawn_routes is not None:
+        gtfs_connecting &= drawn_routes
     connecting_bus = gtfs_connecting - sroutes
 
     crossings_s = []
@@ -720,9 +744,16 @@ def _build_along_route_station(
     s_min, s_max = min(crossings_s), max(crossings_s)
     if s_max - s_min < 1e-3:
         poly = r_line.interpolate(s_min).buffer(base_cap_radius, quad_segs=16)
+        marker_kind = "circle"
+        corridor_angle_deg = 0.0
+        pill_half_len_m = float(base_cap_radius)
     else:
         spine = substring(r_line, s_min, s_max)
         poly = spine.buffer(base_cap_radius, cap_style=1, quad_segs=16)
+        marker_kind = "pill"
+        t_mid = _tangent_at_dist(r_line, 0.5 * (s_min + s_max))
+        corridor_angle_deg = _corridor_angle_deg(t_mid)
+        pill_half_len_m = 0.5 * float(spine.length) + float(base_cap_radius)
 
     removed_indices = set()
     best_trim_by_route = {}
@@ -756,13 +787,25 @@ def _build_along_route_station(
         config,
     )
 
+    filtered_hit = sorted(
+        hit_routes if drawn_routes is None else (hit_routes & drawn_routes)
+    )
+    if not filtered_hit or not any(item.geometry.intersects(poly) for item in line_items):
+        return None, set()
+
     marker = _make_station_marker(
         name=station.name,
         polygon=poly,
         stop_ids=station.stop_ids,
-        station_routes=station.station_routes,
-        routes=sorted(hit_routes),
+        station_routes=sorted(sroutes),
+        routes=filtered_hit,
         style=config.station_marker,
+        marker_kind=marker_kind,
+        corridor_angle_deg=corridor_angle_deg,
+        pill_half_len_m=pill_half_len_m,
+        is_hub=is_hub or station.is_hub,
+        sort_key=station.sort_key,
+        merged_names=station.merged_names,
     )
     return marker, removed_indices
 
@@ -1387,6 +1430,11 @@ def _clip_station_dangling_overshoots(
                                 (new_idx, stub_pts, handoff_stub)
                             )
                             st.routes = sorted(set(st.routes) | {r_other})
+                        elif handoff_stub is not None and any(
+                            st2 is not st and handoff_stub.intersects(st2.polygon)
+                            for st2 in stations
+                        ):
+                            continue
 
                         new_pts = [np.array(c, dtype=float) for c in clipped.coords]
                         line_items[idx].geometry = clipped
@@ -1445,6 +1493,12 @@ def _make_station_marker(
     station_routes,
     routes,
     style: StationMarkerStyle,
+    marker_kind: str = "pill",
+    corridor_angle_deg: float = 0.0,
+    pill_half_len_m: float = 0.0,
+    is_hub: bool = False,
+    sort_key: float = 0.0,
+    merged_names: tuple[str, ...] = (),
 ) -> StationMarker:
     return StationMarker(
         name=name,
@@ -1457,6 +1511,12 @@ def _make_station_marker(
         stroke_opacity=style.stroke_opacity,
         fill_color=style.fill_color,
         fill_opacity=style.fill_opacity,
+        marker_kind=marker_kind,
+        corridor_angle_deg=corridor_angle_deg,
+        pill_half_len_m=pill_half_len_m,
+        is_hub=is_hub,
+        sort_key=sort_key,
+        merged_names=merged_names,
     )
 
 
@@ -1584,14 +1644,22 @@ def build_scene(
         spur_promo_dist = max(25.0, 1.5 * total_thickness)
         hub_gap_max = max(50.0, 3.5 * total_thickness)
         gtfs_connecting_by_station = {}
+        drawn_routes = {
+            r for fe in edge_centres for r in graph.edges[fe]["sequence"]
+        } | {item.route for item in line_items}
 
         for station in station_catalog.stations:
             cpt = Point(station.x, station.y)
-            sroutes = set(station.station_routes)
-            gtfs_connecting = station_catalog.connecting_routes_for(
-                station, max_dist=gtfs_conn_dist
+            sroutes = set(station.station_routes) & drawn_routes
+            if not sroutes:
+                continue
+            gtfs_connecting = (
+                station_catalog.connecting_routes_for(station, max_dist=gtfs_conn_dist)
+                & drawn_routes
             )
             gtfs_connecting_by_station[station.name] = gtfs_connecting
+            is_circular_station = _station_matches_name_set(station, circular_stations)
+            is_hub_station = station.is_hub or is_circular_station
 
             best = None
             for fe, cgeom in edge_centres.items():
@@ -1642,7 +1710,7 @@ def build_scene(
             max_thick_anchor = max(config.route_line_thickness(r) for r in seq)
             base_cap_radius = (max_thick_anchor / 2.0 + spacing) * pixel_size
 
-            if station.name.lower() in along_route_stations:
+            if _station_matches_name_set(station, along_route_stations):
                 along_marker, removed = _build_along_route_station(
                     graph,
                     station,
@@ -1653,6 +1721,8 @@ def build_scene(
                     seg_geoms,
                     line_items,
                     config,
+                    drawn_routes=drawn_routes,
+                    is_hub=is_hub_station,
                 )
                 if along_marker is not None:
                     if removed:
@@ -1661,7 +1731,7 @@ def build_scene(
                     station_markers.append(along_marker)
                     continue
 
-            if station.name.lower() in circular_stations:
+            if is_circular_station:
                 best_junc = None
                 for idx, node in enumerate(fe_anchor):
                     d_end = proj_s if idx == 0 else (centre_geom.length - proj_s)
@@ -1803,16 +1873,24 @@ def build_scene(
                         | sroutes
                     )
 
-                station_markers.append(
-                    _make_station_marker(
-                        name=station.name,
-                        polygon=poly,
-                        stop_ids=station.stop_ids,
-                        station_routes=station.station_routes,
-                        routes=connected_routes,
-                        style=marker_style,
+                filtered_routes = sorted(set(connected_routes) & drawn_routes)
+                if filtered_routes:
+                    station_markers.append(
+                        _make_station_marker(
+                            name=station.name,
+                            polygon=poly,
+                            stop_ids=station.stop_ids,
+                            station_routes=sorted(sroutes),
+                            routes=filtered_routes,
+                            style=marker_style,
+                            marker_kind="circle",
+                            corridor_angle_deg=0.0,
+                            pill_half_len_m=float(circle_radius),
+                            is_hub=True,
+                            sort_key=station.sort_key,
+                            merged_names=station.merged_names,
+                        )
                     )
-                )
                 continue
 
             margin = min(base_cap_radius, centre_geom.length / 2.0)
@@ -2166,6 +2244,7 @@ def build_scene(
                                 set(connected_routes) | set(bus_hits)
                             )
 
+            pill_tangent = t
             if spine_extra_pts:
                 far_pt = spine_extra_pts[0]
                 if float(np.linalg.norm(far_pt - p_start)) < float(
@@ -2177,11 +2256,24 @@ def build_scene(
                 poly = LineString(spine_coords).buffer(
                     cap_radius, cap_style=1, quad_segs=32
                 ).convex_hull
+                span_len = max(
+                    float(np.linalg.norm(spine_coords[a] - spine_coords[b]))
+                    for a in range(len(spine_coords))
+                    for b in range(a + 1, len(spine_coords))
+                )
+                marker_kind = "pill"
+                pill_half_len_m = 0.5 * span_len + float(cap_radius)
             elif float(np.linalg.norm(p_end - p_start)) < 1e-3:
                 poly = Point(p_start).buffer(cap_radius, quad_segs=32)
+                marker_kind = "circle"
+                pill_half_len_m = float(cap_radius)
             else:
                 poly = LineString([p_start, p_end]).buffer(
                     cap_radius, cap_style=1, quad_segs=32
+                )
+                marker_kind = "pill"
+                pill_half_len_m = 0.5 * float(np.linalg.norm(p_end - p_start)) + float(
+                    cap_radius
                 )
 
             connected_routes = sorted(
@@ -2244,20 +2336,30 @@ def build_scene(
                         if len(cand_routes) > len(connected_routes):
                             score = (len(cand_routes), is_junc_mid, -d_cpt)
                             if best_slide is None or score > best_slide[0]:
-                                best_slide = (score, cand_poly, cand_routes)
+                                best_slide = (score, cand_poly, cand_routes, t_end)
                 if best_slide is not None:
-                    _, poly, connected_routes = best_slide
+                    _, poly, connected_routes, pill_tangent = best_slide
 
-            station_markers.append(
-                _make_station_marker(
-                    name=station.name,
-                    polygon=poly,
-                    stop_ids=station.stop_ids,
-                    station_routes=station.station_routes,
-                    routes=connected_routes,
-                    style=marker_style,
+            filtered_routes = sorted(set(connected_routes) & drawn_routes)
+            if filtered_routes:
+                station_markers.append(
+                    _make_station_marker(
+                        name=station.name,
+                        polygon=poly,
+                        stop_ids=station.stop_ids,
+                        station_routes=sorted(sroutes),
+                        routes=filtered_routes,
+                        style=marker_style,
+                        marker_kind=marker_kind,
+                        corridor_angle_deg=(
+                            0.0 if marker_kind == "circle" else _corridor_angle_deg(pill_tangent)
+                        ),
+                        pill_half_len_m=pill_half_len_m,
+                        is_hub=is_hub_station,
+                        sort_key=station.sort_key,
+                        merged_names=station.merged_names,
+                    )
                 )
-            )
 
         _shift_nearby_interlines_to_stations(
             line_items,
@@ -2282,6 +2384,12 @@ def build_scene(
             config,
             max_overshoot=overshoot_dist,
         )
+        # Never emit empty markers that end up touching zero drawn strokes or junctions.
+        station_markers = [
+            st
+            for st in station_markers
+            if st.routes and any(item.geometry.intersects(st.polygon) for item in line_items)
+        ]
 
     final_strokes = [item for item in line_items if isinstance(item, RouteStroke)]
     final_junctions = [item for item in line_items if isinstance(item, JunctionCurve)]

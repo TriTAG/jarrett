@@ -21,7 +21,12 @@ from .config import (
     RoundaboutFilter,
     load_config,
 )
-from .corridors import OrderingPriors, build_fine_edge_routes, resolve_route_styles
+from .corridors import (
+    LayoutConfig,
+    OrderingPriors,
+    build_fine_edge_routes,
+    resolve_route_styles,
+)
 from .graph import TransitGraph
 from .gtfs import (
     DEFAULT_CACHE_DIR,
@@ -46,9 +51,10 @@ from .packager import (
     compute_band_tile_zooms,
 )
 from .route_groups import ResolvedRouteGroups
+from .stations import StationCatalog
 from .topology import pruneShapeEndDefects
-from .transitmap import SimpleMap
-from .util import utm_projector_for_schedule
+from .transitmap import SimpleMap, prepare_band_station_catalog
+from .util import utm_projector_for_lon, utm_projector_for_schedule
 
 
 def getScheduleAndShapes(
@@ -445,6 +451,12 @@ def main(
     raw_linestrings = linestrings
     linestrings = pruneShapeEndDefects(raw_linestrings)
 
+    cascade_order = sorted(
+        cfg.bands,
+        key=lambda b: (b.reference_zoom, b.min_zoom, b.max_zoom),
+        reverse=True,
+    )
+
     fine_bt, band_bts = build_multiscale_topologies(
         cfg,
         route_groups=route_groups,
@@ -458,23 +470,90 @@ def main(
         recompute_all=args.full_run,
         recompute_bands=args.recompute_bands,
     )
+    utm = utm_projector_for_lon((bounds[0] + bounds[2]) / 2.0, latitude)
     if args.debug_dir:
         _write_debug_topology(
             args.debug_dir,
             fine_bt.graph,
             fine_bt.paths,
             linestrings,
-            utm_projector_for_schedule(schedule),
+            utm_projector_for_schedule(schedule) if hasattr(schedule, "stops") else utm,
         )
 
     fine_edge_routes = build_fine_edge_routes(fine_bt.paths, schedule)
     prior_fine_orders: dict[tuple[int, int, int], dict[tuple[str, str], int]] = {}
+    base_catalog_cache: dict[tuple, StationCatalog] = {}
+
+    def _get_base_catalog(resolved_band):
+        if not (resolved_band.stations.routes or resolved_band.stations.extra):
+            return StationCatalog(stations=(), _stops_by_key={})
+        cat_key = (
+            resolved_band.stations.routes,
+            resolved_band.stations.extra,
+            resolved_band.stations.directional_suffix_pattern,
+            resolved_band.stations.connecting_bus_suffix_pattern,
+        )
+        if cat_key not in base_catalog_cache:
+            base_catalog_cache[cat_key] = StationCatalog.from_config(
+                schedule,
+                utm,
+                resolved_band.stations,
+                route_groups=route_groups,
+            )
+        return base_catalog_cache[cat_key]
+
+    # Station Thinning always nests outward (finest -> coarsest) even under
+    # the experimental coarse_to_fine ordering cascade.
+    survivors_by_band: dict[str, tuple[str, ...] | None] = {}
+    if cascade_direction == "coarse_to_fine":
+        outward_prev: tuple[str, ...] | None = None
+        for b in cascade_order:
+            rb_b = cfg.resolve_band(b)
+            bt_b = band_bts.get(b.name, fine_bt)
+            allowed_b = route_groups.members(b.routes)
+            manual_b = b.stations.routes is not None or b.stations.extra is not None
+            band_cfg = LayoutConfig.from_style(
+                rb_b.style,
+                route_meta,
+                latitude,
+                reference_zoom=b.reference_zoom,
+                route_groups=route_groups,
+            )
+            drawn_b = _routes_in_paths(schedule, bt_b.paths, allowed_b)
+            survivors_by_band[b.name] = outward_prev
+            prepared_b = prepare_band_station_catalog(
+                _get_base_catalog(rb_b),
+                band_cfg,
+                rb_b.stations,
+                drawn_b,
+                resolved_groups=route_groups,
+                provenance=bt_b.provenance,
+                fine_graph=fine_bt.graph,
+                coarse_graph=bt_b.graph,
+                fine_paths=fine_bt.paths,
+                prev_band_survivors=outward_prev,
+                manual_station_override=manual_b,
+                route_weights=rb_b.stations.route_weights,
+                schedule=schedule,
+            )
+            outward_prev = tuple(st.name for st in prepared_b.stations)
+
     scenes_by_band = {}
     all_allowed_routes: set[str] = set()
+    prev_band_survivors: tuple[str, ...] | None = None
     for resolved_band in layout_bands:
         band = resolved_band.band
-        band_bt = band_bts[band.name]
+        band_bt = band_bts.get(band.name, fine_bt)
         allowed_routes = route_groups.members(band.routes)
+        manual_override = (
+            band.stations.routes is not None or band.stations.extra is not None
+        )
+        base_catalog = _get_base_catalog(resolved_band)
+        band_prev = (
+            survivors_by_band.get(band.name)
+            if cascade_direction == "coarse_to_fine"
+            else prev_band_survivors
+        )
         if band.name in output_band_names:
             all_allowed_routes.update(allowed_routes)
         TG = TransitGraph(
@@ -501,8 +580,18 @@ def main(
             band_name=band.name,
             shields=band.shields,
             order_priors=order_priors,
+            station_catalog=base_catalog,
+            provenance=band_bt.provenance,
+            fine_graph=fine_bt.graph,
+            coarse_graph=band_bt.graph,
+            fine_paths=fine_bt.paths,
+            prev_band_survivors=band_prev,
+            manual_station_override=manual_override,
+            route_weights=resolved_band.stations.route_weights,
         )
         M.record_fine_orders(prior_fine_orders)
+        if cascade_direction != "coarse_to_fine":
+            prev_band_survivors = getattr(M, "surviving_station_names", None)
         if band.name in output_band_names:
             scenes_by_band[band.name] = M.build_scene()
 
@@ -544,6 +633,21 @@ def main(
         geojson_path.parent.mkdir(parents=True, exist_ok=True)
         with open(geojson_path, "w", encoding="utf-8") as fp:
             json.dump(scenes_by_band[geojson_band_name].to_geojson(), fp)
+
+
+def _routes_in_paths(schedule, paths, allowed_routes) -> set[str]:
+    """Return subset of *allowed_routes* whose shapes appear non-empty in *paths*."""
+    trips = getattr(schedule, "trips", None)
+    if trips is None or trips.empty or "shape_id" not in trips.columns:
+        return set()
+    active_shapes = {str(sid) for sid, p in paths.items() if p}
+    allowed = set(allowed_routes)
+    found: set[str] = set()
+    for row in trips[["route_id", "shape_id"]].dropna().itertuples(index=False):
+        r = str(row.route_id)
+        if r in allowed and str(row.shape_id) in active_shapes:
+            found.add(r)
+    return found
 
 
 def _write_debug_topology(debug_dir, G, paths, route_lines, utm) -> None:
