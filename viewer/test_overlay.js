@@ -21,6 +21,10 @@ function sampleVectorBasemap() {
       { id: "road_major_rail", type: "line", "source-layer": "transportation" },
       { id: "waterway_line_label", type: "symbol", "source-layer": "waterway" },
       { id: "water_name_point_label", type: "symbol", "source-layer": "water_name" },
+      { id: "highway-name-major", type: "symbol", "source-layer": "transportation_name" },
+      { id: "highway-shield-non-us", type: "symbol", "source-layer": "transportation_name" },
+      { id: "highway-shield-us-interstate", type: "symbol", "source-layer": "transportation_name" },
+      { id: "road_shield_us", type: "symbol", "source-layer": "transportation_name" },
       { id: "poi_transit", type: "symbol", "source-layer": "poi", layout: { visibility: "visible" } },
       { id: "bus_stop_circle", type: "circle", "source-layer": "transit" },
       { id: "place_city", type: "symbol", "source-layer": "place" },
@@ -117,6 +121,10 @@ function testInterleavingAndAnchorOrder() {
     "railway",
     "railway_transit",
     "road_major_rail",
+    "highway-name-major",
+    "highway-shield-non-us",
+    "highway-shield-us-interstate",
+    "road_shield_us",
     "jarrett-routes-local",
     "jarrett-stations-fill-local",
     "jarrett-stations-outline-local",
@@ -134,7 +142,7 @@ function testInterleavingAndAnchorOrder() {
   });
 
   // Original inputs must not be mutated
-  assert.strictEqual(basemap.layers.length, 9);
+  assert.strictEqual(basemap.layers.length, 13);
   assert.strictEqual(basemap.sources.jarrett, undefined);
   assert.strictEqual(basemap.layers.find((l) => l.id === "poi_transit").layout.visibility, "visible");
 }
@@ -322,6 +330,8 @@ const tests = [
   testInterleavingAndAnchorOrder,
   testExplicitBeforeLayerOverride,
   testHideBasemapTransitPreservesRailLines,
+  testHideBasemapRoadShields,
+  testStreetNamesBelowOverlayAndOptOut,
   testThemeOverrides,
   testBlankAndRasterBasemapsUseFlatStackAndFallbackGlyphs,
   testGeojsonSourceUsesZeroTolerance,
@@ -366,6 +376,45 @@ function testHideBasemapTransitFalseAndPmtilesPrefixAndNoMutation() {
   assert.strictEqual(composed.sources.jarrett.url, "pmtiles://https://example.com/map.pmtiles");
   assert.strictEqual(JSON.stringify(basemap), basemapSnapshot);
   assert.strictEqual(JSON.stringify(spec), specSnapshot);
+}
+
+function testHideBasemapRoadShields() {
+  const basemap = sampleVectorBasemap();
+  const overlay = sampleOverlaySpec();
+
+  const hidden = JarrettOverlay.composeStyle(basemap, overlay);
+  const byId = Object.fromEntries(hidden.layers.map((l) => [l.id, l]));
+  assert.strictEqual(byId["highway-shield-non-us"].layout.visibility, "none");
+  assert.strictEqual(byId["highway-shield-us-interstate"].layout.visibility, "none");
+  assert.strictEqual(byId.road_shield_us.layout.visibility, "none");
+  assert.notStrictEqual(byId["highway-name-major"].layout?.visibility, "none");
+  // Jarrett's own route shield layers must remain visible.
+  assert.notStrictEqual(byId["jarrett-shields-local"]?.layout?.visibility, "none");
+
+  const visible = JarrettOverlay.composeStyle(basemap, overlay, {
+    hideBasemapRoadShields: false,
+  });
+  const visibleById = Object.fromEntries(visible.layers.map((l) => [l.id, l]));
+  assert.notStrictEqual(visibleById["highway-shield-non-us"].layout?.visibility, "none");
+  assert.notStrictEqual(visibleById.road_shield_us.layout?.visibility, "none");
+}
+
+function testStreetNamesBelowOverlayAndOptOut() {
+  const basemap = sampleVectorBasemap();
+  const overlay = sampleOverlaySpec();
+
+  const composed = JarrettOverlay.composeStyle(basemap, overlay);
+  const ids = composed.layers.map((l) => l.id);
+  assert.ok(ids.indexOf("highway-name-major") < ids.indexOf("jarrett-routes-local"));
+  assert.ok(ids.indexOf("highway-name-major") < ids.indexOf("jarrett-stations-fill-local"));
+  assert.ok(ids.indexOf("place_city") > ids.indexOf("jarrett-stations-outline-local"));
+  assert.ok(ids.indexOf("highway-name-major") < ids.indexOf("waterway_line_label"));
+
+  const optOut = JarrettOverlay.composeStyle(basemap, overlay, {
+    streetNamesBelowOverlay: false,
+  });
+  const optOutIds = optOut.layers.map((l) => l.id);
+  assert.ok(optOutIds.indexOf("highway-name-major") > optOutIds.indexOf("jarrett-stations-outline-local"));
 }
 
 for (const fn of tests) {
