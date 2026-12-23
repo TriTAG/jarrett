@@ -46,6 +46,7 @@ Legacy keys are rejected with descriptive `ConfigError` messages:
 | `exclude_shapes` | `list[str]` | `[]` | GTFS `shape_id` strings to omit before **Road Topology** construction and map-matching. |
 | `roads` | `str` (optional) | omitted (`None`) | Path to a GeoJSON file of road centerlines used for roundabout extraction. Skipped if omitted or missing. |
 | `download_timeout` | `int` | `60` | HTTP timeout in seconds when downloading remote GTFS feeds. Must be positive. |
+| `service_date` | `str` or TOML date (optional) | next weekday | ISO `YYYY-MM-DD` date used to restrict each GTFS feed to active trips and routes. Defaults to the next Monday–Friday strictly after today (falling back with a warning to the feed's nearest active weekday if out of range for a cached feed). An explicit `service_date` with zero active trips raises an error showing the feed's valid date range. |
 
 ### `[inputs.roundabouts]`
 
@@ -263,6 +264,7 @@ Each `[[bands]]` entry accepts partial overrides inheriting unset keys from the 
 | CLI Flag | Effect / Overrides |
 | --- | --- |
 | `--feeds ...` | Overrides `inputs.feeds`. |
+| `--service-date YYYY-MM-DD` | Overrides `inputs.service_date` (strict error if out of range). |
 | `--roads PATH` | Overrides `inputs.roads`. |
 | `--output PATH` | Infers format from `.pmtiles`, `.geojson`, or `.json` extension and clears the other target. |
 | `--band NAME` | Selects target **Zoom Band** for single-band GeoJSON export (defaults to finest band). |
