@@ -1,8 +1,11 @@
 """Corridor layout: route ordering (ILP), transverse offsets, and parallel corridor separation."""
+from __future__ import annotations
+
 import math
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from itertools import combinations, count, product
+from typing import TYPE_CHECKING
 
 import networkx as nx
 import numpy as np
@@ -13,8 +16,310 @@ from shapely.geometry import LineString, Point
 from .config import StationMarkerStyle, StyleConfig
 from .graph import junction_route_pairs
 from .route_groups import ResolvedRouteGroups
+from .topology import CanonicalEdge, _build_shape_to_routes, canonical_edge
 from .util import firstNode, fullEdge, getDirection
 from .util import tangent_at_dist as _tangent_at_dist
+
+if TYPE_CHECKING:
+    from .multiscale import ProvenanceMap
+
+
+@dataclass(frozen=True)
+class OrderingPriors:
+    """Reference pairwise route orderings on ``G_fine`` edges plus per-chain soft priors."""
+
+    fine_orders: Mapping[CanonicalEdge, Mapping[tuple[str, str], int]] = field(
+        default_factory=dict
+    )
+    fine_graph: object | None = None
+    provenance: ProvenanceMap | None = None
+    fine_edge_routes: Mapping[CanonicalEdge, Collection[str]] | None = None
+    w_consistency: float = 1.25
+    w_geo: float = 0.5
+    chain_priors: Mapping[int, Mapping[tuple[str, str], tuple[int, float]]] | None = None
+    geo_priors: Mapping[int, Mapping[tuple[str, str], tuple[int, float]]] | None = None
+
+    def for_chain(self, cid: int) -> dict[tuple[str, str], tuple[int, float]]:
+        """Return merged ``(r1, r2) -> (p_ref, weight)`` soft priors for chain *cid*."""
+        merged: dict[tuple[str, str], tuple[int, float]] = {}
+        if self.geo_priors:
+            merged.update(self.geo_priors.get(cid, ()))
+        if self.chain_priors:
+            merged.update(self.chain_priors.get(cid, ()))
+        return merged
+
+
+def extract_corridor_orders(graph) -> dict[CanonicalEdge, dict[tuple[str, str], int]]:
+    """Extract canonical pairwise route orders ``(r1, r2) -> 0|1`` for every corridor edge."""
+    orders: dict[CanonicalEdge, dict[tuple[str, str], int]] = {}
+    for edge in graph.edges:
+        data = graph.edges[edge]
+        if data.get("junction"):
+            continue
+        seq = data.get("sequence")
+        if not seq or len(seq) < 2:
+            continue
+        canon = fullEdge(edge[0])
+        ek = canon[0][1]
+        ce = canonical_edge(ek[0], ek[1], ek[2])
+        pos = {r: idx for idx, r in enumerate(seq)}
+        orders[ce] = {
+            (r1, r2): (1 if pos[r1] < pos[r2] else 0)
+            for r1, r2 in combinations(sorted(pos), 2)
+        }
+    return orders
+
+
+def _fine_edge_geom(fine_graph, fe: CanonicalEdge) -> LineString | None:
+    if fine_graph is None:
+        return None
+    u, v, k = fe
+    if fine_graph.is_multigraph():
+        if fine_graph.has_edge(u, v, key=k):
+            return fine_graph[u][v][k]["geom"]
+        if fine_graph.has_edge(v, u, key=k):
+            return LineString(list(reversed(fine_graph[v][u][k]["geom"].coords)))
+        return None
+    half = ((u, fe), (v, fe))
+    if half in fine_graph.edges:
+        return fine_graph.edges[half]["geom"]
+    return None
+
+
+def _get_fine_edge_routes(
+    fine_graph,
+    fe: CanonicalEdge,
+    fine_edge_routes: Mapping[CanonicalEdge, Collection[str]] | None,
+) -> Collection[str] | None:
+    if fine_edge_routes is not None:
+        return fine_edge_routes.get(fe, ())
+    if fine_graph is None:
+        return None
+    u, v, k = fe
+    if fine_graph.is_multigraph():
+        if fine_graph.has_edge(u, v, key=k):
+            return fine_graph[u][v][k].get("routes")
+        if fine_graph.has_edge(v, u, key=k):
+            return fine_graph[v][u][k].get("routes")
+        return None
+    half = ((u, fe), (v, fe))
+    if half in fine_graph.edges:
+        return fine_graph.edges[half].get("routes")
+    return None
+
+
+def _longitudinal_projected_length(fine_geom: LineString, coarse_geom: LineString) -> float:
+    """Return longitudinal projected length ``sum(seg_len * |dot(dir_fine, dir_coarse)|)``."""
+    coords = list(fine_geom.coords)
+    proj = 0.0
+    for (x0, y0), (x1, y1) in zip(coords[:-1], coords[1:]):
+        dx = float(x1 - x0)
+        dy = float(y1 - y0)
+        seg_len = math.hypot(dx, dy)
+        if seg_len <= 1e-9:
+            continue
+        mid = Point(0.5 * (x0 + x1), 0.5 * (y0 + y1))
+        t_c = _tangent_at_dist(coarse_geom, float(coarse_geom.project(mid)))
+        dot = (dx / seg_len) * float(t_c[0]) + (dy / seg_len) * float(t_c[1])
+        proj += seg_len * abs(dot)
+    return proj
+
+
+def _chain_fine_sources(
+    coarse_graph,
+    chain: _CorridorChain,
+    provenance: ProvenanceMap | None,
+) -> list[tuple[CanonicalEdge, int, float, LineString, int]]:
+    """Return ``(fine_edge, rel_ori, overlap_m, coarse_geom, coarse_dir_sign)`` for *chain*."""
+    entries: list[tuple[CanonicalEdge, int, float, LineString, int]] = []
+    for orig_e, flip in chain.edges:
+        coarse_geom = coarse_graph.edges[orig_e]["geom"]
+        ek = orig_e[0][1]
+        ce = canonical_edge(ek[0], ek[1], ek[2])
+        coarse_dir_sign = -1 if flip else 1
+        if provenance is None:
+            entries.append((ce, coarse_dir_sign, float(coarse_geom.length), coarse_geom, coarse_dir_sign))
+        else:
+            for fe, prov_ori, ov in provenance.fine_sources(ce):
+                entries.append((fe, prov_ori * coarse_dir_sign, float(ov), coarse_geom, coarse_dir_sign))
+    return entries
+
+
+def _signed_lateral_side(
+    fine_geom: LineString,
+    coarse_geom: LineString,
+    coarse_dir_sign: int,
+) -> float:
+    """Return signed lateral offset of *fine_geom*'s midpoint from directed *coarse_geom* (< 0 is right)."""
+    mid = fine_geom.interpolate(0.5 * float(fine_geom.length))
+    s_c = float(coarse_geom.project(mid))
+    q = coarse_geom.interpolate(s_c)
+    t_c = _tangent_at_dist(coarse_geom, s_c)
+    tx = float(coarse_dir_sign) * float(t_c[0])
+    ty = float(coarse_dir_sign) * float(t_c[1])
+    return tx * (float(mid.y) - float(q.y)) - ty * (float(mid.x) - float(q.x))
+
+
+def _route_mean_lateral_side(
+    route: str,
+    enriched: list[tuple[CanonicalEdge, int, float, Collection[str] | None, float]],
+) -> float | None:
+    num = 0.0
+    den = 0.0
+    for _, _, proj, f_routes, side in enriched:
+        if proj <= 1e-9 or not f_routes or route not in f_routes:
+            continue
+        num += proj * side
+        den += proj
+    if den <= 1e-9:
+        return None
+    return num / den
+
+
+def build_fine_edge_routes(
+    paths: Mapping[str, list[tuple[int, int, int]]],
+    schedule,
+) -> dict[CanonicalEdge, frozenset[str]]:
+    """Map each canonical ``G_fine`` edge to the set of route IDs traversing it."""
+    shape_to_routes = _build_shape_to_routes(schedule)
+    edge_routes: dict[CanonicalEdge, set[str]] = {}
+    for sid, path in paths.items():
+        routes = shape_to_routes.get(sid)
+        if not routes:
+            continue
+        for u, v, k in path:
+            edge_routes.setdefault(canonical_edge(u, v, k), set()).update(routes)
+    return {ce: frozenset(rs) for ce, rs in edge_routes.items()}
+
+
+def record_fine_orders(
+    prior_fine_orders: dict[CanonicalEdge, dict[tuple[str, str], int]],
+    corridor_orders: Mapping[CanonicalEdge, Mapping[tuple[str, str], int]],
+    provenance: ProvenanceMap | None,
+    *,
+    fine_edge_routes: Mapping[CanonicalEdge, Collection[str]] | None = None,
+    fine_graph=None,
+) -> None:
+    """Record newly solved pairwise orders onto *prior_fine_orders* keyed by ``G_fine`` edges."""
+    if provenance is None:
+        for ce, pairs in corridor_orders.items():
+            dst = prior_fine_orders.setdefault(ce, {})
+            for pair, val in pairs.items():
+                dst.setdefault(pair, val)
+        return
+
+    routes_cache: dict[CanonicalEdge, Collection[str] | None] = {}
+    for ce, pairs in corridor_orders.items():
+        if not pairs:
+            continue
+        # fine_sources() is ordered by descending overlap_m; keep strongest entry per fine edge.
+        best_ori_by_fine: dict[CanonicalEdge, int] = {}
+        for fe, prov_ori, _ in provenance.fine_sources(ce):
+            best_ori_by_fine.setdefault(fe, prov_ori)
+        for fe, prov_ori in best_ori_by_fine.items():
+            if fe not in routes_cache:
+                routes_cache[fe] = _get_fine_edge_routes(fine_graph, fe, fine_edge_routes)
+            f_routes = routes_cache[fe]
+            dst = prior_fine_orders.setdefault(fe, {})
+            for (r1, r2), coarse_val in pairs.items():
+                if f_routes is not None and (r1 not in f_routes or r2 not in f_routes):
+                    continue
+                fine_val = coarse_val if prov_ori >= 0 else 1 - coarse_val
+                dst.setdefault((r1, r2), fine_val)
+
+
+def compute_ordering_priors(
+    coarse_graph,
+    chains: list[_CorridorChain],
+    fine_graph,
+    provenance: ProvenanceMap | None,
+    prior_fine_orders: Mapping[CanonicalEdge, Mapping[tuple[str, str], int]],
+    *,
+    w_consistency: float = 1.25,
+    w_geo: float = 0.5,
+    fine_edge_routes: Mapping[CanonicalEdge, Collection[str]] | None = None,
+) -> OrderingPriors:
+    """Aggregate fine-edge pairwise orders onto each coarse chain via projected-length voting."""
+    chain_priors: dict[int, dict[tuple[str, str], tuple[int, float]]] = {}
+    geo_priors: dict[int, dict[tuple[str, str], tuple[int, float]]] = {}
+
+    for cid, chain in enumerate(chains):
+        if chain.is_cycle or len(chain.routes) < 2:
+            continue
+        sources = _chain_fine_sources(coarse_graph, chain, provenance)
+        if not sources:
+            continue
+
+        # Apportion a fine edge's length if it spans multiple coarse edges in the same chain.
+        total_ov_by_fine: dict[CanonicalEdge, float] = {}
+        for fe, _, ov, _, _ in sources:
+            total_ov_by_fine[fe] = total_ov_by_fine.get(fe, 0.0) + max(0.0, ov)
+
+        enriched: list[tuple[CanonicalEdge, int, float, Collection[str] | None, float]] = []
+        geom_cache: dict[CanonicalEdge, LineString | None] = {}
+        routes_cache: dict[CanonicalEdge, Collection[str] | None] = {}
+        for fe, rel_ori, ov, coarse_geom, coarse_dir_sign in sources:
+            if fe not in geom_cache:
+                geom_cache[fe] = _fine_edge_geom(fine_graph, fe)
+                routes_cache[fe] = _get_fine_edge_routes(fine_graph, fe, fine_edge_routes)
+            fg = geom_cache[fe]
+            if fg is None:
+                continue
+            proj = _longitudinal_projected_length(fg, coarse_geom)
+            total_ov = total_ov_by_fine.get(fe, 0.0)
+            if total_ov > 0.0 and ov > 0.0 and ov < total_ov:
+                proj *= ov / total_ov
+            side = _signed_lateral_side(fg, coarse_geom, coarse_dir_sign)
+            enriched.append((fe, rel_ori, proj, routes_cache[fe], side))
+
+        c_out: dict[tuple[str, str], tuple[int, float]] = {}
+        g_out: dict[tuple[str, str], tuple[int, float]] = {}
+        for r1, r2 in combinations(sorted(chain.routes), 2):
+            vote_1 = 0.0
+            vote_0 = 0.0
+            shared_fine_edge = False
+            for fe, rel_ori, proj, f_routes, _ in enriched:
+                if f_routes is not None and (r1 not in f_routes or r2 not in f_routes):
+                    continue
+                if f_routes is not None:
+                    shared_fine_edge = True
+                prior_val = prior_fine_orders.get(fe, {}).get((r1, r2))
+                if prior_val is None or proj <= 1e-9:
+                    continue
+                p_vote = prior_val if rel_ori >= 0 else 1 - prior_val
+                if p_vote == 1:
+                    vote_1 += proj
+                else:
+                    vote_0 += proj
+            total_proj = vote_1 + vote_0
+            if total_proj > 1e-9:
+                if vote_1 != vote_0:
+                    p_ref = 1 if vote_1 > vote_0 else 0
+                    w_eff = w_consistency * abs(vote_1 - vote_0) / total_proj
+                    if w_eff > 0.0:
+                        c_out[r1, r2] = (p_ref, w_eff)
+            elif not shared_fine_edge and w_geo > 0.0:
+                s1 = _route_mean_lateral_side(r1, enriched)
+                s2 = _route_mean_lateral_side(r2, enriched)
+                if s1 is not None and s2 is not None and abs(s1 - s2) > 1e-6:
+                    # Verified convention: offsets[0] < 0 is right side (cross2d < 0),
+                    # so p_ref[r1, r2] = 1 when r1 sits farther right than r2.
+                    g_out[r1, r2] = (1 if s1 < s2 else 0, w_geo)
+        if c_out:
+            chain_priors[cid] = c_out
+        if g_out:
+            geo_priors[cid] = g_out
+
+    return OrderingPriors(
+        fine_orders=prior_fine_orders,
+        fine_graph=fine_graph,
+        provenance=provenance,
+        fine_edge_routes=fine_edge_routes,
+        w_consistency=w_consistency,
+        w_geo=w_geo,
+        chain_priors=chain_priors,
+        geo_priors=geo_priors,
+    )
 
 
 def resolve_route_styles(
@@ -262,7 +567,13 @@ def _add_lop_chain_vars(problem, cid, routes):
     return p_map
 
 
-def sort_routes(graph, config: LayoutConfig, time_limit=30):
+def sort_routes(
+    graph,
+    config: LayoutConfig,
+    time_limit=30,
+    *,
+    order_priors: OrderingPriors | None = None,
+):
     """Order routes on every corridor edge via LOP ILP to minimize junction crossings."""
     edge_routes = {}
     for edge in graph.edges:
@@ -282,6 +593,23 @@ def sort_routes(graph, config: LayoutConfig, time_limit=30):
 
     chains, edge_to_chain, end_is_start = _contract_degree2_chains(graph, edge_routes)
     rsets = {e: frozenset(rs) for e, rs in edge_routes.items()}
+    active_priors = order_priors
+    if (
+        active_priors is not None
+        and active_priors.chain_priors is None
+        and active_priors.geo_priors is None
+        and active_priors.fine_graph is not None
+    ):
+        active_priors = compute_ordering_priors(
+            graph,
+            chains,
+            active_priors.fine_graph,
+            active_priors.provenance,
+            active_priors.fine_orders,
+            w_consistency=active_priors.w_consistency,
+            w_geo=active_priors.w_geo,
+            fine_edge_routes=active_priors.fine_edge_routes,
+        )
 
     comp_graph = nx.Graph()
     for cid, ch in enumerate(chains):
@@ -320,6 +648,18 @@ def sort_routes(graph, config: LayoutConfig, time_limit=30):
             ch = chains[cid]
             if not ch.is_cycle:
                 pre_vars[cid] = _add_lop_chain_vars(problem, cid, ch.routes)
+                if active_priors is not None:
+                    p_edge = pre_vars[cid]
+                    for (r1, r2), (p_ref, w_eff) in active_priors.for_chain(cid).items():
+                        if w_eff <= 0.0:
+                            continue
+                        if r1 > r2:
+                            r1, r2 = r2, r1
+                            p_ref = 1 - p_ref
+                        var = p_edge.get((r1, r2))
+                        if var is None:
+                            continue
+                        crossings.append(w_eff * (1 - var) if p_ref == 1 else w_eff * var)
 
         c_ctr = count()
         node_ind = {}
@@ -790,8 +1130,14 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
         )
 
 
-def layout_corridors(graph, config: LayoutConfig, time_limit=30):
+def layout_corridors(
+    graph,
+    config: LayoutConfig,
+    time_limit=30,
+    *,
+    order_priors: OrderingPriors | None = None,
+):
     """Run full corridor layout: route ordering, transverse offsets, and parallel separation."""
-    sort_routes(graph, config, time_limit=time_limit)
+    sort_routes(graph, config, time_limit=time_limit, order_priors=order_priors)
     find_offsets(graph, config)
     separate_parallel_corridors(graph, config)

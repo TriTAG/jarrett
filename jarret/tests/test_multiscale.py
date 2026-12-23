@@ -373,8 +373,11 @@ def test_cli_flags_clean_cache_recompute_bands_and_full_run(tmp_path, monkeypatc
 
     def fake_build(cfg, **kwargs):
         recorded.append(kwargs)
-        bt = BandTopology("region", nx.MultiDiGraph(), {}, ProvenanceMap({}))
-        return bt, {"region": bt}
+        by_band = {
+            name: BandTopology(name, nx.MultiDiGraph(), {}, ProvenanceMap({}))
+            for name in kwargs["target_bands"]
+        }
+        return by_band[kwargs["target_bands"][0]], by_band
 
     class FakeScene:
         def to_geojson(self):
@@ -382,6 +385,9 @@ def test_cli_flags_clean_cache_recompute_bands_and_full_run(tmp_path, monkeypatc
 
     class FakeMap:
         def __init__(self, *args, **kwargs):
+            pass
+
+        def record_fine_orders(self, *args, **kwargs):
             pass
 
         def build_scene(self):
@@ -444,7 +450,7 @@ reference_zoom = 14
         ]
     )
     assert len(recorded) == 1
-    assert recorded[0]["target_bands"] == ("region",)
+    assert recorded[0]["target_bands"] == ("urban", "region")
     assert recorded[0]["recompute_bands"] is True
     assert recorded[0]["recompute_all"] is False
 

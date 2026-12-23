@@ -1,8 +1,18 @@
 """Schematic transit map orchestration: connects TransitGraph, layout stages, and MapScene."""
+from __future__ import annotations
+
 import json
+from collections.abc import Collection, Mapping
+from typing import TYPE_CHECKING
 
 from .config import DEFAULT_STATION_DIR_PATTERN, StationsConfig, StyleConfig
-from .corridors import LayoutConfig, layout_corridors
+from .corridors import (
+    LayoutConfig,
+    OrderingPriors,
+    extract_corridor_orders,
+    layout_corridors,
+    record_fine_orders,
+)
 from .graph import align_along_route_station_terminals
 from .gtfs import (
     get_route_metadata,
@@ -15,8 +25,12 @@ from .scene import (
     build_scene,
 )
 from .stations import StationCatalog
+from .topology import CanonicalEdge
 from .trimming import trim_and_collapse_edges
 from .util import utm_projector_for_schedule as make_utm_projector
+
+if TYPE_CHECKING:
+    from .multiscale import ProvenanceMap
 
 
 class SimpleMap():
@@ -26,7 +40,8 @@ class SimpleMap():
                  directionalSuffixPattern=None, stations: StationsConfig | None = None,
                  route_groups: ResolvedRouteGroups | None = None,
                  band_name: str | None = None,
-                 shields: str | tuple[str, ...] = "all"):
+                 shields: str | tuple[str, ...] = "all",
+                 order_priors: OrderingPriors | None = None):
         self.graph = transitGraph.clone_graph()
         self.schedule = transitGraph.schedule
         if style is None:
@@ -133,8 +148,46 @@ class SimpleMap():
             align_along_route_station_terminals(
                 self.graph, self.station_catalog, self.alongRouteStations
             )
-        layout_corridors(self.graph, self.config)
+        self.order_priors = order_priors
+        layout_corridors(self.graph, self.config, order_priors=order_priors)
+        self.corridor_orders = extract_corridor_orders(self.graph)
         trim_and_collapse_edges(self.graph, self.config)
+
+    def record_fine_orders(
+        self,
+        prior_fine_orders: dict[CanonicalEdge, dict[tuple[str, str], int]],
+        *,
+        provenance: ProvenanceMap | None = None,
+        fine_edge_routes: Mapping[CanonicalEdge, Collection[str]] | None = None,
+        fine_graph=None,
+    ) -> None:
+        """Record solved corridor pairwise orders onto *prior_fine_orders* keyed by ``G_fine`` edges."""
+        eff_prov = (
+            provenance
+            if provenance is not None
+            else (self.order_priors.provenance if self.order_priors is not None else None)
+        )
+        eff_routes = (
+            fine_edge_routes
+            if fine_edge_routes is not None
+            else (
+                self.order_priors.fine_edge_routes
+                if self.order_priors is not None
+                else None
+            )
+        )
+        eff_graph = (
+            fine_graph
+            if fine_graph is not None
+            else (self.order_priors.fine_graph if self.order_priors is not None else None)
+        )
+        record_fine_orders(
+            prior_fine_orders,
+            self.corridor_orders,
+            eff_prov,
+            fine_edge_routes=eff_routes,
+            fine_graph=eff_graph,
+        )
 
     def build_scene(self) -> MapScene:
         """Build the planar (UTM) MapScene containing Route Strokes, Junction Curves, Station Markers, and Route Shields."""
