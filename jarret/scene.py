@@ -34,6 +34,28 @@ from .util import (
 )
 from .util import tangent_at_dist as _tangent_at_dist
 
+# Station Marker geometric tolerances expressed as multiples of one Route Slot
+# (config.total_thickness = (thickness + spacing) * pixel_size).
+# Multipliers preserve legacy GRT z_ML=14 behaviour (S ≈ 13.87 m) across Zoom Bands.
+# Endpoint coincidence tolerance for matching touching strokes/junctions (~1 m at z14).
+STATION_ENDPOINT_TOL_SLOTS = 0.08
+# Minimum extension inside a station pill boundary when snapping dangling tips (~2 m at z14).
+STATION_PENETRATION_FLOOR_SLOTS = 0.15
+# Handoff/tip search tolerance and junction-anchor distance margin (~5 m at z14).
+STATION_MATCH_TOL_SLOTS = 0.35
+# Margin for two-sided hub gaps, ray hits, clipped remainders, and dangling-tip matching (~10 m at z14).
+STATION_TIP_MATCH_TOL_SLOTS = 0.75
+# Clip-back length and minimum dangling-tip ray extension margin (~20 m at z14).
+STATION_RAY_MARGIN_FLOOR_SLOTS = 1.5
+# Boundary ray overshoot when straightening colinear junction approaches (~30 m at z14).
+STATION_APPROACH_RAY_MARGIN_SLOTS = 2.2
+# Max gap for sliding stations onto hubs and sampling boundary snap candidates (~40 m at z14).
+STATION_SLIDE_GAP_SLOTS = 3.0
+# Overshoot trim radius and minimum transect search radius floor (~120 m at z14).
+STATION_SEARCH_RADIUS_FLOOR_SLOTS = 8.5
+# Fixed physical walking-transfer radius for GTFS connecting-stop lookup (never scaled with zoom).
+GTFS_CONNECTING_STOP_RADIUS_M = 250.0
+
 
 def _transect_signed_distance(transect, geom, p0, n):
     """Return signed normal distance where *transect* intersects *geom*, or None."""
@@ -71,7 +93,7 @@ def _find_head_to_head_hub(
     slot_width: float | None = None,
 ):
     """Return ``(node, nb, fe_opp)`` if *fe_anchor* meets an opposing bundle at a terminal hub."""
-    two_sided_tol = 10.0 if slot_width is None else 0.75 * slot_width
+    two_sided_tol = 10.0 if slot_width is None else STATION_TIP_MATCH_TOL_SLOTS * slot_width
     seq_a = graph.edges[fe_anchor]["sequence"]
     d_anchor_cpt = float(centre_geom.distance(cpt)) if cpt is not None else None
     best = None
@@ -580,8 +602,8 @@ def _build_along_route_station(
 ):
     """Build a station pill running along the station's route across perpendicular buses."""
     slot_w = config.total_thickness
-    endpoint_tol = 0.08 * slot_w
-    match_tol = 0.35 * slot_w
+    endpoint_tol = STATION_ENDPOINT_TOL_SLOTS * slot_w
+    match_tol = STATION_MATCH_TOL_SLOTS * slot_w
     scale_dist = min(MAX_STATION_REACH_M, max(150.0, 7.0 * slot_w))
     conn_dist = min(MAX_STATION_REACH_M, max(250.0, 7.0 * slot_w))
     curve_tip_dist = min(MAX_STATION_REACH_M, max(80.0, 3.0 * slot_w))
@@ -600,7 +622,9 @@ def _build_along_route_station(
     else:
         r_line = merged
 
-    gtfs_connecting = station_catalog.connecting_routes_for(station, max_dist=250.0)
+    gtfs_connecting = station_catalog.connecting_routes_for(
+        station, max_dist=GTFS_CONNECTING_STOP_RADIUS_M
+    )
     if drawn_routes is not None:
         gtfs_connecting &= drawn_routes
     connecting_bus = gtfs_connecting - sroutes
@@ -733,8 +757,11 @@ def _build_along_route_station(
             for item, at_start, fpts, tip, d_out in matched_tips:
                 ls_f = item.geometry
                 along = float(np.dot(p_cand - tip, d_out))
-                clip_back = max(0.0, 1.5 * slot_w - along)
-                if clip_back > endpoint_tol and ls_f.length > clip_back + 0.75 * slot_w:
+                clip_back = max(0.0, STATION_RAY_MARGIN_FLOOR_SLOTS * slot_w - along)
+                if (
+                    clip_back > endpoint_tol
+                    and ls_f.length > clip_back + STATION_TIP_MATCH_TOL_SLOTS * slot_w
+                ):
                     if at_start:
                         ls_clipped = substring(ls_f, clip_back, ls_f.length)
                         base_pts = [np.array(c, dtype=float) for c in ls_clipped.coords]
@@ -877,8 +904,8 @@ def _shift_matching_interlines_for_poly(
     Returns the set of newly added partner route ids.
     """
     slot_w = config.total_thickness
-    endpoint_tol = 0.08 * slot_w
-    match_tol = 0.35 * slot_w
+    endpoint_tol = STATION_ENDPOINT_TOL_SLOTS * slot_w
+    match_tol = STATION_MATCH_TOL_SLOTS * slot_w
     added_routes: set[str] = set()
     for item in list(line_items):
         if not isinstance(item, JunctionCurve) or item.interline is None:
@@ -1085,9 +1112,9 @@ def _straighten_station_junction_approaches(
     pill boundary keeps visible approaches parallel and equidistant, hiding
     the lateral lane shift inside the opaque pill.
     """
-    endpoint_tol = 1.0 if slot_width is None else 0.08 * slot_width
-    ray_margin = 30.0 if slot_width is None else 2.2 * slot_width
-    hit_margin = 10.0 if slot_width is None else 0.75 * slot_width
+    endpoint_tol = 1.0 if slot_width is None else STATION_ENDPOINT_TOL_SLOTS * slot_width
+    ray_margin = 30.0 if slot_width is None else STATION_APPROACH_RAY_MARGIN_SLOTS * slot_width
+    hit_margin = 10.0 if slot_width is None else STATION_TIP_MATCH_TOL_SLOTS * slot_width
 
     strokes_by_route: dict[str, list[list[np.ndarray]]] = {}
     for item in line_items:
@@ -1216,11 +1243,11 @@ def _snap_station_dangling_tips(
         return
 
     slot_w = config.total_thickness
-    endpoint_tol = 0.08 * slot_w
-    penetration_floor = 0.15 * slot_w
-    ray_margin_floor = 1.5 * slot_w
-    hit_margin = 0.75 * slot_w
-    cand_margin = 3.0 * slot_w
+    endpoint_tol = STATION_ENDPOINT_TOL_SLOTS * slot_w
+    penetration_floor = STATION_PENETRATION_FLOOR_SLOTS * slot_w
+    ray_margin_floor = STATION_RAY_MARGIN_FLOOR_SLOTS * slot_w
+    hit_margin = STATION_TIP_MATCH_TOL_SLOTS * slot_w
+    cand_margin = STATION_SLIDE_GAP_SLOTS * slot_w
 
     by_route = {}
     for idx, item in enumerate(line_items):
@@ -1417,7 +1444,7 @@ def _clip_station_dangling_overshoots(
     if not line_items or not stations:
         return
 
-    endpoint_tol = 0.08 * config.total_thickness
+    endpoint_tol = STATION_ENDPOINT_TOL_SLOTS * config.total_thickness
     by_route = {}
     for idx, item in enumerate(line_items):
         pts = _line_pts(item)
@@ -1680,13 +1707,12 @@ def build_scene(
         max_adjacent_gap = 1.5 * total_thickness
         station_search_dist = max(150.0, 6.5 * total_thickness)
         parallel_bridge_dist = max(75.0, 6.5 * total_thickness)
-        # GTFS connecting-stop lookup is a fixed real-world walking radius (never scaled).
-        gtfs_conn_dist = 250.0
-        overshoot_dist = 8.5 * total_thickness
-        search_radius_floor = 8.5 * total_thickness
-        junc_anchor_margin = 0.35 * total_thickness
-        tip_match_tol = 0.75 * total_thickness
-        slide_gap_max = 3.0 * total_thickness
+        gtfs_conn_dist = GTFS_CONNECTING_STOP_RADIUS_M
+        overshoot_dist = STATION_SEARCH_RADIUS_FLOOR_SLOTS * total_thickness
+        search_radius_floor = STATION_SEARCH_RADIUS_FLOOR_SLOTS * total_thickness
+        junc_anchor_margin = STATION_MATCH_TOL_SLOTS * total_thickness
+        tip_match_tol = STATION_TIP_MATCH_TOL_SLOTS * total_thickness
+        slide_gap_max = STATION_SLIDE_GAP_SLOTS * total_thickness
         junc_snap_dist = max(100.0, 4.0 * total_thickness)
         spur_promo_dist = max(25.0, 1.5 * total_thickness)
         hub_gap_max = max(50.0, 3.5 * total_thickness)
