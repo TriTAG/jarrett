@@ -1081,3 +1081,136 @@ def test_build_scene_scales_default_station_snap_dist_at_coarse_zoom():
     assert scene_explicit.labels == []
 
 
+def test_merge_couplet_stations_rejects_distant_shared_stub_on_unfolded_streets():
+    """Unfolded parallel streets sharing only a distant junction stub must not merge stations."""
+    fine_g = nx.MultiDiGraph()
+    coords = {
+        1: (0.0, 100.0),
+        2: (400.0, 100.0),
+        3: (0.0, -100.0),
+        4: (400.0, -100.0),
+    }
+    for nid, (x, y) in coords.items():
+        fine_g.add_node(nid, x=x, y=y)
+    for u, v in ((1, 2), (3, 4)):
+        ls = LineString([coords[u], coords[v]])
+        fine_g.add_edge(u, v, key=0, geom=ls, length=ls.length)
+        fine_g.add_edge(v, u, key=0, geom=LineString(list(reversed(ls.coords))), length=ls.length)
+
+    coarse_g = nx.MultiDiGraph()
+    ccoords = {
+        10: (0.0, 100.0),
+        20: (400.0, 100.0),
+        30: (0.0, -100.0),
+        40: (400.0, -100.0),
+        50: (400.0, 0.0),
+        60: (500.0, 0.0),
+    }
+    for nid, (x, y) in ccoords.items():
+        coarse_g.add_node(nid, x=x, y=y)
+    for u, v in ((10, 20), (30, 40), (50, 60)):
+        ls = LineString([ccoords[u], ccoords[v]])
+        coarse_g.add_edge(u, v, key=0, geom=ls, length=ls.length)
+        coarse_g.add_edge(v, u, key=0, geom=LineString(list(reversed(ls.coords))), length=ls.length)
+
+    # Both fine edges sit near separate unfolded coarse edges, but share tiny stub (50, 60, 0) ~220 m away.
+    prov = ProvenanceMap(
+        {
+            (1, 2, 0): [
+                ProvenanceTarget((10, 20, 0), orientation=1, overlap_m=400.0),
+                ProvenanceTarget((50, 60, 0), orientation=1, overlap_m=10.0),
+            ],
+            (3, 4, 0): [
+                ProvenanceTarget((30, 40, 0), orientation=-1, overlap_m=400.0),
+                ProvenanceTarget((50, 60, 0), orientation=-1, overlap_m=10.0),
+            ],
+        }
+    )
+    catalog = StationCatalog(
+        stations=(
+            StationRecord(
+                name="Waterloo Public Square Station",
+                stop_ids=["s1"],
+                station_routes=["301"],
+                x=200.0,
+                y=100.0,
+                stop_sequence_by_route={"301": 1},
+            ),
+            StationRecord(
+                name="Willis Way Station",
+                stop_ids=["s2"],
+                station_routes=["301"],
+                x=200.0,
+                y=-100.0,
+                stop_sequence_by_route={"301": 2},
+            ),
+        ),
+        _stops_by_key={},
+    )
+    merged = merge_couplet_stations(catalog, fine_g, coarse_g, prov, marker_len_m=100.0)
+    assert len(merged.stations) == 2
+
+
+def test_merge_couplet_stations_allows_folded_couplet_near_coarse_bend_vertex():
+    """A genuine folded couplet near a coarse bend vertex still merges when within vertex tolerance."""
+    fine_g = nx.MultiDiGraph()
+    coords = {
+        1: (0.0, 95.0),
+        2: (500.0, 95.0),
+        3: (0.0, -95.0),
+        4: (500.0, -95.0),
+    }
+    for nid, (x, y) in coords.items():
+        fine_g.add_node(nid, x=x, y=y)
+    for u, v in ((1, 2), (3, 4)):
+        ls = LineString([coords[u], coords[v]])
+        fine_g.add_edge(u, v, key=0, geom=ls, length=ls.length)
+        fine_g.add_edge(v, u, key=0, geom=LineString(list(reversed(ls.coords))), length=ls.length)
+
+    coarse_g = nx.MultiDiGraph()
+    ccoords = {10: (0.0, 0.0), 20: (250.0, 0.0), 30: (500.0, 0.0)}
+    for nid, (x, y) in ccoords.items():
+        coarse_g.add_node(nid, x=x, y=y)
+    for u, v in ((10, 20), (20, 30)):
+        ls = LineString([ccoords[u], ccoords[v]])
+        coarse_g.add_edge(u, v, key=0, geom=ls, length=ls.length)
+        coarse_g.add_edge(v, u, key=0, geom=LineString(list(reversed(ls.coords))), length=ls.length)
+
+    # Station A sits at (205, 95): 95 m from (10,20,0) and ~105.1 m from shared edge (20,30,0).
+    # With marker_len_m = 400, COUPLET_VERTEX_TOL_FACTOR * 400 = 100 m extra tolerance -> still merges!
+    prov = ProvenanceMap(
+        {
+            (1, 2, 0): [
+                ProvenanceTarget((10, 20, 0), orientation=1, overlap_m=250.0),
+                ProvenanceTarget((20, 30, 0), orientation=1, overlap_m=250.0),
+            ],
+            (3, 4, 0): [
+                ProvenanceTarget((20, 30, 0), orientation=-1, overlap_m=250.0),
+            ],
+        }
+    )
+    catalog = StationCatalog(
+        stations=(
+            StationRecord(
+                name="North",
+                stop_ids=["s1"],
+                station_routes=["301"],
+                x=205.0,
+                y=95.0,
+                stop_sequence_by_route={"301": 1},
+            ),
+            StationRecord(
+                name="South",
+                stop_ids=["s2"],
+                station_routes=["301"],
+                x=295.0,
+                y=-95.0,
+                stop_sequence_by_route={"301": 2},
+            ),
+        ),
+        _stops_by_key={},
+    )
+    merged = merge_couplet_stations(catalog, fine_g, coarse_g, prov, marker_len_m=400.0)
+    assert [st.name for st in merged.stations] == ["North / South"]
+
+

@@ -41,6 +41,10 @@ _UNKNOWN_STOP_SEQUENCE = sys.maxsize
 _STATION_ANCHOR_TIE_EPS = 1e-9
 # Decimal rounding precision to stabilize float interchange weights during ranking.
 _INTERCHANGE_WEIGHT_DECIMALS = 9
+# Max extra distance beyond a station's nearest mapped coarse edge (as a fraction
+# of marker_len_m) for a coarse edge to be eligible for Couplet Station Merge;
+# allows genuine folded couplets near a bend vertex while rejecting distant shared stubs.
+COUPLET_VERTEX_TOL_FACTOR = 0.25
 
 
 def _compile_regex(
@@ -582,6 +586,24 @@ def _gtfs_order_key(
     return (seq, station.name.lower(), station.stop_ids[0] if station.stop_ids else "")
 
 
+def _eligible_coarse_targets(pt, targets, coarse_geoms, marker_len_m: float):
+    """Filter mapped coarse targets to edges near *pt*'s closest mapped coarse edge."""
+    dist_by_ce = {
+        t.coarse_edge: float(coarse_geoms[t.coarse_edge].distance(pt))
+        for t in targets
+        if t.coarse_edge in coarse_geoms
+    }
+    if not dist_by_ce:
+        return {t.coarse_edge: t for t in targets}
+    min_dist = min(dist_by_ce.values())
+    max_allowed = min_dist + COUPLET_VERTEX_TOL_FACTOR * float(marker_len_m)
+    return {
+        t.coarse_edge: t
+        for t in targets
+        if t.coarse_edge in dist_by_ce and dist_by_ce[t.coarse_edge] <= max_allowed
+    }
+
+
 def merge_couplet_stations(
     catalog: StationCatalog,
     fine_graph: nx.MultiDiGraph | None,
@@ -630,6 +652,18 @@ def merge_couplet_stations(
                 best_fe = (fe, dist)
         station_fine_edges.append(None if best_fe is None else best_fe[0])
 
+    station_targets = [
+        _eligible_coarse_targets(
+            Point(st.x, st.y),
+            prov_f2c.get(fe, ()),
+            coarse_geoms,
+            marker_len_m,
+        )
+        if fe is not None
+        else {}
+        for st, fe in zip(catalog.stations, station_fine_edges)
+    ]
+
     merge_graph = nx.Graph()
     merge_graph.add_nodes_from(range(len(catalog.stations)))
     n_st = len(catalog.stations)
@@ -639,7 +673,7 @@ def merge_couplet_stations(
             continue
         st_i = catalog.stations[i]
         routes_i = set(st_i.station_routes)
-        targets_i = {t.coarse_edge: t for t in prov_f2c.get(fe_i, ())}
+        targets_i = station_targets[i]
         if not targets_i:
             continue
         pt_i = Point(st_i.x, st_i.y)
@@ -651,7 +685,7 @@ def merge_couplet_stations(
             shared_routes = routes_i & set(st_j.station_routes)
             if not shared_routes:
                 continue
-            targets_j = {t.coarse_edge: t for t in prov_f2c.get(fe_j, ())}
+            targets_j = station_targets[j]
             common_coarse = set(targets_i) & set(targets_j)
             if not common_coarse:
                 continue
