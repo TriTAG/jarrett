@@ -89,6 +89,7 @@ def _apply_zoom_bounds(layer: dict[str, object], min_zoom: int, max_zoom: int, i
 def _build_band_layers(resolved_bands: Sequence[ResolvedBandConfig]) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     route_layers: list[dict[str, object]] = []
     station_layers: list[dict[str, object]] = []
+    shield_layers: list[dict[str, object]] = []
     last_idx = len(resolved_bands) - 1
 
     for idx, rb in enumerate(resolved_bands):
@@ -165,9 +166,69 @@ def _build_band_layers(resolved_bands: Sequence[ResolvedBandConfig]) -> tuple[li
             )
         )
 
+        if band.shields != "none" and band.shields != ():
+            shield_style = rb.style.route_shield
+            font_size = float(shield_style.font_size)
+            padding = float(shield_style.padding)
+            shield_layers.append(
+                _apply_zoom_bounds(
+                    {
+                        "id": f"jarrett-shields-{band.name}",
+                        "type": "symbol",
+                        "source": SOURCE_ID,
+                        "source-layer": "shields",
+                        "filter": band_filter,
+                        "layout": {
+                            "symbol-placement": "line",
+                            "symbol-spacing": float(shield_style.spacing),
+                            "symbol-sort-key": ["get", "sort_key"],
+                            "icon-image": "jarrett-shield-pill",
+                            "icon-text-fit": "both",
+                            "icon-text-fit-padding": [
+                                padding,
+                                padding * 2.0,
+                                padding,
+                                padding * 2.0,
+                            ],
+                            "icon-rotation-alignment": "viewport",
+                            "icon-pitch-alignment": "viewport",
+                            "icon-allow-overlap": False,
+                            "icon-ignore-placement": False,
+                            "icon-padding": padding,
+                            "text-field": ["get", "label"],
+                            "text-font": ["Noto Sans Bold"],
+                            "text-size": [
+                                "interpolate",
+                                ["linear"],
+                                ["zoom"],
+                                int(band.min_zoom),
+                                round(font_size * 0.85, 2),
+                                int(band.max_zoom),
+                                font_size,
+                            ],
+                            "text-rotation-alignment": "viewport",
+                            "text-pitch-alignment": "viewport",
+                            "text-allow-overlap": False,
+                            "text-ignore-placement": False,
+                            "text-keep-upright": True,
+                        },
+                        "paint": {
+                            "icon-color": ["get", "color"],
+                            "icon-halo-color": shield_style.casing_color,
+                            "icon-halo-width": float(shield_style.casing_width),
+                            "text-color": ["get", "text_color"],
+                        },
+                        "metadata": {"jarrett:kind": "shield", "jarrett:band": band.name},
+                    },
+                    band.min_zoom,
+                    band.max_zoom,
+                    is_top,
+                )
+            )
+
     under_labels = [*route_layers, *station_layers]
-    # Populated by downstream Route Shield (#39) and station label (#42) tickets.
-    over_labels: list[dict[str, object]] = []
+    # Station labels (#42) append after shield_layers so labels always outrank shields.
+    over_labels = [*shield_layers]
     return under_labels, over_labels
 
 

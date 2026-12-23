@@ -1869,7 +1869,11 @@ def test_rendered_junction_curves_include_route_and_junction_metadata():
 
     geojson = scene.to_geojson()
     junc_feats = [f for f in geojson["features"] if f["properties"].get("junction") is True]
-    seg_feats = [f for f in geojson["features"] if not f["properties"].get("junction")]
+    seg_feats = [
+        f
+        for f in geojson["features"]
+        if not f["properties"].get("junction") and f["properties"].get("kind") != "shield"
+    ]
     assert len(seg_feats) == 2
     assert len(junc_feats) == 1
     assert junc_feats[0]["properties"]["route"] == "7"

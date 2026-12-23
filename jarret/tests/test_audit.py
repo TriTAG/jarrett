@@ -444,7 +444,13 @@ def test_audit_ignores_shield_linestrings_and_point_labels():
         "features": [
             {
                 "type": "Feature",
-                "properties": {"kind": "shield", "route": "7", "label": "7"},
+                "properties": {
+                    "kind": "shield",
+                    "route": "7",
+                    "label": "7",
+                    "color": "#0055aa",
+                    "text_color": "#ffffff",
+                },
                 "geometry": {
                     "type": "LineString",
                     "coordinates": [
@@ -465,4 +471,41 @@ def test_audit_ignores_shield_linestrings_and_point_labels():
     report = audit_geojson_data(geojson)
     assert report["severe_count"] == 0
     assert report["anomalies"] == []
+
+
+def test_audit_flags_missing_shield_and_label_metadata():
+    geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"kind": "shield", "route": "7", "label": "7"},
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-80.4990, 43.4530], [-80.4980, 43.4530]],
+                },
+            },
+            {
+                "type": "Feature",
+                "properties": {"kind": "shield", "route": "8", "color": "#00aa44", "text_color": "#000000"},
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-80.4990, 43.4540], [-80.4980, 43.4540]],
+                },
+            },
+            {
+                "type": "Feature",
+                "properties": {"kind": "station", "name": "   "},
+                "geometry": {"type": "Point", "coordinates": [-80.4990, 43.4530]},
+            },
+        ],
+    }
+    report = audit_geojson_data(geojson)
+    assert report["severe_count"] == 0
+    assert report["counts"]["invalid_shield_metadata"] == 2
+    assert report["counts"]["invalid_label_metadata"] == 1
+    assert len(report["anomalies"]) == 3
+    assert report["anomalies"][0]["reasons"] == ("invalid_shield_metadata(color,text_color)",)
+    assert report["anomalies"][1]["reasons"] == ("invalid_shield_metadata(label)",)
+    assert report["anomalies"][2]["reasons"] == ("invalid_label_metadata(name)",)
 

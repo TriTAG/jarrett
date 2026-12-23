@@ -25,7 +25,8 @@ class SimpleMap():
                  alongRouteStations=None, extraStations=None, style=None,
                  directionalSuffixPattern=None, stations: StationsConfig | None = None,
                  route_groups: ResolvedRouteGroups | None = None,
-                 band_name: str | None = None):
+                 band_name: str | None = None,
+                 shields: str | tuple[str, ...] = "all"):
         self.graph = transitGraph.clone_graph()
         self.schedule = transitGraph.schedule
         if style is None:
@@ -39,6 +40,18 @@ class SimpleMap():
         self.reference_zoom = float(reference_zoom)
         self.band_name = band_name
         route_meta = get_route_metadata(self.schedule)
+        self.route_meta = route_meta
+        resolved_groups = (
+            ResolvedRouteGroups.from_metadata({}, route_meta)
+            if route_groups is None
+            else route_groups
+        )
+        if shields == "all":
+            self.shield_routes = None
+        elif shields == "none":
+            self.shield_routes = frozenset()
+        else:
+            self.shield_routes = resolved_groups.members(tuple(shields))
         self.utm = make_utm_projector(self.schedule)
         if stations is None:
             stations = StationsConfig(
@@ -80,11 +93,6 @@ class SimpleMap():
             )
         else:
             self.stations = stations
-            resolved_groups = (
-                ResolvedRouteGroups.from_metadata({}, route_meta)
-                if route_groups is None
-                else route_groups
-            )
             self.stationRoutes = (
                 tuple(sorted(resolved_groups.members(stations.routes)))
                 if stations.routes
@@ -129,13 +137,17 @@ class SimpleMap():
         trim_and_collapse_edges(self.graph, self.config)
 
     def build_scene(self) -> MapScene:
-        """Build the planar (UTM) MapScene containing Route Strokes, Junction Curves, and Station Markers."""
+        """Build the planar (UTM) MapScene containing Route Strokes, Junction Curves, Station Markers, and Route Shields."""
         scene = build_scene(
             self.graph,
             self.config,
             self.utm,
             station_catalog=self.station_catalog,
             stations=self.stations,
+            route_metadata=self.route_meta,
+            shield_routes=self.shield_routes,
+            shield_style=self.style.route_shield,
+            band_name=self.band_name,
         )
         scene.band_name = self.band_name
         scene.reference_zoom = self.reference_zoom

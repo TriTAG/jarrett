@@ -24,6 +24,7 @@ from ..packager import (
     serialize_scene_layers,
 )
 from ..scene import JunctionCurve, MapScene, RouteStroke, StationMarker
+from ..shields import RouteShield
 
 _HEADER_STRUCT = struct.Struct("<BQQQQQQQQQQQBBBBBBiiiiBii")
 
@@ -209,6 +210,16 @@ def _sample_scene(band_name: str = "urban") -> MapScene:
         fill_color="#ffffff",
         fill_opacity=1.0,
     )
+    shield = RouteShield(
+        route="7",
+        label="7",
+        geometry=LineString([(x0, y0), (x0 + 400, y0)]),
+        color="#0055aa",
+        text_color="#ffffff",
+        stroke_width=3.0,
+        sort_key=10000.0,
+        band=band_name,
+    )
     return MapScene(
         strokes=[stroke],
         junctions=[junction],
@@ -217,6 +228,7 @@ def _sample_scene(band_name: str = "urban") -> MapScene:
         band_name=band_name,
         reference_zoom=14.0,
         pixel_size=3.47,
+        shields=[shield],
     )
 
 
@@ -251,7 +263,7 @@ def test_compute_band_tile_zooms_and_metadata_are_disjoint():
 def test_serialize_scene_layers_emits_scalar_mvt_properties():
     scene = _sample_scene("urban")
     layers = serialize_scene_layers(scene, "urban")
-    assert set(layers.keys()) == {"routes", "stations"}
+    assert set(layers.keys()) == {"routes", "stations", "shields"}
 
     routes = layers["routes"]
     assert len(routes) == 2
@@ -282,6 +294,20 @@ def test_serialize_scene_layers_emits_scalar_mvt_properties():
     assert json.loads(st_props["routes_json"]) == ["7", "301"]
     assert json.loads(st_props["station_routes_json"]) == ["301"]
     assert json.loads(st_props["stop_ids_json"]) == ["1001", "1002"]
+
+    shields = layers["shields"]
+    assert len(shields) == 1
+    assert shields[0]["geometry"]["type"] == "LineString"
+    assert shields[0]["properties"] == {
+        "kind": "shield",
+        "band": "urban",
+        "route": "7",
+        "label": "7",
+        "color": "#0055aa",
+        "text_color": "#ffffff",
+        "stroke-width": 3.0,
+        "sort_key": 10000.0,
+    }
 
     for feats in layers.values():
         for feat in feats:
@@ -359,10 +385,16 @@ def test_tippecanoe_packager_uses_strict_preservation_flags_and_disjoint_zooms(t
 
     tip_cmds = [c for c in commands if Path(c[0]).name == "tippecanoe"]
     join_cmds = [c for c in commands if Path(c[0]).name == "tile-join"]
-    assert len(tip_cmds) == 2
+    assert len(tip_cmds) == 4
     assert len(join_cmds) == 1
 
-    for cmd, (expected_min, expected_max) in zip(tip_cmds, [(11, 12), (13, 15)]):
+    expected_runs = [
+        (11, 12, "--buffer=32", "routes"),
+        (11, 12, "--buffer=64", "shields"),
+        (13, 15, "--buffer=32", "routes"),
+        (13, 15, "--buffer=64", "shields"),
+    ]
+    for cmd, (expected_min, expected_max, expected_buf, expected_layer) in zip(tip_cmds, expected_runs):
         for flag in (
             "--no-line-simplification",
             "--no-tiny-polygon-reduction",
@@ -372,13 +404,13 @@ def test_tippecanoe_packager_uses_strict_preservation_flags_and_disjoint_zooms(t
             "--full-detail=13",
             "--low-detail=13",
             "--minimum-detail=13",
-            "--buffer=32",
+            expected_buf,
             f"--minimum-zoom={expected_min}",
             f"--maximum-zoom={expected_max}",
             "--force",
         ):
             assert flag in cmd
-        assert any(tok.startswith("--named-layer=") or tok.startswith("-L") for tok in cmd)
+        assert any(tok.startswith(f"--named-layer={expected_layer}:") for tok in cmd)
 
     assert "--no-tile-size-limit" in join_cmds[0]
     assert "--force" in join_cmds[0]
@@ -418,5 +450,5 @@ def test_tippecanoe_packager_integration_builds_valid_pmtiles_v3(tmp_path):
     assert len(root) > 0
     assert len(tiles) > 0
     layer_ids = {layer["id"] for layer in parsed_meta["vector_layers"]}
-    assert layer_ids == {"routes", "stations"}
+    assert layer_ids == {"routes", "stations", "shields"}
     assert parsed_meta["jarrett"] == meta.to_metadata_dict()
