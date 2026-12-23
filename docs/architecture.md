@@ -1,133 +1,110 @@
 # Architecture & Flow of Operations
 
-Jarrett turns raw GTFS transit schedules (and optional municipal road data) into a clean, schematic-style GeoJSON transit map where overlapping routes are drawn as parallel, non-overlapping lines with smooth rounded corners and station markers.
+Jarrett turns raw GTFS transit schedules (and optional municipal road data) into multi-zoom, schematic-style transit maps where overlapping routes are drawn as parallel, non-overlapping lines with smooth rounded corners, **Interline** handoffs, **Station Markers**, **Route Shields**, and station name labels. Maps are packaged as static-hostable PMTiles v3 archives paired with basemap-agnostic MapLibre GL JS overlay specs (`.overlay.json`), while retaining single-band GeoJSON exports for inspection and automated auditing.
 
-It is split into two Python packages:
+It is split into two Python packages plus a zero-build viewer/composer:
 
-- **[`network-topology`](https://github.com/TriTAG/network-topology)** — general-purpose geometry library that collapses overlapping polylines into a simplified bidirectional road graph (**Road Topology**) and map-matches the original polylines back onto graph edges.
-- **`jarrett`** (package `jarret`) — transit-specific pipeline that loads GTFS feeds, normalizes the Road Topology, builds a half-edge **TransitGraph**, solves corridor route ordering and offsets, trims corners, synthesizes **Junction Curves** and **Station Markers**, and exports WGS84 GeoJSON.
+- **[`network-topology`](https://github.com/TriTAG/network-topology)** — general-purpose geometry library that collapses overlapping polylines into a simplified bidirectional **Road Topology** graph and map-matches the original polylines back onto graph edges with per-sample match provenance (`match_routes_detailed`).
+- **`jarrett`** (package `jarret`) — transit-specific pipeline that loads GTFS feeds, resolves **Route Groups** and **Zoom Bands**, builds and caches multi-scale **Road Topologies**, cascades **Corridor** ordering and **Station Thinning** across bands, lays out each band's **Map Scene** (with **Route Shields** and station labels), packages PMTiles v3 archives, and emits `.overlay.json` specs and single-band GeoJSON exports.
+- **`viewer/`** — stdlib HTTP `Range` server, MapLibre GL JS frontend, and zero-dependency `jarrett-overlay.js` composer for interactive inspection and standalone static embeds.
 
 See [GLOSSARY.md](../GLOSSARY.md) for definitions of the domain terms used throughout this document.
 
 ---
 
-## End-to-End Pipeline
+## End-to-End Multi-Zoom Pipeline
 
 ```mermaid
 flowchart TD
-    A["TOML Config + CLI Flags<br/>(config.py, jarrett.py)"] --> B["Load GTFS Feeds & Roads<br/>(gtfs.py, util.py)"]
+    A["TOML Config + CLI Flags<br/>(config.py, route_groups.py, jarrett.py)"] --> B["Load GTFS Feeds & Roads<br/>(gtfs.py, util.py)"]
     B --> C["Pre-match Shape Cleanup<br/>pruneShapeEndDefects (topology.py)"]
-    C --> D{"Topology cache exists<br/>and not --full-run?"}
-    D -- "No (full run)" --> E["Road Topology & Map-Matching<br/>network_topology: topo.py & match.py"]
-    E --> F["Save (G, shapePaths) pickle"]
-    D -- "Yes (cached)" --> G["Load (G, shapePaths) pickle"]
-    F --> H["Road Topology Normalization<br/>normalize_topology (topology.py)"]
-    G --> H
-    H --> I["TransitGraph Construction<br/>half-edge graph, trips, blocks, interlines (graph.py)"]
-    I --> J["Corridor Layout<br/>Route Style Rules, ILP ordering, offsets, separation (corridors.py)"]
-    J --> K["Edge Trimming & Collapse<br/>setbacks, clearances, corner widening (trimming.py)"]
-    K --> L["Map Scene Synthesis<br/>Route Strokes, Junction Curves, Station Markers (junctions.py, stations.py, scene.py)"]
-    L --> M["WGS84 Projection & GeoJSON Export<br/>MapScene.to_geojson()"]
-    M --> N["Interactive Viewer (viewer/server.py)<br/>& Automated Audit (audit.py)"]
+    C --> D["Hybrid Multi-Scale Road Topology & Keyed Cache<br/>(multiscale.py, topology.py, network_topology)"]
+    D --> E["Fine-to-Coarse Zoom Band Cascade<br/>OrderingPriors & outward Station Thinning"]
+    E --> F["TransitGraph Construction<br/>pattern-deduplicated half-edge graph (graph.py)"]
+    F --> G["Corridor Layout & Edge Trimming<br/>(corridors.py, trimming.py)"]
+    G --> H["Map Scene Synthesis<br/>Route Strokes, Junction Curves, Station Markers (junctions.py, scene.py)"]
+    H --> I["Route Shields & Station Labels<br/>(shields.py, labels.py)"]
+    I --> J{"Configured Outputs"}
+    J --> K["PMTiles v3 Archive<br/>TippecanoePackager (packager.py)"]
+    J --> L["MapLibre Overlay Spec JSON<br/>(overlay.py)"]
+    J --> M["Single-Band GeoJSON Export<br/>MapScene.to_geojson()"]
+    K --> N["MapLibre Viewer & Static Hosts<br/>(viewer/server.py, jarrett-overlay.js)"]
+    L --> N
+    M --> O["Automated Audit<br/>(audit.py)"]
 ```
 
 ---
 
 ## Stage-by-Stage Flow of Operations
 
-### 1. Configuration & Input Loading (`config.py`, `gtfs.py`, `util.py`, `jarrett.py`)
+### 1. Configuration, Route Groups & Input Loading (`config.py`, `route_groups.py`, `gtfs.py`, `util.py`, `jarrett.py`)
 
-1. `resolve_runtime_config()` loads the TOML config (explicit `--config`, auto-discovered `./jarrett.toml`, or defaults) and applies CLI flag overrides. Relative paths are resolved against the config file's directory.
-2. `gtfs.load_feeds()` loads one or more local GTFS archives/directories or remote URLs (downloading remote zips into `cache.gtfs_dir` unless already cached and `--refresh` is not set). Multiple feeds are merged via `gtfs_kit.combine_feeds` (when IDs collide) or `gtfs_kit.concatenate_feeds`.
-3. `util.utm_projector_for_schedule()` computes the WGS84 UTM zone from the schedule's stop bounding box. All geometric work in `network-topology` and `jarrett` happens in planar **metres** in this UTM projection.
-4. `getScheduleAndShapes()` projects every GTFS shape from `shapes.txt` into a UTM `shapely.geometry.LineString`, removes any `inputs.exclude_shapes`, extracts shape endpoints as terminals, and (if `inputs.roads` is provided) filters roundabout geometries using `inputs.roundabouts`.
+1. `resolve_runtime_config()` loads the TOML config (explicit `--config`, auto-discovered `./jarrett.toml`, or defaults) and applies CLI flag overrides, inferring `.pmtiles` vs. `.geojson` output mode from `--output`'s extension. Relative paths resolve against the config file's directory.
+2. `route_groups.ResolvedRouteGroups.from_metadata()` validates `[route_groups.<name>]` definitions in topological order (union of positive selectors minus negative selectors, with built-in `all`) and emits warnings for non-nested **Zoom Band** route sets.
+3. `gtfs.load_feeds()` loads local GTFS zips/directories or downloads remote feeds into `cache.gtfs_dir` (unless cached and `--refresh` is unset), merging multiple feeds via `gtfs_kit.combine_feeds` (when IDs collide) or `gtfs_kit.concatenate_feeds`.
+4. `util.utm_projector_for_schedule()` picks the WGS84 UTM zone from the stop bounding box; all geometric work runs in planar **metres**.
+5. `getScheduleAndShapes()` projects every GTFS shape into a UTM `LineString`, drops `inputs.exclude_shapes`, and extracts roundabout geometries from `inputs.roads` using `inputs.roundabouts`.
 
 ### 2. Pre-Matching Shape Cleanup (`topology.py`)
 
-Before building the Road Topology, `pruneShapeEndDefects()` detects and trims defective straight-line shortcut jumps near the start or end of GTFS shapes (a common GTFS exporter artifact where the first or last inter-stop segment cuts straight across empty space instead of following streets). Terminal points are recomputed from the cleaned shapes.
+`pruneShapeEndDefects()` detects and trims defective straight-line exporter jumps near the start or end of GTFS shapes before building the base **Road Topology**.
 
-### 3. Road Topology & Map-Matching (`network-topology`)
+### 3. Hybrid Multi-Scale Road Topology & Keyed Cache (`multiscale.py`, `topology.py`, `network-topology`)
 
-When `--full-run` is passed or `cache.topology_file` does not exist, `getTopologyAndRoutes()` calls into `network-topology` and pickles the resulting `(G, shapePaths)` tuple:
+`build_multiscale_topologies()` computes one fine base graph `G_fine` at the finest **Zoom Band**'s **Reference Zoom** over the union of all bands' routes, then derives each coarser band's **Road Topology** `G_b` hierarchically from `G_fine` edges:
 
-1. **Graph Extraction (`network_topology.getNetworkTopology` in `topo.py`):**
-   - Buffers every input polyline (transit shapes + supplementary roundabout lines) by `thickness / 2` and unions them into a single footprint polygon.
-   - Optionally fills narrow slivers between parallel corridors via morphological closing (`merge_gap`), e.g. merging a rail right-of-way beside a road.
-   - Fills interior holes whose perimeter is smaller than `min_inner_perimeter` (collapsing medians and tiny islands) and simplifies the polygon boundary.
-   - Runs constrained Delaunay triangulation (`triangle`) over the polygon, removes interior Steiner nodes by merging adjacent triangles into polygons, tidies T-intersections, and extracts the medial-axis skeleton graph.
-   - Inserts terminal nodes (`splitAtTeriminals`) at shape endpoints and simplifies degree-2 chains whose deflection angle is below `turn_threshold`, producing a bidirectional `networkx.MultiDiGraph` where every edge carries a planar `geom` (`LineString`) and `length`.
-2. **Map-Matching (`network_topology.getMatchedRoutes` in `match.py`):**
-   - Indexes all edges of `G` in an R-tree.
-   - Samples points along each GTFS shape roughly every `increment` metres (avoiding sharp corners where heading is ambiguous) and finds directionally aligned candidate edges within `scope` metres.
-   - Runs a Hidden Markov Model (HMM) Viterbi search (with Gaussian emission cost and A* shortest-path transition cost backed by a `SequenceCache`) to find the most likely edge sequence `[(u, v, key), ...]` for each `shape_id`, then strips terminal stubs and short backtracking bounces.
+1. **Base topology (`G_fine`)**: Calls `network_topology.getNetworkTopology()` (buffering, `merge_gap` closing, `min_inner_perimeter` hole filling, constrained Delaunay skeletonization, terminal insertion, `turn_threshold` simplification) and `network_topology.getMatchedRoutes()` (R-tree + HMM/Viterbi matching), followed by `normalize_topology(..., pixel_size=fine_px, track_lineage=False)`.
+2. **Coarser band derivation (`G_b`)**: Runs `nt.getNetworkTopology()` over deduplicated `G_fine` edge geometries used by band `b`'s routes (plus roundabouts) at band `b`'s resolved metre parameters, builds per-shape fine-matched polylines tracking each fine edge's arc-length span, and runs `nt.match_routes_detailed()` to obtain per-sample match provenance.
+3. **Signed provenance & `EdgeLineage`**: `_project_provenance()` maps fine edges monotonically onto matched coarse edges with `±1` relative orientation and `overlap_m`. Normalization runs with `track_lineage=True`, and `ProvenanceMap.compose(lineage)` updates every `fine_edge <-> coarse_edge` mapping through contracting and rerouting passes (`mergeColinearPassthroughs`, `_merge_stairstep_chains`, `collapseTerminalStations`, `collapseMultiPortalTerminals`, `collapseRoundabouts`, `unpinchParallelCorridorBridges`, `collapseParallelTransitBypasses`).
+4. **Visual-clutter vs. physical-infrastructure scaling**: Passing `pixel_size` to `normalize_topology()` scales visual-clutter passes (backtrack reversals, micro-stubs, stair-steps, pinch bridges, parallel bypasses) proportionally to pixel size (with caps), while keeping physical-infrastructure passes (terminal buildings, multi-portal complexes, roundabouts) in fixed ground metres.
+5. **Content-addressed caching (`TopologyCache`)**: Stores artifacts under `cache.topology_dir`:
+   - `fine_<hash>.pickle`: `(G_fine, paths_fine)` keyed by `TOPOLOGY_CACHE_VERSION`, `network_topology.__version__`, canonicalized UTM coordinates of cleaned and raw shapes for the full config's route union, roundabouts, finest-band resolved topology metres, and sorted union route IDs. Shared across full PMTiles builds and `--band` single-band exports.
+   - `band_<name>_<hash>.pickle`: `(G_b, paths_b, provenance_b)` keyed by cache version, `network_topology.__version__`, `fine_<hash>`, band `b`'s resolved topology metres/degrees, band `pixel_size`, and sorted band route IDs.
 
-If `cache.topology_file` already exists and `--full-run` is not set, this entire stage is skipped and `(G, shapePaths)` is loaded directly from disk.
+### 4. Zoom Band Cascade & TransitGraph Construction (`jarrett.py`, `graph.py`, `stations.py`)
 
-### 4. Post-Matching Road Topology Normalization (`topology.py`)
+Bands are processed in **fine-to-coarse** cascade order by default (`--band <name>` still runs ancestor bands so ordering and **Station Thinning** match the archive; an internal `coarse_to_fine` flag reverses only ordering over the same provenance):
 
-`normalize_topology()` runs a sequence of transit-aware cleanup passes on `(G, shapePaths)` before building the `TransitGraph`:
+1. **Station Catalog preparation (`prepare_band_station_catalog`)**:
+   - Filters **Station Catalog** records and connecting-route lookups to routes actually drawn in the band (`filter_for_band`).
+   - Runs automatic **Couplet** **Station Merge** (`merge_couplet_stations`) when `ProvenanceMap` folds opposite-direction edges of a shared route onto one coarse **Corridor** within one **Station Marker** length, guarding against distant shared junction stubs via `COUPLET_VERTEX_TOL_FACTOR` (`0.25 * marker_len_m` beyond each station's nearest mapped coarse edge).
+   - Runs opt-in **Station Thinning** (`thin_stations`) outward from the finest band using `stations.min_spacing` (in px at **Reference Zoom**), measuring spacing along shared routes and ranking hubs (`circular` / `priority`), interchange weight (`stations.route_weights`), termini, and GTFS `stop_sequence`.
+2. **Half-edge `TransitGraph` (`graph.py`)**:
+   - Filters trips to the band's `allowed_routes` (dropping inferred and manual **Interlines** when either partner is absent).
+   - Deduplicates trips sharing `(route_id, shape_id)` to a single representative `trip_id` per edge while tracking exact per-edge trip counts (`_edge_trip_counts`) so `_linkInterlines()` preserves identical transition fractions (`c12 / n1`).
+   - Uses `get_trip_start_times()` once per band and runs Euclidean-prefiltered, cutoff-bounded `nx.single_source_dijkstra` caches in `_linkInterlines()` and `_linkHeadToTailEnds()`.
 
-1. `pruneSpuriousReversals` — removes short `u -> v -> u` backtracking bounces from matched paths while preserving genuine out-and-back segments.
-2. `mergeColinearPassthroughs` — strips unused terminal edges and merges gentle degree-2 pass-through nodes where no route starts, ends, or branches.
-3. `prunePathEndDefects` — trims cached matched paths to match any shape end-defects removed in Stage 2.
-4. `collapseTerminalStations` & `collapseMultiPortalTerminals` — collapses tangled multi-route bus terminal loops around buildings into clean central hub nodes or T-junction stubs.
-5. `collapseRoundabouts` — collapses road-network roundabouts (when `inputs.roads` is configured) into single intersection hub nodes so routes turn cleanly without circular loops.
-6. `unpinchParallelCorridorBridges` — removes short spurious bridge edges that pinch two parallel divided-highway carriageways together.
-7. `collapseParallelTransitBypasses` — merges short single-route parallel bypasses onto their adjacent multi-route street corridor and straightens Voronoi zigzags.
-8. Final `mergeColinearPassthroughs` pass to clean up any newly created degree-2 pass-throughs.
+### 5. Corridor Layout & Edge Trimming (`transitmap.py`, `corridors.py`, `trimming.py`)
 
-### 5. TransitGraph & Interline Construction (`graph.py`)
+1. **512 px Reference Zoom scale**: `pixel_size_for_zoom(lat, reference_zoom)` uses MapLibre's 512 px equatorial constant `78271.516964` m/px (`40075016.686 / 512`), converting px-authored `thickness`, `spacing`, and `min_radius` into ground metres per band.
+2. **Route Style Rules (`resolve_route_styles`)**: Evaluates `[[style.route_rules]]` in order via `ResolvedRouteGroups` (last matching rule wins per property).
+3. **Along-route station alignment (`align_along_route_station_terminals`)**: Aligns nearby connecting bus termini and **Interlines** to the crossing hub of `[stations].along_route` stations (including merged names containing one).
+4. **Corridor ordering with soft cross-zoom priors (`sort_routes`, `OrderingPriors`)**: Solves an ILP via `PuLP` (CBC) per connected component minimizing junction/branch crossings plus soft consistency priors projected from already-solved finer (or coarser) edges weighted by longitudinal projected length (`w_consistency = 1.25`) and a lateral geographic-side tie-breaker for folded parallel streets / **Couplets** (`w_geo = 0.5`). Solved orders are recorded back onto `G_fine` via `SimpleMap.record_fine_orders()`.
+5. **Offsets & parallel separation (`find_offsets`, `separate_parallel_corridors`)**: Computes signed transverse offsets (negative = right of directed **Corridor**) and pushes non-touching parallel **Corridors** apart using **Route Slot**-scaled clearances.
+6. **Edge Trimming & collapse (`trim_and_collapse_edges`)**: Computes **Edge Trim** setbacks, iteratively collapses short edges, and runs reversal, overshoot, branch-clearance, pinched-corner, and T-stub balancing passes using drawing distances scaled by **Route Slot** width (`S = (thickness + spacing) * pixel_size`) and `pixel_size`.
 
-`TransitGraph` converts the normalized Road Topology and GTFS schedule into an undirected **half-edge graph**:
+### 6. Map Scene Synthesis, Route Shields & Station Labels (`junctions.py`, `scene.py`, `shields.py`, `labels.py`)
 
-- Each undirected road segment `(a, b, key)` becomes two half-edge nodes `(a, (a, b, key))` and `(b, (a, b, key))` joined by a **corridor edge** (`junction=False`) carrying the street `geom`.
-- At every road intersection `u`, all incident half-edges are connected pairwise by **junction edges** (`junction=True`), and each half-edge stores a counter-clockwise cyclic `order` of its sibling arms around `u`.
-- `_mapTripsToGraph()` walks every GTFS trip's matched shape path, recording `(trip_id, direction)` entries on corridor and junction edges.
-- Four post-mapping linking passes connect continuous services across trip boundaries:
-  1. `_linkBlocks()` — connects consecutive same-route trips sharing a GTFS `block_id` across their meeting junction.
-  2. `_linkInterlines()` — detects cross-route `block_id` handoffs with nearby dangling termini and handles three geometries: `MEET` (same node), `OVERLAP` (trims opposite-direction one-way overlap to a single handoff node), and `GAP` (bridges a short gap along the topology).
-  3. `_linkManualInterlines()` — links pairs configured in `[graph].manual_interlines` where dangling termini meet at the same node.
-  4. `_linkHeadToTailEnds()` — closes same-route arriving/departing dangling loops at a node or across a short terminal gap.
+1. **Route Strokes & Junction Curves**: Offsets trimmed centerlines (`oriented_offset_curve`), constructs concentric circular arcs (or C1 cubic Béziers below `max_angle` / on tight S-curves), splits cross-route **Interlines** at their arc-length midpoint, and resolves branch crossings.
+2. **Station Markers (`scene.py`)**: Places pills, circular hubs, and along-route pills using fixed `GTFS_CONNECTING_STOP_RADIUS_M = 250.0` m for walking-transfer lookup and a **Route Slot**-scaled default `max_snap_dist` (`max(500.0, 6.5 * total_thickness)`) so coarse regional bands retain stations offset far from thick bundles. Drops any station covering zero drawn routes (leaving zero trace on route geometry).
+3. **Route Shields (`shields.py`)**: Chains each allowed route's **Route Strokes** and same-route **Junction Curves** into maximal non-branching `LineString`s (breaking at **Interlines** and branches), clips out **Station Marker** footprints buffered by `station_clearance_px * pixel_size`, applies golden-ratio phase staggering capped on short segments, computes WCAG AA contrast text colors (`#000000` vs. `#ffffff`), and sets `sort_key` by descending stroke width.
+4. **Station Labels (`labels.py`)**: Emits 1-to-1 `Point` labels matching visible **Station Markers** filtered by `bands.labels` (`"all" | "priority" | "none"`). Applies `name_overrides`, `strip_patterns`, and **Station Merge** suffix deduplication + line wrapping (`" /\n"`). Assigns corridor-aware `anchor_class` (`"ew" | "ns" | "ne" | "nw" | "circle"`) and `clearance_px` from each marker's pill half-length at **Reference Zoom**.
 
-### 6. Corridor Layout & Edge Trimming (`transitmap.py`, `corridors.py`, `trimming.py`)
+### 7. Packaging, Overlay Spec & GeoJSON Export (`packager.py`, `overlay.py`, `scene.py`)
 
-`SimpleMap.__init__()` clones the `TransitGraph`, resolves visual styles, builds the `StationCatalog`, and runs layout + trimming:
+1. **PMTiles v3 packaging (`TilePackager` seam)**: `TippecanoePackager` (production adapter; `FakePackager` in tests) splits each band into three `tippecanoe` buffer groups (`32`: `routes`+`stations`, `64`: `shields`, `127`: `labels`, capped by `tippecanoe` v2.x) across disjoint integer tile zoom ranges (`[min_zoom, max_zoom - 1]` for non-top bands, `[min_zoom, min(max_zoom, max_tile_zoom)]` for the top band), runs `tippecanoe` with `--no-line-simplification --no-tiny-polygon-reduction --no-tile-size-limit --no-feature-limit --drop-rate=1`, merges via `tile-join --no-tile-size-limit --force`, and injects a `"jarrett"` key into the PMTiles v3 gzipped JSON metadata block via pure stdlib (`inject_pmtiles_metadata`).
+2. **Overlay spec JSON (`.overlay.json`, `overlay.py`)**: Emits a basemap-agnostic MapLibre style fragment referencing the shared kind-split MVT `source-layer`s with one style layer per `(kind, band)` (and per `anchor_class` for station labels):
+   - Half-open `[minzoom, maxzoom)` bounds (omitting `maxzoom` on the top band for overzoom).
+   - Provisional `line-width` curve shrinking exponentially below `reference_zoom` and holding at `stroke-width` above it (flat `["get", "stroke-width"]` when `min_zoom >= reference_zoom`).
+   - Continuous exponential `text-radial-offset` paired with per-class `text-variable-anchor` arrays so station labels smoothly track ground-locked markers across zooms.
+   - `interleave` hints (`before_layer`, `hide_basemap_transit`, `hide_basemap_road_shields`, `street_names_below_overlay`) and `light`/`dark` `theme_overrides`.
+3. **Single-band GeoJSON (`MapScene.to_geojson`)**: Projects all four feature kinds to WGS84 (retaining list properties on `StationMarker` polygons for compatibility) and attaches a top-level `"jarrett"` metadata block (`version`, `band`, `reference_zoom`, `pixel_size`).
 
-1. **Style Resolution (`corridors.resolve_route_styles`):** Evaluates `[[style.route_rules]]` in order against each route's `route_short_name`, `route_id`, and `route_type` to determine its final stroke width (px) and color. Converts pixel widths into ground metres using the Web Mercator scale at `style.zoom` and the schedule's mean latitude.
-2. **Along-Route Station Alignment (`SimpleMap._align_along_route_station_terminals`):** Before route ordering, aligns nearby connecting bus terminals and interlines to the crossing hub of any `[stations].along_route` station so corridor widths stay constant without stair-step jogs.
-3. **Corridor Layout (`corridors.layout_corridors`):**
-   - `sort_routes()` — splits multi-route corridors into connected components and solves an **Integer Linear Program (ILP)** via `PuLP` (CBC solver) to assign each corridor's transverse route `sequence` so total junction crossings and branch crossings are minimized.
-   - `find_offsets()` — computes signed transverse offsets (in metres) for every route in each corridor's `sequence`, centered on the corridor centerline.
-   - `separate_parallel_corridors()` — gently pushes smaller non-touching parallel corridors away from wider route bundles to prevent visual overlap.
-4. **Edge Trimming & Collapse (`trimming.trim_and_collapse_edges`):**
-   - `run_trim_collapses()` — computes the **Edge Trim** setback needed at each corridor endpoint so turning arcs of radius `style.min_radius` clear each other. When an edge's combined trims exceed its length, the edge is collapsed and its incident junctions are merged across it.
-   - `resolve_reversal_trims()` — synchronizes trims when a junction's endpoints would otherwise double back.
-   - `resolve_corner_overshoots()` — increases trims when post-trim simplification sharpens a corner.
-   - `resolve_branch_clearances()` — trims branch endpoints whose offset segment is crossed or pinched by a sibling junction.
-   - `resolve_pinched_corners()` & `balance_t_stub_radii()` — widens turning radii (`extra_radius`) on smaller-bundle corners when opposite turns pinch a middle route or at asymmetric dead-end T-stubs.
-   - Slices every surviving corridor geometry by its final start/end trims via `slice_edge_geom()`.
+### 8. Inspection, Static Embedding & Auditing (`viewer/`, `audit.py`)
 
-### 7. Map Scene Synthesis & GeoJSON Export (`junctions.py`, `stations.py`, `scene.py`)
-
-`SimpleMap.build_scene()` produces a planar `MapScene` containing `RouteStroke`, `JunctionCurve`, and `StationMarker` objects:
-
-1. **Route Strokes (`transitmap.py`):** Offsets each trimmed corridor centerline by every route's signed transverse offset (`oriented_offset_curve`) and records endpoint coordinates and unit tangents.
-2. **Junction Curves (`junctions.py`):**
-   - `build_junction_curves()` constructs a concentric circular arc for each turning route pair (with radius `min_radius + extra_radius + lane_offset`), falling back to a C1 cubic Bézier curve for gentle angles (`< max_angle`) or tight S-curves. Interlines between two different routes are split at their arc-length midpoint so each half takes its route's color and width.
-   - `resolve_branch_crossings()` detects colliding sibling branches at a shared endpoint and refits them using circular fillets peeled off the sibling curve or obstacle-avoiding Bézier curves, then adjusts Bezier handle lengths to preserve spacing from adjacent routes.
-3. **Station Markers (`stations.py`, `scene.py`):**
-   - `StationCatalog.from_schedule()` groups directional GTFS stops for `stations.routes` (by `parent_station` or normalized stop name within 250 m) and resolves `stations.extra` parent stations (`location_type == 1`), while indexing all stops by canonical name for connecting-route lookups.
-   - `assemble_scene()` builds each `StationMarker` polygon in UTM:
-     - **Standard pill:** spans perpendicular across all served and nearby connecting routes on the corridor.
-     - **Circular hub** (`stations.circular`): circular polygon centered on the hub.
-     - **Along-route pill** (`stations.along_route`): elongated pill running along the station's primary route spine across perpendicular connecting bus routes, extending short-stopping tips cleanly into the station.
-   - Post-placement cleanup shifts nearby interline handoffs into station pills (`_shift_nearby_interlines_to_stations`) and clips short dead-end route overshoots past station pills (`_clip_station_dangling_overshoots`).
-4. **GeoJSON Export (`MapScene.to_geojson`):** Inverse-projects every UTM geometry to WGS84 (`[lon, lat]`) and writes a standard GeoJSON `FeatureCollection`.
-
-### 8. Inspection & Quality Auditing (`viewer/server.py`, `audit.py`)
-
-- **Interactive Viewer (`viewer/server.py`):** Zero-dependency local HTTP server + Leaflet HTML5 Canvas viewer for inspecting routes, color modes, properties, and live-reloading GeoJSON output. See [viewer/README.md](../viewer/README.md).
-- **Automated Audit (`jarrett-audit` / `audit.py`):** Scans a rendered GeoJSON file in UTM for geometric anomalies (`self_intersect`, `tortuous`, `sharp_bend`, `endpoint_reversal`, `zero_chord_loop`, `long_junction`, `nan_coords`) and clusters severe issues spatially by hotspot coordinates.
+- **Local Viewer (`viewer/server.py`, `viewer/static/`)**: Zero-dependency Python HTTP server with byte-range (`206 Partial Content`), `HEAD`, `ETag`/`Last-Modified`, and `If-None-Match`/`If-Range` support on `/api/pmtiles`, plus `/api/overlay`, `/api/geojson`, `/api/meta`, `/api/issues`, and optional `/api/tiles/carto/...` proxy. The frontend uses MapLibre GL JS + `pmtiles` + `jarrett-overlay.js`.
+- **Static Composer (`viewer/static/jarrett-overlay.js`)**: Zero-dependency UMD script registering `pmtiles://`, procedurally generating the 9-slice SDF rounded-pill shield sprite (`64×32`) on `<canvas>`, splicing `under_labels` (`routes` → `stations`) beneath basemap labels and `over_labels` (`shields` → `labels`) on top, moving street-name labels below transit, hiding redundant basemap transit POIs and road shields (while preserving railway lines), and applying light/dark theme overrides.
+- **Automated Audit (`jarret/audit.py`)**: Scans GeoJSON in UTM, skipping `kind == "shield"` and `Point` labels in line checks while validating their metadata, and scaling thresholds proportionally by `pixel_size / REFERENCE_PIXEL_SIZE_M` (GRT `z_ML = 14`, capped at `500 m` for `unshifted_station_interline`).
 
 ---
 
@@ -137,36 +114,104 @@ If `cache.topology_file` already exists and `--full-run` is not set, this entire
 
 | Module | Responsibility |
 | --- | --- |
-| `jarret/jarrett.py` | CLI entrypoint (`jarrett`), runtime config resolution, topology caching, and top-level pipeline orchestration |
-| `jarret/config.py` | Frozen dataclasses for the TOML schema, strict validation (`ConfigError`), and relative path resolution |
-| `jarret/gtfs.py` | Remote GTFS downloading/caching, multi-feed loading via `gtfs-kit`, and stop/route/trip/shape query helpers |
-| `jarret/topology.py` | Pre-matching shape defect pruning (`pruneShapeEndDefects`) and post-matching Road Topology normalization (`normalize_topology`) |
-| `jarret/graph.py` | `TransitGraph` half-edge graph, cyclic arm ordering, trip mapping, block linking, and automatic/manual Interlines |
-| `jarret/transitmap.py` | `SimpleMap` coordinator: connects `TransitGraph`, `StationCatalog`, corridor layout, trimming, junctions, and scene assembly |
-| `jarret/corridors.py` | Route Style Rule evaluation (`resolve_route_styles`), ILP route ordering (`sort_routes`), transverse offsets (`find_offsets`), and parallel corridor separation |
-| `jarret/trimming.py` | Corridor Edge Trim calculation, iterative short-edge collapse, reversal/overshoot/branch-clearance/pinched-corner passes, and geometry slicing |
-| `jarret/junctions.py` | Circular-arc and cubic Bézier Junction Curve construction, interline midpoint splitting, and branch-crossing resolution |
-| `jarret/stations.py` | `StationCatalog`: GTFS stop grouping, directional suffix stripping, extra parent-station resolution, and connecting-route lookup |
-| `jarret/scene.py` | Planar `MapScene` (`RouteStroke`, `JunctionCurve`, `StationMarker`), station pill/hub synthesis, overshoot clipping, and WGS84 GeoJSON export |
-| `jarret/util.py` | UTM projector helpers, canonical half-edge key helpers (`edgeKey`, `firstNode`, `otherNode`, `fullEdge`), tangents, and ray intersection |
-| `jarret/audit.py` | Automated geometric anomaly detector (`jarrett-audit`) with spatial hotspot clustering |
-| `viewer/server.py` | Local HTTP server and Leaflet Canvas viewer for inspecting generated GeoJSON maps |
+| `jarret/jarrett.py` | CLI entrypoint (`jarrett`), runtime config resolution, multi-band cascade orchestration, PMTiles/overlay/GeoJSON output |
+| `jarret/config.py` | Frozen dataclasses for the multi-zoom TOML schema, `Dimension`, band resolution, strict validation (`ConfigError`), migration errors |
+| `jarret/route_groups.py` | Named **Route Group** validation, topological union-minus-exclusion evaluation, and band nesting warnings |
+| `jarret/gtfs.py` | Remote GTFS download/cache, `gtfs-kit` multi-feed loading, metadata, stop ordering, and parent-station helpers |
+| `jarret/multiscale.py` | Hybrid `G_fine -> G_b` builder, bidirectional signed `ProvenanceMap`, and content-addressed `TopologyCache` |
+| `jarret/topology.py` | `pruneShapeEndDefects()`, `normalize_topology()`, `EdgeLineage` tracking, and px-scaled vs. metre-fixed cleanup passes |
+| `jarret/graph.py` | Pattern-deduplicated half-edge `TransitGraph`, band `allowed_routes` filtering, block linking, bounded-Dijkstra **Interline** linking |
+| `jarret/transitmap.py` | `SimpleMap` coordinator and `prepare_band_station_catalog()` (band filter → **Station Merge** → **Station Thinning**) |
+| `jarret/corridors.py` | 512 px `pixel_size_for_zoom`, **Route Style Rule** resolution, ILP ordering with `OrderingPriors`, offsets, parallel separation |
+| `jarret/trimming.py` | **Edge Trim** setbacks, short-edge collapse, reversal/overshoot/branch-clearance/pinched-corner passes, geometry slicing |
+| `jarret/junctions.py` | Circular-arc and cubic Bézier **Junction Curve** construction, **Interline** midpoint splitting, branch-crossing resolution |
+| `jarret/stations.py` | **Station Catalog**, band filtering, **Couplet** **Station Merge** (with vertex stub guard), nested-outward **Station Thinning** |
+| `jarret/scene.py` | Planar `MapScene`, **Station Marker** synthesis, scaled default `max_snap_dist`, fixed 250 m GTFS transfer radius, GeoJSON export |
+| `jarret/labels.py` | 1-to-1 `StationLabel` formatting, suffix deduplication, merge wrapping, `anchor_class`, and `clearance_px` |
+| `jarret/shields.py` | Maximal non-branching `RouteShield` chains, station-footprint clipping, phase stagger, WCAG AA contrast |
+| `jarret/packager.py` | `TilePackager` protocol, `TippecanoePackager` & `FakePackager`, buffer-split GeoJSONSeq serialization, PMTiles v3 metadata injection |
+| `jarret/overlay.py` | Basemap-agnostic `.overlay.json` generator with per-band layers, `line-width` curve, and exponential radial label offsets |
+| `jarret/util.py` | UTM projectors, canonical half-edge helpers, tangents, and ray intersection |
+| `jarret/audit.py` | Scale-aware anomaly detector (`jarrett-audit`) with hotspot clustering and shield/label metadata checks |
+
+### `viewer/`
+
+| File | Responsibility |
+| --- | --- |
+| `viewer/server.py` | Zero-dependency HTTP server with `Range`/`HEAD`/`ETag` for `.pmtiles`, `/api/overlay`, `/api/geojson`, `/api/issues`, CARTO proxy |
+| `viewer/static/jarrett-overlay.js` | Zero-dependency UMD composer: `pmtiles://` protocol, procedural SDF shield sprite, interleaving, themes |
+| `viewer/static/app.js` | MapLibre GL JS viewer application: Zoom Band HUD, filters, inspector, drag-and-drop, issue flagging |
+| `viewer/static/index.html` | Zero-build page loading pinned MapLibre GL JS `5.24.2` and `pmtiles` `4.3.0` (with SRI hashes) |
+| `viewer/static/styles.css` | Sidebar, HUD, drawer, and inspector styles |
+| `viewer/test_overlay.js` | Node unit tests for `jarrett-overlay.js` |
+| `viewer/test_server.py` | Unit tests for `viewer/server.py` endpoints, HTTP `Range`, and issue CRUD |
 
 ### `network-topology` (`network_topology/`)
 
 | Module | Responsibility |
 | --- | --- |
-| `network_topology/topo.py` | `getNetworkTopology()`: polyline buffering, narrow-gap closing, constrained Delaunay triangulation, polygonization, skeleton extraction, terminal insertion, and turn-angle simplification |
-| `network_topology/match.py` | `getMatchedRoutes()`: R-tree spatial indexing, corner-avoiding shape sampling, HMM/Viterbi map-matching with A* shortest-path caching, and backtrack pruning |
+| `network_topology/__init__.py` | Exports `getNetworkTopology`, `getMatchedRoutes`, `match_routes_detailed`, `MatchedRoute`, `SampleMatch`, `__version__` |
+| `network_topology/topo.py` | `getNetworkTopology()`: buffering, gap closing, Delaunay skeletonization, terminal insertion, turn-angle simplification |
+| `network_topology/match.py` | `match_routes_detailed()` / `getMatchedRoutes()`: R-tree indexing, corner-avoiding sampling, HMM/Viterbi matching with per-sample provenance |
 
 ---
 
-## Output GeoJSON Feature Schema
+## Output Schemas
 
-`MapScene.to_geojson()` emits a GeoJSON `FeatureCollection` using [simplestyle-spec](https://github.com/mapbox/simplestyle-spec) properties alongside transit metadata:
+### MVT 2.1 `source-layer`s inside `.pmtiles`
 
-| Feature Kind | Geometry | Properties |
-| --- | --- | --- |
-| **Route Stroke** | `LineString` | `route`, `stroke`, `stroke-width`, `stroke-opacity` |
-| **Junction Curve** | `LineString` | `route`, `stroke`, `stroke-width`, `stroke-opacity`, `junction: true`, `angles` (`""` for circular arc, `"bezier"` for Bézier fallback), and optional `interline` (`"<routeA><-><routeB>"`) |
-| **Station Marker** | `Polygon` | `station: true`, `name`, `stop_ids`, `station_routes`, `routes`, `stroke`, `stroke-width`, `stroke-opacity`, `fill`, `fill-opacity` |
+All properties are MVT-safe scalars (arrays are encoded as pipe-delimited strings for WebGL filtering plus compact JSON strings for inspection):
+
+| `source-layer` | Geometry | Buffer | Key Properties |
+| --- | --- | --- | --- |
+| `routes` | `LineString` | `32` | `kind` (`"stroke" \| "junction"`), `band`, `route`, `stroke`, `stroke-width`, `stroke-opacity`, `junction` (bool), `angles`, optional `interline` |
+| `stations` | `Polygon` | `32` | `kind` (`"station"`), `band`, `name`, `routes_pipe` (`"\|7\|301\|"`), `routes_json`, `station_routes_json`, `stop_ids_json`, `stroke`, `stroke-width`, `stroke-opacity`, `fill`, `fill-opacity` |
+| `shields` | `LineString` | `64` | `kind` (`"shield"`), `band`, `route`, `label`, `color`, `text_color`, `stroke-width`, `sort_key` |
+| `labels` | `Point` | `127` | `kind` (`"station"`), `band`, `name`, `raw_name`, `is_hub` (bool), `anchor_class` (`"ew" \| "ns" \| "ne" \| "nw" \| "circle"`), `clearance_px`, `sort_key`, `routes_pipe`, `routes_json` |
+
+### PMTiles v3 `"jarrett"` Metadata
+
+Injected alongside `tippecanoe`'s `vector_layers` block:
+
+```json
+{
+  "jarrett": {
+    "version": 1,
+    "bands": [
+      {
+        "name": "urban",
+        "min_zoom": 13,
+        "max_zoom": 17,
+        "reference_zoom": 14.0,
+        "tile_min_zoom": 13,
+        "tile_max_zoom": 15,
+        "overzoom": true
+      }
+    ],
+    "routes": [
+      { "route_id": "301", "route_short_name": "301", "color": "#006bb7" }
+    ]
+  }
+}
+```
+
+### Overlay Spec JSON (`.overlay.json`)
+
+Top-level keys: `version`, `pmtiles` (relative path to `.pmtiles`), `bounds` (`[west, south, east, north]`), `default_basemap`, `glyphs_fallback`, `interleave` (`before_layer`, `hide_basemap_transit`, `hide_basemap_road_shields`, `street_names_below_overlay`), `bands`, `routes`, `layers` (`under_labels`, `over_labels`), and `theme_overrides` (`light`, `dark`).
+
+### Single-Band GeoJSON (`MapScene.to_geojson()`)
+
+Mirrors all four feature kinds (`stroke` / `junction` `LineString`s, `station` `Polygon`s retaining list properties `stop_ids`, `station_routes`, `routes`, `shield` `LineString`s, and `station` `Point` labels with both list and scalar route properties) plus a top-level `"jarrett"` metadata block:
+
+```json
+{
+  "type": "FeatureCollection",
+  "jarrett": {
+    "version": 1,
+    "band": "urban",
+    "reference_zoom": 14.0,
+    "pixel_size": 3.46715726622074
+  },
+  "features": [...]
+}
+```
