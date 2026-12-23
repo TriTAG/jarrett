@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight local HTTP server for viewing GeoJSON files on an interactive map."""
+"""Lightweight local HTTP server for viewing PMTiles archives and GeoJSON files with MapLibre GL JS."""
 
 from __future__ import annotations
 
@@ -1160,21 +1160,21 @@ def create_server(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Serve a local interactive map viewer for a GeoJSON file."
+        description="Serve a local interactive MapLibre GL JS viewer for PMTiles archives and GeoJSON files."
     )
     parser.add_argument(
         "file",
         nargs="?",
         default=None,
-        help=f"Path to GeoJSON file to view (default: {DEFAULT_GEOJSON_PATH}).",
+        help=f"Path to a .pmtiles archive or .geojson file to view (default: {DEFAULT_GEOJSON_PATH}).",
     )
     parser.add_argument(
         "-c",
         "--config",
         default=None,
         help=(
-            "Path to a jarrett TOML config file to view its [output].geojson "
-            "(e.g. examples/metrolinx.toml)."
+            "Path to a jarrett TOML config file to view its configured [output] "
+            "(prefers pmtiles over geojson; e.g. examples/metrolinx.toml)."
         ),
     )
     parser.add_argument(
@@ -1209,7 +1209,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     args = parser.parse_args(argv)
     if args.file is not None and args.config is not None:
-        parser.error("Cannot specify both a GeoJSON file path and --config.")
+        parser.error("Cannot specify both a file path and --config.")
     if args.file is None and args.config is None:
         args.file = DEFAULT_GEOJSON_PATH
     return args
@@ -1250,8 +1250,8 @@ def main(argv: list[str] | None = None) -> int:
         print("CARTO basemaps: enabled (key proxied server-side)")
     else:
         print(
-            "CARTO basemaps: no key configured (defaulting to OpenStreetMap; "
-            "set CARTO_API_KEY, viewer/.env, or --carto-key-file to enable CARTO)"
+            "CARTO basemaps: no key configured (defaulting to OpenFreeMap Positron; "
+            "set CARTO_API_KEY, viewer/.env, or --carto-key-file to enable CARTO raster presets)"
         )
     if not server.target_path.is_file():
         print("Warning: target file does not currently exist; reload once created.", file=sys.stderr)
