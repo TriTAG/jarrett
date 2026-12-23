@@ -32,7 +32,9 @@ def test_parse_empty_config_uses_defaults():
     assert cfg == JarrettConfig()
     assert cfg.inputs.feeds == ()
     assert cfg.inputs.roads is None
+    assert cfg.output.geojson is None
     assert cfg.style.thickness == 3.0
+    assert cfg.style.min_radius == 3.0
     assert cfg.style.route_rules == ()
 
 
@@ -50,7 +52,7 @@ roads = "data/Roads.geojson.json"
 geojson = "out/map.geojson"
 
 [cache]
-topology_file = "cache/topo.pickle"
+topology_dir = "cache/topo"
 gtfs_dir = "cache/gtfs"
 """,
         encoding="utf-8",
@@ -63,7 +65,7 @@ gtfs_dir = "cache/gtfs"
     )
     assert cfg.inputs.roads == os.path.normpath(str(sub / "data/Roads.geojson.json"))
     assert cfg.output.geojson == os.path.normpath(str(sub / "out/map.geojson"))
-    assert cfg.cache.topology_file == os.path.normpath(str(sub / "cache/topo.pickle"))
+    assert cfg.cache.topology_dir == os.path.normpath(str(sub / "cache/topo"))
     assert cfg.cache.gtfs_dir == os.path.normpath(str(sub / "cache/gtfs"))
 
 
@@ -83,24 +85,18 @@ def test_roundabout_filter_include_and_exclude():
     assert not rf_open.matches({"Retired": True})
 
 
-def test_route_style_rule_matching_and_ranges():
-    rule = RouteStyleRule(routes=("7", "200-299"), width_multiplier=2.0)
-    assert rule.matches(["7"])
-    assert rule.matches(["202"])
-    assert rule.matches(["200"])
-    assert rule.matches(["299"])
-    assert not rule.matches(["199"])
-    assert not rule.matches(["300"])
-    assert not rule.matches(["7A"])
+def test_legacy_keys_raise_descriptive_migration_errors():
+    with pytest.raises(ConfigError, match=r"\[\[bands\]\].*reference_zoom = 14"):
+        parse_config({"style": {"zoom": 15}})
 
-    # Matches against either route_short_name or route_id.
-    assert rule.matches(["201", "opaque_66210"])
+    with pytest.raises(ConfigError, match=r"cache\.topology_dir"):
+        parse_config({"cache": {"topology_file": "jarret.pickle"}})
 
-    # Combined routes + route_types predicates are ANDed.
-    rail_rule = RouteStyleRule(routes=("301", "302"), route_types=(0, 1, 2), color="e11d48")
-    assert rail_rule.matches(["301"], route_type=0)
-    assert not rail_rule.matches(["302"], route_type=3)
-    assert not rail_rule.matches(["301"], route_type=None)
+    with pytest.raises(ConfigError, match=r"route_groups"):
+        parse_config({"style": {"route_rules": [{"routes": ["7"], "width": 6}]}})
+
+    with pytest.raises(ConfigError, match=r"route_groups"):
+        parse_config({"style": {"route_rules": [{"route_types": [2], "width": 6}]}})
 
 
 def test_strict_validation_rejects_unknown_keys_and_bad_values():
@@ -112,16 +108,24 @@ def test_strict_validation_rejects_unknown_keys_and_bad_values():
 
     with pytest.raises(ConfigError, match="both 'width' and 'width_multiplier'"):
         parse_config(
-            {"style": {"route_rules": [{"routes": ["7"], "width": 6, "width_multiplier": 2}]}}
+            {
+                "route_groups": {"rapid": {"routes": ["7"]}},
+                "style": {
+                    "route_rules": [{"groups": ["rapid"], "width": 6, "width_multiplier": 2}]
+                },
+            }
         )
 
     with pytest.raises(ConfigError, match="must set at least one"):
-        parse_config({"style": {"route_rules": [{"routes": ["7"]}]}})
+        parse_config(
+            {
+                "route_groups": {"rapid": {"routes": ["7"]}},
+                "style": {"route_rules": [{"groups": ["rapid"]}]},
+            }
+        )
 
     with pytest.raises(ConfigError, match="Invalid numeric range"):
-        parse_config(
-            {"style": {"route_rules": [{"routes": ["299-200"], "width": 5}]}}
-        )
+        parse_config({"route_groups": {"bad": {"routes": ["299-200"]}}})
 
     with pytest.raises(ConfigError, match="Expected a number"):
         parse_config({"style": {"thickness": True}})
@@ -157,12 +161,12 @@ def test_checked_in_grt_jarrett_toml_loads_cleanly():
     cfg = load_config(repo_root / "jarrett.toml")
     assert len(cfg.inputs.feeds) == 2
     assert cfg.graph.manual_interlines == (("301", "302"),)
-    assert cfg.stations.routes == ("301", "302")
+    assert cfg.stations.routes == ("ion",)
+    assert cfg.style.min_radius == 2.9
     assert len(cfg.style.route_rules) == 1
-    assert cfg.style.route_rules[0].matches(["7"])
-    assert cfg.style.route_rules[0].matches(["204"])
-    assert cfg.style.route_rules[0].matches(["301"])
-    assert not cfg.style.route_rules[0].matches(["6"])
+    assert cfg.style.route_rules[0] == RouteStyleRule(
+        groups=("rapid",), width_multiplier=2.0
+    )
 
 
 def test_dimension_validation_and_to_metres():
@@ -177,12 +181,11 @@ def test_dimension_validation_and_to_metres():
 def test_output_packager_overlay_and_cache_topology_dir(tmp_path):
     default_cfg = parse_config({})
     assert default_cfg.output.pmtiles is None
-    assert default_cfg.output.geojson == "test.geojson"
+    assert default_cfg.output.geojson is None
     assert default_cfg.output.max_tile_zoom == 15
     assert default_cfg.output.packager == PackagerConfig(detail=12)
     assert default_cfg.output.overlay == OverlayConfig()
     assert default_cfg.cache.topology_dir == ".topology_cache"
-    assert default_cfg.cache.topology_file == "jarret.pickle"
 
     pmtiles_only = parse_config({"output": {"pmtiles": "out/map.pmtiles"}})
     assert pmtiles_only.output.pmtiles == "out/map.pmtiles"
@@ -210,7 +213,6 @@ hide_basemap_transit = false
 
 [cache]
 topology_dir = "cache/topo"
-topology_file = "legacy.pickle"
 gtfs_dir = "cache/gtfs"
 """,
         encoding="utf-8",
@@ -228,7 +230,6 @@ gtfs_dir = "cache/gtfs"
         hide_basemap_transit=False,
     )
     assert cfg.cache.topology_dir == os.path.normpath(str(sub / "cache/topo"))
-    assert cfg.cache.topology_file == os.path.normpath(str(sub / "legacy.pickle"))
 
     with pytest.raises(ConfigError, match="detail"):
         parse_config({"output": {"packager": {"detail": 0}}})
@@ -238,7 +239,16 @@ gtfs_dir = "cache/gtfs"
         parse_config({"output": {"overlay": {"hide_basemap_transit": "yes"}}})
 
 
-def test_topology_dimensions_mutual_exclusion_and_legacy_floats():
+def test_topology_dimensions_mutual_exclusion_and_px_defaults():
+    assert parse_config({}).topology == TopologyConfig(
+        thickness=Dimension(2.3, "px"),
+        min_inner_perimeter=Dimension(43.0, "px"),
+        turn_threshold=10.0,
+        scope=Dimension(10.0, "px"),
+        merge_gap=Dimension(5.8, "px"),
+        increment=Dimension(14.5, "px"),
+    )
+
     cfg = parse_config(
         {
             "topology": {
@@ -270,15 +280,12 @@ def test_topology_dimensions_mutual_exclusion_and_legacy_floats():
     with pytest.raises(ConfigError, match="Cannot specify both 'thickness' and 'thickness_m'"):
         parse_config({"topology": {"thickness": 2.3, "thickness_m": 8.0}})
 
-    # Legacy configs with style.zoom / cache.topology_file preserve raw float values.
     repo_root = Path(__file__).resolve().parents[2]
     grt = load_config(repo_root / "jarrett.toml")
-    assert type(grt.topology.thickness) is float
-    assert grt.topology.thickness == 8.0
-    assert grt.topology.resolve_metres(pixel_size=4.0).thickness == 8.0
+    assert grt.topology.thickness == Dimension(2.3, "px")
+    assert grt.topology.resolve_metres(pixel_size=4.0).thickness == pytest.approx(9.2)
     ml = load_config(repo_root / "examples" / "metrolinx.toml")
-    assert type(ml.topology.thickness) is float
-    assert ml.topology.thickness == 50.0
+    assert ml.topology.thickness == Dimension(3.6, "px")
 
 
 def test_route_groups_station_label_shield_and_route_rule_groups():
@@ -316,8 +323,7 @@ def test_route_groups_station_label_shield_and_route_rule_groups():
                 },
                 "route_rules": [
                     {"groups": ["rapid"], "width_multiplier": 2.0},
-                    {"routes": ["7"], "color": "0070cc"},
-                    {"groups": ["ion"], "routes": ["301"], "width": 6.0},
+                    {"groups": ["ion"], "color": "0070cc"},
                 ],
             },
         }
@@ -350,8 +356,7 @@ def test_route_groups_station_label_shield_and_route_rule_groups():
     )
     assert cfg.style.route_rules == (
         RouteStyleRule(groups=("rapid",), width_multiplier=2.0),
-        RouteStyleRule(routes=("7",), color="0070cc"),
-        RouteStyleRule(groups=("ion",), routes=("301",), width=6.0),
+        RouteStyleRule(groups=("ion",), color="0070cc"),
     )
 
     with pytest.raises(ConfigError, match="Cannot redefine reserved"):
@@ -373,7 +378,7 @@ def test_route_groups_station_label_shield_and_route_rule_groups():
     with pytest.raises(ConfigError, match="Unknown Route Group"):
         parse_config({"stations": {"route_weights": {"nope": 2.0}}})
     with pytest.raises(ConfigError, match="Unknown Route Group"):
-        parse_config({"route_groups": {}, "stations": {"routes": ["nope"]}})
+        parse_config({"stations": {"routes": ["nope"]}})
 
 
 def test_default_bands_and_validation_rules():

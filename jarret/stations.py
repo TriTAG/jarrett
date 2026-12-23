@@ -17,10 +17,12 @@ from .config import (
 )
 from .gtfs import (
     get_parent_stations,
+    get_route_metadata,
     get_route_stops,
     index_stop_routes,
     resolve_route_ids,
 )
+from .route_groups import ResolvedRouteGroups
 
 _STATION_DIR_RE = re.compile(DEFAULT_STATION_DIR_PATTERN, re.IGNORECASE)
 _STATION_BUS_RE = re.compile(DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN, re.IGNORECASE)
@@ -196,15 +198,30 @@ class StationCatalog:
         schedule,
         utm_proj,
         stations: StationsConfig,
+        *,
+        route_groups: ResolvedRouteGroups | None = None,
     ) -> StationCatalog:
-        """Build a StationCatalog directly from a ``StationsConfig``."""
+        """Build a StationCatalog directly from a ``StationsConfig``.
+
+        ``stations.routes`` are strictly resolved as Route Group names against
+        *route_groups* (or the built-in ``all`` group when *route_groups* is omitted).
+        """
+        resolved_ids: list[str] | None = None
+        if stations.routes:
+            groups = (
+                ResolvedRouteGroups.from_metadata({}, get_route_metadata(schedule))
+                if route_groups is None
+                else route_groups
+            )
+            resolved_ids = sorted(groups.members(stations.routes))
         return cls.from_schedule(
             schedule,
             utm_proj,
-            station_routes=stations.routes,
+            station_routes=(),
             extra_stations=stations.extra,
             directional_suffix_pattern=stations.directional_suffix_pattern,
             connecting_bus_suffix_pattern=stations.connecting_bus_suffix_pattern,
+            resolved_route_ids=resolved_ids,
         )
 
     @classmethod
@@ -216,11 +233,12 @@ class StationCatalog:
         extra_stations: Sequence[str] = (),
         directional_suffix_pattern: str | re.Pattern[str] | None = None,
         connecting_bus_suffix_pattern: str | re.Pattern[str] | None = None,
+        resolved_route_ids: Sequence[str] | None = None,
     ) -> StationCatalog:
         """Scan *schedule* once to resolve configured stations and index all stops by canonical name."""
         dir_re = _compile_dir_regex(directional_suffix_pattern)
         bus_re = _compile_regex(connecting_bus_suffix_pattern, _STATION_BUS_RE)
-        if not station_routes and not extra_stations:
+        if not station_routes and not resolved_route_ids and not extra_stations:
             return cls(
                 stations=(),
                 _stops_by_key={},
@@ -232,9 +250,13 @@ class StationCatalog:
         stop_routes = index_stop_routes(schedule, None)
         records: list[StationRecord] = []
 
-        if station_routes:
-            resolved_routes = resolve_route_ids(schedule, station_routes)
-            raw_stops = get_route_stops(schedule, resolved_routes, stop_routes=stop_routes)
+        target_route_ids = (
+            list(resolved_route_ids)
+            if resolved_route_ids is not None
+            else (resolve_route_ids(schedule, station_routes) if station_routes else [])
+        )
+        if target_route_ids:
+            raw_stops = get_route_stops(schedule, target_route_ids, stop_routes=stop_routes)
             for st in group_station_stops(raw_stops, utm_proj, directional_suffix_pattern=dir_re):
                 records.append(
                     StationRecord(
