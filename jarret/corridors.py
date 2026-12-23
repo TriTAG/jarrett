@@ -954,6 +954,9 @@ PARALLEL_CORRIDOR_EXTRA_GAP_SLOTS = 0.75
 PARALLEL_CORRIDOR_MIN_ALIGNMENT_DOT = 0.5
 # Number of 1-2-1 Laplacian smoothing passes applied after pushing corridor vertices.
 PARALLEL_CORRIDOR_SMOOTHING_PASSES = 4
+# 1-2-1 Laplacian smoothing kernel weights (neighbor + self + neighbor = 1.0).
+PARALLEL_CORRIDOR_SMOOTH_NEIGHBOR_WEIGHT = 0.25
+PARALLEL_CORRIDOR_SMOOTH_SELF_WEIGHT = 0.5
 # Douglas-Peucker simplification tolerance applied after smoothing, as a fraction of one Route Slot.
 PARALLEL_CORRIDOR_SIMPLIFY_SLOTS = 0.5
 
@@ -1161,7 +1164,7 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
                 reqs.append((graph.edges[e_wide]["geom"], 0.5 * (w_w + w_s)))
         node_min_clear[u] = reqs
 
-    # Apply 1-2-1 Laplacian smoothing (0.25/0.5/0.25 kernel) to pushed vertices and degree-2 joins.
+    # Apply 1-2-1 Laplacian smoothing to pushed vertices and degree-2 joins.
     for _ in range(PARALLEL_CORRIDOR_SMOOTHING_PASSES):
         for fe, (pts, disp) in updated_pts.items():
             n = len(pts)
@@ -1169,7 +1172,11 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
                 nxt = [p.copy() for p in pts]
                 for i in range(1, n - 1):
                     if disp[i]:
-                        nxt[i] = 0.25 * pts[i - 1] + 0.5 * pts[i] + 0.25 * pts[i + 1]
+                        nxt[i] = (
+                            PARALLEL_CORRIDOR_SMOOTH_NEIGHBOR_WEIGHT * pts[i - 1]
+                            + PARALLEL_CORRIDOR_SMOOTH_SELF_WEIGHT * pts[i]
+                            + PARALLEL_CORRIDOR_SMOOTH_NEIGHBOR_WEIGHT * pts[i + 1]
+                        )
                 updated_pts[fe] = (nxt, disp)
         for u in node_pushes:
             elist = topo_node_edges[u]
@@ -1183,7 +1190,11 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
             i1, nb1 = (0, 1) if fe1[0][0] == u else (-1, -2)
             i2, nb2 = (0, 1) if fe2[0][0] == u else (-1, -2)
             p_u = pts1[i1]
-            p_cand = 0.25 * pts1[nb1] + 0.5 * p_u + 0.25 * pts2[nb2]
+            p_cand = (
+                PARALLEL_CORRIDOR_SMOOTH_NEIGHBOR_WEIGHT * pts1[nb1]
+                + PARALLEL_CORRIDOR_SMOOTH_SELF_WEIGHT * p_u
+                + PARALLEL_CORRIDOR_SMOOTH_NEIGHBOR_WEIGHT * pts2[nb2]
+            )
             pt_cand = Point(p_cand)
             if all(pt_cand.distance(g_w) >= req for g_w, req in node_min_clear.get(u, ())):
                 pts1[i1] = p_cand

@@ -584,6 +584,13 @@ def _station_matches_name_set(station: StationRecord, names: set[str]) -> bool:
 # Physical upper cap on along-route station reach (snapping, rays, and interline shifting)
 # so coarse Zoom Bands do not pull or trim distant termini across the region.
 MAX_STATION_REACH_M = 500.0
+# Along-route station reach floors (metres) and Route Slot multipliers (capped at MAX_STATION_REACH_M).
+ALONG_ROUTE_SCALE_FLOOR_M = 150.0
+ALONG_ROUTE_SCALE_SLOTS = 7.0
+ALONG_ROUTE_CONN_FLOOR_M = 250.0
+ALONG_ROUTE_CONN_SLOTS = 7.0
+ALONG_ROUTE_CURVE_TIP_FLOOR_M = 80.0
+ALONG_ROUTE_CURVE_TIP_SLOTS = 3.0
 
 
 def _build_along_route_station(
@@ -604,9 +611,16 @@ def _build_along_route_station(
     slot_w = config.total_thickness
     endpoint_tol = STATION_ENDPOINT_TOL_SLOTS * slot_w
     match_tol = STATION_MATCH_TOL_SLOTS * slot_w
-    scale_dist = min(MAX_STATION_REACH_M, max(150.0, 7.0 * slot_w))
-    conn_dist = min(MAX_STATION_REACH_M, max(250.0, 7.0 * slot_w))
-    curve_tip_dist = min(MAX_STATION_REACH_M, max(80.0, 3.0 * slot_w))
+    scale_dist = min(
+        MAX_STATION_REACH_M, max(ALONG_ROUTE_SCALE_FLOOR_M, ALONG_ROUTE_SCALE_SLOTS * slot_w)
+    )
+    conn_dist = min(
+        MAX_STATION_REACH_M, max(ALONG_ROUTE_CONN_FLOOR_M, ALONG_ROUTE_CONN_SLOTS * slot_w)
+    )
+    curve_tip_dist = min(
+        MAX_STATION_REACH_M,
+        max(ALONG_ROUTE_CURVE_TIP_FLOOR_M, ALONG_ROUTE_CURVE_TIP_SLOTS * slot_w),
+    )
 
     r_parts = [
         item.geometry
