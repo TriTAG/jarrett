@@ -8,14 +8,23 @@ from pathlib import Path
 import pytest
 
 from ..config import (
+    DEFAULT_BANDS,
     DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN,
+    BandConfig,
     ConfigError,
+    Dimension,
     JarrettConfig,
+    OverlayConfig,
+    PackagerConfig,
     RoundaboutFilter,
+    RouteShieldStyle,
     RouteStyleRule,
+    StationLabelStyle,
+    TopologyConfig,
     load_config,
     parse_config,
 )
+from ..route_groups import RouteGroupConfig
 
 
 def test_parse_empty_config_uses_defaults():
@@ -154,3 +163,338 @@ def test_checked_in_grt_jarrett_toml_loads_cleanly():
     assert cfg.style.route_rules[0].matches(["204"])
     assert cfg.style.route_rules[0].matches(["301"])
     assert not cfg.style.route_rules[0].matches(["6"])
+
+
+def test_dimension_validation_and_to_metres():
+    assert Dimension(2.5, "px").to_metres(4.0) == 10.0
+    assert Dimension(50.0, "m").to_metres(4.0) == 50.0
+    with pytest.raises(ConfigError, match="unit"):
+        Dimension(1.0, "km")
+    with pytest.raises(ConfigError, match="finite"):
+        Dimension(float("nan"), "px")
+
+
+def test_output_packager_overlay_and_cache_topology_dir(tmp_path):
+    default_cfg = parse_config({})
+    assert default_cfg.output.pmtiles is None
+    assert default_cfg.output.geojson == "test.geojson"
+    assert default_cfg.output.max_tile_zoom == 15
+    assert default_cfg.output.packager == PackagerConfig(detail=12)
+    assert default_cfg.output.overlay == OverlayConfig()
+    assert default_cfg.cache.topology_dir == ".topology_cache"
+    assert default_cfg.cache.topology_file == "jarret.pickle"
+
+    pmtiles_only = parse_config({"output": {"pmtiles": "out/map.pmtiles"}})
+    assert pmtiles_only.output.pmtiles == "out/map.pmtiles"
+    assert pmtiles_only.output.geojson is None
+
+    sub = tmp_path / "run"
+    sub.mkdir()
+    cfg_file = sub / "jarrett.toml"
+    cfg_file.write_text(
+        """
+[output]
+pmtiles = "out/map.pmtiles"
+geojson = "out/map.geojson"
+max_tile_zoom = 14
+
+[output.packager]
+detail = 13
+
+[output.overlay]
+path = "out/map.overlay.json"
+basemap = "dark"
+glyphs_fallback = "https://fonts.example.com/{fontstack}/{range}.pbf"
+before_layer = "place_label"
+hide_basemap_transit = false
+
+[cache]
+topology_dir = "cache/topo"
+topology_file = "legacy.pickle"
+gtfs_dir = "cache/gtfs"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_file)
+    assert cfg.output.pmtiles == os.path.normpath(str(sub / "out/map.pmtiles"))
+    assert cfg.output.geojson == os.path.normpath(str(sub / "out/map.geojson"))
+    assert cfg.output.max_tile_zoom == 14
+    assert cfg.output.packager == PackagerConfig(detail=13)
+    assert cfg.output.overlay == OverlayConfig(
+        path=os.path.normpath(str(sub / "out/map.overlay.json")),
+        basemap="dark",
+        glyphs_fallback="https://fonts.example.com/{fontstack}/{range}.pbf",
+        before_layer="place_label",
+        hide_basemap_transit=False,
+    )
+    assert cfg.cache.topology_dir == os.path.normpath(str(sub / "cache/topo"))
+    assert cfg.cache.topology_file == os.path.normpath(str(sub / "legacy.pickle"))
+
+    with pytest.raises(ConfigError, match="detail"):
+        parse_config({"output": {"packager": {"detail": 0}}})
+    with pytest.raises(ConfigError, match="non-negative"):
+        parse_config({"output": {"max_tile_zoom": -1}})
+    with pytest.raises(ConfigError, match="boolean"):
+        parse_config({"output": {"overlay": {"hide_basemap_transit": "yes"}}})
+
+
+def test_topology_dimensions_mutual_exclusion_and_legacy_floats():
+    cfg = parse_config(
+        {
+            "topology": {
+                "thickness": 2.3,
+                "min_inner_perimeter_m": 150.0,
+                "turn_threshold": 12.0,
+                "scope": 10.0,
+                "merge_gap": 0.0,
+                "increment_m": 50.0,
+            }
+        }
+    )
+    assert cfg.topology == TopologyConfig(
+        thickness=Dimension(2.3, "px"),
+        min_inner_perimeter=Dimension(150.0, "m"),
+        turn_threshold=12.0,
+        scope=Dimension(10.0, "px"),
+        merge_gap=Dimension(0.0, "px"),
+        increment=Dimension(50.0, "m"),
+    )
+    resolved = cfg.topology.resolve_metres(pixel_size=4.0)
+    assert resolved.thickness == pytest.approx(9.2)
+    assert resolved.min_inner_perimeter == 150.0
+    assert resolved.turn_threshold == 12.0
+    assert resolved.scope == 40.0
+    assert resolved.merge_gap == 0.0
+    assert resolved.increment == 50.0
+
+    with pytest.raises(ConfigError, match="Cannot specify both 'thickness' and 'thickness_m'"):
+        parse_config({"topology": {"thickness": 2.3, "thickness_m": 8.0}})
+
+    # Legacy configs with style.zoom / cache.topology_file preserve raw float values.
+    repo_root = Path(__file__).resolve().parents[2]
+    grt = load_config(repo_root / "jarrett.toml")
+    assert type(grt.topology.thickness) is float
+    assert grt.topology.thickness == 8.0
+    assert grt.topology.resolve_metres(pixel_size=4.0).thickness == 8.0
+    ml = load_config(repo_root / "examples" / "metrolinx.toml")
+    assert type(ml.topology.thickness) is float
+    assert ml.topology.thickness == 50.0
+
+
+def test_route_groups_station_label_shield_and_route_rule_groups():
+    cfg = parse_config(
+        {
+            "route_groups": {
+                "ion": {"routes": ["301", "302"]},
+                "rail": {"route_types": [2], "exclude_routes": ["UP"]},
+                "rapid": {"include": ["ion", "rail"], "exclude": []},
+            },
+            "stations": {
+                "routes": ["ion"],
+                "min_spacing": 48.0,
+                "priority": ["Central Station"],
+                "route_weights": {"rapid": 3.0},
+            },
+            "style": {
+                "station_label": {
+                    "strip_patterns": [r"\s+Station$"],
+                    "name_overrides": {"Central Station": "Central"},
+                    "font_size": 12.0,
+                    "hub_font_size": 14.0,
+                    "text_color": "0f172a",
+                    "halo_color": "#f8fafc",
+                    "halo_width": 2.0,
+                    "max_width": 12.0,
+                },
+                "route_shield": {
+                    "label_overrides": {"301": "ION"},
+                    "font_size": 9.5,
+                    "spacing": 250.0,
+                    "casing_color": "ffffff",
+                    "casing_width": 1.5,
+                    "padding": 2.5,
+                },
+                "route_rules": [
+                    {"groups": ["rapid"], "width_multiplier": 2.0},
+                    {"routes": ["7"], "color": "0070cc"},
+                    {"groups": ["ion"], "routes": ["301"], "width": 6.0},
+                ],
+            },
+        }
+    )
+    assert cfg.route_groups == {
+        "ion": RouteGroupConfig(routes=("301", "302")),
+        "rail": RouteGroupConfig(route_types=(2,), exclude_routes=("UP",)),
+        "rapid": RouteGroupConfig(include=("ion", "rail")),
+    }
+    assert cfg.stations.min_spacing == 48.0
+    assert cfg.stations.priority == ("Central Station",)
+    assert cfg.stations.route_weights == {"rapid": 3.0}
+    assert cfg.style.station_label == StationLabelStyle(
+        strip_patterns=(r"\s+Station$",),
+        name_overrides={"Central Station": "Central"},
+        font_size=12.0,
+        hub_font_size=14.0,
+        text_color="#0f172a",
+        halo_color="#f8fafc",
+        halo_width=2.0,
+        max_width=12.0,
+    )
+    assert cfg.style.route_shield == RouteShieldStyle(
+        label_overrides={"301": "ION"},
+        font_size=9.5,
+        spacing=250.0,
+        casing_color="#ffffff",
+        casing_width=1.5,
+        padding=2.5,
+    )
+    assert cfg.style.route_rules == (
+        RouteStyleRule(groups=("rapid",), width_multiplier=2.0),
+        RouteStyleRule(routes=("7",), color="0070cc"),
+        RouteStyleRule(groups=("ion",), routes=("301",), width=6.0),
+    )
+
+    with pytest.raises(ConfigError, match="Cannot redefine reserved"):
+        parse_config({"route_groups": {"all": {"routes": ["1"]}}})
+    with pytest.raises(ConfigError, match="positive selector"):
+        parse_config({"route_groups": {"bad": {"exclude_routes": ["1"]}}})
+    with pytest.raises(ConfigError, match="cycle"):
+        parse_config(
+            {"route_groups": {"a": {"include": ["b"]}, "b": {"include": ["a"]}}}
+        )
+    with pytest.raises(ConfigError, match="Invalid regex"):
+        parse_config({"style": {"station_label": {"strip_patterns": ["["]}}})
+    with pytest.raises(ConfigError, match="non-empty list"):
+        parse_config({"style": {"route_rules": [{"groups": [], "width": 5.0}]}})
+    with pytest.raises(ConfigError, match="groups"):
+        parse_config({"style": {"route_rules": [{"width": 5.0}]}})
+    with pytest.raises(ConfigError, match="Unknown Route Group"):
+        parse_config({"style": {"route_rules": [{"groups": ["nope"], "width": 5.0}]}})
+    with pytest.raises(ConfigError, match="Unknown Route Group"):
+        parse_config({"stations": {"route_weights": {"nope": 2.0}}})
+    with pytest.raises(ConfigError, match="Unknown Route Group"):
+        parse_config({"route_groups": {}, "stations": {"routes": ["nope"]}})
+
+
+def test_default_bands_and_validation_rules():
+    assert [(b.min_zoom, b.max_zoom, b.reference_zoom) for b in parse_config({}).bands] == [
+        (7, 9, 8),
+        (9, 11, 10),
+        (11, 13, 12),
+        (13, 17, 14),
+    ]
+    assert parse_config({}).bands == DEFAULT_BANDS
+    assert all(isinstance(b, BandConfig) for b in DEFAULT_BANDS)
+
+    ordered = parse_config(
+        {
+            "bands": [
+                {"min_zoom": 11, "max_zoom": 15, "reference_zoom": 12},
+                {"min_zoom": 9, "max_zoom": 11, "reference_zoom": 10},
+            ]
+        }
+    )
+    assert [b.name for b in ordered.bands] == ["z9-11", "z11-15"]
+
+    bad_cases = [
+        ({"bands": []}, "at least one band"),
+        ({"bands": [{"min_zoom": 11, "max_zoom": 11, "reference_zoom": 11}]}, "min_zoom < max_zoom"),
+        ({"bands": [{"min_zoom": 9, "max_zoom": 11, "reference_zoom": 12}]}, "reference_zoom"),
+        (
+            {
+                "bands": [
+                    {"name": "dup", "min_zoom": 9, "max_zoom": 11, "reference_zoom": 10},
+                    {"name": "dup", "min_zoom": 11, "max_zoom": 13, "reference_zoom": 12},
+                ]
+            },
+            "Duplicate band name",
+        ),
+        (
+            {
+                "bands": [
+                    {"min_zoom": 9, "max_zoom": 11, "reference_zoom": 10},
+                    {"min_zoom": 12, "max_zoom": 14, "reference_zoom": 13},
+                ]
+            },
+            "contiguous",
+        ),
+        (
+            {
+                "output": {"max_tile_zoom": 12},
+                "bands": [{"min_zoom": 13, "max_zoom": 17, "reference_zoom": 14}],
+            },
+            "max_tile_zoom",
+        ),
+        (
+            {"bands": [{"min_zoom": 13, "max_zoom": 17, "reference_zoom": 14, "labels": "some"}]},
+            "labels",
+        ),
+        (
+            {"bands": [{"min_zoom": 13, "max_zoom": 17, "reference_zoom": 14, "shields": "some"}]},
+            "shields",
+        ),
+    ]
+    for data, pattern in bad_cases:
+        with pytest.raises(ConfigError, match=pattern):
+            parse_config(data)
+
+
+def test_per_band_overrides_resolve_band_and_group_validation():
+    cfg = parse_config(
+        {
+            "route_groups": {"ion": {"routes": ["301", "302"]}, "rail": {"route_types": [2]}},
+            "topology": {"thickness": 2.3, "min_inner_perimeter_m": 150.0, "scope": 10.0},
+            "stations": {"routes": ["ion"], "extra": ["Central"], "route_weights": {"ion": 3.0}},
+            "style": {"thickness": 3.0, "spacing": 1.0, "station_marker": {"stroke_width": 2.0}},
+            "bands": [
+                {
+                    "name": "regional",
+                    "min_zoom": 9,
+                    "max_zoom": 11,
+                    "reference_zoom": 10,
+                    "routes": ["ion"],
+                    "labels": "priority",
+                    "shields": ["rail"],
+                    "style": {"thickness": 4.0, "station_marker": {"stroke_width": 1.5}},
+                    "stations": {"min_spacing": 48.0, "route_weights": {"rail": 5.0}},
+                    "topology": {"thickness_m": 50.0, "min_inner_perimeter": 40.0},
+                },
+                {"name": "urban", "min_zoom": 11, "max_zoom": 17, "reference_zoom": 14},
+            ],
+        }
+    )
+    reg = cfg.resolve_band("regional")
+    assert reg.style.thickness == 4.0
+    assert reg.style.spacing == 1.0
+    assert reg.style.station_marker.stroke_width == 1.5
+    assert reg.stations.extra == ("Central",)
+    assert reg.stations.min_spacing == 48.0
+    assert reg.stations.route_weights == {"rail": 5.0}
+    assert reg.topology.thickness == Dimension(50.0, "m")
+    assert reg.topology.min_inner_perimeter == Dimension(40.0, "px")
+    assert reg.topology.resolve_metres(4.0).min_inner_perimeter == 160.0
+    assert cfg.resolve_band(cfg.bands[1]).topology.min_inner_perimeter == Dimension(150.0, "m")
+
+    with pytest.raises(ConfigError, match="Unknown band"):
+        cfg.resolve_band("missing")
+    with pytest.raises(ConfigError, match="Cannot specify both 'scope' and 'scope_m'"):
+        parse_config(
+            {
+                "bands": [
+                    {
+                        "min_zoom": 13,
+                        "max_zoom": 17,
+                        "reference_zoom": 14,
+                        "topology": {"scope": 10.0, "scope_m": 35.0},
+                    }
+                ]
+            }
+        )
+    for band_patch in (
+        {"routes": ["nope"]},
+        {"shields": ["nope"]},
+        {"stations": {"routes": ["nope"]}},
+        {"stations": {"route_weights": {"nope": 2.0}}},
+    ):
+        with pytest.raises(ConfigError, match="Unknown Route Group"):
+            parse_config({"bands": [{"min_zoom": 13, "max_zoom": 17, "reference_zoom": 14, **band_patch}]})

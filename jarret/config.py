@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+
+from .route_groups import (
+    ALL_ROUTES_GROUP,
+    RouteGroupConfig,
+    match_route_pattern,
+    validate_route_groups,
+    validate_route_pattern,
+)
 
 DEFAULT_CONFIG_FILENAME = "jarrett.toml"
 DEFAULT_STATION_DIR_PATTERN = (
@@ -17,8 +26,16 @@ DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN = (
     r"\s*(?:\(\s*bus\s*\)|[-–]?\s*(?:GO(?:/UP)?(?:\s+Bus(?:\s+Terminal)?)?"
     r"|Bus\s+Terminal|Terminal(?:\s+\d+)?|Bus|GO(?:/UP)?))\s*$"
 )
-_NUMERIC_RANGE_RE = re.compile(r"^(\d+)-(\d+)$")
 _HEX_COLOR_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
+_VALID_LABEL_MODES = frozenset({"all", "priority", "none"})
+_TOPOLOGY_DIM_FIELDS = (
+    "thickness",
+    "min_inner_perimeter",
+    "scope",
+    "merge_gap",
+    "increment",
+)
+_NONNEG_DIM_FIELDS = frozenset({"merge_gap"})
 
 
 class ConfigError(ValueError):
@@ -57,6 +74,12 @@ def _expect_str(value: object, name: str) -> str:
     return value
 
 
+def _expect_bool(value: object, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"Expected a boolean for {name}, got {type(value).__name__}")
+    return value
+
+
 def _expect_int(value: object, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ConfigError(f"Expected an integer for {name}, got {type(value).__name__}")
@@ -66,7 +89,24 @@ def _expect_int(value: object, name: str) -> int:
 def _expect_float(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"Expected a number for {name}, got {type(value).__name__}")
-    return float(value)
+    result = float(value)
+    if not math.isfinite(result):
+        raise ConfigError(f"Expected a finite number for {name}, got {value!r}")
+    return result
+
+
+def _expect_positive_float(value: object, name: str) -> float:
+    result = _expect_float(value, name)
+    if result <= 0:
+        raise ConfigError(f"{name} must be positive, got {result!r}")
+    return result
+
+
+def _expect_nonneg_float(value: object, name: str) -> float:
+    result = _expect_float(value, name)
+    if result < 0:
+        raise ConfigError(f"{name} must be non-negative, got {result!r}")
+    return result
 
 
 def _expect_str_tuple(value: object, name: str) -> tuple[str, ...]:
@@ -83,6 +123,28 @@ def _expect_int_tuple(value: object, name: str) -> tuple[int, ...]:
     return tuple(value)
 
 
+def _expect_str_dict(value: object, name: str) -> dict[str, str]:
+    table = _expect_table(value, name)
+    if not all(isinstance(k, str) for k in table):
+        raise ConfigError(f"Expected string keys in {name}")
+    return {k: _expect_str(v, f"{name}.{k}") for k, v in table.items()}
+
+
+def _expect_float_dict(value: object, name: str) -> dict[str, float]:
+    table = _expect_table(value, name)
+    if not all(isinstance(k, str) for k in table):
+        raise ConfigError(f"Expected string keys in {name}")
+    return {k: _expect_nonneg_float(v, f"{name}.{k}") for k, v in table.items()}
+
+
+def _validate_regex(pattern: str, name: str) -> str:
+    try:
+        re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        raise ConfigError(f"Invalid regex in {name}: {exc}") from exc
+    return pattern
+
+
 def _normalize_hex_bare(value: object, name: str) -> str:
     s = _expect_str(value, name).strip()
     if not _HEX_COLOR_RE.match(s):
@@ -92,6 +154,30 @@ def _normalize_hex_bare(value: object, name: str) -> str:
 
 def _normalize_hex_hash(value: object, name: str) -> str:
     return "#" + _normalize_hex_bare(value, name)
+
+
+def _dim_to_metres(value: float | Dimension, pixel_size: float) -> float:
+    return value.to_metres(pixel_size) if isinstance(value, Dimension) else float(value)
+
+
+@dataclass(frozen=True)
+class Dimension:
+    """A spatial parameter expressed in either screen pixels (``"px"``) or ground metres (``"m"``)."""
+
+    value: float
+    unit: str = "px"
+
+    def __post_init__(self) -> None:
+        if self.unit not in ("px", "m"):
+            raise ConfigError(f"Dimension unit must be 'px' or 'm', got {self.unit!r}")
+        if not math.isfinite(self.value):
+            raise ConfigError(f"Dimension value must be finite, got {self.value!r}")
+
+    def to_metres(self, pixel_size: float) -> float:
+        """Convert this dimension to ground metres at *pixel_size* (m/px)."""
+        if self.unit == "m":
+            return float(self.value)
+        return float(self.value) * float(pixel_size)
 
 
 @dataclass(frozen=True)
@@ -126,30 +212,76 @@ class InputsConfig:
 
 
 @dataclass(frozen=True)
-class OutputConfig:
-    """Map output paths."""
+class PackagerConfig:
+    """Options passed to the tile packager backend (e.g. ``tippecanoe``)."""
 
-    geojson: str = "test.geojson"
+    detail: int = 12
+
+
+@dataclass(frozen=True)
+class OverlayConfig:
+    """Options for the generated MapLibre overlay spec JSON."""
+
+    path: str | None = None
+    basemap: str = "positron"
+    glyphs_fallback: str | None = None
+    before_layer: str | None = None
+    hide_basemap_transit: bool = True
+
+
+@dataclass(frozen=True)
+class OutputConfig:
+    """Multi-zoom PMTiles and/or single-band GeoJSON output settings."""
+
+    pmtiles: str | None = None
+    geojson: str | None = "test.geojson"
+    max_tile_zoom: int = 15
+    packager: PackagerConfig = field(default_factory=PackagerConfig)
+    overlay: OverlayConfig = field(default_factory=OverlayConfig)
 
 
 @dataclass(frozen=True)
 class CacheConfig:
-    """Local cache paths for Road Topology pickles and downloaded GTFS archives."""
+    """Local cache directories for Road Topology artifacts and downloaded GTFS archives."""
 
-    topology_file: str = "jarret.pickle"
+    topology_dir: str = ".topology_cache"
     gtfs_dir: str = ".gtfs_cache"
+    topology_file: str = "jarret.pickle"
+
+
+@dataclass(frozen=True)
+class ResolvedTopologyConfig:
+    """Road Topology parameters resolved to ground metres (``turn_threshold`` in degrees)."""
+
+    thickness: float
+    min_inner_perimeter: float
+    turn_threshold: float
+    scope: float
+    merge_gap: float
+    increment: float
 
 
 @dataclass(frozen=True)
 class TopologyConfig:
     """Parameters for Road Topology construction and GTFS shape map-matching."""
 
-    thickness: float = 8.0
-    min_inner_perimeter: float = 150.0
+    thickness: float | Dimension = 8.0
+    min_inner_perimeter: float | Dimension = 150.0
     turn_threshold: float = 10.0
-    scope: float = 35.0
-    merge_gap: float = 20.0
-    increment: float = 50.0
+    scope: float | Dimension = 35.0
+    merge_gap: float | Dimension = 20.0
+    increment: float | Dimension = 50.0
+
+    def resolve_metres(self, pixel_size: float) -> ResolvedTopologyConfig:
+        """Convert all spatial parameters to ground metres at *pixel_size* (m/px)."""
+        return ResolvedTopologyConfig(
+            thickness=_dim_to_metres(self.thickness, pixel_size),
+            min_inner_perimeter=_dim_to_metres(self.min_inner_perimeter, pixel_size),
+            turn_threshold=float(self.turn_threshold),
+            scope=_dim_to_metres(self.scope, pixel_size),
+            merge_gap=_dim_to_metres(self.merge_gap, pixel_size),
+            increment=_dim_to_metres(self.increment, pixel_size),
+        )
 
 
 @dataclass(frozen=True)
@@ -161,7 +293,7 @@ class GraphConfig:
 
 @dataclass(frozen=True)
 class StationsConfig:
-    """Station Catalog selection and placement options."""
+    """Station Catalog selection, placement, and Station Thinning options."""
 
     routes: tuple[str, ...] = ()
     extra: tuple[str, ...] = ()
@@ -169,6 +301,9 @@ class StationsConfig:
     along_route: tuple[str, ...] = ()
     directional_suffix_pattern: str = DEFAULT_STATION_DIR_PATTERN
     connecting_bus_suffix_pattern: str = DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN
+    min_spacing: float | None = None
+    priority: tuple[str, ...] = ()
+    route_weights: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -183,13 +318,40 @@ class StationMarkerStyle:
 
 
 @dataclass(frozen=True)
+class StationLabelStyle:
+    """Label formatting and provisional MapLibre typography settings."""
+
+    strip_patterns: tuple[str, ...] = ()
+    name_overrides: Mapping[str, str] = field(default_factory=dict)
+    font_size: float = 11.0
+    hub_font_size: float = 13.0
+    text_color: str = "#1e293b"
+    halo_color: str = "#ffffff"
+    halo_width: float = 1.5
+    max_width: float = 10.0
+
+
+@dataclass(frozen=True)
+class RouteShieldStyle:
+    """Route Shield text overrides and provisional MapLibre styling settings."""
+
+    label_overrides: Mapping[str, str] = field(default_factory=dict)
+    font_size: float = 10.0
+    spacing: float = 300.0
+    casing_color: str = "#ffffff"
+    casing_width: float = 1.0
+    padding: float = 2.0
+
+
+@dataclass(frozen=True)
 class RouteStyleRule:
-    """A declarative Route Style Rule matching routes by ID/range and/or GTFS route_type.
+    """A declarative Route Style Rule matching Route Groups (or legacy inline predicates).
 
     See https://gtfs.org/documentation/schedule/reference/#routestxt for standard
     GTFS ``route_type`` values (e.g. 0=Tram/Light rail, 1=Subway, 2=Rail, 3=Bus).
     """
 
+    groups: tuple[str, ...] = ()
     routes: tuple[str, ...] = ()
     route_types: tuple[int, ...] = ()
     width: float | None = None
@@ -201,10 +363,10 @@ class RouteStyleRule:
         route_identifiers: Sequence[str],
         route_type: int | None = None,
     ) -> bool:
-        """Return True if all configured predicates on this rule match the route."""
+        """Return True if all configured legacy inline predicates match the route."""
         if self.routes:
             if not any(
-                _match_route_pattern(ident, pat)
+                match_route_pattern(ident, pat)
                 for ident in route_identifiers
                 for pat in self.routes
             ):
@@ -215,21 +377,9 @@ class RouteStyleRule:
         return True
 
 
-def _match_route_pattern(identifier: str, pattern: str) -> bool:
-    ident = str(identifier)
-    if ident == pattern:
-        return True
-    m = _NUMERIC_RANGE_RE.match(pattern)
-    if m and ident.isdigit():
-        lo, hi = int(m.group(1)), int(m.group(2))
-        val = int(ident)
-        return lo <= val <= hi
-    return False
-
-
 @dataclass(frozen=True)
 class StyleConfig:
-    """Visual layout, stroke styling, Station Marker styling, and Route Style Rules."""
+    """Visual layout, stroke styling, Station Marker/Label/Shield styling, and Route Style Rules."""
 
     thickness: float = 3.0
     spacing: float = 1.0
@@ -238,7 +388,99 @@ class StyleConfig:
     zoom: int = 15
     fallback_color: str = "666666"
     station_marker: StationMarkerStyle = field(default_factory=StationMarkerStyle)
+    station_label: StationLabelStyle = field(default_factory=StationLabelStyle)
+    route_shield: RouteShieldStyle = field(default_factory=RouteShieldStyle)
     route_rules: tuple[RouteStyleRule, ...] = ()
+
+
+@dataclass(frozen=True)
+class BandStationMarkerOverride:
+    """Partial per-band override for ``[style.station_marker]``."""
+
+    stroke_color: str | None = None
+    stroke_width: float | None = None
+    stroke_opacity: float | None = None
+    fill_color: str | None = None
+    fill_opacity: float | None = None
+
+
+@dataclass(frozen=True)
+class BandStyleOverride:
+    """Partial per-band override for ``[style]`` scalar layout keys and ``station_marker``."""
+
+    thickness: float | None = None
+    spacing: float | None = None
+    min_radius: float | None = None
+    max_angle: float | None = None
+    station_marker: BandStationMarkerOverride | None = None
+
+
+@dataclass(frozen=True)
+class BandStationsOverride:
+    """Partial per-band override for ``[stations]``."""
+
+    routes: tuple[str, ...] | None = None
+    extra: tuple[str, ...] | None = None
+    circular: tuple[str, ...] | None = None
+    along_route: tuple[str, ...] | None = None
+    min_spacing: float | None = None
+    priority: tuple[str, ...] | None = None
+    route_weights: Mapping[str, float] | None = None
+
+
+@dataclass(frozen=True)
+class BandTopologyOverride:
+    """Partial per-band override for ``[topology]`` (accepts px defaults or ``_m`` overrides)."""
+
+    thickness: Dimension | None = None
+    min_inner_perimeter: Dimension | None = None
+    turn_threshold: float | None = None
+    scope: Dimension | None = None
+    merge_gap: Dimension | None = None
+    increment: Dimension | None = None
+
+
+@dataclass(frozen=True)
+class BandConfig:
+    """Declarative definition of a contiguous MapLibre Zoom Band."""
+
+    min_zoom: int
+    max_zoom: int
+    reference_zoom: float
+    name: str = ""
+    routes: tuple[str, ...] = (ALL_ROUTES_GROUP,)
+    labels: str = "all"
+    shields: str | tuple[str, ...] = "all"
+    style: BandStyleOverride = field(default_factory=BandStyleOverride)
+    stations: BandStationsOverride = field(default_factory=BandStationsOverride)
+    topology: BandTopologyOverride = field(default_factory=BandTopologyOverride)
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            object.__setattr__(self, "name", f"z{self.min_zoom}-{self.max_zoom}")
+
+
+@dataclass(frozen=True)
+class ResolvedBandConfig:
+    """Effective style, station, and topology settings for a single Zoom Band."""
+
+    band: BandConfig
+    style: StyleConfig
+    stations: StationsConfig
+    topology: TopologyConfig
+
+
+DEFAULT_BANDS: tuple[BandConfig, ...] = (
+    BandConfig(name="z7-9", min_zoom=7, max_zoom=9, reference_zoom=8.0),
+    BandConfig(name="z9-11", min_zoom=9, max_zoom=11, reference_zoom=10.0),
+    BandConfig(name="z11-13", min_zoom=11, max_zoom=13, reference_zoom=12.0),
+    BandConfig(name="z13-17", min_zoom=13, max_zoom=17, reference_zoom=14.0),
+)
+
+
+def _apply_overrides(base: object, override: object, keys: Sequence[str]):
+    updates = {k: v for k in keys if (v := getattr(override, k)) is not None}
+    return replace(base, **updates) if updates else base
 
 
 @dataclass(frozen=True)
@@ -248,10 +490,48 @@ class JarrettConfig:
     inputs: InputsConfig = field(default_factory=InputsConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
     cache: CacheConfig = field(default_factory=CacheConfig)
+    route_groups: Mapping[str, RouteGroupConfig] = field(default_factory=dict)
     topology: TopologyConfig = field(default_factory=TopologyConfig)
     graph: GraphConfig = field(default_factory=GraphConfig)
     stations: StationsConfig = field(default_factory=StationsConfig)
     style: StyleConfig = field(default_factory=StyleConfig)
+    bands: tuple[BandConfig, ...] = DEFAULT_BANDS
+
+    def resolve_band(self, band: BandConfig | str) -> ResolvedBandConfig:
+        """Resolve *band* (instance or band name) with top-level defaults inherited."""
+        if isinstance(band, str):
+            target = next((b for b in self.bands if b.name == band), None)
+            if target is None:
+                available = ", ".join(b.name for b in self.bands)
+                raise ConfigError(f"Unknown band {band!r}. Configured bands: {available}")
+        else:
+            target = band
+
+        marker = self.style.station_marker
+        if target.style.station_marker is not None:
+            marker = _apply_overrides(
+                marker,
+                target.style.station_marker,
+                ("stroke_color", "stroke_width", "stroke_opacity", "fill_color", "fill_opacity"),
+            )
+        resolved_style = replace(
+            _apply_overrides(self.style, target.style, ("thickness", "spacing", "min_radius", "max_angle")),
+            station_marker=marker,
+        )
+        resolved_stations = _apply_overrides(
+            self.stations,
+            target.stations,
+            ("routes", "extra", "circular", "along_route", "min_spacing", "priority", "route_weights"),
+        )
+        resolved_topo = _apply_overrides(
+            self.topology, target.topology, (*_TOPOLOGY_DIM_FIELDS, "turn_threshold")
+        )
+        return ResolvedBandConfig(
+            band=target,
+            style=resolved_style,
+            stations=resolved_stations,
+            topology=resolved_topo,
+        )
 
 
 def _parse_matcher_list(value: object, name: str) -> tuple[dict[str, object], ...]:
@@ -311,52 +591,171 @@ def _parse_inputs(raw: Mapping[str, object], base_dir: Path | None) -> InputsCon
 
 
 def _parse_output(raw: Mapping[str, object], base_dir: Path | None) -> OutputConfig:
-    _check_keys(raw, {"geojson"}, "[output]")
-    geojson = _resolve_path(
-        _expect_str(raw.get("geojson", "test.geojson"), "output.geojson"),
-        base_dir,
+    _check_keys(
+        raw,
+        {"pmtiles", "geojson", "max_tile_zoom", "packager", "overlay"},
+        "[output]",
     )
-    return OutputConfig(geojson=geojson)
+    pmtiles = (
+        _resolve_path(_expect_str(raw["pmtiles"], "output.pmtiles"), base_dir)
+        if "pmtiles" in raw
+        else None
+    )
+    if "geojson" in raw:
+        geojson: str | None = _resolve_path(
+            _expect_str(raw["geojson"], "output.geojson"), base_dir
+        )
+    elif pmtiles is None:
+        geojson = _resolve_path("test.geojson", base_dir)
+    else:
+        geojson = None
+    max_tile_zoom = _expect_int(raw.get("max_tile_zoom", 15), "output.max_tile_zoom")
+    if max_tile_zoom < 0:
+        raise ConfigError("output.max_tile_zoom must be non-negative")
+
+    packager = PackagerConfig()
+    if "packager" in raw:
+        pk_raw = _expect_table(raw["packager"], "[output.packager]")
+        _check_keys(pk_raw, {"detail"}, "[output.packager]")
+        detail = _expect_int(pk_raw.get("detail", 12), "output.packager.detail")
+        if detail < 1:
+            raise ConfigError("output.packager.detail must be >= 1")
+        packager = PackagerConfig(detail=detail)
+
+    overlay = OverlayConfig()
+    if "overlay" in raw:
+        ov_raw = _expect_table(raw["overlay"], "[output.overlay]")
+        _check_keys(
+            ov_raw,
+            {"path", "basemap", "glyphs_fallback", "before_layer", "hide_basemap_transit"},
+            "[output.overlay]",
+        )
+        overlay = OverlayConfig(
+            path=(
+                _resolve_path(_expect_str(ov_raw["path"], "output.overlay.path"), base_dir)
+                if "path" in ov_raw
+                else None
+            ),
+            basemap=_expect_str(ov_raw.get("basemap", "positron"), "output.overlay.basemap"),
+            glyphs_fallback=(
+                _expect_str(ov_raw["glyphs_fallback"], "output.overlay.glyphs_fallback")
+                if "glyphs_fallback" in ov_raw
+                else None
+            ),
+            before_layer=(
+                _expect_str(ov_raw["before_layer"], "output.overlay.before_layer")
+                if "before_layer" in ov_raw
+                else None
+            ),
+            hide_basemap_transit=_expect_bool(
+                ov_raw.get("hide_basemap_transit", True),
+                "output.overlay.hide_basemap_transit",
+            ),
+        )
+    return OutputConfig(
+        pmtiles=pmtiles,
+        geojson=geojson,
+        max_tile_zoom=max_tile_zoom,
+        packager=packager,
+        overlay=overlay,
+    )
 
 
 def _parse_cache(raw: Mapping[str, object], base_dir: Path | None) -> CacheConfig:
-    _check_keys(raw, {"topology_file", "gtfs_dir"}, "[cache]")
-    topology_file = _resolve_path(
-        _expect_str(raw.get("topology_file", "jarret.pickle"), "cache.topology_file"),
-        base_dir,
+    _check_keys(raw, {"topology_dir", "topology_file", "gtfs_dir"}, "[cache]")
+    return CacheConfig(
+        topology_dir=_resolve_path(
+            _expect_str(raw.get("topology_dir", ".topology_cache"), "cache.topology_dir"),
+            base_dir,
+        ),
+        gtfs_dir=_resolve_path(
+            _expect_str(raw.get("gtfs_dir", ".gtfs_cache"), "cache.gtfs_dir"),
+            base_dir,
+        ),
+        topology_file=_resolve_path(
+            _expect_str(raw.get("topology_file", "jarret.pickle"), "cache.topology_file"),
+            base_dir,
+        ),
     )
-    gtfs_dir = _resolve_path(
-        _expect_str(raw.get("gtfs_dir", ".gtfs_cache"), "cache.gtfs_dir"),
-        base_dir,
-    )
-    return CacheConfig(topology_file=topology_file, gtfs_dir=gtfs_dir)
 
 
-def _parse_topology(raw: Mapping[str, object]) -> TopologyConfig:
-    _check_keys(
-        raw,
-        {
-            "thickness",
-            "min_inner_perimeter",
-            "turn_threshold",
-            "scope",
-            "merge_gap",
-            "increment",
-        },
-        "[topology]",
+def _parse_route_groups(raw: Mapping[str, object]) -> dict[str, RouteGroupConfig]:
+    groups: dict[str, RouteGroupConfig] = {}
+    for name, value in raw.items():
+        if not isinstance(name, str):
+            raise ConfigError("Route Group names under [route_groups] must be strings")
+        section = f"[route_groups.{name}]"
+        table = _expect_table(value, section)
+        _check_keys(
+            table,
+            {
+                "routes",
+                "route_types",
+                "include",
+                "exclude",
+                "exclude_routes",
+                "exclude_route_types",
+            },
+            section,
+        )
+        groups[name] = RouteGroupConfig(
+            routes=_expect_str_tuple(table.get("routes", []), f"{section}.routes"),
+            route_types=_expect_int_tuple(table.get("route_types", []), f"{section}.route_types"),
+            include=_expect_str_tuple(table.get("include", []), f"{section}.include"),
+            exclude=_expect_str_tuple(table.get("exclude", []), f"{section}.exclude"),
+            exclude_routes=_expect_str_tuple(table.get("exclude_routes", []), f"{section}.exclude_routes"),
+            exclude_route_types=_expect_int_tuple(
+                table.get("exclude_route_types", []), f"{section}.exclude_route_types"
+            ),
+        )
+    validate_route_groups(groups)
+    return groups
+
+
+def _parse_dim_value(value: object, name: str, key: str) -> float:
+    return (
+        _expect_nonneg_float(value, name)
+        if key in _NONNEG_DIM_FIELDS
+        else _expect_positive_float(value, name)
     )
-    return TopologyConfig(
-        thickness=_expect_float(raw.get("thickness", 8.0), "topology.thickness"),
-        min_inner_perimeter=_expect_float(
-            raw.get("min_inner_perimeter", 150.0), "topology.min_inner_perimeter"
-        ),
-        turn_threshold=_expect_float(
-            raw.get("turn_threshold", 10.0), "topology.turn_threshold"
-        ),
-        scope=_expect_float(raw.get("scope", 35.0), "topology.scope"),
-        merge_gap=_expect_float(raw.get("merge_gap", 20.0), "topology.merge_gap"),
-        increment=_expect_float(raw.get("increment", 50.0), "topology.increment"),
+
+
+def _parse_dimension_fields(raw: Mapping[str, object], section: str) -> dict[str, Dimension]:
+    allowed = {"turn_threshold"}
+    for key in _TOPOLOGY_DIM_FIELDS:
+        allowed.update((key, f"{key}_m"))
+    _check_keys(raw, allowed, section)
+    parsed: dict[str, Dimension] = {}
+    for key in _TOPOLOGY_DIM_FIELDS:
+        m_key = f"{key}_m"
+        if key in raw and m_key in raw:
+            raise ConfigError(f"Cannot specify both {key!r} and {m_key!r} in {section}")
+        if key in raw:
+            parsed[key] = Dimension(_parse_dim_value(raw[key], f"{section}.{key}", key), "px")
+        elif m_key in raw:
+            parsed[key] = Dimension(_parse_dim_value(raw[m_key], f"{section}.{m_key}", key), "m")
+    return parsed
+
+
+def _parse_topology(
+    raw: Mapping[str, object], *, legacy_floats: bool = False
+) -> TopologyConfig:
+    dims = _parse_dimension_fields(raw, "[topology]")
+    defaults = TopologyConfig()
+    kwargs: dict[str, object] = {}
+    for key in _TOPOLOGY_DIM_FIELDS:
+        dim = dims.get(key)
+        if dim is None:
+            kwargs[key] = getattr(defaults, key)
+        elif legacy_floats:
+            kwargs[key] = dim.value
+        else:
+            kwargs[key] = dim
+    kwargs["turn_threshold"] = _expect_positive_float(
+        raw.get("turn_threshold", defaults.turn_threshold),
+        "topology.turn_threshold",
     )
+    return TopologyConfig(**kwargs)
 
 
 def _parse_graph(raw: Mapping[str, object]) -> GraphConfig:
@@ -378,15 +777,6 @@ def _parse_graph(raw: Mapping[str, object]) -> GraphConfig:
     return GraphConfig(manual_interlines=tuple(pairs))
 
 
-def _expect_station_regex(raw: Mapping[str, object], key: str, default: str) -> str:
-    pattern = _expect_str(raw.get(key, default), f"stations.{key}")
-    try:
-        re.compile(pattern, re.IGNORECASE)
-    except re.error as exc:
-        raise ConfigError(f"Invalid regex in stations.{key}: {exc}") from exc
-    return pattern
-
-
 def _parse_stations(raw: Mapping[str, object]) -> StationsConfig:
     _check_keys(
         raw,
@@ -397,24 +787,44 @@ def _parse_stations(raw: Mapping[str, object]) -> StationsConfig:
             "along_route",
             "directional_suffix_pattern",
             "connecting_bus_suffix_pattern",
+            "min_spacing",
+            "priority",
+            "route_weights",
         },
         "[stations]",
     )
-    dir_pattern = _expect_station_regex(
-        raw, "directional_suffix_pattern", DEFAULT_STATION_DIR_PATTERN
+    dir_pattern = _validate_regex(
+        _expect_str(
+            raw.get("directional_suffix_pattern", DEFAULT_STATION_DIR_PATTERN),
+            "stations.directional_suffix_pattern",
+        ),
+        "stations.directional_suffix_pattern",
     )
-    bus_pattern = _expect_station_regex(
-        raw, "connecting_bus_suffix_pattern", DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN
+    bus_pattern = _validate_regex(
+        _expect_str(
+            raw.get("connecting_bus_suffix_pattern", DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN),
+            "stations.connecting_bus_suffix_pattern",
+        ),
+        "stations.connecting_bus_suffix_pattern",
     )
     return StationsConfig(
         routes=_expect_str_tuple(raw.get("routes", []), "stations.routes"),
         extra=_expect_str_tuple(raw.get("extra", []), "stations.extra"),
         circular=_expect_str_tuple(raw.get("circular", []), "stations.circular"),
-        along_route=_expect_str_tuple(
-            raw.get("along_route", []), "stations.along_route"
-        ),
+        along_route=_expect_str_tuple(raw.get("along_route", []), "stations.along_route"),
         directional_suffix_pattern=dir_pattern,
         connecting_bus_suffix_pattern=bus_pattern,
+        min_spacing=(
+            _expect_positive_float(raw["min_spacing"], "stations.min_spacing")
+            if "min_spacing" in raw
+            else None
+        ),
+        priority=_expect_str_tuple(raw.get("priority", []), "stations.priority"),
+        route_weights=(
+            _expect_float_dict(raw["route_weights"], "stations.route_weights")
+            if "route_weights" in raw
+            else {}
+        ),
     )
 
 
@@ -428,18 +838,73 @@ def _parse_station_marker_style(raw: Mapping[str, object]) -> StationMarkerStyle
         stroke_color=_normalize_hex_hash(
             raw.get("stroke_color", "#1e293b"), "style.station_marker.stroke_color"
         ),
-        stroke_width=_expect_float(
+        stroke_width=_expect_nonneg_float(
             raw.get("stroke_width", 2.0), "style.station_marker.stroke_width"
         ),
-        stroke_opacity=_expect_float(
+        stroke_opacity=_expect_nonneg_float(
             raw.get("stroke_opacity", 1.0), "style.station_marker.stroke_opacity"
         ),
         fill_color=_normalize_hex_hash(
             raw.get("fill_color", "#ffffff"), "style.station_marker.fill_color"
         ),
-        fill_opacity=_expect_float(
+        fill_opacity=_expect_nonneg_float(
             raw.get("fill_opacity", 1.0), "style.station_marker.fill_opacity"
         ),
+    )
+
+
+def _parse_station_label_style(raw: Mapping[str, object]) -> StationLabelStyle:
+    sec = "style.station_label"
+    _check_keys(
+        raw,
+        {
+            "strip_patterns",
+            "name_overrides",
+            "font_size",
+            "hub_font_size",
+            "text_color",
+            "halo_color",
+            "halo_width",
+            "max_width",
+        },
+        f"[{sec}]",
+    )
+    patterns = tuple(
+        _validate_regex(pat, f"{sec}.strip_patterns[{idx}]")
+        for idx, pat in enumerate(
+            _expect_str_tuple(raw.get("strip_patterns", []), f"{sec}.strip_patterns")
+        )
+    )
+    return StationLabelStyle(
+        strip_patterns=patterns,
+        name_overrides=_expect_str_dict(raw["name_overrides"], f"{sec}.name_overrides")
+        if "name_overrides" in raw
+        else {},
+        font_size=_expect_positive_float(raw.get("font_size", 11.0), f"{sec}.font_size"),
+        hub_font_size=_expect_positive_float(raw.get("hub_font_size", 13.0), f"{sec}.hub_font_size"),
+        text_color=_normalize_hex_hash(raw.get("text_color", "#1e293b"), f"{sec}.text_color"),
+        halo_color=_normalize_hex_hash(raw.get("halo_color", "#ffffff"), f"{sec}.halo_color"),
+        halo_width=_expect_nonneg_float(raw.get("halo_width", 1.5), f"{sec}.halo_width"),
+        max_width=_expect_positive_float(raw.get("max_width", 10.0), f"{sec}.max_width"),
+    )
+
+
+def _parse_route_shield_style(raw: Mapping[str, object]) -> RouteShieldStyle:
+    sec = "style.route_shield"
+    _check_keys(
+        raw,
+        {"label_overrides", "font_size", "spacing", "casing_color", "casing_width", "padding"},
+        f"[{sec}]",
+    )
+    return RouteShieldStyle(
+        label_overrides=_expect_str_dict(raw["label_overrides"], f"{sec}.label_overrides")
+        if "label_overrides" in raw
+        else {},
+        font_size=_expect_positive_float(raw.get("font_size", 10.0), f"{sec}.font_size"),
+        spacing=_expect_positive_float(raw.get("spacing", 300.0), f"{sec}.spacing"),
+        casing_color=_normalize_hex_hash(raw.get("casing_color", "#ffffff"), f"{sec}.casing_color"),
+        casing_width=_expect_nonneg_float(raw.get("casing_width", 1.0), f"{sec}.casing_width"),
+        padding=_expect_nonneg_float(raw.get("padding", 2.0), f"{sec}.padding"),
     )
 
 
@@ -448,24 +913,24 @@ def _parse_route_rule(raw: object, idx: int) -> RouteStyleRule:
     table = _expect_table(raw, section)
     _check_keys(
         table,
-        {"routes", "route_types", "width", "width_multiplier", "color"},
+        {"groups", "routes", "route_types", "width", "width_multiplier", "color"},
         section,
     )
+    has_groups = "groups" in table
+    groups = _expect_str_tuple(table["groups"], f"{section}.groups") if has_groups else ()
+    if has_groups and not groups:
+        raise ConfigError(f"{section}.groups must be a non-empty list of Route Group names")
     routes = _expect_str_tuple(table.get("routes", []), f"{section}.routes")
     for pat in routes:
-        m = _NUMERIC_RANGE_RE.match(pat)
-        if m and int(m.group(1)) > int(m.group(2)):
-            raise ConfigError(f"Invalid numeric range {pat!r} in {section}.routes")
-    route_types = _expect_int_tuple(
-        table.get("route_types", []), f"{section}.route_types"
-    )
-    width = (
-        _expect_float(table["width"], f"{section}.width")
-        if "width" in table
-        else None
-    )
+        validate_route_pattern(pat, f"{section}.routes")
+    route_types = _expect_int_tuple(table.get("route_types", []), f"{section}.route_types")
+    if not has_groups and "routes" not in table and "route_types" not in table:
+        raise ConfigError(
+            f"{section} must specify 'groups' (or legacy 'routes'/'route_types')"
+        )
+    width = _expect_positive_float(table["width"], f"{section}.width") if "width" in table else None
     width_multiplier = (
-        _expect_float(table["width_multiplier"], f"{section}.width_multiplier")
+        _expect_positive_float(table["width_multiplier"], f"{section}.width_multiplier")
         if "width_multiplier" in table
         else None
     )
@@ -473,20 +938,13 @@ def _parse_route_rule(raw: object, idx: int) -> RouteStyleRule:
         raise ConfigError(
             f"{section} cannot specify both 'width' and 'width_multiplier'"
         )
-    if width is not None and width <= 0:
-        raise ConfigError(f"{section}.width must be positive")
-    if width_multiplier is not None and width_multiplier <= 0:
-        raise ConfigError(f"{section}.width_multiplier must be positive")
-    color = (
-        _normalize_hex_bare(table["color"], f"{section}.color")
-        if "color" in table
-        else None
-    )
+    color = _normalize_hex_bare(table["color"], f"{section}.color") if "color" in table else None
     if width is None and width_multiplier is None and color is None:
         raise ConfigError(
             f"{section} must set at least one of 'width', 'width_multiplier', or 'color'"
         )
     return RouteStyleRule(
+        groups=groups,
         routes=routes,
         route_types=route_types,
         width=width,
@@ -506,33 +964,238 @@ def _parse_style(raw: Mapping[str, object]) -> StyleConfig:
             "zoom",
             "fallback_color",
             "station_marker",
+            "station_label",
+            "route_shield",
             "route_rules",
         },
         "[style]",
     )
     station_marker = (
-        _parse_station_marker_style(
-            _expect_table(raw["station_marker"], "[style.station_marker]")
-        )
+        _parse_station_marker_style(_expect_table(raw["station_marker"], "[style.station_marker]"))
         if "station_marker" in raw
         else StationMarkerStyle()
+    )
+    station_label = (
+        _parse_station_label_style(_expect_table(raw["station_label"], "[style.station_label]"))
+        if "station_label" in raw
+        else StationLabelStyle()
+    )
+    route_shield = (
+        _parse_route_shield_style(_expect_table(raw["route_shield"], "[style.route_shield]"))
+        if "route_shield" in raw
+        else RouteShieldStyle()
     )
     rules_raw = raw.get("route_rules", [])
     if not isinstance(rules_raw, list):
         raise ConfigError("Expected a list of tables for [[style.route_rules]]")
     route_rules = tuple(_parse_route_rule(r, i) for i, r in enumerate(rules_raw))
     return StyleConfig(
-        thickness=_expect_float(raw.get("thickness", 3.0), "style.thickness"),
-        spacing=_expect_float(raw.get("spacing", 1.0), "style.spacing"),
-        min_radius=_expect_float(raw.get("min_radius", 10.0), "style.min_radius"),
-        max_angle=_expect_float(raw.get("max_angle", 20.0), "style.max_angle"),
+        thickness=_expect_positive_float(raw.get("thickness", 3.0), "style.thickness"),
+        spacing=_expect_nonneg_float(raw.get("spacing", 1.0), "style.spacing"),
+        min_radius=_expect_nonneg_float(raw.get("min_radius", 10.0), "style.min_radius"),
+        max_angle=_expect_positive_float(raw.get("max_angle", 20.0), "style.max_angle"),
         zoom=_expect_int(raw.get("zoom", 15), "style.zoom"),
-        fallback_color=_normalize_hex_bare(
-            raw.get("fallback_color", "666666"), "style.fallback_color"
-        ),
+        fallback_color=_normalize_hex_bare(raw.get("fallback_color", "666666"), "style.fallback_color"),
         station_marker=station_marker,
+        station_label=station_label,
+        route_shield=route_shield,
         route_rules=route_rules,
     )
+
+
+def _has_legacy_config_markers(data: Mapping[str, object]) -> bool:
+    """Return True when *data* uses pre-multi-zoom keys without bands/route_groups."""
+    if "route_groups" in data or "bands" in data:
+        return False
+    cache = data.get("cache")
+    if isinstance(cache, Mapping) and "topology_file" in cache:
+        return True
+    style = data.get("style")
+    if isinstance(style, Mapping):
+        if "zoom" in style:
+            return True
+        rules = style.get("route_rules")
+        if isinstance(rules, list) and any(
+            isinstance(r, Mapping)
+            and ("routes" in r or "route_types" in r)
+            and "groups" not in r
+            for r in rules
+        ):
+            return True
+    return False
+
+
+def _parse_optional_fields(
+    raw: Mapping[str, object], section: str, parsers: Mapping[str, object]
+) -> dict[str, object]:
+    _check_keys(raw, set(parsers), section)
+    return {k: fn(raw[k], f"{section}.{k}") for k, fn in parsers.items() if k in raw}
+
+
+def _parse_shields_selector(value: object, name: str) -> str | tuple[str, ...]:
+    if isinstance(value, str):
+        if value not in ("all", "none"):
+            raise ConfigError(
+                f"Expected 'all', 'none', or a list of Route Group names for {name}, got {value!r}"
+            )
+        return value
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return tuple(value)
+    raise ConfigError(f"Expected 'all', 'none', or a list of Route Group names for {name}")
+
+
+def _parse_band_topology(raw: Mapping[str, object], section: str) -> BandTopologyOverride:
+    dims = _parse_dimension_fields(raw, section)
+    turn = (
+        _expect_positive_float(raw["turn_threshold"], f"{section}.turn_threshold")
+        if "turn_threshold" in raw
+        else None
+    )
+    return BandTopologyOverride(**dims, turn_threshold=turn)
+
+
+def _parse_band_stations(raw: Mapping[str, object], section: str) -> BandStationsOverride:
+    return BandStationsOverride(
+        **_parse_optional_fields(
+            raw,
+            section,
+            {
+                "routes": _expect_str_tuple,
+                "extra": _expect_str_tuple,
+                "circular": _expect_str_tuple,
+                "along_route": _expect_str_tuple,
+                "min_spacing": _expect_positive_float,
+                "priority": _expect_str_tuple,
+                "route_weights": _expect_float_dict,
+            },
+        )
+    )
+
+
+def _parse_band_style(raw: Mapping[str, object], section: str) -> BandStyleOverride:
+    marker_parsers = {
+        "stroke_color": _normalize_hex_hash,
+        "stroke_width": _expect_nonneg_float,
+        "stroke_opacity": _expect_nonneg_float,
+        "fill_color": _normalize_hex_hash,
+        "fill_opacity": _expect_nonneg_float,
+    }
+    parsed = _parse_optional_fields(
+        raw,
+        section,
+        {
+            "thickness": _expect_positive_float,
+            "spacing": _expect_nonneg_float,
+            "min_radius": _expect_nonneg_float,
+            "max_angle": _expect_positive_float,
+            "station_marker": lambda v, n: BandStationMarkerOverride(
+                **_parse_optional_fields(_expect_table(v, n), n, marker_parsers)
+            ),
+        },
+    )
+    return BandStyleOverride(**parsed)
+
+
+def _parse_bands(raw: object) -> tuple[BandConfig, ...]:
+    if not isinstance(raw, list):
+        raise ConfigError("Expected a list of tables for [[bands]]")
+    if not raw:
+        raise ConfigError("[[bands]] must contain at least one band when specified")
+
+    allowed = {
+        "name", "min_zoom", "max_zoom", "reference_zoom",
+        "routes", "labels", "shields", "style", "stations", "topology",
+    }
+    bands: list[BandConfig] = []
+    for idx, entry in enumerate(raw):
+        sec = f"bands[{idx}]"
+        table = _expect_table(entry, sec)
+        _check_keys(table, allowed, sec)
+        for required in ("min_zoom", "max_zoom", "reference_zoom"):
+            if required not in table:
+                raise ConfigError(f"{sec} is missing required key {required!r}")
+        min_z = _expect_int(table["min_zoom"], f"{sec}.min_zoom")
+        max_z = _expect_int(table["max_zoom"], f"{sec}.max_zoom")
+        ref_z = _expect_float(table["reference_zoom"], f"{sec}.reference_zoom")
+        if not (min_z < max_z):
+            raise ConfigError(f"{sec} must satisfy min_zoom < max_zoom, got min_zoom={min_z}, max_zoom={max_z}")
+        if not (min_z <= ref_z <= max_z):
+            raise ConfigError(
+                f"{sec} must satisfy min_zoom <= reference_zoom <= max_zoom, "
+                f"got min_zoom={min_z}, reference_zoom={ref_z}, max_zoom={max_z}"
+            )
+        name = _expect_str(table["name"], f"{sec}.name").strip() if "name" in table else f"z{min_z}-{max_z}"
+        if not name:
+            raise ConfigError(f"{sec}.name must be non-empty")
+        labels = _expect_str(table.get("labels", "all"), f"{sec}.labels")
+        if labels not in _VALID_LABEL_MODES:
+            raise ConfigError(f"{sec}.labels must be one of 'all', 'priority', or 'none', got {labels!r}")
+        bands.append(
+            BandConfig(
+                min_zoom=min_z,
+                max_zoom=max_z,
+                reference_zoom=ref_z,
+                name=name,
+                routes=_expect_str_tuple(table.get("routes", [ALL_ROUTES_GROUP]), f"{sec}.routes"),
+                labels=labels,
+                shields=_parse_shields_selector(table.get("shields", "all"), f"{sec}.shields"),
+                style=_parse_band_style(_expect_table(table["style"], f"{sec}.style"), f"{sec}.style")
+                if "style" in table else BandStyleOverride(),
+                stations=_parse_band_stations(_expect_table(table["stations"], f"{sec}.stations"), f"{sec}.stations")
+                if "stations" in table else BandStationsOverride(),
+                topology=_parse_band_topology(_expect_table(table["topology"], f"{sec}.topology"), f"{sec}.topology")
+                if "topology" in table else BandTopologyOverride(),
+            )
+        )
+
+    bands.sort(key=lambda b: b.min_zoom)
+    seen: set[str] = set()
+    for band in bands:
+        if band.name in seen:
+            raise ConfigError(f"Duplicate band name {band.name!r} in [[bands]]")
+        seen.add(band.name)
+    for prev, curr in zip(bands[:-1], bands[1:]):
+        if prev.max_zoom != curr.min_zoom:
+            raise ConfigError(
+                "[[bands]] must be contiguous with no gaps or overlaps: "
+                f"band {prev.name!r} ends at max_zoom={prev.max_zoom}, "
+                f"but band {curr.name!r} starts at min_zoom={curr.min_zoom}"
+            )
+    return tuple(bands)
+
+
+def _check_group_refs(
+    refs: tuple[str, ...] | Mapping[str, float],
+    known_groups: set[str],
+    context: str,
+) -> None:
+    for ref in refs:
+        if ref not in known_groups:
+            raise ConfigError(f"Unknown Route Group {ref!r} in {context}")
+
+
+def _validate_consumer_group_refs(
+    route_groups: Mapping[str, RouteGroupConfig],
+    style: StyleConfig,
+    stations: StationsConfig,
+    bands: tuple[BandConfig, ...],
+    *,
+    validate_station_routes: bool,
+) -> None:
+    known = {ALL_ROUTES_GROUP, *route_groups.keys()}
+    for idx, rule in enumerate(style.route_rules):
+        _check_group_refs(rule.groups, known, f"style.route_rules[{idx}].groups")
+    if validate_station_routes:
+        _check_group_refs(stations.routes, known, "stations.routes")
+    _check_group_refs(stations.route_weights, known, "stations.route_weights")
+    for band in bands:
+        _check_group_refs(band.routes, known, f"bands[{band.name!r}].routes")
+        if isinstance(band.shields, tuple):
+            _check_group_refs(band.shields, known, f"bands[{band.name!r}].shields")
+        if band.stations.routes is not None:
+            _check_group_refs(band.stations.routes, known, f"bands[{band.name!r}].stations.routes")
+        if band.stations.route_weights is not None:
+            _check_group_refs(band.stations.route_weights, known, f"bands[{band.name!r}].stations.route_weights")
 
 
 def parse_config(
@@ -542,17 +1205,52 @@ def parse_config(
     """Validate a parsed TOML mapping and return a :class:`JarrettConfig`."""
     _check_keys(
         data,
-        {"inputs", "output", "cache", "topology", "graph", "stations", "style"},
+        {"inputs", "output", "cache", "route_groups", "topology", "graph", "stations", "style", "bands"},
         "top-level config",
     )
+    raw_topology = _expect_table(data.get("topology", {}), "[topology]")
+    raw_stations = _expect_table(data.get("stations", {}), "[stations]")
+    raw_style = _expect_table(data.get("style", {}), "[style]")
+    legacy_topology = _has_legacy_config_markers(data) and not any(
+        isinstance(k, str) and k.endswith("_m") for k in raw_topology
+    )
+    inputs = _parse_inputs(_expect_table(data.get("inputs", {}), "[inputs]"), base_dir)
+    output = _parse_output(_expect_table(data.get("output", {}), "[output]"), base_dir)
+    cache = _parse_cache(_expect_table(data.get("cache", {}), "[cache]"), base_dir)
+    route_groups = _parse_route_groups(
+        _expect_table(data.get("route_groups", {}), "[route_groups]")
+    )
+    topology = _parse_topology(raw_topology, legacy_floats=legacy_topology)
+    graph = _parse_graph(_expect_table(data.get("graph", {}), "[graph]"))
+    stations = _parse_stations(raw_stations)
+    style = _parse_style(raw_style)
+    bands = _parse_bands(data["bands"]) if "bands" in data else DEFAULT_BANDS
+    if output.max_tile_zoom < bands[-1].min_zoom:
+        raise ConfigError(
+            f"output.max_tile_zoom ({output.max_tile_zoom}) must be >= highest band "
+            f"min_zoom ({bands[-1].min_zoom})"
+        )
+    # Expand-step compatibility: legacy TOML files (e.g. jarrett.toml) pass raw
+    # route IDs in stations.routes without declaring Route Groups or bands.
+    validate_station_routes = (
+        "route_groups" in data
+        or "bands" in data
+        or "route_weights" in raw_stations
+        or any(bool(rule.groups) for rule in style.route_rules)
+    )
+    _validate_consumer_group_refs(
+        route_groups, style, stations, bands, validate_station_routes=validate_station_routes
+    )
     return JarrettConfig(
-        inputs=_parse_inputs(_expect_table(data.get("inputs", {}), "[inputs]"), base_dir),
-        output=_parse_output(_expect_table(data.get("output", {}), "[output]"), base_dir),
-        cache=_parse_cache(_expect_table(data.get("cache", {}), "[cache]"), base_dir),
-        topology=_parse_topology(_expect_table(data.get("topology", {}), "[topology]")),
-        graph=_parse_graph(_expect_table(data.get("graph", {}), "[graph]")),
-        stations=_parse_stations(_expect_table(data.get("stations", {}), "[stations]")),
-        style=_parse_style(_expect_table(data.get("style", {}), "[style]")),
+        inputs=inputs,
+        output=output,
+        cache=cache,
+        route_groups=route_groups,
+        topology=topology,
+        graph=graph,
+        stations=stations,
+        style=style,
+        bands=bands,
     )
 
 
