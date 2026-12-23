@@ -37,6 +37,8 @@ from .gtfs import (
     get_shape_points,
     get_stop_bounding_box,
     load_feeds,
+    next_weekday,
+    parse_service_date,
 )
 from .multiscale import TopologyCache, build_multiscale_topologies
 from .overlay import (
@@ -67,6 +69,8 @@ def getScheduleAndShapes(
     cacheDir=DEFAULT_CACHE_DIR,
     refresh=False,
     downloadTimeout=60,
+    serviceDate=None,
+    fallbackToNearestWeekday=False,
 ):
     """Load GTFS feeds, project shapes to UTM, and extract terminals and roundabouts."""
     print("Loading GTFS...")
@@ -76,6 +80,8 @@ def getScheduleAndShapes(
         cache_dir=cacheDir,
         refresh=refresh,
         timeout=downloadTimeout,
+        service_date=serviceDate,
+        fallback_to_nearest_weekday=fallbackToNearestWeekday,
     )
     utm = utm_projector_for_schedule(schedule)
 
@@ -237,6 +243,11 @@ def parse_args(argv=None):
         help="Override GTFS zip/directory paths or URLs from config.",
     )
     parser.add_argument(
+        "--service-date",
+        default=None,
+        help="GTFS service date (YYYY-MM-DD) for filtering active trips/routes; defaults to next weekday.",
+    )
+    parser.add_argument(
         "--roads",
         default=None,
         help="Override optional roads GeoJSON path for roundabout extraction.",
@@ -309,6 +320,12 @@ def resolve_runtime_config(
         inputs = replace(inputs, feeds=tuple(args.feeds))
     if args.roads is not None:
         inputs = replace(inputs, roads=args.roads)
+    if args.service_date is not None:
+        try:
+            parsed_date = parse_service_date(args.service_date)
+        except ValueError as exc:
+            raise ConfigError(f"Invalid --service-date: {exc}") from exc
+        inputs = replace(inputs, service_date=parsed_date.isoformat())
 
     output = cfg.output
     if args.output is not None:
@@ -440,14 +457,26 @@ def main(
     )
     output_band_names = {rb.band.name for rb in resolved_bands}
 
-    schedule, linestrings, _, roundabouts = getScheduleAndShapes(
-        feeds=cfg.inputs.feeds,
-        roadsPath=cfg.inputs.roads,
-        roundaboutFilter=cfg.inputs.roundabouts,
-        cacheDir=cfg.cache.gtfs_dir,
-        refresh=args.refresh,
-        downloadTimeout=cfg.inputs.download_timeout,
+    effective_service_date = (
+        cfg.inputs.service_date
+        if cfg.inputs.service_date is not None
+        else next_weekday().isoformat()
     )
+    using_default_date = cfg.inputs.service_date is None
+    try:
+        schedule, linestrings, _, roundabouts = getScheduleAndShapes(
+            feeds=cfg.inputs.feeds,
+            roadsPath=cfg.inputs.roads,
+            roundaboutFilter=cfg.inputs.roundabouts,
+            cacheDir=cfg.cache.gtfs_dir,
+            refresh=args.refresh,
+            downloadTimeout=cfg.inputs.download_timeout,
+            serviceDate=effective_service_date,
+            fallbackToNearestWeekday=using_default_date,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
     if cfg.inputs.exclude_shapes:
         excluded = set(cfg.inputs.exclude_shapes)
         linestrings = {k: v for k, v in linestrings.items() if k not in excluded}

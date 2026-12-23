@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import math
+import warnings
 from pathlib import Path
 from typing import Sequence
 
@@ -12,6 +14,98 @@ import pandas as pd
 import requests
 
 DEFAULT_CACHE_DIR = Path(".gtfs_cache")
+# Python weekday() numbering: Monday=0 .. Friday=4; Saturday=5, Sunday=6.
+_FIRST_WEEKEND_WEEKDAY = 5
+_GTFS_DATE_FMT = "%Y%m%d"
+
+
+def next_weekday(today: datetime.date | None = None) -> datetime.date:
+    """Return the next Monday–Friday calendar date strictly after *today*."""
+    candidate = (today if today is not None else datetime.date.today()) + datetime.timedelta(
+        days=1
+    )
+    while candidate.weekday() >= _FIRST_WEEKEND_WEEKDAY:
+        candidate += datetime.timedelta(days=1)
+    return candidate
+
+
+def parse_service_date(value: object) -> datetime.date:
+    """Parse an ISO ``YYYY-MM-DD`` string or :class:`datetime.date` (rejecting datetimes and bools)."""
+    if isinstance(value, bool) or isinstance(value, datetime.datetime):
+        raise ValueError(
+            f"Expected a YYYY-MM-DD date string or date object, got {type(value).__name__}"
+        )
+    if isinstance(value, datetime.date):
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip()
+        try:
+            return datetime.date.fromisoformat(cleaned)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid service_date {value!r}; expected ISO format YYYY-MM-DD."
+            ) from exc
+    raise ValueError(
+        f"Expected a YYYY-MM-DD date string or date object, got {type(value).__name__}"
+    )
+
+
+def restrict_feed_to_service_date(
+    feed: gk.Feed,
+    service_date: str | datetime.date,
+    *,
+    fallback_to_nearest_weekday: bool = False,
+    source_label: str = "<feed>",
+) -> gk.Feed:
+    """Restrict *feed* to trips and routes active on *service_date*.
+
+    Feeds without calendar tables (``get_dates()`` empty) are returned unchanged.
+    When no trips are active on *service_date*, raises :class:`ValueError` showing
+    the feed's valid date range unless *fallback_to_nearest_weekday* is True, in which
+    case it warns and falls back to the nearest active weekday (or nearest active date
+    if the feed contains no active weekdays).
+    """
+    target = parse_service_date(service_date)
+    feed_dates = feed.get_dates()
+    if not feed_dates:
+        return feed
+
+    restricted = feed.restrict_to_dates([target.strftime(_GTFS_DATE_FMT)])
+    if restricted.trips is not None and not restricted.trips.empty:
+        return restricted
+
+    start_iso = datetime.datetime.strptime(feed_dates[0], _GTFS_DATE_FMT).date().isoformat()
+    end_iso = datetime.datetime.strptime(feed_dates[-1], _GTFS_DATE_FMT).date().isoformat()
+    if not fallback_to_nearest_weekday:
+        raise ValueError(
+            f"GTFS feed {source_label!r} has no active trips on service_date "
+            f"{target.isoformat()} (feed covers {start_iso} to {end_iso})."
+        )
+
+    candidates = sorted(
+        (datetime.datetime.strptime(d, _GTFS_DATE_FMT).date() for d in feed_dates),
+        key=lambda d: (
+            0 if d.weekday() < _FIRST_WEEKEND_WEEKDAY else 1,
+            abs((d - target).days),
+            d,
+        ),
+    )
+    for cand in candidates:
+        cand_feed = feed.restrict_to_dates([cand.strftime(_GTFS_DATE_FMT)])
+        if cand_feed.trips is not None and not cand_feed.trips.empty:
+            kind = "weekday" if cand.weekday() < _FIRST_WEEKEND_WEEKDAY else "date"
+            warnings.warn(
+                f"GTFS feed {source_label!r} has no active trips on default service_date "
+                f"{target.isoformat()} (feed covers {start_iso} to {end_iso}); falling back "
+                f"to nearest active {kind} {cand.isoformat()}.",
+                UserWarning,
+                stacklevel=2,
+            )
+            return cand_feed
+
+    raise ValueError(
+        f"GTFS feed {source_label!r} has no active trips on any date in {start_iso} to {end_iso}."
+    )
 
 
 def download_feed(
@@ -63,6 +157,9 @@ def load_feeds(
     cache_dir: str | Path = DEFAULT_CACHE_DIR,
     refresh: bool = False,
     timeout: int = 60,
+    service_date: str | datetime.date | None = None,
+    *,
+    fallback_to_nearest_weekday: bool = False,
 ) -> gk.Feed:
     """Load one or more GTFS URLs or local paths into a single ``gtfs_kit.Feed``."""
     if not sources:
@@ -77,7 +174,15 @@ def load_feeds(
             )
         else:
             path = Path(source)
-        feeds.append(gk.read_feed(path, dist_units=dist_units))
+        feed = gk.read_feed(path, dist_units=dist_units)
+        if service_date is not None:
+            feed = restrict_feed_to_service_date(
+                feed,
+                service_date,
+                fallback_to_nearest_weekday=fallback_to_nearest_weekday,
+                source_label=source_str,
+            )
+        feeds.append(feed)
 
     if len(feeds) == 1:
         return feeds[0]

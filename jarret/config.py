@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from .gtfs import parse_service_date
 from .route_groups import (
     ALL_ROUTES_GROUP,
     RouteGroupConfig,
@@ -205,6 +206,7 @@ class InputsConfig:
     roads: str | None = None
     roundabouts: RoundaboutFilter = field(default_factory=RoundaboutFilter)
     download_timeout: int = 60
+    service_date: str | None = None
 
 
 @dataclass(frozen=True)
@@ -521,7 +523,7 @@ def _parse_matcher_list(value: object, name: str) -> tuple[dict[str, object], ..
 def _parse_inputs(raw: Mapping[str, object], base_dir: Path | None) -> InputsConfig:
     _check_keys(
         raw,
-        {"feeds", "exclude_shapes", "roads", "roundabouts", "download_timeout"},
+        {"feeds", "exclude_shapes", "roads", "roundabouts", "download_timeout", "service_date"},
         "[inputs]",
     )
     feeds = tuple(
@@ -540,6 +542,12 @@ def _parse_inputs(raw: Mapping[str, object], base_dir: Path | None) -> InputsCon
     timeout = _expect_int(raw.get("download_timeout", 60), "inputs.download_timeout")
     if timeout <= 0:
         raise ConfigError("inputs.download_timeout must be positive")
+    service_date: str | None = None
+    if "service_date" in raw:
+        try:
+            service_date = parse_service_date(raw["service_date"]).isoformat()
+        except ValueError as exc:
+            raise ConfigError(f"Invalid inputs.service_date: {exc}") from exc
 
     roundabouts = RoundaboutFilter()
     if "roundabouts" in raw:
@@ -560,6 +568,7 @@ def _parse_inputs(raw: Mapping[str, object], base_dir: Path | None) -> InputsCon
         roads=roads,
         roundabouts=roundabouts,
         download_timeout=timeout,
+        service_date=service_date,
     )
 
 

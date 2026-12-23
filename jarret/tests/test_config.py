@@ -156,6 +156,20 @@ def test_connecting_bus_suffix_pattern_default_and_override():
         parse_config({"graph": {"manual_interlines": [["301"]]}})
 
 
+def test_inputs_service_date_validation_and_toml_date():
+    import datetime
+
+    assert parse_config({}).inputs.service_date is None
+    assert parse_config({"inputs": {"service_date": "2026-12-14"}}).inputs.service_date == "2026-12-14"
+    assert (
+        parse_config({"inputs": {"service_date": datetime.date(2027, 1, 11)}}).inputs.service_date
+        == "2027-01-11"
+    )
+    for bad in ("2026-02-30", "bad-date", datetime.datetime(2026, 12, 14, 9, 0), True, 20261214):
+        with pytest.raises(ConfigError, match="inputs.service_date"):
+            parse_config({"inputs": {"service_date": bad}})
+
+
 def test_checked_in_grt_jarrett_toml_loads_cleanly():
     repo_root = Path(__file__).resolve().parents[2]
     cfg = load_config(repo_root / "jarrett.toml")
