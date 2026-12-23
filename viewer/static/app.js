@@ -583,14 +583,15 @@
       bandList.forEach((band, idx) => {
         const isTop = idx === bandList.length - 1;
         const minZ = Number(band.min_zoom);
-        const maxZ = Number(band.max_zoom);
+        const hasMaxZ = band.max_zoom != null;
+        const maxZ = hasMaxZ ? Number(band.max_zoom) : minZ;
         const filter = ["==", ["get", "band"], band.name];
         const lineWidth = buildLineWidthExpression(band.min_zoom, band.reference_zoom);
-        const zoomBounds = isTop ? { minzoom: minZ } : { minzoom: minZ, maxzoom: maxZ };
+        const zoomBounds = isTop || !hasMaxZ ? { minzoom: minZ } : { minzoom: minZ, maxzoom: maxZ };
         const shieldTextSize =
-          maxZ > minZ ? ["interpolate", ["linear"], ["zoom"], minZ, 8.5, maxZ, 10] : 10;
+          hasMaxZ && maxZ > minZ ? ["interpolate", ["linear"], ["zoom"], minZ, 8.5, maxZ, 10] : 10;
         const labelTextSize =
-          maxZ > minZ
+          hasMaxZ && maxZ > minZ
             ? [
                 "interpolate",
                 ["linear"],
