@@ -15,8 +15,11 @@ from shapely.geometry import LineString, Point, Polygon
 from .corridors import pixel_size_for_zoom
 from .util import utm_projector_for_lon
 
-REFERENCE_PIXEL_SIZE_M = 3.47
 DEFAULT_REFERENCE_ZOOM = 14.0
+REFERENCE_LAT = 43.45  # GRT calibration baseline
+REFERENCE_PIXEL_SIZE_M = pixel_size_for_zoom(REFERENCE_LAT, DEFAULT_REFERENCE_ZOOM)
+# Mirrors scene.MAX_STATION_REACH_M without pulling heavy layout imports into jarrett-audit.
+MAX_UNSHIFTED_INTERLINE_DIST_M = 500.0
 
 
 @dataclass(frozen=True)
@@ -114,7 +117,7 @@ def _estimate_arc_radius(
     """Return median Menger circumradius of uniform-step arc vertices, or None if straight."""
     if len(pts) < 4:
         return None
-    min_step = 0.2 * scale
+    min_step = max(0.05, 0.2 * scale)
     max_radius = 500.0 * scale
     radii: list[float] = []
     for p0, p1, p2 in zip(pts[:-2], pts[1:-1], pts[2:]):
@@ -244,11 +247,11 @@ def audit_geojson_data(
     ]
     meta_anomalies, meta_counts = _audit_overlay_metadata(features)
     if not line_features:
-        px = _resolve_pixel_size(geojson, 43.45, pixel_size, reference_zoom)
+        px = _resolve_pixel_size(geojson, REFERENCE_LAT, pixel_size, reference_zoom)
         return {
             "total_features": len(features),
             "pixel_size": round(px, 4),
-            "scale": round(max(1.0, px / REFERENCE_PIXEL_SIZE_M), 4),
+            "scale": round(px / REFERENCE_PIXEL_SIZE_M, 4),
             "counts": meta_counts,
             "severe_count": 0,
             "anomalies": [asdict(a) for a in meta_anomalies],
@@ -257,13 +260,15 @@ def audit_geojson_data(
 
     sample_lon, sample_lat = line_features[0][1]["geometry"]["coordinates"][0][:2]
     px = _resolve_pixel_size(geojson, sample_lat, pixel_size, reference_zoom)
-    scale = max(1.0, px / REFERENCE_PIXEL_SIZE_M)
+    scale = px / REFERENCE_PIXEL_SIZE_M
     eff_long_junction_m = 150.0 * scale if long_junction_m is None else long_junction_m
     eff_y_radius_min_large_m = (
         25.0 * scale if y_radius_min_large_m is None else y_radius_min_large_m
     )
     eff_unshifted_interline_dist_m = (
-        120.0 * scale if unshifted_interline_dist_m is None else unshifted_interline_dist_m
+        min(120.0 * scale, MAX_UNSHIFTED_INTERLINE_DIST_M)
+        if unshifted_interline_dist_m is None
+        else unshifted_interline_dist_m
     )
     eff_cluster_radius_m = 150.0 * scale if cluster_radius_m is None else cluster_radius_m
     min_self_intersect_m = 5.0 * scale
@@ -271,7 +276,7 @@ def audit_geojson_data(
     min_chord_m = 2.0 * scale
     min_tortuous_path_m = 20.0 * scale
     min_sharp_bend_m = 5.0 * scale
-    handoff_match_tol_m = 1.5 * scale
+    handoff_match_tol_m = max(0.5, 1.5 * scale)
     handoff_dedup_tol_m = 5.0 * scale
 
     utm = utm_projector_for_lon(sample_lon)

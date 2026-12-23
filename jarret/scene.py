@@ -559,6 +559,11 @@ def _station_matches_name_set(station: StationRecord, names: set[str]) -> bool:
     return any(part.lower() in names for part in station.merged_names)
 
 
+# Physical upper cap on along-route station reach (snapping, rays, and interline shifting)
+# so coarse Zoom Bands do not pull or trim distant termini across the region.
+MAX_STATION_REACH_M = 500.0
+
+
 def _build_along_route_station(
     graph,
     station: StationRecord,
@@ -577,9 +582,9 @@ def _build_along_route_station(
     slot_w = config.total_thickness
     endpoint_tol = 0.08 * slot_w
     match_tol = 0.35 * slot_w
-    scale_dist = max(150.0, 7.0 * slot_w)
-    conn_dist = max(250.0, 7.0 * slot_w)
-    curve_tip_dist = max(80.0, 3.0 * slot_w)
+    scale_dist = min(MAX_STATION_REACH_M, max(150.0, 7.0 * slot_w))
+    conn_dist = min(MAX_STATION_REACH_M, max(250.0, 7.0 * slot_w))
+    curve_tip_dist = min(MAX_STATION_REACH_M, max(80.0, 3.0 * slot_w))
 
     r_parts = [
         item.geometry
