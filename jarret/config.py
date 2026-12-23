@@ -223,6 +223,8 @@ class OverlayConfig:
     glyphs_fallback: str | None = None
     before_layer: str | None = None
     hide_basemap_transit: bool = True
+    hide_basemap_road_shields: bool = True
+    street_names_below_overlay: bool = True
 
 
 @dataclass(frozen=True)
@@ -595,7 +597,15 @@ def _parse_output(raw: Mapping[str, object], base_dir: Path | None) -> OutputCon
         ov_raw = _expect_table(raw["overlay"], "[output.overlay]")
         _check_keys(
             ov_raw,
-            {"path", "basemap", "glyphs_fallback", "before_layer", "hide_basemap_transit"},
+            {
+                "path",
+                "basemap",
+                "glyphs_fallback",
+                "before_layer",
+                "hide_basemap_transit",
+                "hide_basemap_road_shields",
+                "street_names_below_overlay",
+            },
             "[output.overlay]",
         )
         overlay = OverlayConfig(
@@ -618,6 +628,14 @@ def _parse_output(raw: Mapping[str, object], base_dir: Path | None) -> OutputCon
             hide_basemap_transit=_expect_bool(
                 ov_raw.get("hide_basemap_transit", True),
                 "output.overlay.hide_basemap_transit",
+            ),
+            hide_basemap_road_shields=_expect_bool(
+                ov_raw.get("hide_basemap_road_shields", True),
+                "output.overlay.hide_basemap_road_shields",
+            ),
+            street_names_below_overlay=_expect_bool(
+                ov_raw.get("street_names_below_overlay", True),
+                "output.overlay.street_names_below_overlay",
             ),
         )
     return OutputConfig(

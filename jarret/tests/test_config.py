@@ -210,6 +210,8 @@ basemap = "dark"
 glyphs_fallback = "https://fonts.example.com/{fontstack}/{range}.pbf"
 before_layer = "place_label"
 hide_basemap_transit = false
+hide_basemap_road_shields = false
+street_names_below_overlay = false
 
 [cache]
 topology_dir = "cache/topo"
@@ -228,6 +230,8 @@ gtfs_dir = "cache/gtfs"
         glyphs_fallback="https://fonts.example.com/{fontstack}/{range}.pbf",
         before_layer="place_label",
         hide_basemap_transit=False,
+        hide_basemap_road_shields=False,
+        street_names_below_overlay=False,
     )
     assert cfg.cache.topology_dir == os.path.normpath(str(sub / "cache/topo"))
 
@@ -237,6 +241,10 @@ gtfs_dir = "cache/gtfs"
         parse_config({"output": {"max_tile_zoom": -1}})
     with pytest.raises(ConfigError, match="boolean"):
         parse_config({"output": {"overlay": {"hide_basemap_transit": "yes"}}})
+    with pytest.raises(ConfigError, match="boolean"):
+        parse_config({"output": {"overlay": {"hide_basemap_road_shields": "yes"}}})
+    with pytest.raises(ConfigError, match="boolean"):
+        parse_config({"output": {"overlay": {"street_names_below_overlay": "yes"}}})
 
 
 def test_topology_dimensions_mutual_exclusion_and_px_defaults():
