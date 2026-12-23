@@ -1009,3 +1009,75 @@ def test_along_route_station_dropped_for_empty_drawn_routes_leaves_zero_trace():
     assert stroke_b.geometry.equals(orig_b)
 
 
+def test_build_scene_scales_default_station_snap_dist_at_coarse_zoom():
+    """Coarse-zoom bands scale default max_snap_dist with Route Slot width while preserving explicit overrides."""
+    import pyproj
+
+    from ..config import StationLabelStyle
+    from ..corridors import pixel_size_for_zoom
+    from ..scene import build_scene
+
+    utm = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    px = pixel_size_for_zoom(43.7, 8.0)
+    cfg = LayoutConfig(
+        thickness=3.0,
+        spacing=1.0,
+        pixel_size=px,
+        route_colors={"RAIL": "00853e"},
+        route_widths={"RAIL": 6.0},
+    )
+    # 1,500 m exceeds the legacy 500 m urban floor but sits well inside 6.5 * total_thickness (~5,750 m).
+    e_a = (0, 1, 0)
+    geom = LineString([(0.0, 0.0), (10_000.0, 0.0)])
+    g = nx.Graph()
+    g.add_node((0, e_a), order=[])
+    g.add_node((1, e_a), order=[])
+    g.add_edge(
+        (0, e_a),
+        (1, e_a),
+        junction=False,
+        geom=geom,
+        sequence=["RAIL"],
+        offsets={"RAIL": 0.0},
+        width=cfg.route_line_thickness("RAIL") * px,
+        routes={"RAIL": [("t1", 1)]},
+    )
+    catalog = StationCatalog(
+        stations=(
+            StationRecord(
+                name="Union Station GO",
+                stop_ids=["un"],
+                station_routes=["RAIL"],
+                x=5_000.0,
+                y=1_500.0,
+                is_terminus=False,
+                sort_key=0.0,
+            ),
+        ),
+        _stops_by_key={"union station go": ((5_000.0, 1_500.0, ("RAIL",)),)},
+    )
+
+    scene_default = build_scene(
+        g,
+        cfg,
+        utm,
+        station_catalog=catalog,
+        label_style=StationLabelStyle(),
+        label_mode="all",
+    )
+    assert [st.name for st in scene_default.stations] == ["Union Station GO"]
+    assert [lbl.raw_name for lbl in scene_default.labels] == ["Union Station GO"]
+
+    scene_explicit = build_scene(
+        g,
+        cfg,
+        utm,
+        station_catalog=catalog,
+        max_snap_dist=200.0,
+        label_style=StationLabelStyle(),
+        label_mode="all",
+    )
+    assert scene_explicit.stations == []
+    assert scene_explicit.labels == []
+
+
