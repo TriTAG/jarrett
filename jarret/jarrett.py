@@ -21,7 +21,7 @@ from .config import (
     RoundaboutFilter,
     load_config,
 )
-from .corridors import pixel_size_for_zoom
+from .corridors import pixel_size_for_zoom, resolve_route_styles
 from .graph import TransitGraph
 from .gtfs import (
     DEFAULT_CACHE_DIR,
@@ -29,6 +29,20 @@ from .gtfs import (
     get_shape_points,
     get_stop_bounding_box,
     load_feeds,
+)
+from .overlay import (
+    build_overlay_spec,
+    build_route_catalog,
+    default_overlay_path,
+    write_overlay_spec,
+)
+from .packager import (
+    ArchiveMetadata,
+    BandArtifact,
+    TilePackager,
+    TippecanoePackager,
+    build_band_metadata,
+    compute_band_tile_zooms,
 )
 from .route_groups import ResolvedRouteGroups
 from .topology import normalize_topology, pruneShapeEndDefects
@@ -327,8 +341,53 @@ def _load_topology_cache(path: str | os.PathLike[str]):
     return G, shape_paths
 
 
-def main(argv=None):
-    """Run the GTFS -> topology -> SimpleMap single-band GeoJSON generation pipeline."""
+def _load_or_build_band_topology(
+    cache_dir: Path,
+    band_name: str,
+    linestrings,
+    raw_linestrings,
+    terminals,
+    roundabouts,
+    schedule,
+    topo_m,
+    *,
+    full_run: bool,
+    debug_dir: str | None,
+):
+    """Load or build and normalize the Road Topology for a single Zoom Band."""
+    cache_path = cache_dir / f"topology_{band_name}.pickle"
+    if full_run or not cache_path.exists():
+        G, shapePaths = getTopologyAndRoutes(
+            linestrings,
+            terminals,
+            roundabouts,
+            debug_dir,
+            thickness=topo_m.thickness,
+            minInnerPerimeter=topo_m.min_inner_perimeter,
+            turnThreshold=topo_m.turn_threshold,
+            scope=topo_m.scope,
+            mergeGap=topo_m.merge_gap,
+            increment=topo_m.increment,
+            utm=utm_projector_for_schedule(schedule),
+        )
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with open(cache_path, "wb") as fp:
+            pickle.dump((G, shapePaths), fp)
+    else:
+        G, shapePaths = _load_topology_cache(cache_path)
+
+    return normalize_topology(
+        G,
+        shapePaths,
+        schedule,
+        raw_linestrings=raw_linestrings,
+        clean_linestrings=linestrings,
+        roundabouts=roundabouts,
+    )
+
+
+def main(argv=None, *, packager: TilePackager | None = None):
+    """Run the GTFS -> topology -> SimpleMap multi-band PMTiles and/or GeoJSON pipeline."""
     args = parse_args(argv)
     try:
         cfg = resolve_runtime_config(args)
@@ -336,28 +395,29 @@ def main(argv=None):
         print(f"Configuration error: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
 
-    if cfg.output.pmtiles is not None and cfg.output.geojson is None:
-        raise NotImplementedError(
-            "PMTiles output is not yet implemented (see TriTAG/jarrett#35); "
-            "pass --output <path>.geojson or set [output].geojson."
-        )
-    if cfg.output.geojson is None:
+    if cfg.output.pmtiles is None and cfg.output.geojson is None:
         print(
-            "Configuration error: No output configured; pass --output <path>.geojson "
-            "or set [output].geojson.",
+            "Configuration error: No output configured; pass --output <path>.pmtiles "
+            "or <path>.geojson, or set [output].pmtiles / [output].geojson.",
             file=sys.stderr,
         )
         raise SystemExit(2)
-    if cfg.output.pmtiles is not None:
+
+    want_pmtiles = cfg.output.pmtiles is not None
+    want_geojson = cfg.output.geojson is not None
+    if want_pmtiles and not want_geojson and args.band is not None:
         print(
-            "Warning: skipping output.pmtiles (PMTiles packaging lands in TriTAG/jarrett#35); "
-            f"writing GeoJSON to {cfg.output.geojson}.",
+            "Warning: --band only selects the single-band GeoJSON target; "
+            "packaging all configured Zoom Bands into PMTiles.",
             file=sys.stderr,
         )
 
-    band_name = args.band if args.band is not None else cfg.bands[-1].name
-    resolved_band = cfg.resolve_band(band_name)
-    band = resolved_band.band
+    geojson_band_name = args.band if args.band is not None else cfg.bands[-1].name
+    resolved_bands = (
+        [cfg.resolve_band(b) for b in cfg.bands]
+        if want_pmtiles
+        else [cfg.resolve_band(geojson_band_name)]
+    )
 
     schedule, linestrings, terminals, roundabouts = getScheduleAndShapes(
         feeds=cfg.inputs.feeds,
@@ -379,8 +439,7 @@ def main(argv=None):
 
     bb = get_stop_bounding_box(schedule)
     latitude = (bb[0] + bb[2]) / 2.0
-    pixel_size = pixel_size_for_zoom(latitude, band.reference_zoom)
-    topo_m = resolved_band.topology.resolve_metres(pixel_size)
+    bounds = (bb[1], bb[0], bb[3], bb[2])
 
     raw_linestrings = linestrings
     linestrings = pruneShapeEndDefects(raw_linestrings)
@@ -394,52 +453,81 @@ def main(argv=None):
     ]
 
     cache_dir = Path(cfg.cache.topology_dir)
-    cache_path = cache_dir / f"topology_{band.name}.pickle"
-    if args.full_run or not cache_path.exists():
-        G, shapePaths = getTopologyAndRoutes(
+    scenes_by_band = {}
+    all_allowed_routes: set[str] = set()
+    for resolved_band in resolved_bands:
+        band = resolved_band.band
+        pixel_size = pixel_size_for_zoom(latitude, band.reference_zoom)
+        topo_m = resolved_band.topology.resolve_metres(pixel_size)
+        G, shapePaths = _load_or_build_band_topology(
+            cache_dir,
+            band.name,
             linestrings,
+            raw_linestrings,
             terminals,
             roundabouts,
-            args.debug_dir,
-            thickness=topo_m.thickness,
-            minInnerPerimeter=topo_m.min_inner_perimeter,
-            turnThreshold=topo_m.turn_threshold,
-            scope=topo_m.scope,
-            mergeGap=topo_m.merge_gap,
-            increment=topo_m.increment,
-            utm=utm_projector_for_schedule(schedule),
+            schedule,
+            topo_m,
+            full_run=args.full_run,
+            debug_dir=args.debug_dir,
         )
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        with open(cache_path, "wb") as fp:
-            pickle.dump((G, shapePaths), fp)
-    else:
-        G, shapePaths = _load_topology_cache(cache_path)
+        allowed_routes = route_groups.members(band.routes)
+        all_allowed_routes.update(allowed_routes)
+        TG = TransitGraph(
+            G,
+            shapePaths,
+            schedule,
+            manual_interlines=cfg.graph.manual_interlines,
+            allowed_routes=allowed_routes,
+        )
+        M = SimpleMap(
+            TG,
+            style=resolved_band.style,
+            stations=resolved_band.stations,
+            reference_zoom=band.reference_zoom,
+            route_groups=route_groups,
+            band_name=band.name,
+        )
+        scenes_by_band[band.name] = M.build_scene()
 
-    G, shapePaths = normalize_topology(
-        G,
-        shapePaths,
-        schedule,
-        raw_linestrings=raw_linestrings,
-        clean_linestrings=linestrings,
-        roundabouts=roundabouts,
-    )
-    allowed_routes = route_groups.members(band.routes)
-    TG = TransitGraph(
-        G,
-        shapePaths,
-        schedule,
-        manual_interlines=cfg.graph.manual_interlines,
-        allowed_routes=allowed_routes,
-    )
-    M = SimpleMap(
-        TG,
-        style=resolved_band.style,
-        stations=resolved_band.stations,
-        reference_zoom=band.reference_zoom,
-        route_groups=route_groups,
-        band_name=band.name,
-    )
-    M.renderAsJson(cfg.output.geojson)
+    if want_pmtiles:
+        tile_zooms = compute_band_tile_zooms(cfg.bands, cfg.output.max_tile_zoom)
+        artifacts = [
+            BandArtifact(
+                band=rb.band,
+                scene=scenes_by_band[rb.band.name],
+                tile_min_zoom=tile_min,
+                tile_max_zoom=tile_max,
+            )
+            for rb, (tile_min, tile_max) in zip(resolved_bands, tile_zooms)
+        ]
+        _, route_colors = resolve_route_styles(
+            route_meta, cfg.style, route_groups=route_groups
+        )
+        route_catalog = build_route_catalog(
+            route_meta, route_colors, allowed_routes=all_allowed_routes
+        )
+        band_metadata = build_band_metadata(cfg.bands, cfg.output.max_tile_zoom)
+        metadata = ArchiveMetadata(
+            bands=band_metadata,
+            routes=route_catalog,
+            bounds=bounds,
+        )
+        active_packager = (
+            packager
+            if packager is not None
+            else TippecanoePackager(detail=cfg.output.packager.detail)
+        )
+        active_packager.package(artifacts, Path(cfg.output.pmtiles), metadata)
+        overlay_path = default_overlay_path(cfg.output.pmtiles, cfg.output.overlay)
+        overlay_spec = build_overlay_spec(cfg, resolved_bands, route_catalog, bounds)
+        write_overlay_spec(overlay_spec, overlay_path)
+
+    if want_geojson:
+        geojson_path = Path(cfg.output.geojson)
+        geojson_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(geojson_path, "w", encoding="utf-8") as fp:
+            json.dump(scenes_by_band[geojson_band_name].to_geojson(), fp)
 
 
 if __name__ == "__main__":
