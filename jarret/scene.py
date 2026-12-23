@@ -611,6 +611,7 @@ def _build_along_route_station(
     slot_w = config.total_thickness
     endpoint_tol = STATION_ENDPOINT_TOL_SLOTS * slot_w
     match_tol = STATION_MATCH_TOL_SLOTS * slot_w
+    orig_geoms = [item.geometry for item in line_items]
     scale_dist = min(
         MAX_STATION_REACH_M, max(ALONG_ROUTE_SCALE_FLOOR_M, ALONG_ROUTE_SCALE_SLOTS * slot_w)
     )
@@ -877,6 +878,8 @@ def _build_along_route_station(
         hit_routes if drawn_routes is None else (hit_routes & drawn_routes)
     )
     if not filtered_hit or not any(item.geometry.intersects(poly) for item in line_items):
+        for item, orig_geom in zip(line_items, orig_geoms):
+            item.geometry = orig_geom
         return None, set()
 
     marker = _make_station_marker(

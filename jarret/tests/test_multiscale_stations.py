@@ -903,3 +903,109 @@ def test_overlay_station_marker_outline_follows_route_stroke_width_curve():
     assert outlines["urban"]["paint"]["line-width"] == build_line_width_expression(13, 14.0)
 
 
+def test_thin_stations_retains_connecting_routes_for_merged_couplet_station():
+    """A merged 'A / B' station must inherit connecting-route weight from constituent names."""
+    merged = StationRecord(
+        name="Alpha / Beta",
+        stop_ids=["s_a", "s_b"],
+        station_routes=["301"],
+        x=100.0,
+        y=0.0,
+        merged_names=("Alpha", "Beta"),
+        stop_sequence_by_route={"301": 1},
+    )
+    competitor = StationRecord(
+        name="Gamma",
+        stop_ids=["s_g"],
+        station_routes=["301"],
+        x=150.0,
+        y=0.0,
+        stop_sequence_by_route={"301": 2},
+    )
+    # Only Alpha has connecting routes; Gamma has none. Without merged_names lookup,
+    # Gamma would tie and could win if sequence/name came first — test explicitly via weight.
+    catalog = StationCatalog(
+        stations=(merged, competitor),
+        _stops_by_key={
+            "alpha": ((100.0, 0.0, ("301", "7", "8")),),
+            "beta": ((100.0, 0.0, ("301",)),),
+            "gamma": ((150.0, 0.0, ("301",)),),
+        },
+    )
+    g = nx.MultiDiGraph()
+    g.add_node(0, x=0.0, y=0.0)
+    g.add_node(1, x=300.0, y=0.0)
+    line = LineString([(0.0, 0.0), (300.0, 0.0)])
+    g.add_edge(0, 1, key=0, geom=line, length=line.length)
+    g.add_edge(1, 0, key=0, geom=LineString(list(reversed(line.coords))), length=line.length)
+
+    thinned = thin_stations(
+        catalog,
+        g,
+        min_spacing_m=100.0,
+        route_weights={"7": 5.0, "8": 5.0},
+    )
+    assert [st.name for st in thinned.stations] == ["Alpha / Beta"]
+
+
+def test_along_route_station_dropped_for_empty_drawn_routes_leaves_zero_trace():
+    """Returning None from _build_along_route_station must restore any mutated line_items."""
+    from shapely.geometry import Point
+
+    from ..scene import RouteStroke, _build_along_route_station
+
+    stroke_a = RouteStroke(
+        route="301",
+        geometry=LineString([(0.0, 0.0), (200.0, 0.0)]),
+        stroke_color="#006BB7",
+        stroke_width=3.0,
+    )
+    # Connecting bus tip stops 20 m short of 301 so ray extension mutates stroke_b.geometry.
+    stroke_b = RouteStroke(
+        route="7",
+        geometry=LineString([(100.0, 120.0), (100.0, 20.0)]),
+        stroke_color="#009900",
+        stroke_width=2.0,
+    )
+    orig_b = stroke_b.geometry
+
+    g = nx.Graph()
+    e_a = (0, 1, 0)
+    e_b = (2, 3, 0)
+    g.add_node((0, e_a), order=[])
+    g.add_node((1, e_a), order=[])
+    g.add_node((2, e_b), order=[])
+    g.add_node((3, e_b), order=[])
+    g.add_edge((0, e_a), (1, e_a), junction=False, sequence=["301"], geom=stroke_a.geometry)
+    g.add_edge((2, e_b), (3, e_b), junction=False, sequence=["7"], geom=stroke_b.geometry)
+
+    catalog = StationCatalog(
+        stations=(
+            StationRecord(
+                name="Hub",
+                stop_ids=["s1"],
+                station_routes=["301"],
+                x=100.0,
+                y=0.0,
+            ),
+        ),
+        _stops_by_key={"hub": ((100.0, 0.0, ("301", "7")),)},
+    )
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=3.47)
+    marker, removed = _build_along_route_station(
+        g,
+        catalog.stations[0],
+        Point(100.0, 0.0),
+        {"301"},
+        base_cap_radius=12.0,
+        station_catalog=catalog,
+        seg_geoms={(e_a, "301"): stroke_a.geometry, (e_b, "7"): stroke_b.geometry},
+        line_items=[stroke_a, stroke_b],
+        config=cfg,
+        drawn_routes=set(),
+    )
+    assert marker is None
+    assert removed == set()
+    assert stroke_b.geometry.equals(orig_b)
+
+
