@@ -894,14 +894,32 @@ def find_offsets(graph, config: LayoutConfig):
                 offset += thickness / 2.0
 
 
+# Parallel corridor separation thresholds expressed as multiples of one Route Slot
+# (config.total_thickness = (thickness + spacing) * pixel_size).
+# Multipliers preserve legacy GRT z_ML=14 behaviour (S ≈ 13.87 m) when scaled across Zoom Bands.
+# Max length of a connecting cross-street stub still treated as linking two corridors (~20 m at z14).
+PARALLEL_CORRIDOR_LINK_STUB_SLOTS = 1.5
+# Edges below this length are skipped as push targets/crowders but kept in adjacency (~1 m at z14).
+PARALLEL_CORRIDOR_TINY_STUB_SLOTS = 0.1
+PARALLEL_CORRIDOR_TINY_STUB_MIN_M = 1.0
+# Minimum length for an edge to act as a movable corridor or wide crowder (~60 m at z14).
+PARALLEL_CORRIDOR_MIN_LENGTH_SLOTS = 4.3
+# Max segment length when densifying a corridor polyline prior to pushing (~25 m at z14).
+PARALLEL_CORRIDOR_DENSIFY_STEP_SLOTS = 1.8
+# Distance over which transverse push fades to zero approaching a fixed endpoint (~35 m at z14).
+PARALLEL_CORRIDOR_ENDPOINT_TAPER_SLOTS = 2.5
+# Extra clearance added between adjacent parallel corridor bundles beyond half their combined widths.
+PARALLEL_CORRIDOR_EXTRA_GAP_SLOTS = 0.75
+
+
 def separate_parallel_corridors(graph, config: LayoutConfig):
     """Push smaller non-touching parallel corridors away from wider bundles to prevent crowding."""
     slot_w = config.total_thickness
-    short_edge_len = 1.5 * slot_w
-    tiny_edge_len = max(1.0, 0.1 * slot_w)
-    min_corridor_len = 4.3 * slot_w
-    densify_seg = 1.8 * slot_w
-    taper_len = 2.5 * slot_w
+    short_edge_len = PARALLEL_CORRIDOR_LINK_STUB_SLOTS * slot_w
+    tiny_edge_len = max(PARALLEL_CORRIDOR_TINY_STUB_MIN_M, PARALLEL_CORRIDOR_TINY_STUB_SLOTS * slot_w)
+    min_corridor_len = PARALLEL_CORRIDOR_MIN_LENGTH_SLOTS * slot_w
+    densify_seg = PARALLEL_CORRIDOR_DENSIFY_STEP_SLOTS * slot_w
+    taper_len = PARALLEL_CORRIDOR_ENDPOINT_TAPER_SLOTS * slot_w
 
     non_junc = []
     topo_node_edges = {}
@@ -931,7 +949,7 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
         if len(elist) == 2 and all(graph.edges[fe]["geom"].length >= min_corridor_len for fe in elist)
     }
     bounds = {fe: graph.edges[fe]["geom"].bounds for fe in non_junc}
-    extra_gap = 0.75 * slot_w
+    extra_gap = PARALLEL_CORRIDOR_EXTRA_GAP_SLOTS * slot_w
 
     crowders = {}
     for e_small in non_junc:
