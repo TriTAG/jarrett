@@ -10,6 +10,20 @@ from .corridors import LayoutConfig
 from .graph import junction_route_pairs
 from .util import cubic_bezier_points, firstNode, fullEdge, intersection
 
+# Junction curve tolerances expressed as multiples of one Route Slot
+# (config.total_thickness = (thickness + spacing) * pixel_size).
+# Multipliers preserve legacy GRT z_ML=14 behaviour (S ≈ 13.87 m) across Zoom Bands.
+# Minimum chord, fillet setback, or excess length to synthesize/expand a curve (~1 m at z14).
+JUNCTION_MIN_CHORD_SLOTS = 0.08
+# Minimum cubic Bezier handle length for sharp-turn fallbacks (~5 m at z14).
+JUNCTION_HANDLE_FLOOR_SLOTS = 0.35
+# Endpoint-coincidence tolerance for crossing checks and min corner-rounding setback (~0.5 m at z14).
+JUNCTION_ENDPOINT_TOL_SLOTS = 0.04
+JUNCTION_ENDPOINT_TOL_MIN_M = 0.5
+# Colinear tangent intersection tolerance when checking sibling fillets (~0.1 m at z14).
+JUNCTION_LINE_TOL_SLOTS = 0.008
+JUNCTION_LINE_TOL_MIN_M = 0.1
+
 
 def _cross2d(a, b):
     """Return 2D scalar cross product of vectors *a* and *b*."""
@@ -45,8 +59,8 @@ def build_junction_points(
 
     Returns ``(pts, used_fallback)`` or ``(None, False)`` when endpoints coincide.
     """
-    min_chord = 1.0 if slot_width is None else 0.08 * slot_width
-    handle_floor = 5.0 if slot_width is None else 0.35 * slot_width
+    min_chord = 1.0 if slot_width is None else JUNCTION_MIN_CHORD_SLOTS * slot_width
+    handle_floor = 5.0 if slot_width is None else JUNCTION_HANDLE_FLOOR_SLOTS * slot_width
     chord = ptB - ptA
     chord_len = float(np.linalg.norm(chord))
     if chord_len < 1e-3:
@@ -255,8 +269,8 @@ def round_corridor_corners(centre_geom, offsets, config: LayoutConfig):
 
         target_r = base_r + inner_off
         tan_half = math.tan(theta / 2.0)
-        endpoint_margin = 0.08 * config.total_thickness
-        min_setback = 0.04 * config.total_thickness
+        endpoint_margin = JUNCTION_MIN_CHORD_SLOTS * config.total_thickness
+        min_setback = JUNCTION_ENDPOINT_TOL_SLOTS * config.total_thickness
         max_prev = 0.45 * l1
         if i == 1:
             max_prev = min(max_prev, max(0.0, l1 - endpoint_margin))
@@ -293,7 +307,7 @@ def _fit_fillet_with_radius(str_pts, ptB, dB, radius, *, slot_width=None):
 
     Returns ``(pts, ls, r_eff)`` or ``None`` if no valid fillet fits.
     """
-    min_setback = 1.0 if slot_width is None else 0.08 * slot_width
+    min_setback = 1.0 if slot_width is None else JUNCTION_MIN_CHORD_SLOTS * slot_width
     if len(str_pts) < 2:
         return None
     str_arr = [np.asarray(p, dtype=float) for p in str_pts]
@@ -422,8 +436,12 @@ def fit_fillet_off_sibling(str_pts, ptB, dB, radius, *, slot_width=None):
 
 def _fit_non_crossing_bezier(ptA, dA, ptB, dB, obstacles, *, slot_width=None):
     """Find a smooth C1 cubic Bézier from *(ptA, -dA)* to *(ptB, dB)* avoiding *obstacles*."""
-    min_chord = 1.0 if slot_width is None else 0.08 * slot_width
-    endpoint_tol = 0.5 if slot_width is None else max(0.5, 0.04 * slot_width)
+    min_chord = 1.0 if slot_width is None else JUNCTION_MIN_CHORD_SLOTS * slot_width
+    endpoint_tol = (
+        JUNCTION_ENDPOINT_TOL_MIN_M
+        if slot_width is None
+        else max(JUNCTION_ENDPOINT_TOL_MIN_M, JUNCTION_ENDPOINT_TOL_SLOTS * slot_width)
+    )
     chord = ptB - ptA
     chord_len = float(np.linalg.norm(chord))
     if chord_len < min_chord:
@@ -555,7 +573,7 @@ def _expand_tortuous_bundle(built, dA, dB, angle, right, max_angle, *, slot_widt
     """Expand concentric arc radii uniformly into surplus leg setbacks when curves detour >1.45x."""
     if not built or any(fb for _, _, _, _, _, _, _, fb in built):
         return built
-    min_chord = 1.0 if slot_width is None else 0.08 * slot_width
+    min_chord = 1.0 if slot_width is None else JUNCTION_MIN_CHORD_SLOTS * slot_width
     sin_angle = abs(np.sin(angle))
     tan_half = np.tan(angle / 2.0)
     if sin_angle < np.sin(max_angle) or abs(tan_half) <= 1e-9 or abs(_cross2d(dA, dB)) <= 1e-9:
@@ -767,8 +785,10 @@ def _fillet_preserves_bundle(
     if fillet_tail.crosses(info_sib["ls"]):
         return False
 
-    endpoint_tol = max(0.5, 0.04 * config.total_thickness)
-    line_tol = max(0.1, 0.008 * config.total_thickness)
+    endpoint_tol = max(
+        JUNCTION_ENDPOINT_TOL_MIN_M, JUNCTION_ENDPOINT_TOL_SLOTS * config.total_thickness
+    )
+    line_tol = max(JUNCTION_LINE_TOL_MIN_M, JUNCTION_LINE_TOL_SLOTS * config.total_thickness)
     for k_other in by_junc.get(edge_adj, ()):
         if k_other == k_adj:
             continue
@@ -811,8 +831,8 @@ def _fillet_preserves_bundle(
 def resolve_branch_crossings(graph, junc_curves, seg_geoms, config: LayoutConfig):
     """Adjust colliding sibling branch junctions so same-route branches diverge smoothly."""
     slot_width = config.total_thickness
-    endpoint_tol = max(0.5, 0.04 * slot_width)
-    min_chord = 0.08 * slot_width
+    endpoint_tol = max(JUNCTION_ENDPOINT_TOL_MIN_M, JUNCTION_ENDPOINT_TOL_SLOTS * slot_width)
+    min_chord = JUNCTION_MIN_CHORD_SLOTS * slot_width
     by_node_route, by_node, by_junc = index_junction_curves(junc_curves)
 
     filleted = set()

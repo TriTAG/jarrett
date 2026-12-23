@@ -7,6 +7,7 @@ import json
 import os
 import pickle
 import sys
+import tempfile
 import warnings
 from dataclasses import replace
 from pathlib import Path
@@ -22,6 +23,8 @@ from .config import (
     load_config,
 )
 from .corridors import (
+    DEFAULT_CONSISTENCY_PRIOR_WEIGHT,
+    DEFAULT_GEO_TIEBREAK_WEIGHT,
     LayoutConfig,
     OrderingPriors,
     build_fine_edge_routes,
@@ -378,8 +381,8 @@ def main(
     *,
     packager: TilePackager | None = None,
     cascade_direction: str = "fine_to_coarse",
-    w_consistency: float = 1.25,
-    w_geo: float = 0.5,
+    w_consistency: float = DEFAULT_CONSISTENCY_PRIOR_WEIGHT,
+    w_geo: float = DEFAULT_GEO_TIEBREAK_WEIGHT,
 ):
     """Run the GTFS -> multi-scale Road Topology -> SimpleMap PMTiles and/or GeoJSON pipeline."""
     args = parse_args(argv)
@@ -389,19 +392,26 @@ def main(
         print(f"Configuration error: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
 
-    if args.clean_cache:
-        removed = TopologyCache(cfg.cache.topology_dir).clean()
-        print(f"Removed {removed} cached topology file(s) from {cfg.cache.topology_dir}.")
-        if args.output is None and not args.full_run and not args.recompute_bands:
-            return
-
-    if cfg.output.pmtiles is None and cfg.output.geojson is None:
+    has_output = cfg.output.pmtiles is not None or cfg.output.geojson is not None
+    clean_only = (
+        args.clean_cache
+        and args.output is None
+        and not args.full_run
+        and not args.recompute_bands
+    )
+    if not clean_only and not has_output:
         print(
             "Configuration error: No output configured; pass --output <path>.pmtiles "
             "or <path>.geojson, or set [output].pmtiles / [output].geojson.",
             file=sys.stderr,
         )
         raise SystemExit(2)
+
+    if args.clean_cache:
+        removed = TopologyCache(cfg.cache.topology_dir).clean()
+        print(f"Removed {removed} cached topology file(s) from {cfg.cache.topology_dir}.")
+        if clean_only:
+            return
 
     want_pmtiles = cfg.output.pmtiles is not None
     want_geojson = cfg.output.geojson is not None
@@ -411,6 +421,10 @@ def main(
             "packaging all configured Zoom Bands into PMTiles.",
             file=sys.stderr,
         )
+
+    if not cfg.bands:
+        print("Configuration error: No Zoom Bands configured.", file=sys.stderr)
+        raise SystemExit(2)
 
     geojson_band_name = args.band if args.band is not None else cfg.bands[-1].name
     resolved_bands = (
@@ -442,7 +456,6 @@ def main(
     route_groups = ResolvedRouteGroups.from_metadata(cfg.route_groups, route_meta)
     for nesting_warning in route_groups.check_nesting_warnings(cfg.bands):
         warnings.warn(nesting_warning, UserWarning, stacklevel=2)
-        print(f"Warning: {nesting_warning}", file=sys.stderr)
 
     bb = get_stop_bounding_box(schedule)
     latitude = (bb[0] + bb[2]) / 2.0
@@ -457,6 +470,11 @@ def main(
         reverse=True,
     )
 
+    topo_target_bands = (
+        tuple(b.name for b in cascade_order)
+        if cascade_direction == "coarse_to_fine"
+        else tuple(rb.band.name for rb in layout_bands)
+    )
     fine_bt, band_bts = build_multiscale_topologies(
         cfg,
         route_groups=route_groups,
@@ -466,7 +484,7 @@ def main(
         roundabouts=roundabouts,
         latitude=latitude,
         cache_dir=cfg.cache.topology_dir,
-        target_bands=tuple(rb.band.name for rb in layout_bands),
+        target_bands=topo_target_bands,
         recompute_all=args.full_run,
         recompute_bands=args.recompute_bands,
     )
@@ -592,7 +610,7 @@ def main(
         )
         M.record_fine_orders(prior_fine_orders)
         if cascade_direction != "coarse_to_fine":
-            prev_band_survivors = getattr(M, "surviving_station_names", None)
+            prev_band_survivors = M.surviving_station_names
         if band.name in output_band_names:
             scenes_by_band[band.name] = M.build_scene()
 
@@ -632,8 +650,24 @@ def main(
     if want_geojson:
         geojson_path = Path(cfg.output.geojson)
         geojson_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(geojson_path, "w", encoding="utf-8") as fp:
-            json.dump(scenes_by_band[geojson_band_name].to_geojson(), fp)
+        payload = scenes_by_band[geojson_band_name].to_geojson()
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=geojson_path.parent,
+                prefix=f".{geojson_path.stem}.",
+                suffix=".tmp.geojson",
+                delete=False,
+            ) as fp:
+                tmp_path = Path(fp.name)
+                json.dump(payload, fp)
+            os.replace(tmp_path, geojson_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink()
 
 
 def _routes_in_paths(schedule, paths, allowed_routes) -> set[str]:
@@ -651,6 +685,9 @@ def _routes_in_paths(schedule, paths, allowed_routes) -> set[str]:
     return found
 
 
+_DEBUG_STROKE_OPACITY = 0.25
+
+
 def _write_debug_topology(debug_dir, G, paths, route_lines, utm) -> None:
     """Write normalized base topology and matched paths to *debug_dir* as GeoJSON/pickles."""
     os.makedirs(debug_dir, exist_ok=True)
@@ -663,7 +700,7 @@ def _write_debug_topology(debug_dir, G, paths, route_lines, utm) -> None:
             {
                 "type": "Feature",
                 "properties": {
-                    "stroke-opacity": 0.25,
+                    "stroke-opacity": _DEBUG_STROKE_OPACITY,
                     "stroke": "#F00" if G[u][v][i].get("terminal") else "#00F",
                 },
                 "geometry": {"type": "LineString", "coordinates": coord_list},

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Sequence
@@ -32,6 +33,14 @@ _STATION_BUS_RE = re.compile(DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN, re.IGNORECAS
 _STATION_PREFIX_RE = re.compile(r"^\s*UP\s+Express\s+", re.IGNORECASE)
 _RAIL_ONLY_SUFFIX_RE = re.compile(r"^\s*(?:[-–]\s*)?GO(?:/UP)?\s*$", re.IGNORECASE)
 _PAREN_SEGMENT_RE = re.compile(r"\(([^()]+)\)")
+# Fixed physical walking-transfer radius (metres) for connecting-route lookup and merge snapping.
+CONNECTING_ROUTE_RADIUS_M = 250.0
+# Sort sentinel placed after any valid GTFS stop_sequence.
+_UNKNOWN_STOP_SEQUENCE = sys.maxsize
+# Tie-break epsilon (metres) when snapping stations to nearest Road Topology edges.
+_STATION_ANCHOR_TIE_EPS = 1e-9
+# Decimal rounding precision to stabilize float interchange weights during ranking.
+_INTERCHANGE_WEIGHT_DECIMALS = 9
 
 
 def _compile_regex(
@@ -425,7 +434,9 @@ class StationCatalog:
                     )
                 )
             elif not st.from_station_routes:
-                conn = sorted(base_filtered.connecting_routes_for(st, max_dist=250.0))
+                conn = sorted(
+                    base_filtered.connecting_routes_for(st, max_dist=CONNECTING_ROUTE_RADIUS_M)
+                )
                 if conn:
                     kept_stations.append(
                         replace(
@@ -441,32 +452,36 @@ class StationCatalog:
 
         return replace(base_filtered, stations=tuple(kept_stations))
 
-    def connecting_routes_for(self, station: StationRecord, max_dist: float = 250.0) -> set[str]:
+    def connecting_routes_for(
+        self, station: StationRecord, max_dist: float = CONNECTING_ROUTE_RADIUS_M
+    ) -> set[str]:
         """Return all GTFS routes serving matching station or bus-terminal stops within *max_dist* metres."""
         found: set[str] = set()
-        key = canonical_station_key(station.name, self._dir_re)
-        for sx, sy, srts in self._stops_by_key.get(key, ()):
-            if math.hypot(sx - station.x, sy - station.y) <= max_dist:
-                found.update(srts)
-
-        station_key, _ = _strip_connecting_qualifiers(
-            station.name, self._dir_re, self._bus_re
-        )
-        if station_key and self._connecting_stops_by_key:
-            for sx, sy, srts, _ in self._connecting_stops_by_key.get(station_key, ()):
+        candidate_names = station.merged_names if station.merged_names else (station.name,)
+        for cand_name in candidate_names:
+            key = canonical_station_key(cand_name, self._dir_re)
+            for sx, sy, srts in self._stops_by_key.get(key, ()):
                 if math.hypot(sx - station.x, sy - station.y) <= max_dist:
                     found.update(srts)
 
-            # Match bus terminal stems that form a word-prefix of an extended station name
-            # (e.g. 'Brampton Bus Terminal' -> 'Brampton' for 'Brampton Innovation District GO').
-            words = station_key.split()
-            for count in range(1, len(words)):
-                prefix = " ".join(words[:count])
-                if len(prefix) < 4:
-                    continue
-                for sx, sy, srts, is_bus in self._connecting_stops_by_key.get(prefix, ()):
-                    if is_bus and math.hypot(sx - station.x, sy - station.y) <= max_dist:
+            station_key, _ = _strip_connecting_qualifiers(
+                cand_name, self._dir_re, self._bus_re
+            )
+            if station_key and self._connecting_stops_by_key:
+                for sx, sy, srts, _ in self._connecting_stops_by_key.get(station_key, ()):
+                    if math.hypot(sx - station.x, sy - station.y) <= max_dist:
                         found.update(srts)
+
+                # Match bus terminal stems that form a word-prefix of an extended station name
+                # (e.g. 'Brampton Bus Terminal' -> 'Brampton' for 'Brampton Innovation District GO').
+                words = station_key.split()
+                for count in range(1, len(words)):
+                    prefix = " ".join(words[:count])
+                    if len(prefix) < 4:
+                        continue
+                    for sx, sy, srts, is_bus in self._connecting_stops_by_key.get(prefix, ()):
+                        if is_bus and math.hypot(sx - station.x, sy - station.y) <= max_dist:
+                            found.update(srts)
         return found
 
 
@@ -550,15 +565,20 @@ def _is_opposite_direction_pair(
     return False
 
 
-def _gtfs_order_key(station: StationRecord, shared_routes: set[str]) -> tuple[int, str, str]:
+def _gtfs_order_key(
+    station: StationRecord,
+    shared_routes: set[str],
+    *,
+    allow_unrelated_fallback: bool = True,
+) -> tuple[int, str, str]:
     seq_vals = [
         station.stop_sequence_by_route[r]
         for r in shared_routes
         if r in station.stop_sequence_by_route
     ]
-    if not seq_vals and station.stop_sequence_by_route:
+    if allow_unrelated_fallback and not seq_vals and station.stop_sequence_by_route:
         seq_vals = list(station.stop_sequence_by_route.values())
-    seq = min(seq_vals) if seq_vals else 1_000_000_000
+    seq = min(seq_vals) if seq_vals else _UNKNOWN_STOP_SEQUENCE
     return (seq, station.name.lower(), station.stop_ids[0] if station.stop_ids else "")
 
 
@@ -586,7 +606,7 @@ def merge_couplet_stations(
     coarse_geoms = _canonical_edge_geoms(coarse_graph)
     prov_f2c = provenance.fine_to_coarse
     route_edges, edge_route_dirs = _build_fine_route_edge_dirs(fine_paths, schedule)
-    snap_tol = max(250.0, float(marker_len_m))
+    snap_tol = max(CONNECTING_ROUTE_RADIUS_M, float(marker_len_m))
 
     station_fine_edges: list[tuple[int, int, int] | None] = []
     for st in catalog.stations:
@@ -606,7 +626,7 @@ def merge_couplet_stations(
             if geom is None:
                 continue
             dist = float(geom.distance(pt))
-            if dist <= snap_tol and (best_fe is None or dist < best_fe[1] - 1e-9):
+            if dist <= snap_tol and (best_fe is None or dist < best_fe[1] - _STATION_ANCHOR_TIE_EPS):
                 best_fe = (fe, dist)
         station_fine_edges.append(None if best_fe is None else best_fe[0])
 
@@ -671,7 +691,11 @@ def merge_couplet_stations(
             continue
         members = [catalog.stations[idx] for idx in comp]
         shared_comp = set.intersection(*(set(m.station_routes) for m in members))
-        members.sort(key=lambda m: _gtfs_order_key(m, shared_comp))
+        members.sort(
+            key=lambda m: _gtfs_order_key(
+                m, shared_comp, allow_unrelated_fallback=bool(shared_comp)
+            )
+        )
         parts: list[str] = []
         for m in members:
             for part in (m.merged_names if m.merged_names else (m.name,)):
@@ -776,7 +800,7 @@ def _anchor_station_on_graph(
     for ce in sorted(edge_geoms):
         geom = edge_geoms[ce]
         dist = float(geom.distance(pt))
-        if best is None or dist < best[0] - 1e-9:
+        if best is None or dist < best[0] - _STATION_ANCHOR_TIE_EPS:
             s_u = float(geom.project(pt))
             s_v = max(0.0, float(geom.length) - s_u)
             best = (dist, ce, s_u, s_v)
@@ -835,7 +859,7 @@ def thin_stations(
             else frozenset(r for r in st.station_routes if r in allowed)
         )
         meeting_routes = set(drawn_station_routes) | catalog.connecting_routes_for(
-            st, max_dist=250.0
+            st, max_dist=CONNECTING_ROUTE_RADIUS_M
         )
         if allowed is not None:
             meeting_routes &= allowed
@@ -849,10 +873,10 @@ def thin_stations(
         ]
         if not seq_vals and st.stop_sequence_by_route:
             seq_vals = list(st.stop_sequence_by_route.values())
-        seq_key = min(seq_vals) if seq_vals else 1_000_000_000
+        seq_key = min(seq_vals) if seq_vals else _UNKNOWN_STOP_SEQUENCE
         rank_key = (
             0 if is_hub else 1,
-            -round(interchange_weight, 9),
+            -round(interchange_weight, _INTERCHANGE_WEIGHT_DECIMALS),
             0 if st.is_terminus else 1,
             seq_key,
             st.name.lower(),

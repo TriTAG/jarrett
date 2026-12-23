@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numbers
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -132,9 +133,9 @@ def _route_identifiers(route_id: str, info: Mapping[str, object]) -> tuple[str, 
 
 def _route_type_int(info: Mapping[str, object]) -> int | None:
     route_type = info.get("route_type")
-    if isinstance(route_type, bool) or not isinstance(route_type, int):
+    if isinstance(route_type, bool) or not isinstance(route_type, numbers.Integral):
         return None
-    return route_type
+    return int(route_type)
 
 
 def _match_routes(

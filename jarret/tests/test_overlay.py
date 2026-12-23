@@ -362,3 +362,26 @@ def test_overlay_skips_label_layer_when_band_labels_is_none():
     assert urban["paint"]["text-color"] == "#0f172a"
     assert urban["paint"]["text-halo-color"] == "#fefefe"
     assert urban["paint"]["text-halo-width"] == 2.0
+
+
+def test_overlay_single_zoom_band_omits_degenerate_text_size_interpolate():
+    from ..config import BandConfig, JarrettConfig
+
+    cfg = JarrettConfig(
+        bands=(
+            BandConfig(
+                name="single",
+                min_zoom=14,
+                max_zoom=14,
+                reference_zoom=14.0,
+                labels="all",
+                shields="all",
+            ),
+        )
+    )
+    spec = build_overlay_spec(cfg, [cfg.resolve_band(b) for b in cfg.bands], [], None)
+    by_id = {layer["id"]: layer for layer in spec["layers"]["over_labels"]}
+    shield_size = by_id["jarrett-shields-single"]["layout"]["text-size"]
+    label_size = by_id["jarrett-labels-single"]["layout"]["text-size"]
+    assert isinstance(shield_size, float)
+    assert label_size[0] == "case"

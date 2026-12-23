@@ -509,3 +509,90 @@ def test_audit_flags_missing_shield_and_label_metadata():
     assert report["anomalies"][1]["reasons"] == ("invalid_shield_metadata(label)",)
     assert report["anomalies"][2]["reasons"] == ("invalid_label_metadata(name)",)
 
+
+def test_audit_shrinks_thresholds_below_z14_and_caps_unshifted_interline_distance():
+    from shapely.geometry import Point
+
+    from ..audit import MAX_UNSHIFTED_INTERLINE_DIST_M, REFERENCE_PIXEL_SIZE_M
+    from ..util import utm_projector_for_lon
+
+    utm = utm_projector_for_lon(-80.49)
+
+    def _ll(pts):
+        return [list(utm(x, y, inverse=True)) for x, y in pts]
+
+    # 1. Finer-than-z14 (0.5x): 90 m junction & 12 m tortuous bend (chord 6 m, path 12 m)
+    # are below z14 thresholds (150 m, 20 m) but exceed z15 thresholds (75 m, 10 m).
+    junc_90m = {
+        "type": "Feature",
+        "properties": {"route": "1", "junction": True, "angles": ""},
+        "geometry": {
+            "type": "LineString",
+            "coordinates": _ll([(541000.0, 4810000.0), (541090.0, 4810000.0)]),
+        },
+    }
+    tortuous_12m = {
+        "type": "Feature",
+        "properties": {"route": "1", "junction": True, "angles": "x"},
+        "geometry": {
+            "type": "LineString",
+            "coordinates": _ll(
+                [(541200.0, 4810000.0), (541203.0, 4810005.0), (541206.0, 4810000.0)]
+            ),
+        },
+    }
+    z14_report = audit_geojson_data(
+        {
+            "type": "FeatureCollection",
+            "jarrett": {"version": 1, "band": "urban", "reference_zoom": 14.0, "pixel_size": REFERENCE_PIXEL_SIZE_M},
+            "features": [junc_90m, tortuous_12m],
+        }
+    )
+    assert z14_report["scale"] == 1.0
+    assert z14_report["counts"]["long_junction"] == 0
+    assert z14_report["counts"]["tortuous"] == 0
+
+    z15_report = audit_geojson_data(
+        {
+            "type": "FeatureCollection",
+            "jarrett": {"version": 1, "band": "detail", "reference_zoom": 15.0, "pixel_size": REFERENCE_PIXEL_SIZE_M * 0.5},
+            "features": [junc_90m, tortuous_12m],
+        }
+    )
+    assert abs(z15_report["scale"] - 0.5) < 1e-4
+    assert z15_report["counts"]["long_junction"] == 1
+    assert z15_report["counts"]["tortuous"] == 1
+
+    # 2. Coarse band (z8, px=222 m/px): interline 600 m away exceeds 500 m cap -> not flagged.
+    st_poly = Point(544000.0, 4810000.0).buffer(10.0)
+    st_feat = {
+        "type": "Feature",
+        "properties": {"station": True, "name": "Far Hub", "routes": ["3"]},
+        "geometry": {"type": "Polygon", "coordinates": [_ll(list(st_poly.exterior.coords))]},
+    }
+    dist_m = MAX_UNSHIFTED_INTERLINE_DIST_M + 100.0
+    il_a = {
+        "type": "Feature",
+        "properties": {"route": "3", "junction": True, "angles": "bezier", "interline": "3<->4"},
+        "geometry": {
+            "type": "LineString",
+            "coordinates": _ll([(544000.0, 4810000.0 + dist_m), (544000.0, 4810005.0 + dist_m)]),
+        },
+    }
+    il_b = {
+        "type": "Feature",
+        "properties": {"route": "4", "junction": True, "angles": "bezier", "interline": "3<->4"},
+        "geometry": {
+            "type": "LineString",
+            "coordinates": _ll([(544000.0, 4810005.0 + dist_m), (544000.0, 4810010.0 + dist_m)]),
+        },
+    }
+    coarse_report = audit_geojson_data(
+        {
+            "type": "FeatureCollection",
+            "jarrett": {"version": 1, "band": "regional", "reference_zoom": 8.0, "pixel_size": 222.0},
+            "features": [st_feat, il_a, il_b],
+        }
+    )
+    assert coarse_report["counts"]["unshifted_station_interline"] == 0
+

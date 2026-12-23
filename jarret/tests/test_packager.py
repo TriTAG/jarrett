@@ -6,6 +6,7 @@ import gzip
 import json
 import shutil
 import struct
+import sys
 from pathlib import Path
 
 import pyproj
@@ -19,6 +20,7 @@ from ..packager import (
     BandArtifact,
     FakePackager,
     TippecanoePackager,
+    _default_run_command,
     build_band_metadata,
     compute_band_tile_zooms,
     inject_pmtiles_metadata,
@@ -484,3 +486,26 @@ def test_tippecanoe_packager_integration_builds_valid_pmtiles_v3(tmp_path):
     layer_ids = {layer["id"] for layer in parsed_meta["vector_layers"]}
     assert layer_ids == {"routes", "stations", "shields", "labels"}
     assert parsed_meta["jarrett"] == meta.to_metadata_dict()
+
+
+def test_compute_band_tile_zooms_rejects_max_tile_zoom_below_bands():
+    bands = (
+        BandConfig(name="city", min_zoom=10, max_zoom=14, reference_zoom=12.0),
+        BandConfig(name="urban", min_zoom=13, max_zoom=17, reference_zoom=14.0),
+    )
+    with pytest.raises(ValueError, match="highest band min_zoom"):
+        compute_band_tile_zooms(bands, max_tile_zoom=12)
+
+    non_contiguous = (
+        BandConfig(name="wide", min_zoom=8, max_zoom=16, reference_zoom=10.0),
+        BandConfig(name="top", min_zoom=13, max_zoom=17, reference_zoom=14.0),
+    )
+    with pytest.raises(ValueError, match="tile_max_zoom"):
+        compute_band_tile_zooms(non_contiguous, max_tile_zoom=14)
+
+
+def test_default_run_command_raises_runtime_error_with_stderr():
+    with pytest.raises(RuntimeError, match=r"exit code 3.*boom"):
+        _default_run_command(
+            [sys.executable, "-c", "import sys; sys.stderr.write('boom\\n'); sys.exit(3)"]
+        )

@@ -1,6 +1,7 @@
 # Agent Guidelines
 
 - Work in small atomic commits.
+- Avoid raw numeric literals in equations unless they are `0` or (for incrementing/decrementing) `1`; extract descriptively named constants and document their role and origin.
 
 ## Updating `test.geojson`
 

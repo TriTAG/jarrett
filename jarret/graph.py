@@ -1,4 +1,5 @@
 import copy
+import logging
 import math
 from collections.abc import Collection
 from itertools import combinations, cycle
@@ -9,6 +10,8 @@ import pandas as pd
 
 from .gtfs import get_trip_start_times, resolve_route_ids
 from .util import edgeKey, firstNode, fullEdge, getDirection
+
+logger = logging.getLogger(__name__)
 
 
 def interline_key(nodeA, rA, nodeB, rB):
@@ -234,11 +237,6 @@ class TransitGraph():
         for trip in self.schedule.trips.itertuples(index=False):
             if pd.isna(trip.block_id) or str(trip.block_id).strip() == '':
                 continue
-            if self.allowed_routes is not None and str(trip.route_id) not in self.allowed_routes:
-                continue
-            shape_id = None if pd.isna(trip.shape_id) else str(trip.shape_id)
-            if not shape_id or shape_id not in paths or not paths[shape_id]:
-                continue
             blocks.setdefault(str(trip.block_id), []).append(trip)
 
         trans_locs = {}
@@ -249,7 +247,17 @@ class TransitGraph():
                 r1, r2 = str(t1.route_id), str(t2.route_id)
                 if r1 == r2:
                     continue
-                p1, p2 = paths[str(t1.shape_id)], paths[str(t2.shape_id)]
+                if self.allowed_routes is not None and (
+                    r1 not in self.allowed_routes or r2 not in self.allowed_routes
+                ):
+                    continue
+                s1 = None if pd.isna(t1.shape_id) else str(t1.shape_id)
+                s2 = None if pd.isna(t2.shape_id) else str(t2.shape_id)
+                if not s1 or not s2 or s1 not in paths or s2 not in paths:
+                    continue
+                p1, p2 = paths[s1], paths[s2]
+                if not p1 or not p2:
+                    continue
                 v, x = p1[-1][1], p2[0][0]
                 if v not in pos or x not in pos:
                     continue
@@ -484,11 +492,25 @@ class TransitGraph():
         for ref_a, ref_b in manual_interlines:
             ids_a = resolve_route_ids(self.schedule, [ref_a])
             ids_b = resolve_route_ids(self.schedule, [ref_b])
+            if not ids_a or not ids_b:
+                missing = [ref for ref, ids in ((ref_a, ids_a), (ref_b, ids_b)) if not ids]
+                logger.warning(
+                    "Manual interline (%r, %r) did not match route(s) %s in schedule",
+                    ref_a,
+                    ref_b,
+                    missing,
+                )
+                continue
             for ra in ids_a:
                 for rb in ids_b:
                     if self.allowed_routes is not None and (
                         ra not in self.allowed_routes or rb not in self.allowed_routes
                     ):
+                        logger.debug(
+                            "Skipping manual interline (%s, %s) due to band route filter",
+                            ra,
+                            rb,
+                        )
                         continue
                     if ra != rb:
                         pair = (ra, rb) if ra < rb else (rb, ra)
@@ -528,24 +550,27 @@ class TransitGraph():
         for trip in self.schedule.trips.itertuples(index=False):
             if pd.isna(trip.block_id) or str(trip.block_id).strip() == '':
                 continue
-            if self.allowed_routes is not None and str(trip.route_id) not in self.allowed_routes:
-                continue
-            shape_id = None if pd.isna(trip.shape_id) else str(trip.shape_id)
-            if not shape_id or shape_id not in paths:
-                continue
             bid = str(trip.block_id)
             blocks.setdefault(bid, []).append(trip)
         for bid, trips in blocks.items():
             trips = sorted(trips, key=lambda t: start_times.get(str(t.trip_id), 0.0))
             for t1, t2 in zip(trips[:-1], trips[1:]):
-                p1 = paths[str(t1.shape_id)]
-                p2 = paths[str(t2.shape_id)]
+                r1 = str(t1.route_id)
+                r2 = str(t2.route_id)
+                if self.allowed_routes is not None and (
+                    r1 not in self.allowed_routes or r2 not in self.allowed_routes
+                ):
+                    continue
+                s1 = None if pd.isna(t1.shape_id) else str(t1.shape_id)
+                s2 = None if pd.isna(t2.shape_id) else str(t2.shape_id)
+                if not s1 or not s2 or s1 not in paths or s2 not in paths:
+                    continue
+                p1 = paths[s1]
+                p2 = paths[s2]
                 if not p1 or not p2:
                     continue
                 u, v, i = p1[-1]
                 x, y, j = p2[0]
-                r1 = str(t1.route_id)
-                r2 = str(t2.route_id)
                 if (r1 == r2 and v == x and
                    (u, v, i) != (x, y, j) and u != y):
                     A = edgeKey(u, v, i)

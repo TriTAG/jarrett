@@ -10,6 +10,7 @@ from pathlib import Path
 from .config import BandConfig, JarrettConfig, OverlayConfig, ResolvedBandConfig
 from .packager import build_band_metadata
 
+# 1/sqrt(2) unit diagonal component so diagonal anchor offsets match cardinal distance.
 _DIAG = 0.70710678
 _ANCHOR_ORDERS: dict[str, tuple[str, ...]] = {
     # EW corridor routes run left-right; pill spans N-S so N/S ("bottom"/"top") clear Route Strokes first.
@@ -22,6 +23,7 @@ _ANCHOR_ORDERS: dict[str, tuple[str, ...]] = {
     "nw": ("bottom-left", "top-right", "bottom", "top", "left", "right", "bottom-right", "top-left"),
     "circle": ("bottom", "top", "left", "right", "bottom-left", "bottom-right", "top-left", "top-right"),
 }
+# Discrete clearance_px buckets (min, representative_px) feeding MapLibre step() anchor offsets.
 _CLEARANCE_BUCKETS: tuple[tuple[float | None, float], ...] = (
     (None, 12.0),
     (12.0, 18.0),
@@ -30,8 +32,15 @@ _CLEARANCE_BUCKETS: tuple[tuple[float | None, float], ...] = (
     (36.0, 48.0),
     (48.0, 60.0),
 )
+# Clamp anchor offsets in ems so labels stay clear of markers without drifting too far away.
 _MIN_OFFSET_EM = 0.8
 _MAX_OFFSET_EM = 6.0
+# Provisional min-zoom text-size ramp factors and label typography spacing defaults.
+_SHIELD_MIN_ZOOM_FONT_SCALE = 0.85
+_LABEL_MIN_ZOOM_FONT_SCALE = 0.9
+_LABEL_PADDING_PX = 2.0
+_LABEL_HALO_BLUR_PX = 0.5
+_SIZE_DECIMALS = 2
 
 BASEMAP_URLS: dict[str, str] = {
     "positron": "https://tiles.openfreemap.org/styles/positron",
@@ -298,15 +307,19 @@ def _build_band_layers(
                             "icon-padding": padding,
                             "text-field": ["get", "label"],
                             "text-font": ["Noto Sans Bold"],
-                            "text-size": [
-                                "interpolate",
-                                ["linear"],
-                                ["zoom"],
-                                int(band.min_zoom),
-                                round(font_size * 0.85, 2),
-                                int(band.max_zoom),
-                                font_size,
-                            ],
+                            "text-size": (
+                                [
+                                    "interpolate",
+                                    ["linear"],
+                                    ["zoom"],
+                                    int(band.min_zoom),
+                                    round(font_size * _SHIELD_MIN_ZOOM_FONT_SCALE, _SIZE_DECIMALS),
+                                    int(band.max_zoom),
+                                    font_size,
+                                ]
+                                if int(band.min_zoom) < int(band.max_zoom)
+                                else font_size
+                            ),
                             "text-rotation-alignment": "viewport",
                             "text-pitch-alignment": "viewport",
                             "text-allow-overlap": False,
@@ -349,25 +362,34 @@ def _build_band_layers(
                                 ["literal", ["Noto Sans Bold"]],
                                 ["literal", ["Noto Sans Regular"]],
                             ],
-                            "text-size": [
-                                "interpolate",
-                                ["linear"],
-                                ["zoom"],
-                                int(band.min_zoom),
+                            "text-size": (
                                 [
+                                    "interpolate",
+                                    ["linear"],
+                                    ["zoom"],
+                                    int(band.min_zoom),
+                                    [
+                                        "case",
+                                        ["==", ["get", "is_hub"], True],
+                                        round(hub_font_size * _LABEL_MIN_ZOOM_FONT_SCALE, _SIZE_DECIMALS),
+                                        round(font_size * _LABEL_MIN_ZOOM_FONT_SCALE, _SIZE_DECIMALS),
+                                    ],
+                                    int(band.max_zoom),
+                                    [
+                                        "case",
+                                        ["==", ["get", "is_hub"], True],
+                                        round(hub_font_size, _SIZE_DECIMALS),
+                                        round(font_size, _SIZE_DECIMALS),
+                                    ],
+                                ]
+                                if int(band.min_zoom) < int(band.max_zoom)
+                                else [
                                     "case",
                                     ["==", ["get", "is_hub"], True],
-                                    round(hub_font_size * 0.9, 2),
-                                    round(font_size * 0.9, 2),
-                                ],
-                                int(band.max_zoom),
-                                [
-                                    "case",
-                                    ["==", ["get", "is_hub"], True],
-                                    round(hub_font_size, 2),
-                                    round(font_size, 2),
-                                ],
-                            ],
+                                    round(hub_font_size, _SIZE_DECIMALS),
+                                    round(font_size, _SIZE_DECIMALS),
+                                ]
+                            ),
                             "text-max-width": float(label_style.max_width),
                             "text-justify": "auto",
                             "text-variable-anchor-offset": build_label_anchor_offset_expression(
@@ -378,13 +400,13 @@ def _build_band_layers(
                             ),
                             "text-allow-overlap": False,
                             "text-ignore-placement": False,
-                            "text-padding": 2.0,
+                            "text-padding": _LABEL_PADDING_PX,
                         },
                         "paint": {
                             "text-color": label_style.text_color,
                             "text-halo-color": label_style.halo_color,
                             "text-halo-width": float(label_style.halo_width),
-                            "text-halo-blur": 0.5,
+                            "text-halo-blur": _LABEL_HALO_BLUR_PX,
                         },
                         "metadata": {"jarrett:kind": "labels", "jarrett:band": band.name},
                     },

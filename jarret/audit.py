@@ -15,8 +15,31 @@ from shapely.geometry import LineString, Point, Polygon
 from .corridors import pixel_size_for_zoom
 from .util import utm_projector_for_lon
 
-REFERENCE_PIXEL_SIZE_M = 3.47
 DEFAULT_REFERENCE_ZOOM = 14.0
+REFERENCE_LAT = 43.45  # GRT calibration baseline
+REFERENCE_PIXEL_SIZE_M = pixel_size_for_zoom(REFERENCE_LAT, DEFAULT_REFERENCE_ZOOM)
+# Mirrors scene.MAX_STATION_REACH_M without pulling heavy layout imports into jarrett-audit.
+MAX_UNSHIFTED_INTERLINE_DIST_M = 500.0
+
+# Audit thresholds at the GRT z_ML=14 baseline (metres), scaled proportionally by px / REFERENCE_PIXEL_SIZE_M.
+# Minimum vertex step and maximum circumradius considered when estimating junction arc radii.
+AUDIT_MIN_STEP_M = 0.2
+AUDIT_MIN_STEP_FLOOR_M = 0.05
+AUDIT_MAX_ARC_RADIUS_M = 500.0
+# Anomaly detection length/distance thresholds (see docs/design/multi-zoom-transit-map.md §5A).
+AUDIT_LONG_JUNCTION_M = 150.0
+AUDIT_Y_RADIUS_MIN_LARGE_M = 25.0
+AUDIT_UNSHIFTED_INTERLINE_DIST_M = 120.0
+AUDIT_CLUSTER_RADIUS_M = 150.0
+AUDIT_MIN_SELF_INTERSECT_M = 5.0
+AUDIT_MIN_ZERO_CHORD_PATH_M = 0.5
+AUDIT_MIN_CHORD_M = 2.0
+AUDIT_MIN_TORTUOUS_PATH_M = 20.0
+AUDIT_MIN_SHARP_BEND_M = 5.0
+# Endpoint matching and deduplication tolerances for detecting unshifted interline handoffs.
+AUDIT_HANDOFF_MATCH_TOL_M = 1.5
+AUDIT_HANDOFF_MATCH_FLOOR_M = 0.5
+AUDIT_HANDOFF_DEDUP_TOL_M = 5.0
 
 
 @dataclass(frozen=True)
@@ -114,8 +137,8 @@ def _estimate_arc_radius(
     """Return median Menger circumradius of uniform-step arc vertices, or None if straight."""
     if len(pts) < 4:
         return None
-    min_step = 0.2 * scale
-    max_radius = 500.0 * scale
+    min_step = max(AUDIT_MIN_STEP_FLOOR_M, AUDIT_MIN_STEP_M * scale)
+    max_radius = AUDIT_MAX_ARC_RADIUS_M * scale
     radii: list[float] = []
     for p0, p1, p2 in zip(pts[:-2], pts[1:-1], pts[2:]):
         ab = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
@@ -244,11 +267,11 @@ def audit_geojson_data(
     ]
     meta_anomalies, meta_counts = _audit_overlay_metadata(features)
     if not line_features:
-        px = _resolve_pixel_size(geojson, 43.45, pixel_size, reference_zoom)
+        px = _resolve_pixel_size(geojson, REFERENCE_LAT, pixel_size, reference_zoom)
         return {
             "total_features": len(features),
             "pixel_size": round(px, 4),
-            "scale": round(max(1.0, px / REFERENCE_PIXEL_SIZE_M), 4),
+            "scale": round(px / REFERENCE_PIXEL_SIZE_M, 4),
             "counts": meta_counts,
             "severe_count": 0,
             "anomalies": [asdict(a) for a in meta_anomalies],
@@ -257,22 +280,30 @@ def audit_geojson_data(
 
     sample_lon, sample_lat = line_features[0][1]["geometry"]["coordinates"][0][:2]
     px = _resolve_pixel_size(geojson, sample_lat, pixel_size, reference_zoom)
-    scale = max(1.0, px / REFERENCE_PIXEL_SIZE_M)
-    eff_long_junction_m = 150.0 * scale if long_junction_m is None else long_junction_m
+    scale = px / REFERENCE_PIXEL_SIZE_M
+    eff_long_junction_m = (
+        AUDIT_LONG_JUNCTION_M * scale if long_junction_m is None else long_junction_m
+    )
     eff_y_radius_min_large_m = (
-        25.0 * scale if y_radius_min_large_m is None else y_radius_min_large_m
+        AUDIT_Y_RADIUS_MIN_LARGE_M * scale
+        if y_radius_min_large_m is None
+        else y_radius_min_large_m
     )
     eff_unshifted_interline_dist_m = (
-        120.0 * scale if unshifted_interline_dist_m is None else unshifted_interline_dist_m
+        min(AUDIT_UNSHIFTED_INTERLINE_DIST_M * scale, MAX_UNSHIFTED_INTERLINE_DIST_M)
+        if unshifted_interline_dist_m is None
+        else unshifted_interline_dist_m
     )
-    eff_cluster_radius_m = 150.0 * scale if cluster_radius_m is None else cluster_radius_m
-    min_self_intersect_m = 5.0 * scale
-    min_zero_chord_path_m = 0.5 * scale
-    min_chord_m = 2.0 * scale
-    min_tortuous_path_m = 20.0 * scale
-    min_sharp_bend_m = 5.0 * scale
-    handoff_match_tol_m = 1.5 * scale
-    handoff_dedup_tol_m = 5.0 * scale
+    eff_cluster_radius_m = (
+        AUDIT_CLUSTER_RADIUS_M * scale if cluster_radius_m is None else cluster_radius_m
+    )
+    min_self_intersect_m = AUDIT_MIN_SELF_INTERSECT_M * scale
+    min_zero_chord_path_m = AUDIT_MIN_ZERO_CHORD_PATH_M * scale
+    min_chord_m = AUDIT_MIN_CHORD_M * scale
+    min_tortuous_path_m = AUDIT_MIN_TORTUOUS_PATH_M * scale
+    min_sharp_bend_m = AUDIT_MIN_SHARP_BEND_M * scale
+    handoff_match_tol_m = max(AUDIT_HANDOFF_MATCH_FLOOR_M, AUDIT_HANDOFF_MATCH_TOL_M * scale)
+    handoff_dedup_tol_m = AUDIT_HANDOFF_DEDUP_TOL_M * scale
 
     utm = utm_projector_for_lon(sample_lon)
 

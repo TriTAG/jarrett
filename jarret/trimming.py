@@ -24,6 +24,31 @@ from .junctions import (
 )
 from .util import firstNode, fullEdge, getDirection, intersection
 
+# Trimming and collapse tolerances expressed in pixels or multiples of one Route Slot
+# (config.total_thickness = (thickness + spacing) * pixel_size).
+# Multipliers preserve legacy GRT z_ML=14 behaviour (px ≈ 3.47 m/px, S ≈ 13.87 m).
+# Douglas-Peucker simplification tolerance applied when slicing trimmed edges (~1 m at z14).
+TRIM_SIMPLIFY_PX = 0.3
+TRIM_SIMPLIFY_MIN_M = 0.5
+# Minimum overshoot or gap-improvement delta considered significant (~0.5 m at z14).
+TRIM_FINE_TOL_SLOTS = 0.04
+# Absolute floor on endpoint-coincidence tolerance during crossing checks.
+TRIM_ENDPOINT_TOL_MIN_M = 0.5
+# Minimum meaningful trim/extra-radius increment and forward tangent probe step (~1 m at z14).
+TRIM_STEP_TOL_SLOTS = 0.08
+# Minimum kept edge remnant and reversal check distance (~2 m at z14).
+TRIM_MIN_KEEP_SLOTS = 0.15
+# Safety margin left on an edge so iterative trims do not collapse it completely (~5 m at z14).
+TRIM_REMNANT_MARGIN_SLOTS = 0.35
+# Floor on branch trim clearance and minimum leg length kept when widening corners (~15 m at z14).
+TRIM_BRANCH_CLEARANCE_SLOTS = 1.1
+# Minimum leg length kept when balancing T-stub corner radii (~20 m at z14).
+TRIM_T_STUB_KEEP_SLOTS = 1.5
+# Floor on max overshoot trim and T-stub extra radius (~50 m at z14).
+TRIM_MAX_OVERSHOOT_SLOTS = 3.6
+# Floor on max extra corner radius in resolve_pinched_corners (~120 m at z14).
+TRIM_MAX_EXTRA_RADIUS_SLOTS = 8.5
+
 
 def slice_edge_geom(geom, trim_start, trim_end, *, simplify_tol: float = 1.0):
     """Return *geom* trimmed by *trim_start* at its start and *trim_end* at its end."""
@@ -46,7 +71,7 @@ def slice_edge_geom(geom, trim_start, trim_end, *, simplify_tol: float = 1.0):
 
 def _trimmed_offset_snapshot(graph, config: LayoutConfig, *, collect_segs=False, only_edges=None):
     """Compute provisional trimmed offset endpoints/directions (and optionally segments)."""
-    simplify_tol = max(0.5, 0.3 * config.pixel_size)
+    simplify_tol = max(TRIM_SIMPLIFY_MIN_M, TRIM_SIMPLIFY_PX * config.pixel_size)
     seg_geoms = {} if collect_segs else None
     node_points = {}
     node_dirs = {}
@@ -358,8 +383,8 @@ def _is_short_s_curve_bridge(graph, A, B, current_edge, trimA, trimB, config: La
 def run_trim_collapses(graph, config: LayoutConfig):
     """Iteratively trim and collapse edges whose combined endpoint trims exceed length."""
     slot_w = config.total_thickness
-    min_keep_cap = 0.15 * slot_w
-    remnant_tol = 0.35 * slot_w
+    min_keep_cap = TRIM_MIN_KEEP_SLOTS * slot_w
+    remnant_tol = TRIM_REMNANT_MARGIN_SLOTS * slot_w
     while True:
         to_kill = []
         for edge in graph.edges:
@@ -404,8 +429,8 @@ def run_trim_collapses(graph, config: LayoutConfig):
 def resolve_reversal_trims(graph, config: LayoutConfig):
     """Synchronize trims on surviving junctions whose endpoints still double back."""
     slot_w = config.total_thickness
-    min_dist = 0.15 * slot_w
-    rem_margin = 0.35 * slot_w
+    min_dist = TRIM_MIN_KEEP_SLOTS * slot_w
+    rem_margin = TRIM_REMNANT_MARGIN_SLOTS * slot_w
     for _ in range(8):
         to_kill = []
         fixes = 0
@@ -485,10 +510,10 @@ def _mid_curve_pinch_extra_trim(
 ):
     """Return extra trim on *o_bez* to pull a mid-curve fallback pinch away from *other_ls*."""
     slot_w = config.total_thickness
-    endpoint_tol = max(0.5, 0.04 * slot_w)
-    min_step = 0.15 * slot_w
-    unit_step = 0.08 * slot_w
-    fine_tol = 0.04 * slot_w
+    endpoint_tol = max(TRIM_ENDPOINT_TOL_MIN_M, TRIM_FINE_TOL_SLOTS * slot_w)
+    min_step = TRIM_MIN_KEEP_SLOTS * slot_w
+    unit_step = TRIM_STEP_TOL_SLOTS * slot_w
+    fine_tol = TRIM_FINE_TOL_SLOTS * slot_w
     max_allowed = min(s_ls.length * 0.4, max(target_sep * 4.0, config.min_radius * 2.5))
     if max_allowed < min_step:
         return 0.0
@@ -557,8 +582,8 @@ def _mid_curve_pinch_extra_trim(
 def resolve_mid_curve_pinches(graph, config: LayoutConfig):
     """Trim the far arm of a fallback curve when its mid-span pinches a non-crossing sibling."""
     slot_w = config.total_thickness
-    fine_tol = 0.04 * slot_w
-    rem_margin = 0.35 * slot_w
+    fine_tol = TRIM_FINE_TOL_SLOTS * slot_w
+    rem_margin = TRIM_REMNANT_MARGIN_SLOTS * slot_w
     for _ in range(2):
         node_points, node_dirs, seg_geoms = _trimmed_offset_snapshot(
             graph, config, collect_segs=True
@@ -660,9 +685,9 @@ def resolve_mid_curve_pinches(graph, config: LayoutConfig):
 def resolve_branch_clearances(graph, config: LayoutConfig):
     """Trim branch endpoints whose offset segment is crossed or pinched by a sibling junction."""
     slot_w = config.total_thickness
-    endpoint_tol = max(0.5, 0.04 * slot_w)
-    clearance_floor = 1.1 * slot_w
-    rem_margin = 0.35 * slot_w
+    endpoint_tol = max(TRIM_ENDPOINT_TOL_MIN_M, TRIM_FINE_TOL_SLOTS * slot_w)
+    clearance_floor = TRIM_BRANCH_CLEARANCE_SLOTS * slot_w
+    rem_margin = TRIM_REMNANT_MARGIN_SLOTS * slot_w
     for _ in range(2):
         node_points, node_dirs, seg_geoms = _trimmed_offset_snapshot(
             graph, config, collect_segs=True
@@ -777,10 +802,10 @@ def resolve_branch_clearances(graph, config: LayoutConfig):
 def resolve_pinched_corners(graph, config: LayoutConfig):
     """Widen the smaller-bundle turning corner when opposite turns collide or pinch a middle route."""
     slot_w = config.total_thickness
-    fine_tol = 0.04 * slot_w
-    step_tol = 0.08 * slot_w
-    keep_floor = 1.1 * slot_w
-    extra_r_floor = 8.5 * slot_w
+    fine_tol = TRIM_FINE_TOL_SLOTS * slot_w
+    step_tol = TRIM_STEP_TOL_SLOTS * slot_w
+    keep_floor = TRIM_BRANCH_CLEARANCE_SLOTS * slot_w
+    extra_r_floor = TRIM_MAX_EXTRA_RADIUS_SLOTS * slot_w
 
     def _widen_corner(candidates, k_a, k_b, cur_gap, deficit, node_dirs):
         local_edges = {
@@ -1034,10 +1059,10 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
 def resolve_corner_overshoots(graph, config: LayoutConfig):
     """Increase trims when post-trim simplification sharpens a corner and causes inner routes to overshoot."""
     slot_w = config.total_thickness
-    fine_tol = 0.04 * slot_w
-    step_tol = 0.08 * slot_w
-    rem_margin = 0.35 * slot_w
-    max_overshoot = max(3.6 * slot_w, 2.0 * config.min_radius)
+    fine_tol = TRIM_FINE_TOL_SLOTS * slot_w
+    step_tol = TRIM_STEP_TOL_SLOTS * slot_w
+    rem_margin = TRIM_REMNANT_MARGIN_SLOTS * slot_w
+    max_overshoot = max(TRIM_MAX_OVERSHOOT_SLOTS * slot_w, 2.0 * config.min_radius)
     for _ in range(4):
         node_points, node_dirs, _ = _trimmed_offset_snapshot(graph, config)
         extra_trims = {}
@@ -1165,9 +1190,9 @@ def balance_t_stub_radii(graph, config: LayoutConfig):
             else (j_end, small_leg)
         )
         slot_w = config.total_thickness
-        step_tol = 0.08 * slot_w
+        step_tol = TRIM_STEP_TOL_SLOTS * slot_w
         cur_extra_r = graph.edges[junc_edge].get("extra_radius", 0.0)
-        max_extra_r = max(3.6 * slot_w, 2.0 * config.min_radius)
+        max_extra_r = max(TRIM_MAX_OVERSHOOT_SLOTS * slot_w, 2.0 * config.min_radius)
         target_extra_r = min(max_extra_r, max(cur_extra_r, 0.7 * width_diff))
         if target_extra_r <= cur_extra_r + step_tol:
             continue
@@ -1182,7 +1207,9 @@ def balance_t_stub_radii(graph, config: LayoutConfig):
             fe_w = fullEdge(w)
             other_end = fe_w[1] if w == fe_w[0] else fe_w[0]
             g_len = graph.edges[fe_w]["geom"].length
-            max_trim = g_len - graph.nodes[other_end]["trim"] - max(1.5 * slot_w, g_len * 0.15)
+            max_trim = (
+                g_len - graph.nodes[other_end]["trim"] - max(TRIM_T_STUB_KEEP_SLOTS * slot_w, g_len * 0.15)
+            )
             req = _required_corner_trim(
                 graph, w, opp, junc_edge, config.min_radius + target_extra_r
             )
@@ -1216,7 +1243,7 @@ def trim_and_collapse_edges(graph, config: LayoutConfig):
     resolve_mid_curve_pinches(graph, config)
     balance_t_stub_radii(graph, config)
 
-    simplify_tol = max(0.5, 0.3 * config.pixel_size)
+    simplify_tol = max(TRIM_SIMPLIFY_MIN_M, TRIM_SIMPLIFY_PX * config.pixel_size)
     for edge in graph.edges:
         if not graph.edges[edge]["junction"]:
             A, B = fullEdge(edge[0])

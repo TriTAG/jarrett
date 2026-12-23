@@ -46,9 +46,27 @@ class EdgeLineage:
         mapping: Mapping[CanonicalEdge, Sequence[tuple[CanonicalEdge, int]]] | None = None,
     ) -> None:
         self._mapping: dict[CanonicalEdge, tuple[tuple[CanonicalEdge, int], ...]] = {}
+        self._reverse: dict[CanonicalEdge, set[CanonicalEdge]] = {}
         if mapping is not None:
             for edge, targets in mapping.items():
-                self._mapping[edge] = _dedup_lineage_targets(targets)
+                self._set_entry(edge, _dedup_lineage_targets(targets))
+
+    def _set_entry(
+        self,
+        orig: CanonicalEdge,
+        targets: tuple[tuple[CanonicalEdge, int], ...],
+    ) -> None:
+        old = self._mapping.get(orig)
+        if old:
+            for cur, _ in old:
+                owners = self._reverse.get(cur)
+                if owners is not None:
+                    owners.discard(orig)
+                    if not owners:
+                        del self._reverse[cur]
+        self._mapping[orig] = targets
+        for cur, _ in targets:
+            self._reverse.setdefault(cur, set()).add(orig)
 
     def resolve(self, edge: CanonicalEdge) -> tuple[tuple[CanonicalEdge, int], ...] | None:
         """Return replacement ``(new_edge, rel_orientation)`` entries, ``()`` if deleted, or ``None`` if untouched."""
@@ -69,8 +87,13 @@ class EdgeLineage:
         normalized = {
             edge: _dedup_lineage_targets(targets) for edge, targets in step.items()
         }
-        updated: dict[CanonicalEdge, tuple[tuple[CanonicalEdge, int], ...]] = {}
-        for orig, targets in self._mapping.items():
+        affected_origs: set[CanonicalEdge] = set()
+        for cur in normalized:
+            owners = self._reverse.get(cur)
+            if owners:
+                affected_origs.update(owners)
+        for orig in affected_origs:
+            targets = self._mapping[orig]
             expanded: list[tuple[CanonicalEdge, int]] = []
             for cur, ori in targets:
                 if cur in normalized:
@@ -78,11 +101,10 @@ class EdgeLineage:
                         expanded.append((nxt, ori * nxt_ori))
                 else:
                     expanded.append((cur, ori))
-            updated[orig] = _dedup_lineage_targets(expanded)
+            self._set_entry(orig, _dedup_lineage_targets(expanded))
         for edge, targets in normalized.items():
-            if edge not in updated:
-                updated[edge] = targets
-        self._mapping = updated
+            if edge not in self._mapping:
+                self._set_entry(edge, targets)
 
 
 def _build_shape_to_routes(schedule) -> dict[str, set[str]]:
@@ -652,10 +674,12 @@ def collapseParallelTransitBypasses(
 
         used_repl: list[tuple[CanonicalEdge, int]] = []
         used_repl_seen: set[CanonicalEdge] = set()
+        saw_bypass_path = False
         uv_dir = directed_orientation(u, v)
         for sid, p in cleaned_paths.items():
             if not any((a, b) in ((u, v), (v, u)) for a, b, _ in p):
                 continue
+            saw_bypass_path = True
             new_p = []
             from_repl: list[bool] = []
             for a, b, k in p:
@@ -690,7 +714,7 @@ def collapseParallelTransitBypasses(
 
         if lineage is not None:
             uv_keys = set(G[u].get(v, ())) | set(G[v].get(u, ()))
-            if not used_repl:
+            if not used_repl and not saw_bypass_path:
                 used_repl = [
                     (canonical_edge(ra, rb, rk), uv_dir * directed_orientation(ra, rb))
                     for ra, rb, rk in alt_edges_fwd
@@ -2040,12 +2064,12 @@ def normalize_topology(
         stair_seg = min(43.0 * px, 1000.0)
         stair_perp = min(11.5 * px, 250.0)
         unpinch_max_len = min(8.6 * px, 200.0)
-        bypass_min = 14.5 * px
+        bypass_min = min(14.5 * px, 335.0)
         bypass_max = min(86.0 * px, 2000.0)
         bypass_mid = min(13.0 * px, 300.0)
-        bypass_slack = 17.0 * px
-        bypass_chord = 5.8 * px
-        bypass_perp = 4.3 * px
+        bypass_slack = min(17.0 * px, 400.0)
+        bypass_chord = min(5.8 * px, 135.0)
+        bypass_perp = min(4.3 * px, 100.0)
 
     if clean_linestrings is not None:
         paths = pruneSpuriousReversals(

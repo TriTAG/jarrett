@@ -18,6 +18,13 @@ _WHITESPACE_RE = re.compile(r"\s+")
 MIN_CLEARANCE_PX = 8.0
 CLEARANCE_PADDING_PX = 4.0
 _VALID_LABEL_MODES = frozenset({"all", "priority", "none"})
+# Sector boundaries (degrees mod 180) mapping corridor pill tangents to anchor classes.
+_HALF_CIRCLE_DEG = 180.0
+_EW_MAX_DEG = 22.5
+_NE_MAX_DEG = 67.5
+_NS_MAX_DEG = 112.5
+_NW_MAX_DEG = 157.5
+_CLEARANCE_DECIMALS = 2
 
 
 @dataclass(frozen=True)
@@ -89,13 +96,18 @@ def format_station_label(
     merged_names: Sequence[str] = (),
     strip_patterns: Sequence[str] = (),
     name_overrides: Mapping[str, str] | None = None,
+    _compiled_patterns: Sequence[re.Pattern[str]] | None = None,
 ) -> str:
     """Format a raw station name for display using overrides, regex stripping, and merge wrapping."""
     override = _lookup_override(raw_name, name_overrides)
     if override is not None:
         return override
 
-    compiled = [re.compile(pat, re.IGNORECASE) for pat in strip_patterns]
+    compiled = (
+        _compiled_patterns
+        if _compiled_patterns is not None
+        else [re.compile(pat, re.IGNORECASE) for pat in strip_patterns]
+    )
     if len(merged_names) >= 2:
         cleaned = [_apply_strip_patterns(str(part), compiled) for part in merged_names]
         deduped = _dedupe_shared_trailing_suffix(cleaned)
@@ -107,12 +119,12 @@ def format_station_label(
 def _anchor_class_for_marker(marker: StationMarker) -> str:
     if marker.marker_kind == "circle":
         return "circle"
-    angle = float(marker.corridor_angle_deg) % 180.0
-    if angle < 22.5 or angle >= 157.5:
+    angle = float(marker.corridor_angle_deg) % _HALF_CIRCLE_DEG
+    if angle < _EW_MAX_DEG or angle >= _NW_MAX_DEG:
         return "ew"
-    if angle < 67.5:
+    if angle < _NE_MAX_DEG:
         return "ne"
-    if angle < 112.5:
+    if angle < _NS_MAX_DEG:
         return "ns"
     return "nw"
 
@@ -123,7 +135,7 @@ def _clearance_px_for_marker(marker: StationMarker, pixel_size: float) -> float:
         if pixel_size > 0.0
         else 0.0
     )
-    return round(max(MIN_CLEARANCE_PX, base_px + CLEARANCE_PADDING_PX), 2)
+    return round(max(MIN_CLEARANCE_PX, base_px + CLEARANCE_PADDING_PX), _CLEARANCE_DECIMALS)
 
 
 def build_station_labels(
@@ -141,6 +153,7 @@ def build_station_labels(
     if mode == "none":
         return []
 
+    compiled_patterns = [re.compile(pat, re.IGNORECASE) for pat in label_style.strip_patterns]
     labels: list[StationLabel] = []
     for marker in markers:
         if mode == "priority" and not marker.is_hub:
@@ -150,6 +163,7 @@ def build_station_labels(
             merged_names=marker.merged_names,
             strip_patterns=label_style.strip_patterns,
             name_overrides=label_style.name_overrides,
+            _compiled_patterns=compiled_patterns,
         )
         labels.append(
             StationLabel(

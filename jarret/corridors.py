@@ -24,6 +24,42 @@ if TYPE_CHECKING:
     from .multiscale import ProvenanceMap
 
 
+# Web Mercator equatorial scale for MapLibre 512 px tiles: 40,075,016.686 m / 512 px.
+METRES_PER_PIXEL_Z0_512 = 78271.516964
+# Default MapLibre 512 px Reference Zoom (matches legacy GRT street scale, ~3.47 m/px at 43.45°N).
+DEFAULT_REFERENCE_ZOOM = 14.0
+# Default max segment length (metres) when subdividing polylines before pushing/smoothing.
+DEFAULT_DENSIFY_MAX_SEG_M = 25.0
+
+# ILP route-ordering objective weights (relative priority hierarchy, unitless):
+#   junction crossings (2.0-4.0) > cross-zoom consistency prior (1.25)
+#   > branch/geo tie-breakers (0.5-0.625) > node/gap terms (0.25) > forced crossing (0.05).
+# Soft cross-zoom prior weight keeping coarse corridor orders aligned with finer bands (design §4.2).
+DEFAULT_CONSISTENCY_PRIOR_WEIGHT = 1.25
+# Tie-breaker weight favoring each route's geographic lateral side when no fine edge is shared (e.g. Couplets).
+DEFAULT_GEO_TIEBREAK_WEIGHT = 0.5
+# Crossing penalty across a degree-2 junction joining two chains directly.
+ILP_DEG2_CROSSING_WEIGHT = 4.0
+# Crossing penalty for straight-through pairs at a degree >= 3 junction (dot < max dot below).
+ILP_THROUGH_JUNCTION_CROSSING_WEIGHT = 3.0
+# Crossing penalty for turning pairs at a degree >= 3 junction.
+ILP_TURN_JUNCTION_CROSSING_WEIGHT = 2.0
+# Maximum tangent dot product treated as straight-through (~148 deg; cos(148 deg) ≈ -0.85).
+ILP_THROUGH_JUNCTION_MAX_DOT = -0.85
+# Discount subtracted from w_junc when both routes share another arm at the junction (co-split parity).
+ILP_CO_SPLIT_CROSSING_DISCOUNT = 0.5
+# Per-node indicator penalty encouraging unavoidable crossings to concentrate at fewer nodes.
+ILP_NODE_CROSSING_PENALTY = 0.25
+# Degree-2 lane-gap alignment weight keeping terminating route slots 1-to-1 parallel across junctions.
+ILP_DEG2_GAP_ALIGNMENT_WEIGHT = 0.25
+# Base branch-order penalty ordering arms cleanly at a junction without crossing.
+ILP_BRANCH_ORDER_BASE_WEIGHT = 0.5
+# Fractional bonus on ILP_BRANCH_ORDER_BASE_WEIGHT for shallow-angle merges (scaled by max(0, dot)).
+ILP_SHALLOW_BRANCH_BONUS = 0.25
+# Residual weight when a branch pair is already forced to cross regardless of corridor order.
+ILP_FORCED_BRANCH_CROSSING_WEIGHT = 0.05
+
+
 @dataclass(frozen=True)
 class OrderingPriors:
     """Reference pairwise route orderings on ``G_fine`` edges plus per-chain soft priors."""
@@ -34,8 +70,8 @@ class OrderingPriors:
     fine_graph: object | None = None
     provenance: ProvenanceMap | None = None
     fine_edge_routes: Mapping[CanonicalEdge, Collection[str]] | None = None
-    w_consistency: float = 1.25
-    w_geo: float = 0.5
+    w_consistency: float = DEFAULT_CONSISTENCY_PRIOR_WEIGHT
+    w_geo: float = DEFAULT_GEO_TIEBREAK_WEIGHT
     chain_priors: Mapping[int, Mapping[tuple[str, str], tuple[int, float]]] | None = None
     geo_priors: Mapping[int, Mapping[tuple[str, str], tuple[int, float]]] | None = None
 
@@ -235,8 +271,8 @@ def compute_ordering_priors(
     provenance: ProvenanceMap | None,
     prior_fine_orders: Mapping[CanonicalEdge, Mapping[tuple[str, str], int]],
     *,
-    w_consistency: float = 1.25,
-    w_geo: float = 0.5,
+    w_consistency: float = DEFAULT_CONSISTENCY_PRIOR_WEIGHT,
+    w_geo: float = DEFAULT_GEO_TIEBREAK_WEIGHT,
     fine_edge_routes: Mapping[CanonicalEdge, Collection[str]] | None = None,
 ) -> OrderingPriors:
     """Aggregate fine-edge pairwise orders onto each coarse chain via projected-length voting."""
@@ -363,7 +399,7 @@ def resolve_route_styles(
 
 def pixel_size_for_zoom(latitude: float, reference_zoom: float) -> float:
     """Return ground metres per 512 px tile pixel at *latitude* and *reference_zoom*."""
-    return 78271.516964 * math.cos(math.radians(latitude)) / (2.0 ** reference_zoom)
+    return METRES_PER_PIXEL_Z0_512 * math.cos(math.radians(latitude)) / (2.0 ** reference_zoom)
 
 
 @dataclass(frozen=True)
@@ -387,7 +423,7 @@ class LayoutConfig:
         route_metadata: Mapping[str, Mapping[str, object]],
         latitude: float,
         *,
-        reference_zoom: float = 14.0,
+        reference_zoom: float = DEFAULT_REFERENCE_ZOOM,
         route_groups: ResolvedRouteGroups | None = None,
     ) -> "LayoutConfig":
         """Resolve *style* and *route_metadata* into ground-metre layout parameters."""
@@ -426,7 +462,7 @@ class LayoutConfig:
         return "#" + self.route_color(route)
 
 
-def _densify_coords(coords, max_seg=25.0):
+def _densify_coords(coords, max_seg=DEFAULT_DENSIFY_MAX_SEG_M):
     """Subdivide polyline segments longer than *max_seg* metres."""
     out = [np.asarray(coords[0], dtype=float)]
     for p0, p1 in zip(coords[:-1], coords[1:]):
@@ -669,7 +705,7 @@ def sort_routes(
             if y is None:
                 y = LpVariable(f"yn_{len(node_ind)}", 0, 1, cat="Continuous")
                 node_ind[nid] = y
-                crossings.append(0.25 * y)
+                crossings.append(ILP_NODE_CROSSING_PENALTY * y)
             return y
 
         for cid in comp:
@@ -707,9 +743,13 @@ def sort_routes(
                     if other_cid not in pre_vars:
                         continue
                     if is_deg2:
-                        w_junc = 4.0
+                        w_junc = ILP_DEG2_CROSSING_WEIGHT
                     else:
-                        w_junc = 3.0 if float(np.dot(d_end, arm_dirs[other])) < -0.85 else 2.0
+                        w_junc = (
+                            ILP_THROUGH_JUNCTION_CROSSING_WEIGHT
+                            if float(np.dot(d_end, arm_dirs[other])) < ILP_THROUGH_JUNCTION_MAX_DOT
+                            else ILP_TURN_JUNCTION_CROSSING_WEIGHT
+                        )
                     p_other = pre_vars[other_cid]
                     other_rset = rsets[other_e]
                     j_pairs = [
@@ -745,7 +785,7 @@ def sort_routes(
                                 for rs_oo in other_arm_routes.values()
                             )
                         )
-                        w_pair = (w_junc - 0.5) if co_split else w_junc
+                        w_pair = (w_junc - ILP_CO_SPLIT_CROSSING_DISCOUNT) if co_split else w_junc
                         pa = p_edge[r1_a, r2_a] if r1_a < r2_a else 1 - p_edge[r2_a, r1_a]
                         pb = p_other[r1_b, r2_b] if r1_b < r2_b else 1 - p_other[r2_b, r1_b]
                         y = _get_node_ind(nid)
@@ -792,7 +832,7 @@ def sort_routes(
                             )
                             problem += diff <= g_var, ""
                             problem += -diff <= g_var, ""
-                            crossings.append(0.25 * g_var)
+                            crossings.append(ILP_DEG2_GAP_ALIGNMENT_WEIGHT * g_var)
 
                 idx_map = {o: i for i, o in enumerate(order)}
                 arm_nbr_indices = {}
@@ -826,7 +866,7 @@ def sort_routes(
                     )
                     i1, i2 = idx_map[o1], idx_map[o2]
                     shallow = max(0.0, float(np.dot(arm_dirs[o1], arm_dirs[o2])))
-                    w_base = 0.5 * (1.0 + 0.25 * shallow)
+                    w_base = ILP_BRANCH_ORDER_BASE_WEIGHT * (1.0 + ILP_SHALLOW_BRANCH_BONUS * shallow)
                     for (r1, r1_o), (r2, r2_o) in product(jr1, jr2):
                         if r1 == r2:
                             continue
@@ -835,7 +875,7 @@ def sort_routes(
                         ) or any(
                             ix > i2 for ix in arm_nbr_indices.get(o1, {}).get(r1_o, ())
                         )
-                        w_branch = 0.05 if already_crosses else w_base
+                        w_branch = ILP_FORCED_BRANCH_CROSSING_WEIGHT if already_crosses else w_base
                         reverse = not end_start
                         if r1 > r2:
                             p = p_edge[r2, r1]
@@ -894,14 +934,41 @@ def find_offsets(graph, config: LayoutConfig):
                 offset += thickness / 2.0
 
 
+# Parallel corridor separation thresholds expressed as multiples of one Route Slot
+# (config.total_thickness = (thickness + spacing) * pixel_size).
+# Multipliers preserve legacy GRT z_ML=14 behaviour (S ≈ 13.87 m) when scaled across Zoom Bands.
+# Max length of a connecting cross-street stub still treated as linking two corridors (~20 m at z14).
+PARALLEL_CORRIDOR_LINK_STUB_SLOTS = 1.5
+# Edges below this length are skipped as push targets/crowders but kept in adjacency (~1 m at z14).
+PARALLEL_CORRIDOR_TINY_STUB_SLOTS = 0.1
+PARALLEL_CORRIDOR_TINY_STUB_MIN_M = 1.0
+# Minimum length for an edge to act as a movable corridor or wide crowder (~60 m at z14).
+PARALLEL_CORRIDOR_MIN_LENGTH_SLOTS = 4.3
+# Max segment length when densifying a corridor polyline prior to pushing (~25 m at z14).
+PARALLEL_CORRIDOR_DENSIFY_STEP_SLOTS = 1.8
+# Distance over which transverse push fades to zero approaching a fixed endpoint (~35 m at z14).
+PARALLEL_CORRIDOR_ENDPOINT_TAPER_SLOTS = 2.5
+# Extra clearance added between adjacent parallel corridor bundles beyond half their combined widths.
+PARALLEL_CORRIDOR_EXTRA_GAP_SLOTS = 0.75
+# Minimum |cos(angle)| between corridor tangents to push them as parallel (0.5 = 60 deg).
+PARALLEL_CORRIDOR_MIN_ALIGNMENT_DOT = 0.5
+# Number of 1-2-1 Laplacian smoothing passes applied after pushing corridor vertices.
+PARALLEL_CORRIDOR_SMOOTHING_PASSES = 4
+# 1-2-1 Laplacian smoothing kernel weights (neighbor + self + neighbor = 1.0).
+PARALLEL_CORRIDOR_SMOOTH_NEIGHBOR_WEIGHT = 0.25
+PARALLEL_CORRIDOR_SMOOTH_SELF_WEIGHT = 0.5
+# Douglas-Peucker simplification tolerance applied after smoothing, as a fraction of one Route Slot.
+PARALLEL_CORRIDOR_SIMPLIFY_SLOTS = 0.5
+
+
 def separate_parallel_corridors(graph, config: LayoutConfig):
     """Push smaller non-touching parallel corridors away from wider bundles to prevent crowding."""
     slot_w = config.total_thickness
-    short_edge_len = 1.5 * slot_w
-    tiny_edge_len = max(1.0, 0.1 * slot_w)
-    min_corridor_len = 4.3 * slot_w
-    densify_seg = 1.8 * slot_w
-    taper_len = 2.5 * slot_w
+    short_edge_len = PARALLEL_CORRIDOR_LINK_STUB_SLOTS * slot_w
+    tiny_edge_len = max(PARALLEL_CORRIDOR_TINY_STUB_MIN_M, PARALLEL_CORRIDOR_TINY_STUB_SLOTS * slot_w)
+    min_corridor_len = PARALLEL_CORRIDOR_MIN_LENGTH_SLOTS * slot_w
+    densify_seg = PARALLEL_CORRIDOR_DENSIFY_STEP_SLOTS * slot_w
+    taper_len = PARALLEL_CORRIDOR_ENDPOINT_TAPER_SLOTS * slot_w
 
     non_junc = []
     topo_node_edges = {}
@@ -931,7 +998,7 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
         if len(elist) == 2 and all(graph.edges[fe]["geom"].length >= min_corridor_len for fe in elist)
     }
     bounds = {fe: graph.edges[fe]["geom"].bounds for fe in non_junc}
-    extra_gap = 0.75 * slot_w
+    extra_gap = PARALLEL_CORRIDOR_EXTRA_GAP_SLOTS * slot_w
 
     crowders = {}
     for e_small in non_junc:
@@ -1027,7 +1094,7 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
                 if dist >= min_clear or dist < 1e-3:
                     continue
                 t_w = _tangent_at_dist(g_wide, s_q)
-                if abs(float(np.dot(t_s, t_w))) < 0.5:
+                if abs(float(np.dot(t_s, t_w))) < PARALLEL_CORRIDOR_MIN_ALIGNMENT_DOT:
                     continue
                 need = min_clear - dist
                 if need > best_mag:
@@ -1097,14 +1164,19 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
                 reqs.append((graph.edges[e_wide]["geom"], 0.5 * (w_w + w_s)))
         node_min_clear[u] = reqs
 
-    for _ in range(4):
+    # Apply 1-2-1 Laplacian smoothing to pushed vertices and degree-2 joins.
+    for _ in range(PARALLEL_CORRIDOR_SMOOTHING_PASSES):
         for fe, (pts, disp) in updated_pts.items():
             n = len(pts)
             if n >= 3 and any(disp):
                 nxt = [p.copy() for p in pts]
                 for i in range(1, n - 1):
                     if disp[i]:
-                        nxt[i] = 0.25 * pts[i - 1] + 0.5 * pts[i] + 0.25 * pts[i + 1]
+                        nxt[i] = (
+                            PARALLEL_CORRIDOR_SMOOTH_NEIGHBOR_WEIGHT * pts[i - 1]
+                            + PARALLEL_CORRIDOR_SMOOTH_SELF_WEIGHT * pts[i]
+                            + PARALLEL_CORRIDOR_SMOOTH_NEIGHBOR_WEIGHT * pts[i + 1]
+                        )
                 updated_pts[fe] = (nxt, disp)
         for u in node_pushes:
             elist = topo_node_edges[u]
@@ -1118,7 +1190,11 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
             i1, nb1 = (0, 1) if fe1[0][0] == u else (-1, -2)
             i2, nb2 = (0, 1) if fe2[0][0] == u else (-1, -2)
             p_u = pts1[i1]
-            p_cand = 0.25 * pts1[nb1] + 0.5 * p_u + 0.25 * pts2[nb2]
+            p_cand = (
+                PARALLEL_CORRIDOR_SMOOTH_NEIGHBOR_WEIGHT * pts1[nb1]
+                + PARALLEL_CORRIDOR_SMOOTH_SELF_WEIGHT * p_u
+                + PARALLEL_CORRIDOR_SMOOTH_NEIGHBOR_WEIGHT * pts2[nb2]
+            )
             pt_cand = Point(p_cand)
             if all(pt_cand.distance(g_w) >= req for g_w, req in node_min_clear.get(u, ())):
                 pts1[i1] = p_cand
@@ -1126,7 +1202,7 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
 
     for fe, (pts, _) in updated_pts.items():
         graph.edges[fe]["geom"] = LineString([tuple(p) for p in pts]).simplify(
-            config.total_thickness / 2.0
+            config.total_thickness * PARALLEL_CORRIDOR_SIMPLIFY_SLOTS
         )
 
 
