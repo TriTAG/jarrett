@@ -25,7 +25,7 @@ from .junctions import (
 from .util import firstNode, fullEdge, getDirection, intersection
 
 
-def slice_edge_geom(geom, trim_start, trim_end):
+def slice_edge_geom(geom, trim_start, trim_end, *, simplify_tol: float = 1.0):
     """Return *geom* trimmed by *trim_start* at its start and *trim_end* at its end."""
     distances = [
         LineString([p, q]).length
@@ -41,11 +41,12 @@ def slice_edge_geom(geom, trim_start, trim_end):
     endi = bisect_left(distances, d)
     endP = [float(X(d)), float(Y(d))]
     coords = [startP] + list(geom.coords)[starti:endi] + [endP]
-    return LineString(coords).simplify(1)
+    return LineString(coords).simplify(simplify_tol)
 
 
 def _trimmed_offset_snapshot(graph, config: LayoutConfig, *, collect_segs=False, only_edges=None):
     """Compute provisional trimmed offset endpoints/directions (and optionally segments)."""
+    simplify_tol = max(0.5, 0.3 * config.pixel_size)
     seg_geoms = {} if collect_segs else None
     node_points = {}
     node_dirs = {}
@@ -59,7 +60,9 @@ def _trimmed_offset_snapshot(graph, config: LayoutConfig, *, collect_segs=False,
         trimB = graph.nodes[B]["trim"]
         if trimA + trimB >= current_edge["geom"].length - 1e-3:
             continue
-        trimmed = slice_edge_geom(current_edge["geom"], trimA, trimB)
+        trimmed = slice_edge_geom(
+            current_edge["geom"], trimA, trimB, simplify_tol=simplify_tol
+        )
         centre_geom = trimmed.simplify(config.total_thickness / 2.0)
         _, node_dirs[A] = getDirection(centre_geom, True)
         _, node_dirs[B] = getDirection(centre_geom, False)
@@ -341,7 +344,7 @@ def _is_short_s_curve_bridge(graph, A, B, current_edge, trimA, trimB, config: La
             pA = endN + offsetA * np.dot(dN, T)
             pO = endO + offsetO * np.dot(dO, T)
             max_lat = max(max_lat, abs(_cross2d(pO - pA, dN)))
-        if max_lat <= config.spacing:
+        if max_lat <= config.spacing * config.pixel_size:
             return False
         lat_shifts.append(max_lat)
         outer_dirs.append(dO)
@@ -354,6 +357,9 @@ def _is_short_s_curve_bridge(graph, A, B, current_edge, trimA, trimB, config: La
 
 def run_trim_collapses(graph, config: LayoutConfig):
     """Iteratively trim and collapse edges whose combined endpoint trims exceed length."""
+    slot_w = config.total_thickness
+    min_keep_cap = 0.15 * slot_w
+    remnant_tol = 0.35 * slot_w
     while True:
         to_kill = []
         for edge in graph.edges:
@@ -371,7 +377,7 @@ def run_trim_collapses(graph, config: LayoutConfig):
                     contB = continuing_routes_at_node(graph, B, ab_routes)
                     termA = ab_routes - contA
                     termB = ab_routes - contB
-                    min_keep = min(2.0, 0.1 * length)
+                    min_keep = min(min_keep_cap, 0.1 * length)
                     if termB and (termB & contA) and not termA and trimA + min_keep < length:
                         graph.nodes[B]["trim"] = max(0.0, length - trimA - min_keep)
                         continue
@@ -379,7 +385,7 @@ def run_trim_collapses(graph, config: LayoutConfig):
                         graph.nodes[A]["trim"] = max(0.0, length - trimB - min_keep)
                         continue
                     to_kill.append(edge)
-                elif length - (trimA + trimB) < 5.0:
+                elif length - (trimA + trimB) < remnant_tol:
                     ordA = graph.nodes[A].get("order", ())
                     ordB = graph.nodes[B].get("order", ())
                     if ordA and ordB and (len(ordA) == 1 or len(ordB) == 1):
@@ -397,6 +403,9 @@ def run_trim_collapses(graph, config: LayoutConfig):
 
 def resolve_reversal_trims(graph, config: LayoutConfig):
     """Synchronize trims on surviving junctions whose endpoints still double back."""
+    slot_w = config.total_thickness
+    min_dist = 0.15 * slot_w
+    rem_margin = 0.35 * slot_w
     for _ in range(8):
         to_kill = []
         fixes = 0
@@ -422,18 +431,18 @@ def resolve_reversal_trims(graph, config: LayoutConfig):
             _, dB = getDirection(gB, firstNode(B))
             diff = pB - pA
             dist = float(np.linalg.norm(diff))
-            if dist < 2.0:
+            if dist < min_dist:
                 continue
             projA = float(np.dot(diff, dA))
             projB = float(np.dot(-diff, dB))
             if projA / dist > 0.25:
-                if tA + projA < remA - 5.0:
+                if tA + projA < remA - rem_margin:
                     graph.nodes[A]["trim"] = tA + projA
                     fixes += 1
                 elif eA not in to_kill:
                     to_kill.append(eA)
             if projB / dist > 0.25:
-                if tB + projB < remB - 5.0:
+                if tB + projB < remB - rem_margin:
                     graph.nodes[B]["trim"] = tB + projB
                     fixes += 1
                 elif eB not in to_kill:
@@ -475,23 +484,30 @@ def _mid_curve_pinch_extra_trim(
     info_bez, o_bez, s_ls, other_ls, cur_dist, target_sep, guards, config
 ):
     """Return extra trim on *o_bez* to pull a mid-curve fallback pinch away from *other_ls*."""
+    slot_w = config.total_thickness
+    endpoint_tol = max(0.5, 0.04 * slot_w)
+    min_step = 0.15 * slot_w
+    unit_step = 0.08 * slot_w
+    fine_tol = 0.04 * slot_w
     max_allowed = min(s_ls.length * 0.4, max(target_sep * 4.0, config.min_radius * 2.5))
-    if max_allowed < 2.0:
+    if max_allowed < min_step:
         return 0.0
     is_a = o_bez == info_bez["A"]
     if not is_a and o_bez != info_bez["B"]:
         return 0.0
     at_start = firstNode(o_bez)
-    step = max(2.0, target_sep * 0.25)
+    step = max(min_step, target_sep * 0.25)
     goal = target_sep * 0.92
-    min_gain = max(1.0, (target_sep - cur_dist) * 0.25)
+    min_gain = max(unit_step, (target_sep - cur_dist) * 0.25)
 
     trials = []
     extra = step
     while extra <= max_allowed + 1e-6:
         ex = min(extra, max_allowed)
         pos = ex if at_start else max(0.0, s_ls.length - ex)
-        pos_ahead = min(s_ls.length, pos + 1.0) if at_start else max(0.0, pos - 1.0)
+        pos_ahead = (
+            min(s_ls.length, pos + unit_step) if at_start else max(0.0, pos - unit_step)
+        )
         pt_new = np.array(s_ls.interpolate(pos).coords[0], dtype=float)
         p_ahead = np.array(s_ls.interpolate(pos_ahead).coords[0], dtype=float)
         vec = p_ahead - pt_new
@@ -505,15 +521,17 @@ def _mid_curve_pinch_extra_trim(
         cos_ab = float(np.dot(dA, dB))
         angle = float(np.arctan2(abs(sin_ab), cos_ab))
         pts, fb = build_junction_points(
-            ptA, dA, ptB, dB, info_bez["radius"], sin_ab > 0, angle, config.max_angle
+            ptA, dA, ptB, dB, info_bez["radius"], sin_ab > 0, angle, config.max_angle,
+            slot_width=slot_w,
         )
         if pts is not None and fb:
             cand_ls = LineString(pts)
             if (
                 cand_ls.is_simple
-                and not curves_strictly_cross(cand_ls, other_ls)
+                and not curves_strictly_cross(cand_ls, other_ls, endpoint_tol=endpoint_tol)
                 and not any(
-                    curves_strictly_cross(cand_ls, g_ls) or cand_ls.distance(g_ls) < min_keep
+                    curves_strictly_cross(cand_ls, g_ls, endpoint_tol=endpoint_tol)
+                    or cand_ls.distance(g_ls) < min_keep
                     for g_ls, min_keep in guards
                 )
             ):
@@ -531,13 +549,16 @@ def _mid_curve_pinch_extra_trim(
     if best_d < cur_dist + min_gain:
         return 0.0
     for ex, d in trials:
-        if d >= best_d - 0.5:
+        if d >= best_d - fine_tol:
             return ex
     return 0.0
 
 
 def resolve_mid_curve_pinches(graph, config: LayoutConfig):
     """Trim the far arm of a fallback curve when its mid-span pinches a non-crossing sibling."""
+    slot_w = config.total_thickness
+    fine_tol = 0.04 * slot_w
+    rem_margin = 0.35 * slot_w
     for _ in range(2):
         node_points, node_dirs, seg_geoms = _trimmed_offset_snapshot(
             graph, config, collect_segs=True
@@ -604,7 +625,7 @@ def resolve_mid_curve_pinches(graph, config: LayoutConfig):
                                 continue
                             g_ls = junc_curves[k_g]["ls"]
                             g_sep = target_curve_spacing(graph, end_node, end_route, r_g, config)
-                            min_keep = min(info_bez["ls"].distance(g_ls), g_sep * 0.9) - 0.5
+                            min_keep = min(info_bez["ls"].distance(g_ls), g_sep * 0.9) - fine_tol
                             if min_keep > 0.0:
                                 guards.append((g_ls, min_keep))
                     need = _mid_curve_pinch_extra_trim(
@@ -629,7 +650,7 @@ def resolve_mid_curve_pinches(graph, config: LayoutConfig):
             g_len = graph.edges[fe]["geom"].length
             cur_trim = graph.nodes[node]["trim"]
             other_trim = graph.nodes[other]["trim"]
-            if cur_trim + extra + other_trim < g_len - 5.0:
+            if cur_trim + extra + other_trim < g_len - rem_margin:
                 graph.nodes[node]["trim"] = cur_trim + extra
                 applied = True
         if not applied:
@@ -638,6 +659,10 @@ def resolve_mid_curve_pinches(graph, config: LayoutConfig):
 
 def resolve_branch_clearances(graph, config: LayoutConfig):
     """Trim branch endpoints whose offset segment is crossed or pinched by a sibling junction."""
+    slot_w = config.total_thickness
+    endpoint_tol = max(0.5, 0.04 * slot_w)
+    clearance_floor = 1.1 * slot_w
+    rem_margin = 0.35 * slot_w
     for _ in range(2):
         node_points, node_dirs, seg_geoms = _trimmed_offset_snapshot(
             graph, config, collect_segs=True
@@ -659,7 +684,7 @@ def resolve_branch_clearances(graph, config: LayoutConfig):
                     if seg_key not in seg_geoms:
                         continue
                     s_ls = seg_geoms[seg_key]
-                    if not curves_strictly_cross(c_ls, s_ls):
+                    if not curves_strictly_cross(c_ls, s_ls, endpoint_tol=endpoint_tol):
                         continue
                     inter = c_ls.intersection(s_ls)
                     if inter.geom_type == "Point":
@@ -677,7 +702,7 @@ def resolve_branch_clearances(graph, config: LayoutConfig):
                         if dist_from_ok < s_ls.length * 0.5:
                             max_s = max(max_s, dist_from_ok)
                     if max_s > 0.0:
-                        need = max_s + max(config.min_radius * 1.5, 15.0)
+                        need = max_s + max(config.min_radius * 1.5, clearance_floor)
                         extra_trims[ok] = max(extra_trims.get(ok, 0.0), need)
 
         for node, inc in by_node.items():
@@ -742,7 +767,7 @@ def resolve_branch_clearances(graph, config: LayoutConfig):
             g_len = graph.edges[fe]["geom"].length
             cur_trim = graph.nodes[node]["trim"]
             other_trim = graph.nodes[other]["trim"]
-            if cur_trim + extra + other_trim < g_len - 5.0:
+            if cur_trim + extra + other_trim < g_len - rem_margin:
                 graph.nodes[node]["trim"] = cur_trim + extra
                 applied = True
         if not applied:
@@ -751,6 +776,12 @@ def resolve_branch_clearances(graph, config: LayoutConfig):
 
 def resolve_pinched_corners(graph, config: LayoutConfig):
     """Widen the smaller-bundle turning corner when opposite turns collide or pinch a middle route."""
+    slot_w = config.total_thickness
+    fine_tol = 0.04 * slot_w
+    step_tol = 0.08 * slot_w
+    keep_floor = 1.1 * slot_w
+    extra_r_floor = 8.5 * slot_w
+
     def _widen_corner(candidates, k_a, k_b, cur_gap, deficit, node_dirs):
         local_edges = {
             fullEdge(n) for n in (k_a[0][0], k_a[0][1], k_b[0][0], k_b[0][1])
@@ -762,7 +793,7 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
                 fe = fullEdge(w)
                 other_end = fe[1] if w == fe[0] else fe[0]
                 g_len = graph.edges[fe]["geom"].length
-                max_trim = g_len - graph.nodes[other_end]["trim"] - max(15.0, g_len * 0.25)
+                max_trim = g_len - graph.nodes[other_end]["trim"] - max(keep_floor, g_len * 0.25)
                 req = _required_corner_trim(
                     graph, w, opp, junc_edge, config.min_radius + clamped
                 )
@@ -790,7 +821,7 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
                 new_gap = ls_a.distance(ls_b)
                 # Accept if widening either strictly opens the gap or converts a non-crossing
                 # anti-parallel graze/overlap into a clean transverse crossing.
-                return (new_gap > cur_gap + 0.5) or ls_a.crosses(ls_b)
+                return (new_gap > cur_gap + fine_tol) or ls_a.crosses(ls_b)
             return False
 
         for k_widen in candidates:
@@ -808,12 +839,12 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
             had_extra_r = "extra_radius" in graph.edges[junc_edge]
             cur_extra_r = graph.edges[junc_edge].get("extra_radius", 0.0)
             delta_r = deficit / apex_factor
-            max_extra_r = max(120.0, 4.0 * config.min_radius)
+            max_extra_r = max(extra_r_floor, 4.0 * config.min_radius)
             tan_half = math.tan(angle / 2.0)
             target_extra_r = _clamp_extra_r(
                 u, v, junc_edge, cur_extra_r, min(max_extra_r, cur_extra_r + delta_r), tan_half
             )
-            if target_extra_r <= cur_extra_r + 1.0:
+            if target_extra_r <= cur_extra_r + step_tol:
                 continue
 
             old_trim_u = graph.nodes[u]["trim"]
@@ -827,7 +858,7 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
                 max_feasible = _clamp_extra_r(
                     u, v, junc_edge, cur_extra_r, max_extra_r, tan_half
                 )
-                if max_feasible > target_extra_r + 1.0:
+                if max_feasible > target_extra_r + step_tol:
                     improved = _trial_improves_gap(
                         u, v, junc_edge, max_feasible, old_trim_u, old_trim_v
                     )
@@ -1002,7 +1033,11 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
 
 def resolve_corner_overshoots(graph, config: LayoutConfig):
     """Increase trims when post-trim simplification sharpens a corner and causes inner routes to overshoot."""
-    max_overshoot = max(50.0, 2.0 * config.min_radius)
+    slot_w = config.total_thickness
+    fine_tol = 0.04 * slot_w
+    step_tol = 0.08 * slot_w
+    rem_margin = 0.35 * slot_w
+    max_overshoot = max(3.6 * slot_w, 2.0 * config.min_radius)
     for _ in range(4):
         node_points, node_dirs, _ = _trimmed_offset_snapshot(graph, config)
         extra_trims = {}
@@ -1056,10 +1091,10 @@ def resolve_corner_overshoots(graph, config: LayoutConfig):
                 overB = float(np.dot(endB - ptB, dB))
                 if cosAB < -0.7 and min(overA, overB) < -config.min_radius:
                     continue
-                if 0.5 < overA <= max_overshoot:
-                    extra_trims[A] = max(extra_trims.get(A, 0.0), overA + 1.0)
-                if 0.5 < overB <= max_overshoot:
-                    extra_trims[B] = max(extra_trims.get(B, 0.0), overB + 1.0)
+                if fine_tol < overA <= max_overshoot:
+                    extra_trims[A] = max(extra_trims.get(A, 0.0), overA + step_tol)
+                if fine_tol < overB <= max_overshoot:
+                    extra_trims[B] = max(extra_trims.get(B, 0.0), overB + step_tol)
 
         if not extra_trims:
             break
@@ -1070,7 +1105,7 @@ def resolve_corner_overshoots(graph, config: LayoutConfig):
             g_len = graph.edges[fe]["geom"].length
             cur_trim = graph.nodes[node]["trim"]
             other_trim = graph.nodes[other]["trim"]
-            if cur_trim + extra + other_trim < g_len - 5.0:
+            if cur_trim + extra + other_trim < g_len - rem_margin:
                 graph.nodes[node]["trim"] = cur_trim + extra
                 applied = True
         if not applied:
@@ -1129,10 +1164,12 @@ def balance_t_stub_radii(graph, config: LayoutConfig):
             if (small_leg, j_end) in graph.edges
             else (j_end, small_leg)
         )
+        slot_w = config.total_thickness
+        step_tol = 0.08 * slot_w
         cur_extra_r = graph.edges[junc_edge].get("extra_radius", 0.0)
-        max_extra_r = max(50.0, 2.0 * config.min_radius)
+        max_extra_r = max(3.6 * slot_w, 2.0 * config.min_radius)
         target_extra_r = min(max_extra_r, max(cur_extra_r, 0.7 * width_diff))
-        if target_extra_r <= cur_extra_r + 1.0:
+        if target_extra_r <= cur_extra_r + step_tol:
             continue
 
         d_s = d1 if small_leg == leg1 else d2
@@ -1145,7 +1182,7 @@ def balance_t_stub_radii(graph, config: LayoutConfig):
             fe_w = fullEdge(w)
             other_end = fe_w[1] if w == fe_w[0] else fe_w[0]
             g_len = graph.edges[fe_w]["geom"].length
-            max_trim = g_len - graph.nodes[other_end]["trim"] - max(20.0, g_len * 0.15)
+            max_trim = g_len - graph.nodes[other_end]["trim"] - max(1.5 * slot_w, g_len * 0.15)
             req = _required_corner_trim(
                 graph, w, opp, junc_edge, config.min_radius + target_extra_r
             )
@@ -1156,7 +1193,7 @@ def balance_t_stub_radii(graph, config: LayoutConfig):
                     max(cur_extra_r, target_extra_r - excess * tan_half),
                 )
 
-        if target_extra_r <= cur_extra_r + 1.0:
+        if target_extra_r <= cur_extra_r + step_tol:
             continue
         req_s = _required_corner_trim(
             graph, small_leg, j_end, junc_edge, config.min_radius + target_extra_r
@@ -1179,6 +1216,7 @@ def trim_and_collapse_edges(graph, config: LayoutConfig):
     resolve_mid_curve_pinches(graph, config)
     balance_t_stub_radii(graph, config)
 
+    simplify_tol = max(0.5, 0.3 * config.pixel_size)
     for edge in graph.edges:
         if not graph.edges[edge]["junction"]:
             A, B = fullEdge(edge[0])
@@ -1186,5 +1224,6 @@ def trim_and_collapse_edges(graph, config: LayoutConfig):
                 graph.edges[edge]["geom"],
                 graph.nodes[A]["trim"],
                 graph.nodes[B]["trim"],
+                simplify_tol=simplify_tol,
             )
             graph.edges[edge]["geom"] = geom

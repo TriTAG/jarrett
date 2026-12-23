@@ -2201,3 +2201,88 @@ def test_shift_nearby_interlines_does_not_cross_other_station():
     assert "4" in st_near.routes
     assert any(it.route == "4" and it.geometry.intersects(near_poly) for it in items)
     assert not any(it.route == "4" and it.geometry.intersects(far_poly) for it in items)
+
+
+def test_build_scene_keeps_gtfs_conn_dist_fixed_at_250m_on_coarse_band():
+    """Coarse-band total_thickness must not inflate the 250m GTFS connecting-stop search radius."""
+    e1 = (0, 1, 0)
+    e2 = (2, 3, 0)
+    g = nx.Graph()
+    g.add_node((0, e1), order=[])
+    g.add_node((1, e1), order=[])
+    g.add_node((2, e2), order=[])
+    g.add_node((3, e2), order=[])
+    g.add_edge(
+        (0, e1), (1, e1),
+        junction=False,
+        geom=LineString([(540000.0, 4810000.0), (542000.0, 4810000.0)]),
+        sequence=["301"],
+        offsets={"301": 0.0},
+        width=200.0,
+    )
+    g.add_edge(
+        (2, e2), (3, e2),
+        junction=False,
+        geom=LineString([(540000.0, 4810600.0), (542000.0, 4810600.0)]),
+        sequence=["R_far"],
+        offsets={"R_far": 0.0},
+        width=200.0,
+    )
+    # pixel_size=50.0 -> total_thickness=200.0 -> 6.5*S = 1300m, far beyond 250m real-world radius.
+    cfg = LayoutConfig(
+        thickness=3.0,
+        spacing=1.0,
+        pixel_size=50.0,
+        route_colors={"301": "006BB7", "R_far": "DC2626"},
+    )
+    catalog = StationCatalog(
+        stations=(
+            StationRecord(
+                name="Regional Hub",
+                stop_ids=["s1"],
+                station_routes=["301"],
+                x=541000.0,
+                y=4810000.0,
+            ),
+        ),
+        _stops_by_key={
+            "regional hub": ((541000.0, 4810600.0, ("R_far",)),),
+        },
+    )
+    scene = build_scene(g, cfg, _UTM17, station_catalog=catalog, stations=StationsConfig())
+    assert len(scene.stations) == 1
+    assert "R_far" not in scene.stations[0].routes
+
+
+def test_station_scene_tip_snap_penetration_scales_with_slot_width():
+    """Doubling pixel_size and station/tip coordinates doubles snapped penetration proportionally."""
+    from ..scene import RouteStroke, StationMarker, _snap_station_dangling_tips
+
+    def _run_snap(scale: float) -> tuple[float, float]:
+        px = 3.47 * scale
+        cfg = LayoutConfig(thickness=1.0, spacing=0.0, pixel_size=px)
+        poly = Point(0.0, 0.0).buffer(10.0 * scale, quad_segs=32)
+        st = StationMarker(
+            name="Hub",
+            polygon=poly,
+            stop_ids=["s1"],
+            station_routes=["301"],
+            routes=["301"],
+        )
+        stroke = RouteStroke(
+            route="7",
+            geometry=LineString([(50.0 * scale, 0.0), (15.0 * scale, 0.0)]),
+            stroke_color="#666666",
+            stroke_width=1.0,
+        )
+        _snap_station_dangling_tips(
+            [stroke], [st], {"Hub": {"7"}}, cfg, max_snap_gap=8.5 * cfg.total_thickness
+        )
+        return tuple(float(c) for c in stroke.geometry.coords[-1])
+
+    p1 = _run_snap(1.0)
+    p2 = _run_snap(2.0)
+    assert p1[0] < 10.0
+    assert p2[0] == pytest.approx(2.0 * p1[0], abs=1e-6)
+    assert p2[1] == pytest.approx(2.0 * p1[1], abs=1e-6)
+

@@ -1077,3 +1077,176 @@ def test_resolve_branch_crossings_preserves_s_bend_curvature_radius():
     assert _min_polyline_radius(c203["pts"]) >= 7.0, (
         f"Expected cusp-free curvature radius >= 7m for 203, got {_min_polyline_radius(c203['pts']):.2f}m"
     )
+
+
+def test_junction_curve_construction_scales_proportionally_with_pixel_size():
+    """Doubling pixel_size and coordinates doubles fallback Bezier and corridor fillet geometry."""
+    import pytest
+
+    from ..junctions import round_corridor_corners
+
+    def _fallback_curve(scale: float) -> list[tuple[float, float]]:
+        px = 3.47 * scale
+        cfg = LayoutConfig(
+            thickness=3.0,
+            spacing=1.0,
+            pixel_size=px,
+            min_radius=0.5 * px,  # below 0.35 * S so fallback handle floor governs
+            max_angle=math.radians(20.0),
+        )
+        # Use tangents perpendicular to chord (dotA == dotB == 0 in [-0.2, 0.1])
+        # so the fallback handle floor max(radius, 0.35 * S) governs both endpoints.
+        ptA = np.array([0.0, 0.0])
+        ptB = np.array([10.0 * scale, 10.0 * scale])
+        inv = 1.0 / math.sqrt(2.0)
+        dA = np.array([inv, -inv])   # tA = (-inv, inv)
+        dB = np.array([inv, -inv])   # tB = (inv, -inv)
+        pts, fb = build_junction_points(
+            ptA,
+            dA,
+            ptB,
+            dB,
+            cfg.min_radius,
+            True,
+            math.pi / 2.0,
+            cfg.max_angle,
+            slot_width=cfg.total_thickness,
+        )
+        assert fb is True
+        return [(float(p[0]), float(p[1])) for p in pts]
+
+    pts_1x = _fallback_curve(1.0)
+    pts_2x = _fallback_curve(2.0)
+    assert len(pts_1x) == len(pts_2x)
+    for (x1, y1), (x2, y2) in zip(pts_1x, pts_2x):
+        assert x2 == pytest.approx(2.0 * x1, abs=1e-6)
+        assert y2 == pytest.approx(2.0 * y1, abs=1e-6)
+
+    def _short_fillet(scale: float) -> list[tuple[float, float]]:
+        px = 3.47 * scale
+        cfg = LayoutConfig(
+            thickness=3.0,
+            spacing=1.0,
+            pixel_size=px,
+            min_radius=2.9 * px,
+            max_angle=math.radians(20.0),
+        )
+        # Segment length 2.0*scale makes endpoint_margin (0.08*S ~= 1.11*scale) govern the setback
+        # while still exceeding min_setback (0.04*S ~= 0.555*scale) so an arc is emitted.
+        geom = LineString([(0.0, 0.0), (2.0 * scale, 0.0), (2.0 * scale, 2.0 * scale)])
+        return list(round_corridor_corners(geom, (0.0,), cfg).coords)
+
+    f1 = _short_fillet(1.0)
+    f2 = _short_fillet(2.0)
+    assert len(f1) > 3
+    assert len(f1) == len(f2)
+    for (x1, y1), (x2, y2) in zip(f1, f2):
+        assert x2 == pytest.approx(2.0 * x1, abs=1e-6)
+        assert y2 == pytest.approx(2.0 * y1, abs=1e-6)
+
+
+def test_is_short_s_curve_bridge_compares_metres_to_spacing_times_pixel_size():
+    """max_lat (metres) must compare against config.spacing * config.pixel_size, not bare pixels."""
+    from ..trimming import _is_short_s_curve_bridge
+
+    e_l = (1, 2, 0)
+    e_b = (2, 3, 0)
+    e_r = (3, 4, 0)
+    n_l, n_bl, n_br, n_r = (2, e_l), (2, e_b), (3, e_b), (3, e_r)
+    g = nx.Graph()
+    g.add_node((1, e_l), order=[], trim=0.0)
+    g.add_node((4, e_r), order=[], trim=0.0)
+    g.add_node(n_l, order=[n_bl], trim=0.0)
+    g.add_node(n_bl, order=[n_l], trim=0.0)
+    g.add_node(n_br, order=[n_r], trim=0.0)
+    g.add_node(n_r, order=[n_br], trim=0.0)
+
+    # Outer arms shifted laterally by 2.0 m (< 1.0 px * 3.47 m/px = 3.47 m, but > 1.0 bare px).
+    bridge_geom = LineString([(0.0, 0.0), (3.0, 0.0)])
+    g.add_edge(
+        (1, e_l), n_l, junction=False,
+        geom=LineString([(-100.0, 2.0), (0.0, 2.0)]),
+        sequence=["A"], offsets={"A": 0.0}, routes={"A": [("t1", 1)]},
+    )
+    g.add_edge(
+        n_bl, n_br, junction=False,
+        geom=bridge_geom,
+        sequence=["A"], offsets={"A": 0.0}, routes={"A": [("t1", 1)]},
+    )
+    g.add_edge(
+        n_r, (4, e_r), junction=False,
+        geom=LineString([(3.0, -2.0), (103.0, -2.0)]),
+        sequence=["A"], offsets={"A": 0.0}, routes={"A": [("t1", 1)]},
+    )
+    g.add_edge(n_l, n_bl, junction=True, routes={"A": [("t1", 1)]})
+    g.add_edge(n_br, n_r, junction=True, routes={"A": [("t1", 1)]})
+
+    cfg = LayoutConfig(
+        thickness=3.0,
+        spacing=1.0,
+        pixel_size=3.47,
+        min_radius=2.9 * 3.47,
+        max_angle=math.radians(20.0),
+    )
+    assert _is_short_s_curve_bridge(g, n_bl, n_br, g.edges[n_bl, n_br], 0.0, 0.0, cfg) is False
+
+
+def test_trim_and_collapse_edges_scales_proportionally_with_pixel_size():
+    """Doubling pixel_size and corridor geometry doubles trims and keeps simplification scale-invariant."""
+    import pytest
+
+    def _run_trim(scale: float):
+        px = 3.47 * scale
+        cfg = LayoutConfig(
+            thickness=3.0,
+            spacing=1.0,
+            pixel_size=px,
+            min_radius=2.9 * px,
+            max_angle=math.radians(20.0),
+        )
+        e_w = (1, 2, 0)
+        e_n = (2, 3, 0)
+        n_w, n_n = (2, e_w), (2, e_n)
+        g = nx.Graph()
+        g.add_node((1, e_w), order=[], trim=0.0)
+        g.add_node((3, e_n), order=[], trim=0.0)
+        g.add_node(n_w, order=[n_n], trim=0.0)
+        g.add_node(n_n, order=[n_w], trim=0.0)
+
+        # Include a small interior jog of amplitude 0.8*scale m (< 0.3 * px = 1.041*scale m)
+        # so scale-aware slice_edge_geom simplification removes it at both 1x and 2x.
+        g.add_edge(
+            (1, e_w), n_w, junction=False,
+            geom=LineString([
+                (-200.0 * scale, 0.0),
+                (-100.0 * scale, 0.8 * scale),
+                (0.0, 0.0),
+            ]),
+            sequence=["A"], offsets={"A": 0.0}, routes={"A": [("t1", 1)]},
+        )
+        g.add_edge(
+            n_n, (3, e_n), junction=False,
+            geom=LineString([(0.0, 0.0), (0.0, 200.0 * scale)]),
+            sequence=["A"], offsets={"A": 0.0}, routes={"A": [("t1", 1)]},
+        )
+        g.add_edge(n_w, n_n, junction=True, routes={"A": [("t1", 1)]})
+
+        trim_and_collapse_edges(g, cfg)
+        return (
+            g.nodes[n_w]["trim"],
+            g.nodes[n_n]["trim"],
+            list(g.edges[(1, e_w), n_w]["geom"].coords),
+        )
+
+    trim_w1, trim_n1, coords_1x = _run_trim(1.0)
+    trim_w2, trim_n2, coords_2x = _run_trim(2.0)
+
+    assert trim_w2 == pytest.approx(2.0 * trim_w1, abs=1e-6)
+    assert trim_n2 == pytest.approx(2.0 * trim_n1, abs=1e-6)
+    assert len(coords_1x) == 2
+    assert len(coords_2x) == len(coords_1x)
+    for (x1, y1), (x2, y2) in zip(coords_1x, coords_2x):
+        assert x2 == pytest.approx(2.0 * x1, abs=1e-6)
+        assert y2 == pytest.approx(2.0 * y1, abs=1e-6)
+
+
