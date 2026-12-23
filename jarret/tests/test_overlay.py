@@ -100,7 +100,7 @@ def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
         assert sh["source"] == "jarrett"
         assert sh["source-layer"] == "shields"
         assert sh["filter"] == ["==", ["get", "band"], band_name]
-        assert sh["metadata"] == {"jarrett:kind": "shield", "jarrett:band": band_name}
+        assert sh["metadata"] == {"jarrett:kind": "shields", "jarrett:band": band_name}
         assert sh["minzoom"] == min_z
         if max_z is None:
             assert "maxzoom" not in sh

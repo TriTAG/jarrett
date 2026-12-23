@@ -186,6 +186,7 @@ class MapScene:
         for stroke in self.strokes:
             coords = [list(self.utm(*c, inverse=True)) for c in stroke.geometry.coords]
             props = {
+                "kind": "stroke",
                 "stroke-width": stroke.stroke_width,
                 "stroke": stroke.stroke_color,
                 "stroke-opacity": stroke.stroke_opacity,
@@ -202,6 +203,7 @@ class MapScene:
         for curve in self.junctions:
             coords = [list(self.utm(*c, inverse=True)) for c in curve.geometry.coords]
             props = {
+                "kind": "junction",
                 "stroke-width": curve.stroke_width,
                 "stroke": curve.stroke_color,
                 "stroke-opacity": curve.stroke_opacity,
@@ -227,6 +229,7 @@ class MapScene:
                 {
                     "type": "Feature",
                     "properties": {
+                        "kind": "station",
                         "station": True,
                         "name": station.name,
                         "stop_ids": station.stop_ids,

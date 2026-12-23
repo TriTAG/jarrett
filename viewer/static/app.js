@@ -479,20 +479,128 @@
     return ["max", 0.5, ["*", baseExpr, factor]];
   }
 
+  function buildLabelAnchorOffsetExpression() {
+    return [
+      "match",
+      ["coalesce", ["get", "anchor_class"], "circle"],
+      "ew", ["literal", ["bottom", [0, -1.2], "top", [0, 1.2], "bottom-left", [0.85, -0.85], "bottom-right", [-0.85, -0.85], "top-left", [0.85, 0.85], "top-right", [-0.85, 0.85], "left", [1.2, 0], "right", [-1.2, 0]]],
+      "ns", ["literal", ["left", [1.2, 0], "right", [-1.2, 0], "top-left", [0.85, 0.85], "bottom-left", [0.85, -0.85], "top-right", [-0.85, 0.85], "bottom-right", [-0.85, -0.85], "bottom", [0, -1.2], "top", [0, 1.2]]],
+      "ne", ["literal", ["bottom-right", [-0.85, -0.85], "top-left", [0.85, 0.85], "bottom", [0, -1.2], "top", [0, 1.2], "right", [-1.2, 0], "left", [1.2, 0], "top-right", [-0.85, 0.85], "bottom-left", [0.85, -0.85]]],
+      "nw", ["literal", ["bottom-left", [0.85, -0.85], "top-right", [-0.85, 0.85], "bottom", [0, -1.2], "top", [0, 1.2], "left", [1.2, 0], "right", [-1.2, 0], "bottom-right", [-0.85, -0.85], "top-left", [0.85, 0.85]]],
+      ["literal", ["bottom", [0, -1.2], "top", [0, 1.2], "left", [1.2, 0], "right", [-1.2, 0], "bottom-left", [0.85, -0.85], "bottom-right", [-0.85, -0.85], "top-left", [0.85, 0.85], "top-right", [-0.85, 0.85]]],
+    ];
+  }
+
   function synthesizeOverlaySpecFromBands(bands, routeCatalog, bounds, pmtilesRef) {
     const bandList = Array.isArray(bands) && bands.length ? bands : [];
     const underLabels = [];
+    const overLabels = [];
     const routeLayers = [];
     const stationLayers = [];
+    const shieldLayers = [];
+    const labelLayers = [];
+
+    function makeShieldLayer(id, bandName, textSize, filter, zoomBounds) {
+      return Object.assign(
+        {
+          id,
+          type: "symbol",
+          source: "jarrett",
+          "source-layer": "shields",
+          layout: {
+            "symbol-placement": "line",
+            "symbol-spacing": 300,
+            "symbol-sort-key": ["coalesce", ["get", "sort_key"], 0],
+            "icon-image": window.JarrettOverlay.SHIELD_SPRITE_ID,
+            "icon-text-fit": "both",
+            "icon-text-fit-padding": [2, 4, 2, 4],
+            "icon-rotation-alignment": "viewport",
+            "icon-pitch-alignment": "viewport",
+            "icon-allow-overlap": false,
+            "icon-ignore-placement": false,
+            "icon-padding": 2,
+            "text-field": ["coalesce", ["get", "label"], ["get", "route"], ""],
+            "text-font": ["Noto Sans Bold"],
+            "text-size": textSize,
+            "text-rotation-alignment": "viewport",
+            "text-pitch-alignment": "viewport",
+            "text-allow-overlap": false,
+            "text-ignore-placement": false,
+            "text-keep-upright": true,
+          },
+          paint: {
+            "icon-color": ["coalesce", ["get", "color"], "#2563eb"],
+            "icon-halo-color": "#ffffff",
+            "icon-halo-width": 1,
+            "text-color": ["coalesce", ["get", "text_color"], "#ffffff"],
+          },
+          metadata: { "jarrett:kind": "shields", "jarrett:band": bandName },
+        },
+        filter ? { filter } : null,
+        zoomBounds
+      );
+    }
+
+    function makeLabelLayer(id, bandName, textSize, filter, zoomBounds) {
+      return Object.assign(
+        {
+          id,
+          type: "symbol",
+          source: "jarrett",
+          "source-layer": "labels",
+          layout: {
+            "symbol-placement": "point",
+            "symbol-sort-key": ["coalesce", ["get", "sort_key"], 0],
+            "text-field": ["coalesce", ["get", "name"], ""],
+            "text-font": [
+              "case",
+              ["==", ["get", "is_hub"], true],
+              ["literal", ["Noto Sans Bold"]],
+              ["literal", ["Noto Sans Regular"]],
+            ],
+            "text-size": textSize,
+            "text-max-width": 10,
+            "text-justify": "auto",
+            "text-variable-anchor-offset": buildLabelAnchorOffsetExpression(),
+            "text-allow-overlap": false,
+            "text-ignore-placement": false,
+            "text-padding": 2,
+          },
+          paint: {
+            "text-color": "#1e293b",
+            "text-halo-color": "#ffffff",
+            "text-halo-width": 1.5,
+            "text-halo-blur": 0.5,
+          },
+          metadata: { "jarrett:kind": "labels", "jarrett:band": bandName },
+        },
+        filter ? { filter } : null,
+        zoomBounds
+      );
+    }
 
     if (bandList.length) {
       bandList.forEach((band, idx) => {
         const isTop = idx === bandList.length - 1;
+        const minZ = Number(band.min_zoom);
+        const maxZ = Number(band.max_zoom);
         const filter = ["==", ["get", "band"], band.name];
         const lineWidth = buildLineWidthExpression(band.min_zoom, band.reference_zoom);
-        const zoomBounds = isTop
-          ? { minzoom: Number(band.min_zoom) }
-          : { minzoom: Number(band.min_zoom), maxzoom: Number(band.max_zoom) };
+        const zoomBounds = isTop ? { minzoom: minZ } : { minzoom: minZ, maxzoom: maxZ };
+        const shieldTextSize =
+          maxZ > minZ ? ["interpolate", ["linear"], ["zoom"], minZ, 8.5, maxZ, 10] : 10;
+        const labelTextSize =
+          maxZ > minZ
+            ? [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                minZ,
+                ["case", ["==", ["get", "is_hub"], true], 11.7, 9.9],
+                maxZ,
+                ["case", ["==", ["get", "is_hub"], true], 13, 11],
+              ]
+            : ["case", ["==", ["get", "is_hub"], true], 13, 11];
 
         routeLayers.push(
           Object.assign(
@@ -549,8 +657,16 @@
             zoomBounds
           )
         );
+        shieldLayers.push(
+          makeShieldLayer(`jarrett-shields-${band.name}`, band.name, shieldTextSize, filter, zoomBounds)
+        );
+        labelLayers.push(
+          makeLabelLayer(`jarrett-labels-${band.name}`, band.name, labelTextSize, filter, zoomBounds)
+        );
       });
       underLabels.push(...routeLayers, ...stationLayers);
+      // Station labels render after shields so station names always win collision checks.
+      overLabels.push(...shieldLayers, ...labelLayers);
     } else {
       underLabels.push(
         {
@@ -591,6 +707,16 @@
           metadata: { "jarrett:kind": "stations-outline", "jarrett:band": null },
         }
       );
+      overLabels.push(
+        makeShieldLayer("jarrett-shields-all", null, 10, null, null),
+        makeLabelLayer(
+          "jarrett-labels-all",
+          null,
+          ["case", ["==", ["get", "is_hub"], true], 13, 11],
+          null,
+          null
+        )
+      );
     }
 
     return {
@@ -601,7 +727,7 @@
       interleave: { before_layer: null, hide_basemap_transit: true },
       bands: bandList,
       routes: routeCatalog || [],
-      layers: { under_labels: underLabels, over_labels: [] },
+      layers: { under_labels: underLabels, over_labels: overLabels },
       theme_overrides: {
         light: {
           "stations-fill": { "fill-color": "#ffffff" },
@@ -700,15 +826,7 @@
               ],
               "text-max-width": 10,
               "text-justify": "auto",
-              "text-variable-anchor-offset": [
-                "match",
-                ["coalesce", ["get", "anchor_class"], "circle"],
-                "ew", ["literal", ["bottom", [0, -1.2], "top", [0, 1.2], "bottom-left", [0.85, -0.85], "bottom-right", [-0.85, -0.85], "top-left", [0.85, 0.85], "top-right", [-0.85, 0.85], "left", [1.2, 0], "right", [-1.2, 0]]],
-                "ns", ["literal", ["left", [1.2, 0], "right", [-1.2, 0], "top-left", [0.85, 0.85], "bottom-left", [0.85, -0.85], "top-right", [-0.85, 0.85], "bottom-right", [-0.85, -0.85], "bottom", [0, -1.2], "top", [0, 1.2]]],
-                "ne", ["literal", ["bottom-right", [-0.85, -0.85], "top-left", [0.85, 0.85], "bottom", [0, -1.2], "top", [0, 1.2], "right", [-1.2, 0], "left", [1.2, 0], "top-right", [-0.85, 0.85], "bottom-left", [0.85, -0.85]]],
-                "nw", ["literal", ["bottom-left", [0.85, -0.85], "top-right", [-0.85, 0.85], "bottom", [0, -1.2], "top", [0, 1.2], "left", [1.2, 0], "right", [-1.2, 0], "bottom-right", [-0.85, -0.85], "top-left", [0.85, 0.85]]],
-                ["literal", ["bottom", [0, -1.2], "top", [0, 1.2], "left", [1.2, 0], "right", [-1.2, 0], "bottom-left", [0.85, -0.85], "bottom-right", [-0.85, -0.85], "top-left", [0.85, 0.85], "top-right", [-0.85, 0.85]]],
-              ],
+              "text-variable-anchor-offset": buildLabelAnchorOffsetExpression(),
               "text-allow-overlap": false,
               "text-ignore-placement": false,
               "text-padding": 2,
@@ -1052,9 +1170,17 @@
       const clauses = [];
       if (state.mode === "geojson") {
         if (kind === "labels") {
-          clauses.push(["==", ["get", "kind"], "label"]);
+          clauses.push([
+            "all",
+            ["==", ["geometry-type"], "Point"],
+            ["any", ["==", ["get", "kind"], "label"], ["==", ["get", "kind"], "station"]],
+          ]);
         } else {
-          clauses.push(["==", ["get", "kind"], "station"]);
+          clauses.push([
+            "all",
+            ["==", ["geometry-type"], "Polygon"],
+            ["any", ["==", ["get", "kind"], "station"], ["==", ["get", "station"], true]],
+          ]);
         }
       }
       if (!allEnabled) {

@@ -391,3 +391,86 @@ def test_build_scene_and_simple_map_emit_label_points_in_geojson():
         labels="none",
     ).build_scene()
     assert sm_none.labels == []
+
+
+def test_map_scene_to_geojson_emits_kind_on_all_feature_types():
+    import pyproj
+    from shapely.geometry import LineString, Point
+
+    from ..scene import JunctionCurve, MapScene, RouteStroke
+    from ..shields import RouteShield
+
+    utm = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    cx, cy = 540000.0, 4810000.0
+    line = LineString([(cx - 50.0, cy), (cx + 50.0, cy)])
+
+    scene = MapScene(
+        strokes=[RouteStroke(route="7", geometry=line, stroke_color="#0055aa", stroke_width=3.0)],
+        junctions=[
+            JunctionCurve(
+                route="7",
+                geometry=line,
+                stroke_color="#0055aa",
+                stroke_width=3.0,
+                angles="0->90",
+                interline=("7", "301"),
+            )
+        ],
+        stations=[
+            StationMarker(
+                name="Central",
+                polygon=_pill_poly(cx, cy),
+                stop_ids=["s1"],
+                station_routes=["7"],
+                routes=["7", "301"],
+            )
+        ],
+        shields=[
+            RouteShield(
+                route="7",
+                label="7",
+                geometry=line,
+                color="#0055aa",
+                text_color="#ffffff",
+                stroke_width=3.0,
+                sort_key=1.0,
+                band="urban",
+            )
+        ],
+        labels=[
+            StationLabel(
+                name="Central",
+                raw_name="Central Station",
+                point=Point(cx, cy),
+                sort_key=0.0,
+                is_hub=True,
+                anchor_class="ew",
+                clearance_px=16.0,
+                routes=("7", "301"),
+                band="urban",
+            )
+        ],
+        utm=utm,
+    )
+
+    geojson = scene.to_geojson()
+    by_shape = [
+        (f["geometry"]["type"], f["properties"].get("kind"), f["properties"])
+        for f in geojson["features"]
+    ]
+    assert [(g, k) for g, k, _ in by_shape] == [
+        ("LineString", "stroke"),
+        ("LineString", "junction"),
+        ("Polygon", "station"),
+        ("LineString", "shield"),
+        ("Point", "station"),
+    ]
+    assert by_shape[0][2]["route"] == "7"
+    assert by_shape[1][2]["junction"] is True
+    assert by_shape[1][2]["interline"] == "7<->301"
+    assert by_shape[2][2]["station"] is True
+    assert by_shape[2][2]["stop_ids"] == ["s1"]
+    assert by_shape[2][2]["station_routes"] == ["7"]
+    assert by_shape[2][2]["routes"] == ["7", "301"]
+    assert by_shape[3][2]["label"] == "7"
+    assert by_shape[4][2]["raw_name"] == "Central Station"
