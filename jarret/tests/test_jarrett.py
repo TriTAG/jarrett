@@ -7,7 +7,7 @@ import pytest
 from shapely.geometry import LineString
 
 from ..config import ConfigError
-from ..jarrett import _load_topology_cache, parse_args, resolve_runtime_config
+from ..jarrett import parse_args, resolve_runtime_config
 from ..topology import (
     collapseMultiPortalTerminals,
     collapseParallelTransitBypasses,
@@ -181,6 +181,8 @@ def _make_tiny_feed():
 
 
 def _stub_pipeline_io(monkeypatch, tmp_path):
+    import network_topology as nt
+
     from .. import jarrett as cli_mod
     from ..util import utm_projector_for_schedule
 
@@ -192,22 +194,17 @@ def _stub_pipeline_io(monkeypatch, tmp_path):
     raw_lines = {"sh7": ls, "sh301": ls}
 
     topo_calls: list[float] = []
+    real_get_topo = nt.getNetworkTopology
 
     def fake_get_schedule_and_shapes(**_kwargs):
         return feed, dict(raw_lines), [], []
 
-    def fake_get_topology_and_routes(route_lines, _terminals, _supp, *_args, **kwargs):
+    def spy_get_network_topology(*args, **kwargs):
         topo_calls.append(kwargs.get("thickness"))
-        g = nx.MultiDiGraph()
-        g.add_node(1, x=p1[0], y=p1[1], terminal=True)
-        g.add_node(2, x=p2[0], y=p2[1], terminal=True)
-        g.add_edge(1, 2, key=0, geom=ls, length=ls.length, terminal=False)
-        g.add_edge(2, 1, key=0, geom=LineString([p2, p1]), length=ls.length, terminal=False)
-        paths = {sid: [(1, 2, 0)] for sid in route_lines}
-        return g, paths
+        return real_get_topo(*args, **kwargs)
 
     monkeypatch.setattr(cli_mod, "getScheduleAndShapes", fake_get_schedule_and_shapes)
-    monkeypatch.setattr(cli_mod, "getTopologyAndRoutes", fake_get_topology_and_routes)
+    monkeypatch.setattr(nt, "getNetworkTopology", spy_get_network_topology)
     return topo_calls
 
 
@@ -1253,28 +1250,3 @@ def test_normalize_topology_runs_full_pipeline_in_order():
     assert all((2, 7, 0) not in p and (7, 2, 0) not in p for p in npaths.values())
     assert npaths["r6"] == npaths["r22"] == npaths["r301"]
     assert npaths["r6"][0][0] == 1 and npaths["r6"][-1][1] == 4
-
-
-def test_load_topology_cache_drops_legacy_sequence_cache(tmp_path, monkeypatch):
-    import pickle
-
-    import network_topology.match
-
-    class SequenceCache(dict):
-        pass
-
-    SequenceCache.__module__ = "network_topology.match"
-    SequenceCache.__qualname__ = "SequenceCache"
-
-    cache_path = tmp_path / "legacy.pickle"
-    g = nx.MultiDiGraph()
-    g.add_node(1, x=0.0, y=0.0)
-    with monkeypatch.context() as mp:
-        mp.setattr(network_topology.match, "SequenceCache", SequenceCache, raising=False)
-        g.graph["path_cache"] = SequenceCache({"k": [1]})
-        payload = pickle.dumps((g, {"r1": []}))
-    cache_path.write_bytes(payload)
-
-    loaded_g, loaded_paths = _load_topology_cache(cache_path)
-    assert "path_cache" not in loaded_g.graph
-    assert loaded_paths == {"r1": []}

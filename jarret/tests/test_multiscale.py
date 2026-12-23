@@ -1,0 +1,465 @@
+"""Unit tests for multi-scale Road Topology, provenance, and keyed cache in jarret.multiscale."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from types import SimpleNamespace
+
+import network_topology as nt
+import networkx as nx
+import pandas as pd
+from shapely.geometry import LineString
+
+from ..config import BandConfig, JarrettConfig, ResolvedTopologyConfig, StyleConfig
+from ..multiscale import (
+    BandTopology,
+    ProvenanceMap,
+    ProvenanceTarget,
+    TopologyCache,
+    build_multiscale_topologies,
+    compute_band_hash,
+    compute_fine_hash,
+)
+from ..route_groups import ResolvedRouteGroups, RouteGroupConfig
+from ..topology import EdgeLineage, canonical_edge, directed_orientation
+
+
+def test_provenance_map_bidirectional_and_compose():
+    f1 = (1, 2, 0)
+    f2 = (3, 4, 0)
+    f3 = (5, 6, 0)
+    pmap = ProvenanceMap(
+        {
+            f1: (ProvenanceTarget((10, 20, 0), 1, 100.0),),
+            f2: (ProvenanceTarget((20, 30, 0), -1, 80.0),),
+            f3: (ProvenanceTarget((40, 50, 0), 1, 60.0),),
+        }
+    )
+
+    assert pmap.coarse_targets(f1) == (ProvenanceTarget((10, 20, 0), 1, 100.0),)
+    assert pmap.fine_sources((20, 30, 0)) == ((f2, -1, 80.0),)
+    assert pmap.coarse_targets((99, 100, 0)) == ()
+    assert pmap.fine_sources((99, 100, 0)) == ()
+
+    # Compose: (10,20,0) and (20,30,0) merge into (10,30,0) with (20,30,0) flipped; (40,50,0) splits into two.
+    lineage = EdgeLineage(
+        {
+            (10, 20, 0): (((10, 30, 0), 1),),
+            (20, 30, 0): (((10, 30, 0), -1),),
+            (40, 50, 0): (((40, 45, 0), 1), ((45, 50, 0), -1)),
+        }
+    )
+    composed = pmap.compose(lineage)
+    assert composed.coarse_targets(f1) == (ProvenanceTarget((10, 30, 0), 1, 100.0),)
+    assert composed.coarse_targets(f2) == (ProvenanceTarget((10, 30, 0), 1, 80.0),)
+    assert set(composed.fine_sources((10, 30, 0))) == {(f1, 1, 100.0), (f2, 1, 80.0)}
+    assert composed.coarse_targets(f3) == (
+        ProvenanceTarget((40, 45, 0), 1, 30.0),
+        ProvenanceTarget((45, 50, 0), -1, 30.0),
+    )
+
+    # Deleted coarse edge drops from composed provenance.
+    deleted = composed.compose(EdgeLineage({(40, 45, 0): ()}))
+    assert deleted.coarse_targets(f3) == (ProvenanceTarget((45, 50, 0), -1, 30.0),)
+
+
+def test_cache_hashes_and_topology_cache_roundtrip_and_clean(tmp_path):
+    clean = {"s1": LineString([(0.0, 0.0), (100.0, 0.0)]), "s2": LineString([(0.0, 10.0), (100.0, 10.0)])}
+    clean_reordered = {"s2": clean["s2"], "s1": clean["s1"]}
+    raw = dict(clean)
+    rb1 = LineString([(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 0.0)])
+    rb2 = LineString([(200.0, 0.0), (210.0, 0.0), (210.0, 10.0), (200.0, 0.0)])
+    topo_m = ResolvedTopologyConfig(
+        thickness=8.0,
+        min_inner_perimeter=150.0,
+        turn_threshold=10.0,
+        scope=35.0,
+        merge_gap=20.0,
+        increment=50.0,
+    )
+
+    h1 = compute_fine_hash(clean, raw, [rb1, rb2], topo_m, frozenset({"r1", "r2"}))
+    h2 = compute_fine_hash(clean_reordered, raw, [rb2, rb1], topo_m, frozenset({"r2", "r1"}))
+    assert h1 == h2
+
+    # Mutating any input key changes the fine hash.
+    assert h1 != compute_fine_hash(clean, raw, [rb1], topo_m, frozenset({"r1", "r2"}))
+    assert h1 != compute_fine_hash(clean, raw, [rb1, rb2], topo_m, frozenset({"r1"}))
+    assert h1 != compute_fine_hash(
+        clean,
+        raw,
+        [rb1, rb2],
+        ResolvedTopologyConfig(12.0, 150.0, 10.0, 35.0, 20.0, 50.0),
+        frozenset({"r1", "r2"}),
+    )
+    assert h1 != compute_fine_hash(
+        clean, raw, [rb1, rb2], topo_m, frozenset({"r1", "r2"}), cache_version=999
+    )
+    assert h1 != compute_fine_hash(
+        clean, raw, [rb1, rb2], topo_m, frozenset({"r1", "r2"}), nt_version="9.9.9"
+    )
+
+    bh1 = compute_band_hash(h1, topo_m, frozenset({"r1"}))
+    assert bh1 != compute_band_hash("otherfine", topo_m, frozenset({"r1"}))
+    assert bh1 != compute_band_hash(h1, topo_m, frozenset({"r1", "r2"}))
+    assert bh1 != compute_band_hash(h1, topo_m, frozenset({"r1"}), nt_version="9.9.9")
+
+    cache = TopologyCache(tmp_path)
+    g = nx.MultiDiGraph()
+    g.add_node(1, x=0.0, y=0.0)
+    fine_bt = BandTopology("urban", g, {"s1": []}, None)
+    cache.save_fine(h1, fine_bt.graph, fine_bt.paths)
+    assert (tmp_path / f"fine_{h1}.pickle").exists()
+    loaded_g, loaded_p = cache.load_fine(h1)
+    assert set(loaded_g.nodes) == {1} and loaded_p == {"s1": []}
+
+    pmap = ProvenanceMap({(1, 2, 0): (ProvenanceTarget((10, 20, 0), 1, 50.0),)})
+    cache.save_band("region", bh1, g, {"s1": []}, pmap)
+    assert (tmp_path / f"band_region_{bh1}.pickle").exists()
+    bg, bp, bprov = cache.load_band("region", bh1)
+    assert set(bg.nodes) == {1} and bp == {"s1": []}
+    assert bprov.coarse_targets((1, 2, 0)) == (ProvenanceTarget((10, 20, 0), 1, 50.0),)
+
+    # Non-cache file is preserved by clean().
+    sentinel = tmp_path / "notes.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+    removed = cache.clean()
+    assert removed == 2
+    assert not (tmp_path / f"fine_{h1}.pickle").exists()
+    assert not (tmp_path / f"band_region_{bh1}.pickle").exists()
+    assert sentinel.exists()
+
+
+def _make_schedule(shape_routes: list[tuple[str, str]]) -> SimpleNamespace:
+    trips = pd.DataFrame(
+        [{"shape_id": sid, "route_id": rid} for sid, rid in shape_routes]
+    )
+    route_ids = sorted({rid for _, rid in shape_routes})
+    routes = pd.DataFrame(
+        [{"route_id": rid, "route_short_name": rid, "route_type": 3} for rid in route_ids]
+    )
+    return SimpleNamespace(trips=trips, routes=routes)
+
+
+def test_build_multiscale_topologies_non_nested_union_and_cache_sharing(tmp_path, monkeypatch):
+    # Non-nested route sets: region carries express (omitted at urban); urban carries local.
+    route_groups_cfg = {
+        "local_grp": RouteGroupConfig(routes=("local",)),
+        "express_grp": RouteGroupConfig(routes=("express",)),
+    }
+    route_meta = {
+        "local": {"route_id": "local", "route_short_name": "L", "route_type": 3},
+        "express": {"route_id": "express", "route_short_name": "E", "route_type": 2},
+    }
+    route_groups = ResolvedRouteGroups.from_metadata(route_groups_cfg, route_meta)
+    bands = (
+        BandConfig(name="region", min_zoom=9, max_zoom=11, reference_zoom=10.0, routes=("express_grp",)),
+        BandConfig(name="urban", min_zoom=11, max_zoom=17, reference_zoom=14.0, routes=("local_grp",)),
+    )
+    cfg = JarrettConfig(
+        route_groups=route_groups_cfg,
+        bands=bands,
+        style=StyleConfig(thickness=3.0),
+    )
+    schedule = _make_schedule([("s_local", "local"), ("s_express", "express")])
+    clean = {
+        "s_local": LineString([(0.0, 0.0), (2000.0, 0.0)]),
+        "s_express": LineString([(0.0, 500.0), (2000.0, 500.0)]),
+    }
+    cache_dir = tmp_path / "topo_cache"
+
+    calls = []
+    real_get_topo = nt.getNetworkTopology
+
+    def spy_get_topo(*args, **kwargs):
+        calls.append(kwargs.get("thickness"))
+        return real_get_topo(*args, **kwargs)
+
+    monkeypatch.setattr(nt, "getNetworkTopology", spy_get_topo)
+
+    # 1. Single-band build for "region" builds fine_<hash>.pickle over union + band_region_<hash>.pickle.
+    fine_bt, band_bts = build_multiscale_topologies(
+        cfg,
+        route_groups=route_groups,
+        schedule=schedule,
+        clean_linestrings=clean,
+        raw_linestrings=clean,
+        roundabouts=[],
+        latitude=43.5,
+        cache_dir=cache_dir,
+        target_bands=("region",),
+    )
+    assert len(calls) == 2  # G_fine + region
+    assert set(fine_bt.paths.keys()) == {"s_local", "s_express"}
+    assert set(band_bts.keys()) == {"region"}
+    assert set(band_bts["region"].paths.keys()) == {"s_express"}
+    assert band_bts["region"].provenance is not None
+    fine_files = list(cache_dir.glob("fine_*.pickle"))
+    assert len(fine_files) == 1
+    assert len(list(cache_dir.glob("band_region_*.pickle"))) == 1
+
+    # 2. Full build reuses BOTH fine_<hash>.pickle and band_region_<hash>.pickle with zero new nt calls.
+    calls.clear()
+    fine_bt2, all_bts = build_multiscale_topologies(
+        cfg,
+        route_groups=route_groups,
+        schedule=schedule,
+        clean_linestrings=clean,
+        raw_linestrings=clean,
+        roundabouts=[],
+        latitude=43.5,
+        cache_dir=cache_dir,
+    )
+    assert calls == []
+    assert list(cache_dir.glob("fine_*.pickle")) == fine_files
+    assert set(all_bts.keys()) == {"region", "urban"}
+    assert set(all_bts["urban"].paths.keys()) == {"s_local"}
+    assert all_bts["urban"].provenance is None
+    assert set(fine_bt2.paths.keys()) == {"s_local", "s_express"}
+
+    # 3. Changing style does not invalidate fine or region cache.
+    cfg_style = replace(cfg, style=StyleConfig(thickness=5.0))
+    build_multiscale_topologies(
+        cfg_style,
+        route_groups=route_groups,
+        schedule=schedule,
+        clean_linestrings=clean,
+        raw_linestrings=clean,
+        roundabouts=[],
+        latitude=43.5,
+        cache_dir=cache_dir,
+    )
+    assert calls == []
+
+    # 4. recompute_bands=True reuses fine_<hash>.pickle and rebuilds only coarse band "region".
+    build_multiscale_topologies(
+        cfg,
+        route_groups=route_groups,
+        schedule=schedule,
+        clean_linestrings=clean,
+        raw_linestrings=clean,
+        roundabouts=[],
+        latitude=43.5,
+        cache_dir=cache_dir,
+        recompute_bands=True,
+    )
+    assert len(calls) == 1
+
+    # 5. recompute_all=True rebuilds both G_fine and coarse band "region".
+    calls.clear()
+    build_multiscale_topologies(
+        cfg,
+        route_groups=route_groups,
+        schedule=schedule,
+        clean_linestrings=clean,
+        raw_linestrings=clean,
+        roundabouts=[],
+        latitude=43.5,
+        cache_dir=cache_dir,
+        recompute_all=True,
+    )
+    assert len(calls) == 2
+
+
+def test_build_multiscale_topologies_folds_couplet_with_signed_provenance(tmp_path):
+    # Parallel one-way Couplet 60m apart carrying opposite directions of route "301".
+    bands = (
+        BandConfig(name="region", min_zoom=9, max_zoom=11, reference_zoom=10.0),
+        BandConfig(name="urban", min_zoom=13, max_zoom=17, reference_zoom=14.0),
+    )
+    cfg = JarrettConfig(bands=bands)
+    route_meta = {"301": {"route_id": "301", "route_short_name": "301", "route_type": 0}}
+    route_groups = ResolvedRouteGroups.from_metadata({}, route_meta)
+    schedule = _make_schedule([("eb", "301"), ("wb", "301")])
+    clean = {
+        "eb": LineString([(0.0, 0.0), (2000.0, 0.0)]),
+        "wb": LineString([(2000.0, 60.0), (0.0, 60.0)]),
+    }
+
+    fine_bt, band_bts = build_multiscale_topologies(
+        cfg,
+        route_groups=route_groups,
+        schedule=schedule,
+        clean_linestrings=clean,
+        raw_linestrings=clean,
+        roundabouts=[],
+        latitude=43.5,
+        cache_dir=tmp_path / "cache",
+    )
+
+    eb_fine_edges = {canonical_edge(u, v, k) for u, v, k in fine_bt.paths["eb"]}
+    wb_fine_edges = {canonical_edge(u, v, k) for u, v, k in fine_bt.paths["wb"]}
+    assert eb_fine_edges and wb_fine_edges
+    # At street zoom (z_ML=14), the 60m Couplet stays split into two separate Corridors.
+    assert eb_fine_edges.isdisjoint(wb_fine_edges)
+
+    region_bt = band_bts["region"]
+    assert region_bt.provenance is not None
+    eb_coarse_edges = {canonical_edge(u, v, k) for u, v, k in region_bt.paths["eb"]}
+    wb_coarse_edges = {canonical_edge(u, v, k) for u, v, k in region_bt.paths["wb"]}
+    # At regional zoom (z_ML=10), the 60m Couplet folds automatically onto one Corridor.
+    assert eb_coarse_edges == wb_coarse_edges
+    assert len(eb_coarse_edges) == 1
+    folded = next(iter(eb_coarse_edges))
+
+    # Provenance traces both fine streets onto the single folded coarse edge with opposite signs.
+    eb_u, eb_v, eb_k = fine_bt.paths["eb"][0]
+    wb_u, wb_v, wb_k = fine_bt.paths["wb"][0]
+    eb_targets = region_bt.provenance.coarse_targets(canonical_edge(eb_u, eb_v, eb_k))
+    wb_targets = region_bt.provenance.coarse_targets(canonical_edge(wb_u, wb_v, wb_k))
+    assert eb_targets and wb_targets
+    assert eb_targets[0].coarse_edge == folded
+    assert wb_targets[0].coarse_edge == folded
+    assert eb_targets[0].overlap_m > 1500.0
+    assert wb_targets[0].overlap_m > 1500.0
+    eb_walk_sign = eb_targets[0].orientation * directed_orientation(eb_u, eb_v)
+    wb_walk_sign = wb_targets[0].orientation * directed_orientation(wb_u, wb_v)
+    assert eb_walk_sign == -wb_walk_sign
+
+    sources = {s.fine_edge for s in region_bt.provenance.fine_sources(folded)}
+    assert {canonical_edge(eb_u, eb_v, eb_k), canonical_edge(wb_u, wb_v, wb_k)} <= sources
+
+
+def test_build_multiscale_topologies_handles_empty_band_routes(tmp_path):
+    route_groups_cfg = {
+        "local_grp": RouteGroupConfig(routes=("local",)),
+        "ghost_grp": RouteGroupConfig(routes=("ghost",)),
+    }
+    route_meta = {"local": {"route_id": "local", "route_short_name": "L", "route_type": 3}}
+    route_groups = ResolvedRouteGroups.from_metadata(route_groups_cfg, route_meta)
+    bands = (
+        BandConfig(name="region", min_zoom=9, max_zoom=11, reference_zoom=10.0, routes=("ghost_grp",)),
+        BandConfig(name="urban", min_zoom=13, max_zoom=17, reference_zoom=14.0, routes=("local_grp",)),
+    )
+    cfg = JarrettConfig(route_groups=route_groups_cfg, bands=bands)
+    schedule = _make_schedule([("s_local", "local")])
+    clean = {"s_local": LineString([(0.0, 0.0), (1000.0, 0.0)])}
+
+    _, band_bts = build_multiscale_topologies(
+        cfg,
+        route_groups=route_groups,
+        schedule=schedule,
+        clean_linestrings=clean,
+        raw_linestrings=clean,
+        roundabouts=[],
+        latitude=43.5,
+        cache_dir=tmp_path / "cache",
+    )
+    assert len(band_bts["region"].graph.edges) == 0
+    assert band_bts["region"].paths == {}
+    assert band_bts["region"].provenance == ProvenanceMap({})
+
+
+def test_cli_flags_clean_cache_recompute_bands_and_full_run(tmp_path, monkeypatch):
+    from .. import jarrett as jarrett_mod
+
+    cache_dir = tmp_path / "topo_cache"
+    cache_dir.mkdir()
+    stale_fine = cache_dir / "fine_deadbeef.pickle"
+    stale_band = cache_dir / "band_region_cafebabe.pickle"
+    keep_file = cache_dir / "keep.txt"
+    stale_fine.write_bytes(b"old")
+    stale_band.write_bytes(b"old")
+    keep_file.write_text("keep", encoding="utf-8")
+
+    # --clean-cache without --output or --feeds wipes cache artifacts and exits cleanly.
+    jarrett_mod.main(["--clean-cache", "--cache-dir", str(cache_dir)])
+    assert not stale_fine.exists()
+    assert not stale_band.exists()
+    assert keep_file.exists()
+
+    # --recompute-bands and --full-run are forwarded into build_multiscale_topologies.
+    recorded: list[dict[str, object]] = []
+
+    def fake_build(cfg, **kwargs):
+        recorded.append(kwargs)
+        bt = BandTopology("region", nx.MultiDiGraph(), {}, ProvenanceMap({}))
+        return bt, {"region": bt}
+
+    class FakeScene:
+        def to_geojson(self):
+            return {"type": "FeatureCollection", "features": []}
+
+    class FakeMap:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def build_scene(self):
+            return FakeScene()
+
+    monkeypatch.setattr(
+        jarrett_mod,
+        "getScheduleAndShapes",
+        lambda **kwargs: (
+            _make_schedule([("s1", "r1")]),
+            {"s1": LineString([(0.0, 0.0), (500.0, 0.0)])},
+            [],
+            [],
+        ),
+    )
+    monkeypatch.setattr(
+        jarrett_mod,
+        "get_route_metadata",
+        lambda schedule: {"r1": {"route_id": "r1", "route_short_name": "1", "route_type": 3}},
+    )
+    monkeypatch.setattr(jarrett_mod, "get_stop_bounding_box", lambda schedule: (43.4, -80.6, 43.6, -80.4))
+    monkeypatch.setattr(jarrett_mod, "build_multiscale_topologies", fake_build)
+    monkeypatch.setattr(jarrett_mod, "TransitGraph", lambda *args, **kwargs: object())
+    monkeypatch.setattr(jarrett_mod, "SimpleMap", FakeMap)
+
+    cfg_path = tmp_path / "cfg.toml"
+    cfg_path.write_text(
+        f"""
+[inputs]
+feeds = ["local.zip"]
+
+[cache]
+topology_dir = "{cache_dir}"
+
+[[bands]]
+name = "region"
+min_zoom = 9
+max_zoom = 11
+reference_zoom = 10
+
+[[bands]]
+name = "urban"
+min_zoom = 11
+max_zoom = 17
+reference_zoom = 14
+""",
+        encoding="utf-8",
+    )
+
+    out_geojson = tmp_path / "out.geojson"
+    jarrett_mod.main(
+        [
+            "--config",
+            str(cfg_path),
+            "--output",
+            str(out_geojson),
+            "--band",
+            "region",
+            "--recompute-bands",
+        ]
+    )
+    assert len(recorded) == 1
+    assert recorded[0]["target_bands"] == ("region",)
+    assert recorded[0]["recompute_bands"] is True
+    assert recorded[0]["recompute_all"] is False
+
+    jarrett_mod.main(
+        [
+            "--config",
+            str(cfg_path),
+            "--output",
+            str(out_geojson),
+            "--band",
+            "region",
+            "--full-run",
+        ]
+    )
+    assert len(recorded) == 2
+    assert recorded[1]["recompute_all"] is True
+    assert recorded[1]["recompute_bands"] is False
+
