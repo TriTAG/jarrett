@@ -510,3 +510,103 @@ def test_filtered_middle_block_trip_does_not_create_spurious_block_or_interline_
     junc = tg.graph.edges[(2, (1, 2, 0)), (2, (2, 3, 0))]
     assert not junc.get("block_pairs"), f"Unexpected block link across filtered B: {junc}"
     assert not junc.get("interlines"), f"Unexpected interline across filtered B: {junc}"
+
+
+def test_pattern_deduplication_preserves_interline_fractions_and_block_pairs():
+    """Duplicate trips sharing (route_id, shape_id) deduplicate edges while preserving trip-count fractions."""
+    utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm17(-80.49, 43.45)
+    coords = {1: (ox - 120.0, oy), 2: (ox, oy), 3: (ox + 120.0, oy), 4: (ox + 240.0, oy)}
+    g = _make_utm_graph(coords, [(1, 2), (2, 3), (3, 4)])
+    paths = {"w": [(1, 2, 0)], "e": [(2, 3, 0)], "f": [(3, 4, 0)]}
+    schedule = _make_schedule(
+        utm17,
+        ox,
+        oy,
+        routes=[
+            {"route_id": "A", "route_color": "AA0000"},
+            {"route_id": "B", "route_color": "00AA00"},
+        ],
+        trips=[
+            # 3 trips on A/w, only 1 transitions to B/e (f1 = 1/3 < 0.5 -> must NOT interline).
+            # If pattern_counts were lost (n1 = 1), f1 would falsely be 1/1 = 1.0 >= 0.5!
+            {"route_id": "A", "trip_id": "tA1", "shape_id": "w", "block_id": "blk_inter"},
+            {"route_id": "A", "trip_id": "tA2", "shape_id": "w", "block_id": "blk_a2"},
+            {"route_id": "A", "trip_id": "tA3", "shape_id": "w", "block_id": "blk_a3"},
+            {"route_id": "B", "trip_id": "tB1", "shape_id": "e", "block_id": "blk_inter"},
+            # Same-route block continuation B/e -> B/f repeated twice should deduplicate.
+            {"route_id": "B", "trip_id": "tB2", "shape_id": "e", "block_id": "blk_b2"},
+            {"route_id": "B", "trip_id": "tB3", "shape_id": "f", "block_id": "blk_b2"},
+            {"route_id": "B", "trip_id": "tB4", "shape_id": "e", "block_id": "blk_b3"},
+            {"route_id": "B", "trip_id": "tB5", "shape_id": "f", "block_id": "blk_b3"},
+        ],
+        stop_times=[
+            {"trip_id": "tA1", "arrival_time": "08:00:00", "departure_time": "08:00:00"},
+            {"trip_id": "tA2", "arrival_time": "08:10:00", "departure_time": "08:10:00"},
+            {"trip_id": "tA3", "arrival_time": "08:20:00", "departure_time": "08:20:00"},
+            {"trip_id": "tB1", "arrival_time": "08:30:00", "departure_time": "08:30:00"},
+            {"trip_id": "tB2", "arrival_time": "09:00:00", "departure_time": "09:00:00"},
+            {"trip_id": "tB3", "arrival_time": "09:15:00", "departure_time": "09:15:00"},
+            {"trip_id": "tB4", "arrival_time": "10:00:00", "departure_time": "10:00:00"},
+            {"trip_id": "tB5", "arrival_time": "10:15:00", "departure_time": "10:15:00"},
+        ],
+    )
+
+    tg = TransitGraph(g, paths, schedule)
+    edge_w = tg.graph.edges[(1, (1, 2, 0)), (2, (1, 2, 0))]
+    assert edge_w["routes"]["A"] == [("tA1", 1)]
+    assert tg._edge_trip_counts[((1, (1, 2, 0)), (2, (1, 2, 0))), "A"] == 3
+    junc_ab = tg.graph.edges[(2, (1, 2, 0)), (2, (2, 3, 0))]
+    assert not junc_ab.get("interlines")
+    junc_bb = tg.graph.edges[(3, (2, 3, 0)), (3, (3, 4, 0))]
+    assert junc_bb["block_pairs"]["B"] == {("tB1", "tB3")}
+
+
+def test_head_to_tail_bounded_search_bridges_near_gap_and_ignores_far_gap():
+    """_linkHeadToTailEnds bridges gaps <= max_gap and leaves gaps > max_gap unlinked."""
+    utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm17(-80.49, 43.45)
+    coords = {
+        1: (ox - 150.0, oy),
+        2: (ox - 50.0, oy),
+        3: (ox + 10.0, oy),   # 60 m gap from node 2 (<= 80 m)
+        4: (ox + 150.0, oy),
+        5: (ox - 150.0, oy + 200.0),
+        6: (ox - 60.0, oy + 200.0),
+        7: (ox + 60.0, oy + 200.0),  # 120 m gap from node 6 (> 80 m)
+        8: (ox + 200.0, oy + 200.0),
+    }
+    g = _make_utm_graph(coords, [(1, 2), (2, 3), (3, 4), (5, 6), (6, 7), (7, 8)])
+    paths = {
+        "n_in": [(1, 2, 0)],
+        "n_out": [(3, 4, 0)],
+        "f_in": [(5, 6, 0)],
+        "f_out": [(7, 8, 0)],
+    }
+    schedule = _make_schedule(
+        utm17,
+        ox,
+        oy,
+        routes=[
+            {"route_id": "near", "route_color": "0055AA"},
+            {"route_id": "far", "route_color": "AA5500"},
+        ],
+        trips=[
+            {"route_id": "near", "trip_id": "tn_in", "shape_id": "n_in"},
+            {"route_id": "near", "trip_id": "tn_out", "shape_id": "n_out"},
+            {"route_id": "far", "trip_id": "tf_in", "shape_id": "f_in"},
+            {"route_id": "far", "trip_id": "tf_out", "shape_id": "f_out"},
+        ],
+        stop_times=[
+            {"trip_id": "tn_in", "arrival_time": "08:00:00", "departure_time": "08:00:00"},
+            {"trip_id": "tn_out", "arrival_time": "08:10:00", "departure_time": "08:10:00"},
+            {"trip_id": "tf_in", "arrival_time": "08:00:00", "departure_time": "08:00:00"},
+            {"trip_id": "tf_out", "arrival_time": "08:10:00", "departure_time": "08:10:00"},
+        ],
+    )
+
+    tg = TransitGraph(g, paths, schedule)
+    assert "near" in tg.graph.edges[(2, (2, 3, 0)), (3, (2, 3, 0))]["routes"]
+    assert not tg._is_dangling_end("near", (2, (1, 2, 0)))
+    assert "far" not in tg.graph.edges[(6, (6, 7, 0)), (7, (6, 7, 0))]["routes"]
+    assert tg._is_dangling_end("far", (6, (5, 6, 0)))
