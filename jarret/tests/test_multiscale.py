@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import network_topology as nt
 import networkx as nx
 import pandas as pd
+import pytest
 from shapely.geometry import LineString
 
 from ..config import BandConfig, JarrettConfig, ResolvedTopologyConfig, StyleConfig
@@ -384,6 +385,8 @@ def test_cli_flags_clean_cache_recompute_bands_and_full_run(tmp_path, monkeypatc
             return {"type": "FeatureCollection", "features": []}
 
     class FakeMap:
+        surviving_station_names = None
+
         def __init__(self, *args, **kwargs):
             pass
 
@@ -468,4 +471,44 @@ reference_zoom = 14
     assert len(recorded) == 2
     assert recorded[1]["recompute_all"] is True
     assert recorded[1]["recompute_bands"] is False
+
+    # --clean-cache with [output] in TOML (and no --output/--full-run/--recompute-bands)
+    # still wipes the cache and exits cleanly without kicking off a full build.
+    out_cfg_path = tmp_path / "cfg_with_out.toml"
+    out_cfg_path.write_text(
+        cfg_path.read_text(encoding="utf-8") + f'\n[output]\ngeojson = "{out_geojson}"\n',
+        encoding="utf-8",
+    )
+    (cache_dir / "fine_stale.pickle").write_bytes(b"stale")
+    jarrett_mod.main(["--config", str(out_cfg_path), "--clean-cache"])
+    assert not (cache_dir / "fine_stale.pickle").exists()
+    assert len(recorded) == 2
+
+    # --clean-cache --full-run with no output fails before wiping cached files.
+    sentinel = cache_dir / "fine_keep.pickle"
+    sentinel.write_bytes(b"keep")
+    with pytest.raises(SystemExit) as exc_info:
+        jarrett_mod.main(["--config", str(cfg_path), "--clean-cache", "--full-run"])
+    assert exc_info.value.code == 2
+    assert sentinel.exists()
+
+
+def test_topology_cache_treats_corrupt_pickles_as_miss_and_band_hash_tracks_pixel_size(tmp_path):
+    cache = TopologyCache(tmp_path)
+    cache.fine_path("bad").write_bytes(b"not a valid pickle")
+    cache.band_path("urban", "bad").write_bytes(b"truncated")
+    assert cache.load_fine("bad") is None
+    assert cache.load_band("urban", "bad") is None
+
+    topo = ResolvedTopologyConfig(
+        thickness=10.0,
+        min_inner_perimeter=100.0,
+        turn_threshold=10.0,
+        scope=30.0,
+        merge_gap=20.0,
+        increment=50.0,
+    )
+    h1 = compute_band_hash("fine1", topo, ["7"], band_pixel_size=3.47)
+    h2 = compute_band_hash("fine1", topo, ["7"], band_pixel_size=13.87)
+    assert h1 != h2
 

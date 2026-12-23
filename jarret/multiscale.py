@@ -33,6 +33,17 @@ from .topology import (
 TOPOLOGY_CACHE_VERSION = 1
 _BAND_SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _HASH_LEN = 16
+# Coordinate/parameter rounding precision for stable SHA-256 cache keys.
+_HASH_COORD_DECIMALS = 6
+# Finite-difference step cap (metres) and edge-length fraction for _unit_tangent.
+_TANGENT_EPS_MAX_M = 2.0
+_TANGENT_EPS_FRACTION = 0.1
+# Numerical epsilons for zero-length guards, polyline vertex joining, and minimum overlap (metres).
+_ZERO_LEN_EPS = 1e-9
+_JOIN_COORD_TOL_M = 1e-6
+_MIN_OVERLAP_M = 1e-3
+_MIDPOINT_FACTOR = 0.5
+_MIN_POLYLINE_VERTICES = 2
 
 
 @dataclass(frozen=True)
@@ -151,17 +162,20 @@ class BandTopology:
 
 
 def _canonical_coords(ls: LineString) -> list[list[float]]:
-    return [[round(float(x), 6), round(float(y), 6)] for x, y in ls.coords]
+    return [
+        [round(float(x), _HASH_COORD_DECIMALS), round(float(y), _HASH_COORD_DECIMALS)]
+        for x, y in ls.coords
+    ]
 
 
 def _canonical_topo_params(topo_m: ResolvedTopologyConfig) -> dict[str, float]:
     return {
-        "thickness": round(float(topo_m.thickness), 6),
-        "min_inner_perimeter": round(float(topo_m.min_inner_perimeter), 6),
-        "turn_threshold": round(float(topo_m.turn_threshold), 6),
-        "scope": round(float(topo_m.scope), 6),
-        "merge_gap": round(float(topo_m.merge_gap), 6),
-        "increment": round(float(topo_m.increment), 6),
+        "thickness": round(float(topo_m.thickness), _HASH_COORD_DECIMALS),
+        "min_inner_perimeter": round(float(topo_m.min_inner_perimeter), _HASH_COORD_DECIMALS),
+        "turn_threshold": round(float(topo_m.turn_threshold), _HASH_COORD_DECIMALS),
+        "scope": round(float(topo_m.scope), _HASH_COORD_DECIMALS),
+        "merge_gap": round(float(topo_m.merge_gap), _HASH_COORD_DECIMALS),
+        "increment": round(float(topo_m.increment), _HASH_COORD_DECIMALS),
     }
 
 
@@ -204,17 +218,20 @@ def compute_band_hash(
     topo_m: ResolvedTopologyConfig,
     band_routes: Collection[str],
     *,
+    band_pixel_size: float | None = None,
     cache_version: int = TOPOLOGY_CACHE_VERSION,
     nt_version: str | None = None,
 ) -> str:
     """Compute the content-addressed hash for ``band_<name>_<hash>.pickle``."""
-    payload = {
+    payload: dict[str, object] = {
         "cache_version": int(cache_version),
         "nt_version": nt.__version__ if nt_version is None else str(nt_version),
         "fine_hash": str(fine_hash),
         "topology": _canonical_topo_params(topo_m),
         "routes": sorted(str(r) for r in band_routes),
     }
+    if band_pixel_size is not None:
+        payload["pixel_size"] = round(float(band_pixel_size), _HASH_COORD_DECIMALS)
     return _digest_payload(payload)
 
 
@@ -252,12 +269,16 @@ class TopologyCache:
     def load_fine(
         self, fine_hash: str
     ) -> tuple[nx.MultiDiGraph, dict[str, list[tuple[int, int, int]]]] | None:
-        """Load cached ``(G_fine, paths_fine)``, or ``None`` on cache miss."""
+        """Load cached ``(G_fine, paths_fine)``, or ``None`` on cache miss or corrupt file."""
         path = self.fine_path(fine_hash)
         if not path.exists():
             return None
-        with open(path, "rb") as fp:
-            G, paths = pickle.load(fp)
+        try:
+            with open(path, "rb") as fp:
+                loaded = pickle.load(fp)
+            G, paths = loaded
+        except (pickle.UnpicklingError, EOFError, ValueError, TypeError, OSError):
+            return None
         return G, paths
 
     def save_fine(
@@ -274,12 +295,16 @@ class TopologyCache:
     def load_band(
         self, band_name: str, band_hash: str
     ) -> tuple[nx.MultiDiGraph, dict[str, list[tuple[int, int, int]]], ProvenanceMap] | None:
-        """Load cached ``(G_b, paths_b, provenance_b)``, or ``None`` on cache miss."""
+        """Load cached ``(G_b, paths_b, provenance_b)``, or ``None`` on cache miss or corrupt file."""
         path = self.band_path(band_name, band_hash)
         if not path.exists():
             return None
-        with open(path, "rb") as fp:
-            G, paths, provenance = pickle.load(fp)
+        try:
+            with open(path, "rb") as fp:
+                loaded = pickle.load(fp)
+            G, paths, provenance = loaded
+        except (pickle.UnpicklingError, EOFError, ValueError, TypeError, OSError):
+            return None
         return G, paths, provenance
 
     def save_band(
@@ -319,18 +344,18 @@ class _FineEdgeSpan:
 
 def _unit_tangent(geom: LineString, dist: float) -> np.ndarray:
     length = float(geom.length)
-    if length <= 1e-9:
+    if length <= _ZERO_LEN_EPS:
         return np.array([1.0, 0.0], dtype=float)
-    eps = min(2.0, length * 0.1)
+    eps = min(_TANGENT_EPS_MAX_M, length * _TANGENT_EPS_FRACTION)
     d0 = max(0.0, min(length, dist) - eps)
     d1 = min(length, max(0.0, dist) + eps)
-    if d1 - d0 <= 1e-9:
+    if d1 - d0 <= _ZERO_LEN_EPS:
         d0, d1 = 0.0, length
     p0 = geom.interpolate(d0)
     p1 = geom.interpolate(d1)
     dx, dy = float(p1.x - p0.x), float(p1.y - p0.y)
     norm = math.hypot(dx, dy)
-    if norm <= 1e-9:
+    if norm <= _ZERO_LEN_EPS:
         return np.array([1.0, 0.0], dtype=float)
     return np.array([dx / norm, dy / norm], dtype=float)
 
@@ -352,13 +377,13 @@ def _build_fine_polyline_and_spans(
     for u, v, k in path:
         geom = _oriented_edge_geom(G_fine, u, v, k)
         edge_len = float(geom.length)
-        if edge_len <= 1e-9:
+        if edge_len <= _ZERO_LEN_EPS:
             continue
         pts = [(float(x), float(y)) for x, y in geom.coords]
         if not coords:
             coords.extend(pts)
         else:
-            if math.hypot(pts[0][0] - coords[-1][0], pts[0][1] - coords[-1][1]) <= 1e-6:
+            if math.hypot(pts[0][0] - coords[-1][0], pts[0][1] - coords[-1][1]) <= _JOIN_COORD_TOL_M:
                 coords.extend(pts[1:])
             else:
                 coords.extend(pts)
@@ -372,7 +397,7 @@ def _build_fine_polyline_and_spans(
             )
         )
         s_cur += edge_len
-    if len(coords) < 2 or s_cur <= 1e-9:
+    if len(coords) < _MIN_POLYLINE_VERTICES or s_cur <= _ZERO_LEN_EPS:
         return None, []
     return LineString(coords), spans
 
@@ -384,7 +409,7 @@ def _interp_monotonic(anchors: Sequence[tuple[float, float]], s: float) -> float
         return anchors[-1][1]
     for (s0, c0), (s1, c1) in zip(anchors[:-1], anchors[1:]):
         if s0 <= s <= s1:
-            if s1 - s0 <= 1e-9:
+            if s1 - s0 <= _ZERO_LEN_EPS:
                 return c1
             t = (s - s0) / (s1 - s0)
             return c0 + t * (c1 - c0)
@@ -412,7 +437,7 @@ def _project_provenance(
             coarse_geoms.append(cg)
             coarse_cum.append(coarse_cum[-1] + float(cg.length))
         coarse_total = coarse_cum[-1]
-        if coarse_total <= 1e-9:
+        if coarse_total <= _ZERO_LEN_EPS:
             continue
 
         shape_total = spans[-1].s_end
@@ -430,7 +455,7 @@ def _project_provenance(
         for s_val, c_val in raw_anchors:
             clamped_c = max(prev_c, c_val)
             prev_c = clamped_c
-            if anchors and abs(s_val - anchors[-1][0]) <= 1e-9:
+            if anchors and abs(s_val - anchors[-1][0]) <= _ZERO_LEN_EPS:
                 anchors[-1] = (s_val, clamped_c)
             else:
                 anchors.append((s_val, clamped_c))
@@ -447,16 +472,16 @@ def _project_provenance(
             c1 = _interp_monotonic(anchors, span.s_end)
             if c1 < c0:
                 c0, c1 = c1, c0
-            t_fine_walk = _unit_tangent(span.geom, 0.5 * float(span.geom.length))
+            t_fine_walk = _unit_tangent(span.geom, _MIDPOINT_FACTOR * float(span.geom.length))
             for idx, (cu, cv, ck) in enumerate(cpath):
                 seg_lo = coarse_cum[idx]
                 seg_hi = coarse_cum[idx + 1]
                 ov_lo = max(c0, seg_lo)
                 ov_hi = min(c1, seg_hi)
                 ov = ov_hi - ov_lo
-                if ov <= 1e-3:
+                if ov <= _MIN_OVERLAP_M:
                     continue
-                local_mid = 0.5 * (ov_lo + ov_hi) - seg_lo
+                local_mid = _MIDPOINT_FACTOR * (ov_lo + ov_hi) - seg_lo
                 t_coarse_walk = _unit_tangent(coarse_geoms[idx], local_mid)
                 walk_sign = 1 if float(np.dot(t_fine_walk, t_coarse_walk)) >= 0.0 else -1
                 coarse_c = canonical_edge(cu, cv, ck)
@@ -667,7 +692,7 @@ def build_multiscale_topologies(
         b_resolved = cfg.resolve_band(band)
         b_px = pixel_size_for_zoom(latitude, band.reference_zoom)
         b_topo_m = b_resolved.topology.resolve_metres(b_px)
-        b_hash = compute_band_hash(fine_hash, b_topo_m, b_routes)
+        b_hash = compute_band_hash(fine_hash, b_topo_m, b_routes, band_pixel_size=b_px)
         cached_band = None if (recompute_all or recompute_bands) else cache.load_band(band.name, b_hash)
         if cached_band is not None:
             G_b, paths_b, prov_b = cached_band
