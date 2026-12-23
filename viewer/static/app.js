@@ -97,6 +97,40 @@
 
   const DEFAULT_GLYPHS = "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf";
   const CLICK_TOLERANCE_PX = 6;
+  const DEFAULT_SHIELD_SPACING_PX = 800;
+  const WCAG_LUMINANCE_THRESHOLD = 0.17912878;
+  const HEX_COLOR_RE = /^#?([0-9a-fA-F]{6})$/;
+  const LABEL_DIAG = 0.70710678;
+  const LABEL_BASE_FONT_SIZE = 11;
+  const LABEL_HUB_FONT_SIZE = 13;
+  const LABEL_EDGE_GAP_EM = 0.4;
+  const LABEL_MIN_BASE_PX = 6;
+  const LABEL_CLEARANCE_TRIM_PX = 1;
+  const LABEL_MIN_ZOOM = 13;
+  const GEOJSON_LABEL_MAX_ZOOM = 18;
+  const LABEL_NEIGHBOR_RADIUS_M = 350;
+  const LABEL_NEIGHBOR_DOT_THRESHOLD = 0.7;
+  const METRES_PER_DEG_LAT = 111320;
+  const LABEL_ANCHOR_ORDERS = {
+    ew: ["bottom", "top", "bottom-left", "bottom-right", "top-left", "top-right", "left", "right"],
+    ns: ["left", "right", "top-left", "bottom-left", "top-right", "bottom-right", "bottom", "top"],
+    ne: ["bottom-right", "top-left", "bottom", "top", "right", "left", "top-right", "bottom-left"],
+    nw: ["bottom-left", "top-right", "bottom", "top", "left", "right", "bottom-right", "top-left"],
+    circle: ["bottom", "top", "left", "right", "bottom-left", "bottom-right", "top-left", "top-right"],
+  };
+  // Unit vectors [east, north] for where MapLibre places a label relative to its point anchor.
+  const LABEL_ANCHOR_GEO_DIRS = {
+    bottom: [0, 1],
+    top: [0, -1],
+    left: [1, 0],
+    right: [-1, 0],
+    "bottom-left": [LABEL_DIAG, LABEL_DIAG],
+    "top-right": [-LABEL_DIAG, -LABEL_DIAG],
+    "bottom-right": [-LABEL_DIAG, LABEL_DIAG],
+    "top-left": [LABEL_DIAG, -LABEL_DIAG],
+  };
+  const LABEL_ANCHOR_CLASSES = Object.keys(LABEL_ANCHOR_ORDERS);
+  const LABEL_ANCHOR_NAMES = Object.keys(LABEL_ANCHOR_GEO_DIRS);
 
   const els = {
     sidebar: document.getElementById("sidebar"),
@@ -479,16 +513,78 @@
     return ["max", 0.5, ["*", baseExpr, factor]];
   }
 
-  function buildLabelAnchorOffsetExpression() {
-    return [
-      "match",
-      ["coalesce", ["get", "anchor_class"], "circle"],
-      "ew", ["literal", ["bottom", [0, -1.2], "top", [0, 1.2], "bottom-left", [0.85, -0.85], "bottom-right", [-0.85, -0.85], "top-left", [0.85, 0.85], "top-right", [-0.85, 0.85], "left", [1.2, 0], "right", [-1.2, 0]]],
-      "ns", ["literal", ["left", [1.2, 0], "right", [-1.2, 0], "top-left", [0.85, 0.85], "bottom-left", [0.85, -0.85], "top-right", [-0.85, 0.85], "bottom-right", [-0.85, -0.85], "bottom", [0, -1.2], "top", [0, 1.2]]],
-      "ne", ["literal", ["bottom-right", [-0.85, -0.85], "top-left", [0.85, 0.85], "bottom", [0, -1.2], "top", [0, 1.2], "right", [-1.2, 0], "left", [1.2, 0], "top-right", [-0.85, 0.85], "bottom-left", [0.85, -0.85]]],
-      "nw", ["literal", ["bottom-left", [0.85, -0.85], "top-right", [-0.85, 0.85], "bottom", [0, -1.2], "top", [0, 1.2], "left", [1.2, 0], "right", [-1.2, 0], "bottom-right", [-0.85, -0.85], "top-left", [0.85, 0.85]]],
-      ["literal", ["bottom", [0, -1.2], "top", [0, 1.2], "left", [1.2, 0], "right", [-1.2, 0], "bottom-left", [0.85, -0.85], "bottom-right", [-0.85, -0.85], "top-left", [0.85, 0.85], "top-right", [-0.85, 0.85]]],
+  function buildLabelRadialOffsetExpression(referenceZoom, minZoom, maxZoom) {
+    // clearance_px includes 4px padding at reference_zoom; trim 1px so labels track ~3px off the pill at refZ.
+    const basePx = [
+      "max",
+      LABEL_MIN_BASE_PX,
+      ["-", ["coalesce", ["get", "clearance_px"], 12], LABEL_CLEARANCE_TRIM_PX],
     ];
+    const fontSize = ["case", ["==", ["get", "is_hub"], true], LABEL_HUB_FONT_SIZE, LABEL_BASE_FONT_SIZE];
+    if (!Number.isFinite(Number(referenceZoom)) || referenceZoom === null) {
+      return ["/", basePx, fontSize];
+    }
+    const refZ = Number(referenceZoom);
+    const startZ = Number.isFinite(Number(minZoom)) ? Math.max(0, Number(minZoom)) : LABEL_MIN_ZOOM;
+    const endZ = Number.isFinite(Number(maxZoom))
+      ? Math.max(startZ + 1, Number(maxZoom))
+      : GEOJSON_LABEL_MAX_ZOOM;
+    const scaleMin = Math.pow(2, startZ - refZ);
+    const scaleMax = Math.pow(2, endZ - refZ);
+    // Pure exponential base-2 interpolation with unclamped endpoints matches 2^(z - refZ) exactly at every z.
+    return [
+      "interpolate",
+      ["exponential", 2],
+      ["zoom"],
+      startZ,
+      ["/", ["*", basePx, scaleMin], fontSize],
+      endZ,
+      ["/", ["*", basePx, scaleMax], fontSize],
+    ];
+  }
+
+  function makeLabelLayersForAnchors(idPrefix, bandName, textSize, baseFilter, zoomBounds, referenceZoom, minZoom, maxZoom, sourceLayer = "labels") {
+    const radialOffset = buildLabelRadialOffsetExpression(referenceZoom, minZoom, maxZoom);
+    return LABEL_ANCHOR_CLASSES.map((anchorClass) => {
+      const classFilter = ["==", ["coalesce", ["get", "anchor_class"], "circle"], anchorClass];
+      const filter = baseFilter ? ["all", baseFilter, classFilter] : classFilter;
+      return Object.assign(
+        {
+          id: `${idPrefix}-${anchorClass}`,
+          type: "symbol",
+          source: "jarrett",
+          filter,
+          layout: {
+            "symbol-placement": "point",
+            "symbol-sort-key": ["coalesce", ["get", "sort_key"], 0],
+            "text-field": ["coalesce", ["get", "name"], ""],
+            "text-font": [
+              "case",
+              ["==", ["get", "is_hub"], true],
+              ["literal", ["Noto Sans Bold"]],
+              ["literal", ["Noto Sans Regular"]],
+            ],
+            "text-size": textSize,
+            "text-max-width": 10,
+            "text-justify": "auto",
+            "text-variable-anchor": LABEL_ANCHOR_ORDERS[anchorClass],
+            "text-radial-offset": radialOffset,
+            "text-allow-overlap": false,
+            "text-ignore-placement": false,
+            "text-padding": 2,
+          },
+          paint: {
+            "text-color": "#1e293b",
+            "text-halo-color": "#ffffff",
+            "text-halo-width": 1.5,
+            "text-halo-blur": 0.5,
+          },
+          metadata: { "jarrett:kind": "labels", "jarrett:band": bandName },
+        },
+        sourceLayer ? { "source-layer": sourceLayer } : null,
+        zoomBounds
+      );
+    });
   }
 
   function synthesizeOverlaySpecFromBands(bands, routeCatalog, bounds, pmtilesRef) {
@@ -509,7 +605,7 @@
           "source-layer": "shields",
           layout: {
             "symbol-placement": "line",
-            "symbol-spacing": 300,
+            "symbol-spacing": DEFAULT_SHIELD_SPACING_PX,
             "symbol-sort-key": ["coalesce", ["get", "sort_key"], 0],
             "icon-image": window.JarrettOverlay.SHIELD_SPRITE_ID,
             "icon-text-fit": "both",
@@ -535,44 +631,6 @@
             "text-color": ["coalesce", ["get", "text_color"], "#ffffff"],
           },
           metadata: { "jarrett:kind": "shields", "jarrett:band": bandName },
-        },
-        filter ? { filter } : null,
-        zoomBounds
-      );
-    }
-
-    function makeLabelLayer(id, bandName, textSize, filter, zoomBounds) {
-      return Object.assign(
-        {
-          id,
-          type: "symbol",
-          source: "jarrett",
-          "source-layer": "labels",
-          layout: {
-            "symbol-placement": "point",
-            "symbol-sort-key": ["coalesce", ["get", "sort_key"], 0],
-            "text-field": ["coalesce", ["get", "name"], ""],
-            "text-font": [
-              "case",
-              ["==", ["get", "is_hub"], true],
-              ["literal", ["Noto Sans Bold"]],
-              ["literal", ["Noto Sans Regular"]],
-            ],
-            "text-size": textSize,
-            "text-max-width": 10,
-            "text-justify": "auto",
-            "text-variable-anchor-offset": buildLabelAnchorOffsetExpression(),
-            "text-allow-overlap": false,
-            "text-ignore-placement": false,
-            "text-padding": 2,
-          },
-          paint: {
-            "text-color": "#1e293b",
-            "text-halo-color": "#ffffff",
-            "text-halo-width": 1.5,
-            "text-halo-blur": 0.5,
-          },
-          metadata: { "jarrett:kind": "labels", "jarrett:band": bandName },
         },
         filter ? { filter } : null,
         zoomBounds
@@ -662,7 +720,16 @@
           makeShieldLayer(`jarrett-shields-${band.name}`, band.name, shieldTextSize, filter, zoomBounds)
         );
         labelLayers.push(
-          makeLabelLayer(`jarrett-labels-${band.name}`, band.name, labelTextSize, filter, zoomBounds)
+          ...makeLabelLayersForAnchors(
+            `jarrett-labels-${band.name}`,
+            band.name,
+            labelTextSize,
+            filter,
+            zoomBounds,
+            band.reference_zoom,
+            minZ,
+            isTop ? GEOJSON_LABEL_MAX_ZOOM : maxZ
+          )
         );
       });
       underLabels.push(...routeLayers, ...stationLayers);
@@ -710,10 +777,10 @@
       );
       overLabels.push(
         makeShieldLayer("jarrett-shields-all", null, 10, null, null),
-        makeLabelLayer(
+        ...makeLabelLayersForAnchors(
           "jarrett-labels-all",
           null,
-          ["case", ["==", ["get", "is_hub"], true], 13, 11],
+          ["case", ["==", ["get", "is_hub"], true], LABEL_HUB_FONT_SIZE, LABEL_BASE_FONT_SIZE],
           null,
           null
         )
@@ -744,14 +811,52 @@
     };
   }
 
-  function buildGeojsonOverlaySpec(bandName, bounds) {
+  function makeGeojsonEdgeLabelLayers(bandName) {
+    return LABEL_ANCHOR_NAMES.map((anchor) => ({
+      id: `jarrett-labels-geojson-${anchor}`,
+      type: "symbol",
+      source: "jarrett",
+      filter: ["==", ["coalesce", ["get", "_label_anchor"], "bottom"], anchor],
+      layout: {
+        "symbol-placement": "point",
+        "symbol-sort-key": ["coalesce", ["get", "sort_key"], 0],
+        "text-field": ["coalesce", ["get", "name"], ""],
+        "text-font": [
+          "case",
+          ["==", ["get", "is_hub"], true],
+          ["literal", ["Noto Sans Bold"]],
+          ["literal", ["Noto Sans Regular"]],
+        ],
+        "text-size": ["case", ["==", ["get", "is_hub"], true], LABEL_HUB_FONT_SIZE, LABEL_BASE_FONT_SIZE],
+        "text-max-width": 10,
+        "text-justify": "auto",
+        "text-anchor": anchor,
+        "text-radial-offset": LABEL_EDGE_GAP_EM,
+        "text-allow-overlap": false,
+        "text-ignore-placement": false,
+        "text-padding": 2,
+      },
+      paint: {
+        "text-color": "#1e293b",
+        "text-halo-color": "#ffffff",
+        "text-halo-width": 1.5,
+        "text-halo-blur": 0.5,
+      },
+      metadata: { "jarrett:kind": "labels", "jarrett:band": bandName || null },
+    }));
+  }
+
+  function buildGeojsonOverlaySpec(bandName, bounds, referenceZoom = null) {
+    const refZoom = Number.isFinite(Number(referenceZoom)) && referenceZoom !== null
+      ? Number(referenceZoom)
+      : null;
     return {
       version: 1,
       bounds: bounds || null,
       glyphs_fallback: DEFAULT_GLYPHS,
       interleave: { before_layer: null, hide_basemap_transit: true },
       bands: bandName
-        ? [{ name: bandName, min_zoom: 0, max_zoom: 24, reference_zoom: null }]
+        ? [{ name: bandName, min_zoom: 0, max_zoom: 24, reference_zoom: refZoom }]
         : [],
       routes: [],
       layers: {
@@ -798,49 +903,34 @@
             source: "jarrett",
             layout: {
               "symbol-placement": "line",
-              "text-field": ["coalesce", ["get", "label"], ["get", "route"], ""],
-              "text-size": 11,
+              "symbol-spacing": DEFAULT_SHIELD_SPACING_PX,
+              "symbol-sort-key": ["coalesce", ["get", "sort_key"], 0],
               "icon-image": window.JarrettOverlay.SHIELD_SPRITE_ID,
               "icon-text-fit": "both",
+              "icon-text-fit-padding": [2, 4, 2, 4],
+              "icon-rotation-alignment": "viewport",
+              "icon-pitch-alignment": "viewport",
+              "icon-allow-overlap": false,
+              "icon-ignore-placement": false,
+              "icon-padding": 2,
+              "text-field": ["coalesce", ["get", "label"], ["get", "route"], ""],
               "text-font": ["Noto Sans Bold"],
-              "symbol-sort-key": ["coalesce", ["get", "sort_key"], 0],
+              "text-size": 10,
+              "text-rotation-alignment": "viewport",
+              "text-pitch-alignment": "viewport",
+              "text-allow-overlap": false,
+              "text-ignore-placement": false,
+              "text-keep-upright": true,
             },
             paint: {
               "icon-color": ["coalesce", ["get", "color"], "#2563eb"],
+              "icon-halo-color": "#ffffff",
+              "icon-halo-width": 1,
               "text-color": ["coalesce", ["get", "text_color"], "#ffffff"],
             },
             metadata: { "jarrett:kind": "shields", "jarrett:band": bandName || null },
           },
-          {
-            id: "jarrett-labels-geojson",
-            type: "symbol",
-            source: "jarrett",
-            layout: {
-              "symbol-placement": "point",
-              "text-field": ["coalesce", ["get", "name"], ""],
-              "text-size": ["case", ["==", ["get", "is_hub"], true], 13, 11],
-              "text-font": [
-                "case",
-                ["==", ["get", "is_hub"], true],
-                ["literal", ["Noto Sans Bold"]],
-                ["literal", ["Noto Sans Regular"]],
-              ],
-              "text-max-width": 10,
-              "text-justify": "auto",
-              "text-variable-anchor-offset": buildLabelAnchorOffsetExpression(),
-              "text-allow-overlap": false,
-              "text-ignore-placement": false,
-              "text-padding": 2,
-              "symbol-sort-key": ["coalesce", ["get", "sort_key"], 0],
-            },
-            paint: {
-              "text-color": "#1e293b",
-              "text-halo-color": "#ffffff",
-              "text-halo-width": 1.5,
-              "text-halo-blur": 0.5,
-            },
-            metadata: { "jarrett:kind": "labels", "jarrett:band": bandName || null },
-          },
+          ...makeGeojsonEdgeLabelLayers(bandName),
         ],
       },
       theme_overrides: {
@@ -919,6 +1009,94 @@
     return [minLon, minLat, maxLon, maxLat];
   }
 
+  function placeStationLabelsOnPolygonEdges(outFeatures) {
+    const labels = [];
+    const stationRingsByName = new Map();
+
+    for (const f of outFeatures) {
+      const g = f.geometry;
+      const p = f.properties || {};
+      if (!g) continue;
+      if (g.type === "Point" && p.kind === "label" && Array.isArray(g.coordinates) && g.coordinates.length >= 2) {
+        labels.push({
+          feature: f,
+          lon: Number(g.coordinates[0]),
+          lat: Number(g.coordinates[1]),
+        });
+      } else if (g.type === "Polygon" && p.kind === "station" && p.name && Array.isArray(g.coordinates?.[0])) {
+        stationRingsByName.set(String(p.name), g.coordinates[0]);
+      } else if (g.type === "MultiPolygon" && p.kind === "station" && p.name && Array.isArray(g.coordinates)) {
+        const flat = [];
+        for (const poly of g.coordinates) {
+          if (Array.isArray(poly?.[0])) flat.push(...poly[0]);
+        }
+        if (flat.length) stationRingsByName.set(String(p.name), flat);
+      }
+    }
+    if (!labels.length) return;
+
+    const meanLat = labels.reduce((sum, l) => sum + l.lat, 0) / labels.length;
+    const metresPerDegLon = METRES_PER_DEG_LAT * Math.cos((meanLat * Math.PI) / 180);
+
+    for (let i = 0; i < labels.length; i += 1) {
+      const item = labels[i];
+      const props = item.feature.properties;
+      const cls = LABEL_ANCHOR_ORDERS[props.anchor_class] ? props.anchor_class : "circle";
+      const order = LABEL_ANCHOR_ORDERS[cls];
+      let anchor = order[0];
+
+      if (cls !== "circle" && order.length >= 2) {
+        const d0 = LABEL_ANCHOR_GEO_DIRS[order[0]];
+        const d1 = LABEL_ANCHOR_GEO_DIRS[order[1]];
+        let bestDist = Infinity;
+        let ux = 0;
+        let uy = 0;
+        for (let j = 0; j < labels.length; j += 1) {
+          if (i === j) continue;
+          const dx = (labels[j].lon - item.lon) * metresPerDegLon;
+          const dy = (labels[j].lat - item.lat) * METRES_PER_DEG_LAT;
+          const dist = Math.hypot(dx, dy);
+          if (dist > 0 && dist < bestDist) {
+            bestDist = dist;
+            ux = dx / dist;
+            uy = dy / dist;
+          }
+        }
+        if (bestDist <= LABEL_NEIGHBOR_RADIUS_M && d0 && d1) {
+          const dot0 = d0[0] * ux + d0[1] * uy;
+          const dot1 = d1[0] * ux + d1[1] * uy;
+          if (dot0 > LABEL_NEIGHBOR_DOT_THRESHOLD && dot1 < dot0) {
+            anchor = order[1];
+          }
+        }
+      }
+
+      const dir = LABEL_ANCHOR_GEO_DIRS[anchor];
+      const ring =
+        stationRingsByName.get(String(props.raw_name || "")) ||
+        stationRingsByName.get(String(props.name || ""));
+      if (ring && dir) {
+        let maxProj = 0;
+        for (const pt of ring) {
+          const dx = (Number(pt[0]) - item.lon) * metresPerDegLon;
+          const dy = (Number(pt[1]) - item.lat) * METRES_PER_DEG_LAT;
+          const proj = dx * dir[0] + dy * dir[1];
+          if (proj > maxProj) maxProj = proj;
+        }
+        if (maxProj > 0) {
+          item.feature.geometry = {
+            type: "Point",
+            coordinates: [
+              item.lon + (dir[0] * maxProj) / metresPerDegLon,
+              item.lat + (dir[1] * maxProj) / METRES_PER_DEG_LAT,
+            ],
+          };
+        }
+      }
+      props._label_anchor = anchor;
+    }
+  }
+
   function normalizeGeojsonForMap(data) {
     const features = Array.isArray(data.features) ? data.features : [];
     const byUid = new Map();
@@ -981,6 +1159,8 @@
         properties: normProps,
       });
     });
+
+    placeStationLabelsOnPolygonEdges(outFeatures);
 
     const sortedIds = Array.from(counts.keys()).sort(naturalSort);
     const catalog = sortedIds.map((id) => ({
@@ -1130,6 +1310,35 @@
     return baseExpr;
   }
 
+  function wcagTextColor(hexColor) {
+    const match = String(hexColor || "").trim().match(HEX_COLOR_RE);
+    if (!match) return "#ffffff";
+    const raw = match[1];
+    const channels = [0, 2, 4].map((i) => parseInt(raw.slice(i, i + 2), 16) / 255);
+    const lin = channels.map((c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)));
+    const luminance = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+    return luminance > WCAG_LUMINANCE_THRESHOLD ? "#000000" : "#ffffff";
+  }
+
+  function buildShieldColorExpressions() {
+    const fallbackIcon = ["coalesce", ["get", "color"], "#2563eb"];
+    const fallbackText = ["coalesce", ["get", "text_color"], "#ffffff"];
+
+    if (state.colorMode === "route" && state.routeColorMap.size > 0) {
+      const iconExpr = ["match", ["to-string", ["coalesce", ["get", "route"], ""]]];
+      const textExpr = ["match", ["to-string", ["coalesce", ["get", "route"], ""]]];
+      for (const [rid, color] of state.routeColorMap.entries()) {
+        iconExpr.push(rid, color);
+        textExpr.push(rid, wcagTextColor(color));
+      }
+      iconExpr.push(fallbackIcon);
+      textExpr.push(fallbackText);
+      return { iconColor: iconExpr, textColor: textExpr };
+    }
+
+    return { iconColor: fallbackIcon, textColor: fallbackText };
+  }
+
   function combineFilters(...clauses) {
     const active = clauses.filter(Boolean);
     if (!active.length) return null;
@@ -1221,6 +1430,7 @@
   function applyDynamicLayerState() {
     if (!map.isStyleLoaded() && !state.overlayLayers.length) return;
     const colorExpr = buildColorExpression();
+    const shieldColors = buildShieldColorExpressions();
 
     for (const layer of state.overlayLayers) {
       if (!map.getLayer(layer.id)) continue;
@@ -1264,6 +1474,8 @@
         map.setPaintProperty(layer.id, "text-opacity", state.opacityScale);
       } else if (kind === "shields") {
         map.setLayoutProperty(layer.id, "visibility", state.showShields ? "visible" : "none");
+        map.setPaintProperty(layer.id, "icon-color", shieldColors.iconColor);
+        map.setPaintProperty(layer.id, "text-color", shieldColors.textColor);
         map.setPaintProperty(layer.id, "icon-opacity", state.opacityScale);
         map.setPaintProperty(layer.id, "text-opacity", state.opacityScale);
       }
@@ -1905,7 +2117,11 @@
         ]
       : [];
 
-    state.overlaySpec = buildGeojsonOverlaySpec(state.geojsonBand, processed.bounds);
+    state.overlaySpec = buildGeojsonOverlaySpec(
+      state.geojsonBand,
+      processed.bounds,
+      jarrettMeta.reference_zoom ?? null
+    );
     state.routesFromFallbackQuery = false;
 
     hideInspector();
