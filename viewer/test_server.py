@@ -45,6 +45,7 @@ class GeoJSONViewerServerTests(unittest.TestCase):
         carto_api_key: str | None = None,
         config_path: Path | None = None,
         issues_dir: Path | None = None,
+        overlay_path: Path | None = None,
     ):
         kwargs = {
             "host": "127.0.0.1",
@@ -54,6 +55,8 @@ class GeoJSONViewerServerTests(unittest.TestCase):
         }
         if issues_dir is not None:
             kwargs["issues_dir"] = issues_dir
+        if overlay_path is not None:
+            kwargs["overlay_path"] = overlay_path
         httpd = viewer_server.create_server(geojson_path, **kwargs)
         port = httpd.server_address[1]
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -424,6 +427,299 @@ class GeoJSONViewerServerTests(unittest.TestCase):
             with self.assertRaises(HTTPError) as ctx:
                 self._json_request(f"{base_url}/api/issues/does-not-exist")
             self.assertEqual(ctx.exception.code, 404)
+
+    def test_pmtiles_target_autodetect_meta_and_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pmtiles_path = root / "network.pmtiles"
+            pmtiles_path.write_bytes(b"PMTiles\x03" + bytes(range(100)))
+            overlay_spec = {"version": 1, "pmtiles": "/api/pmtiles", "bands": []}
+            overlay_path = root / "network.overlay.json"
+            overlay_path.write_text(json.dumps(overlay_spec), encoding="utf-8")
+
+            base_url = self._start_server(pmtiles_path)
+
+            with urlopen(f"{base_url}/api/meta") as resp:
+                self.assertEqual(resp.status, 200)
+                meta = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(meta["mode"], "pmtiles")
+                self.assertTrue(meta["exists"])
+                self.assertEqual(meta["name"], "network.pmtiles")
+                self.assertEqual(meta["pmtiles_url"], "/api/pmtiles")
+                self.assertEqual(meta["overlay_url"], "/api/overlay")
+                self.assertTrue(meta["overlay_exists"])
+                self.assertIsNone(meta["geojson"])
+                self.assertIsInstance(meta["etag"], str)
+                self.assertTrue(meta["etag"])
+
+            with urlopen(f"{base_url}/api/overlay") as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("application/json", resp.headers["Content-Type"])
+                self.assertEqual(json.loads(resp.read().decode("utf-8")), overlay_spec)
+
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(f"{base_url}/api/geojson")
+            self.assertEqual(ctx.exception.code, 404)
+
+            # Removing companion overlay returns overlay_exists=False and 404 on /api/overlay
+            overlay_path.unlink()
+            with urlopen(f"{base_url}/api/meta") as resp:
+                meta = json.loads(resp.read().decode("utf-8"))
+                self.assertFalse(meta["overlay_exists"])
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(f"{base_url}/api/overlay")
+            self.assertEqual(ctx.exception.code, 404)
+
+    def test_geojson_meta_includes_mode_and_rejects_pmtiles_and_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            geo_path = Path(td) / "sample.geojson"
+            geo_path.write_text(json.dumps(SAMPLE_GEOJSON), encoding="utf-8")
+            base_url = self._start_server(geo_path)
+
+            with urlopen(f"{base_url}/api/meta") as resp:
+                meta = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(meta["mode"], "geojson")
+                self.assertIsNone(meta["pmtiles_url"])
+                self.assertIsNone(meta["overlay_url"])
+                self.assertFalse(meta["overlay_exists"])
+                self.assertIsInstance(meta["etag"], str)
+
+            for endpoint in ("/api/pmtiles", "/api/overlay"):
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(f"{base_url}{endpoint}")
+                self.assertEqual(ctx.exception.code, 404)
+
+    def test_resolve_target_from_config_prefers_pmtiles_and_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_dir = Path(td) / "examples"
+            cfg_dir.mkdir()
+
+            both_cfg = cfg_dir / "both.toml"
+            both_cfg.write_text(
+                '[output]\npmtiles = "out/map.pmtiles"\ngeojson = "out/map.geojson"\n',
+                encoding="utf-8",
+            )
+            target = viewer_server.resolve_target_from_config(both_cfg)
+            self.assertEqual(target.mode, "pmtiles")
+            self.assertEqual(target.path, (cfg_dir / "out/map.pmtiles").resolve())
+            self.assertEqual(target.overlay_path, (cfg_dir / "out/map.overlay.json").resolve())
+
+            custom_ov_cfg = cfg_dir / "custom_ov.toml"
+            custom_ov_cfg.write_text(
+                '[output]\npmtiles = "map.pmtiles"\n\n[output.overlay]\npath = "custom/ov.json"\n',
+                encoding="utf-8",
+            )
+            target = viewer_server.resolve_target_from_config(custom_ov_cfg)
+            self.assertEqual(target.mode, "pmtiles")
+            self.assertEqual(target.overlay_path, (cfg_dir / "custom/ov.json").resolve())
+
+            geo_cfg = cfg_dir / "geo.toml"
+            geo_cfg.write_text('[output]\ngeojson = "sample.geojson"\n', encoding="utf-8")
+            target = viewer_server.resolve_target_from_config(geo_cfg)
+            self.assertEqual(target.mode, "geojson")
+            self.assertEqual(target.path, (cfg_dir / "sample.geojson").resolve())
+            self.assertIsNone(target.overlay_path)
+
+    def test_pmtiles_range_head_and_etag_304(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pmtiles_path = Path(td) / "archive.pmtiles"
+            payload = bytes(i % 256 for i in range(150_000))
+            pmtiles_path.write_bytes(payload)
+            base_url = self._start_server(pmtiles_path)
+            url = f"{base_url}/api/pmtiles"
+
+            # Full GET (no Range) -> 200 with streaming across chunk boundaries
+            with urlopen(url) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers["Content-Type"], "application/vnd.pmtiles")
+                self.assertEqual(resp.headers["Accept-Ranges"], "bytes")
+                self.assertEqual(int(resp.headers["Content-Length"]), len(payload))
+                self.assertEqual(resp.headers["Cache-Control"], "no-cache")
+                etag = resp.headers["ETag"]
+                self.assertTrue(etag)
+                self.assertTrue(resp.headers["Last-Modified"])
+                self.assertEqual(resp.read(), payload)
+
+            # Single range, clamped end, open-ended range, suffix range
+            cases = [
+                ("bytes=0-9", payload[0:10], f"bytes 0-9/{len(payload)}"),
+                ("bytes=70000-70049", payload[70000:70050], f"bytes 70000-70049/{len(payload)}"),
+                (
+                    f"bytes={len(payload) - 5}-999999",
+                    payload[-5:],
+                    f"bytes {len(payload) - 5}-{len(payload) - 1}/{len(payload)}",
+                ),
+                (
+                    f"bytes={len(payload) - 12}-",
+                    payload[-12:],
+                    f"bytes {len(payload) - 12}-{len(payload) - 1}/{len(payload)}",
+                ),
+                (
+                    "bytes=-16",
+                    payload[-16:],
+                    f"bytes {len(payload) - 16}-{len(payload) - 1}/{len(payload)}",
+                ),
+                (
+                    f"bytes=-{len(payload) + 50}",
+                    payload,
+                    f"bytes 0-{len(payload) - 1}/{len(payload)}",
+                ),
+            ]
+            for range_header, expected_body, expected_content_range in cases:
+                with self.subTest(range_header=range_header):
+                    req = Request(url, headers={"Range": range_header})
+                    with urlopen(req) as resp:
+                        self.assertEqual(resp.status, 206)
+                        self.assertEqual(resp.headers["Accept-Ranges"], "bytes")
+                        self.assertEqual(resp.headers["Content-Range"], expected_content_range)
+                        self.assertEqual(int(resp.headers["Content-Length"]), len(expected_body))
+                        self.assertEqual(resp.headers["ETag"], etag)
+                        self.assertEqual(resp.read(), expected_body)
+
+            # HEAD (full and ranged) returns identical headers with empty body
+            head_req = Request(url, method="HEAD")
+            with urlopen(head_req) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(int(resp.headers["Content-Length"]), len(payload))
+                self.assertEqual(resp.headers["Accept-Ranges"], "bytes")
+                self.assertEqual(resp.headers["ETag"], etag)
+                self.assertEqual(resp.read(), b"")
+
+            head_range_req = Request(url, headers={"Range": "bytes=10-29"}, method="HEAD")
+            with urlopen(head_range_req) as resp:
+                self.assertEqual(resp.status, 206)
+                self.assertEqual(int(resp.headers["Content-Length"]), 20)
+                self.assertEqual(resp.headers["Content-Range"], f"bytes 10-29/{len(payload)}")
+                self.assertEqual(resp.read(), b"")
+
+            # If-None-Match matching (exact, weak, list, *) -> 304; mismatch -> 200
+            for inm in (etag, f"W/{etag}", f'"other", {etag}', "*"):
+                with self.subTest(if_none_match=inm):
+                    with self.assertRaises(HTTPError) as ctx:
+                        urlopen(Request(url, headers={"If-None-Match": inm}))
+                    self.assertEqual(ctx.exception.code, 304)
+                    self.assertEqual(ctx.exception.headers["ETag"], etag)
+                    self.assertEqual(ctx.exception.read(), b"")
+
+            with urlopen(Request(url, headers={"If-None-Match": '"stale"'})) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read(), payload)
+
+            # Invalid / unsatisfiable ranges -> 416 with Content-Range: bytes */<size>
+            bad_ranges = (
+                f"bytes={len(payload)}-",
+                "bytes=20-10",
+                "bytes=-0",
+                "bytes=-",
+                "bytes=0-1, 3-4",
+                "items=0-5",
+            )
+            for bad_range in bad_ranges:
+                with self.subTest(bad_range=bad_range):
+                    with self.assertRaises(HTTPError) as ctx:
+                        urlopen(Request(url, headers={"Range": bad_range}))
+                    self.assertEqual(ctx.exception.code, 416)
+                    self.assertEqual(
+                        ctx.exception.headers["Content-Range"], f"bytes */{len(payload)}"
+                    )
+
+    def test_pmtiles_empty_and_missing_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            empty_path = Path(td) / "empty.pmtiles"
+            empty_path.write_bytes(b"")
+            base_url = self._start_server(empty_path)
+
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(Request(f"{base_url}/api/pmtiles", headers={"Range": "bytes=0-0"}))
+            self.assertEqual(ctx.exception.code, 416)
+            self.assertEqual(ctx.exception.headers["Content-Range"], "bytes */0")
+
+        missing_url = self._start_server(Path("/tmp/definitely_missing_viewer.pmtiles"))
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(f"{missing_url}/api/pmtiles")
+        self.assertEqual(ctx.exception.code, 404)
+
+    def test_issues_optional_zoom_and_band_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pmtiles_path = root / "network.pmtiles"
+            pmtiles_path.write_bytes(b"PMTiles\x03")
+            issues_dir = root / "map_issues"
+
+            legacy_file = issues_dir / "legacy-001.json"
+            issues_dir.mkdir(parents=True)
+            legacy_file.write_text(
+                json.dumps(
+                    {
+                        "id": "legacy-001",
+                        "description": "Legacy issue without zoom or band",
+                        "bbox": [-80.5, 43.4, -80.4, 43.5],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            base_url = self._start_server(pmtiles_path, issues_dir=issues_dir)
+
+            # Legacy record loads cleanly with zoom=None, band=None
+            status, legacy = self._json_request(f"{base_url}/api/issues/legacy-001")
+            self.assertEqual(status, 200)
+            self.assertIsNone(legacy["zoom"])
+            self.assertIsNone(legacy["band"])
+
+            # Create issue in PMTiles mode with zoom and band
+            status, created = self._json_request(
+                f"{base_url}/api/issues",
+                method="POST",
+                payload={
+                    "description": "Shield collision at regional zoom",
+                    "bbox": [-80.59, 43.46, -80.58, 43.47],
+                    "zoom": 11.5,
+                    "band": "regional",
+                },
+            )
+            self.assertEqual(status, 201)
+            self.assertEqual(created["map"], str(pmtiles_path.resolve()))
+            self.assertIsNone(created["geojson"])
+            self.assertEqual(created["zoom"], 11.5)
+            self.assertEqual(created["band"], "regional")
+
+            # PATCH updates and clears zoom/band
+            status, updated = self._json_request(
+                f"{base_url}/api/issues/{created['id']}",
+                method="PATCH",
+                payload={"zoom": 14, "band": "local"},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(updated["zoom"], 14.0)
+            self.assertIsInstance(updated["zoom"], float)
+            self.assertEqual(updated["band"], "local")
+
+            status, cleared = self._json_request(
+                f"{base_url}/api/issues/{created['id']}",
+                method="PATCH",
+                payload={"zoom": None, "band": "   "},
+            )
+            self.assertEqual(status, 200)
+            self.assertIsNone(cleared["zoom"])
+            self.assertIsNone(cleared["band"])
+
+            # Invalid zoom/band values return 400
+            for bad_patch in (
+                {"zoom": True},
+                {"zoom": "12"},
+                {"zoom": -1},
+                {"zoom": 25},
+                {"band": ["local"]},
+            ):
+                with self.subTest(bad_patch=bad_patch):
+                    with self.assertRaises(HTTPError) as ctx:
+                        self._json_request(
+                            f"{base_url}/api/issues/{created['id']}",
+                            method="PATCH",
+                            payload=bad_patch,
+                        )
+                    self.assertEqual(ctx.exception.code, 400)
 
 
 if __name__ == "__main__":
