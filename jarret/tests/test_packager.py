@@ -1,0 +1,422 @@
+"""Unit and integration tests for PMTiles v3 packaging and metadata injection."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import shutil
+import struct
+from pathlib import Path
+
+import pyproj
+import pytest
+from shapely.geometry import LineString, Polygon
+
+from ..config import DEFAULT_BANDS, BandConfig
+from ..packager import (
+    ArchiveMetadata,
+    BandArtifact,
+    FakePackager,
+    TippecanoePackager,
+    build_band_metadata,
+    compute_band_tile_zooms,
+    inject_pmtiles_metadata,
+    serialize_scene_layers,
+)
+from ..scene import JunctionCurve, MapScene, RouteStroke, StationMarker
+
+_HEADER_STRUCT = struct.Struct("<BQQQQQQQQQQQBBBBBBiiiiBii")
+
+
+def _build_pmtiles_v3(
+    *,
+    root_dir: bytes = b"\x00\x01\x02",
+    metadata: dict[str, object] | None = None,
+    leaf_dirs: bytes = b"\x10\x11",
+    tile_data: bytes = b"TILE_BYTES_EXACT",
+    internal_compression: int = 2,
+    min_zoom: int = 7,
+    max_zoom: int = 15,
+    bounds: tuple[float, float, float, float] = (-80.6, 43.4, -80.4, 43.55),
+) -> bytes:
+    """Build a minimal binary-valid PMTiles v3 archive for unit testing."""
+    raw_meta = b""
+    if metadata is not None:
+        encoded = json.dumps(metadata, separators=(",", ":")).encode("utf-8")
+        raw_meta = gzip.compress(encoded, mtime=0) if internal_compression == 2 else encoded
+
+    root_off = 127
+    meta_off = root_off + len(root_dir)
+    leaf_off = meta_off + len(raw_meta)
+    tile_off = leaf_off + len(leaf_dirs)
+
+    header = b"PMTiles" + _HEADER_STRUCT.pack(
+        3,  # spec version
+        root_off,
+        len(root_dir),
+        meta_off,
+        len(raw_meta),
+        leaf_off,
+        len(leaf_dirs),
+        tile_off,
+        len(tile_data),
+        1,  # num_addressed_tiles
+        1,  # num_tile_entries
+        1,  # num_tile_contents
+        1,  # clustered
+        internal_compression,
+        2,  # tile_compression (gzip)
+        1,  # tile_type (mvt)
+        min_zoom,
+        max_zoom,
+        int(round(bounds[0] * 1e7)),
+        int(round(bounds[1] * 1e7)),
+        int(round(bounds[2] * 1e7)),
+        int(round(bounds[3] * 1e7)),
+        12,  # center_zoom
+        int(round((bounds[0] + bounds[2]) / 2 * 1e7)),
+        int(round((bounds[1] + bounds[3]) / 2 * 1e7)),
+    )
+    assert len(header) == 127
+    return header + root_dir + raw_meta + leaf_dirs + tile_data
+
+
+def _read_pmtiles_v3(path: Path) -> tuple[dict[str, int], dict[str, object], bytes, bytes, bytes]:
+    data = path.read_bytes()
+    assert data[:7] == b"PMTiles"
+    fields = _HEADER_STRUCT.unpack(data[7:127])
+    hdr = {
+        "version": fields[0],
+        "root_off": fields[1],
+        "root_len": fields[2],
+        "meta_off": fields[3],
+        "meta_len": fields[4],
+        "leaf_off": fields[5],
+        "leaf_len": fields[6],
+        "tile_off": fields[7],
+        "tile_len": fields[8],
+        "internal_compression": fields[13],
+        "tile_compression": fields[14],
+        "tile_type": fields[15],
+        "min_zoom": fields[16],
+        "max_zoom": fields[17],
+    }
+    root = data[hdr["root_off"] : hdr["root_off"] + hdr["root_len"]]
+    meta_bytes = data[hdr["meta_off"] : hdr["meta_off"] + hdr["meta_len"]]
+    if hdr["internal_compression"] == 2:
+        meta_bytes = gzip.decompress(meta_bytes)
+    meta = json.loads(meta_bytes.decode("utf-8"))
+    leaf = data[hdr["leaf_off"] : hdr["leaf_off"] + hdr["leaf_len"]]
+    tiles = data[hdr["tile_off"] : hdr["tile_off"] + hdr["tile_len"]]
+    return hdr, meta, root, leaf, tiles
+
+
+def test_inject_pmtiles_metadata_preserves_offsets_and_tile_bytes(tmp_path):
+    pmtiles_path = tmp_path / "sample.pmtiles"
+    orig_root = b"\xaa\xbb\xcc\xdd"
+    orig_leaf = b"\x11\x22\x33"
+    orig_tiles = b"RAW_TILE_PAYLOAD_0123456789"
+    pmtiles_path.write_bytes(
+        _build_pmtiles_v3(
+            root_dir=orig_root,
+            metadata={"name": "GRT", "format": "pbf"},
+            leaf_dirs=orig_leaf,
+            tile_data=orig_tiles,
+            internal_compression=2,
+        )
+    )
+    orig_hdr, _, _, _, _ = _read_pmtiles_v3(pmtiles_path)
+
+    jarrett_meta = {
+        "version": 1,
+        "bands": [{"name": "urban", "min_zoom": 13, "max_zoom": 17, "reference_zoom": 14.0}],
+        "routes": [{"route_id": "7", "route_short_name": "7", "color": "#0055aa"}],
+    }
+    inject_pmtiles_metadata(pmtiles_path, jarrett_meta)
+
+    hdr, meta, root, leaf, tiles = _read_pmtiles_v3(pmtiles_path)
+    delta = hdr["meta_len"] - orig_hdr["meta_len"]
+    assert hdr["version"] == 3
+    assert hdr["root_off"] == orig_hdr["root_off"]
+    assert hdr["leaf_off"] == orig_hdr["leaf_off"] + delta
+    assert hdr["tile_off"] == orig_hdr["tile_off"] + delta
+    assert meta["name"] == "GRT"
+    assert meta["format"] == "pbf"
+    assert meta["jarrett"] == jarrett_meta
+    assert root == orig_root
+    assert leaf == orig_leaf
+    assert tiles == orig_tiles
+
+
+def test_inject_pmtiles_metadata_handles_uncompressed_and_rejects_bad_magic(tmp_path):
+    pmtiles_path = tmp_path / "raw.pmtiles"
+    pmtiles_path.write_bytes(
+        _build_pmtiles_v3(
+            metadata={"vector_layers": [{"id": "routes"}]},
+            internal_compression=1,
+            tile_data=b"UNCOMP_TILES",
+        )
+    )
+    inject_pmtiles_metadata(pmtiles_path, {"version": 1, "bands": [], "routes": []})
+    hdr, meta, _, _, tiles = _read_pmtiles_v3(pmtiles_path)
+    assert hdr["internal_compression"] == 1
+    assert meta["vector_layers"] == [{"id": "routes"}]
+    assert meta["jarrett"] == {"version": 1, "bands": [], "routes": []}
+    assert tiles == b"UNCOMP_TILES"
+
+    bad = tmp_path / "bad.pmtiles"
+    bad.write_bytes(b"NOT_PMTILES" * 20)
+    with pytest.raises(ValueError, match="PMTiles v3"):
+        inject_pmtiles_metadata(bad, {"version": 1})
+
+
+def _sample_scene(band_name: str = "urban") -> MapScene:
+    utm = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    x0, y0 = utm(-80.50, 43.45)
+    stroke = RouteStroke(
+        route="7",
+        geometry=LineString([(x0, y0), (x0 + 500, y0), (x0 + 1000, y0 + 200)]),
+        stroke_color="#0055aa",
+        stroke_width=3.0,
+        stroke_opacity=1.0,
+    )
+    junction = JunctionCurve(
+        route="7",
+        geometry=LineString([(x0 + 1000, y0 + 200), (x0 + 1050, y0 + 250)]),
+        stroke_color="#0055aa",
+        stroke_width=3.0,
+        stroke_opacity=0.9,
+        angles="45",
+        interline=("7", "301"),
+    )
+    station = StationMarker(
+        name="Central Station",
+        polygon=Polygon(
+            [
+                (x0 + 480, y0 - 20),
+                (x0 + 520, y0 - 20),
+                (x0 + 520, y0 + 20),
+                (x0 + 480, y0 + 20),
+                (x0 + 480, y0 - 20),
+            ]
+        ),
+        stop_ids=["1001", "1002"],
+        station_routes=["301"],
+        routes=["7", "301"],
+        stroke_color="#1e293b",
+        stroke_width=2.0,
+        stroke_opacity=1.0,
+        fill_color="#ffffff",
+        fill_opacity=1.0,
+    )
+    return MapScene(
+        strokes=[stroke],
+        junctions=[junction],
+        stations=[station],
+        utm=utm,
+        band_name=band_name,
+        reference_zoom=14.0,
+        pixel_size=3.47,
+    )
+
+
+def test_compute_band_tile_zooms_and_metadata_are_disjoint():
+    zooms = compute_band_tile_zooms(DEFAULT_BANDS, max_tile_zoom=15)
+    assert zooms == [(7, 8), (9, 10), (11, 12), (13, 15)]
+
+    covered = [z for lo, hi in zooms for z in range(lo, hi + 1)]
+    assert covered == list(range(7, 16))
+
+    meta = build_band_metadata(DEFAULT_BANDS, max_tile_zoom=15)
+    assert meta[0] == {
+        "name": "z7-9",
+        "min_zoom": 7,
+        "max_zoom": 9,
+        "reference_zoom": 8.0,
+        "tile_min_zoom": 7,
+        "tile_max_zoom": 8,
+        "overzoom": False,
+    }
+    assert meta[-1] == {
+        "name": "z13-17",
+        "min_zoom": 13,
+        "max_zoom": 17,
+        "reference_zoom": 14.0,
+        "tile_min_zoom": 13,
+        "tile_max_zoom": 15,
+        "overzoom": True,
+    }
+
+
+def test_serialize_scene_layers_emits_scalar_mvt_properties():
+    scene = _sample_scene("urban")
+    layers = serialize_scene_layers(scene, "urban")
+    assert set(layers.keys()) == {"routes", "stations"}
+
+    routes = layers["routes"]
+    assert len(routes) == 2
+    stroke_props = routes[0]["properties"]
+    assert stroke_props == {
+        "kind": "stroke",
+        "band": "urban",
+        "route": "7",
+        "stroke": "#0055aa",
+        "stroke-width": 3.0,
+        "stroke-opacity": 1.0,
+        "junction": False,
+        "angles": "",
+    }
+    junc_props = routes[1]["properties"]
+    assert junc_props["kind"] == "junction"
+    assert junc_props["junction"] is True
+    assert junc_props["interline"] == "7<->301"
+    assert junc_props["angles"] == "45"
+
+    stations = layers["stations"]
+    assert len(stations) == 1
+    st_props = stations[0]["properties"]
+    assert st_props["kind"] == "station"
+    assert st_props["band"] == "urban"
+    assert st_props["name"] == "Central Station"
+    assert st_props["routes_pipe"] == "|7|301|"
+    assert json.loads(st_props["routes_json"]) == ["7", "301"]
+    assert json.loads(st_props["station_routes_json"]) == ["301"]
+    assert json.loads(st_props["stop_ids_json"]) == ["1001", "1002"]
+
+    for feats in layers.values():
+        for feat in feats:
+            for val in feat["properties"].values():
+                assert isinstance(val, (str, int, float, bool))
+
+
+def test_fake_packager_records_artifacts_and_metadata(tmp_path):
+    band = BandConfig(name="urban", min_zoom=13, max_zoom=17, reference_zoom=14.0)
+    artifact = BandArtifact(
+        band=band,
+        scene=_sample_scene("urban"),
+        tile_min_zoom=13,
+        tile_max_zoom=15,
+    )
+    metadata = ArchiveMetadata(
+        bands=build_band_metadata((band,), max_tile_zoom=15),
+        routes=[{"route_id": "7", "route_short_name": "7", "color": "#0055aa"}],
+        bounds=(-80.6, 43.4, -80.4, 43.55),
+    )
+    out = tmp_path / "map.pmtiles"
+    packager = FakePackager()
+    result = packager.package([artifact], out, metadata)
+
+    assert result == out
+    assert packager.artifacts == [artifact]
+    assert packager.output_path == out
+    assert packager.metadata == metadata
+    assert metadata.to_metadata_dict() == {
+        "version": 1,
+        "bands": list(metadata.bands),
+        "routes": [{"route_id": "7", "route_short_name": "7", "color": "#0055aa"}],
+    }
+
+
+def test_tippecanoe_packager_reports_missing_binary_with_actionable_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name: None if name == "tippecanoe" else "/usr/bin/tile-join")
+    band = BandConfig(name="urban", min_zoom=13, max_zoom=17, reference_zoom=14.0)
+    artifact = BandArtifact(band=band, scene=_sample_scene("urban"), tile_min_zoom=13, tile_max_zoom=15)
+    meta = ArchiveMetadata(bands=build_band_metadata((band,), 15), routes=[])
+
+    with pytest.raises(RuntimeError, match=r"tippecanoe.*--output"):
+        TippecanoePackager(detail=12).package([artifact], tmp_path / "out.pmtiles", meta)
+
+    monkeypatch.setattr(shutil, "which", lambda name: None if name == "tile-join" else "/usr/bin/tippecanoe")
+    with pytest.raises(RuntimeError, match=r"tile-join.*--output"):
+        TippecanoePackager(detail=12).package([artifact], tmp_path / "out.pmtiles", meta)
+
+
+def test_tippecanoe_packager_uses_strict_preservation_flags_and_disjoint_zooms(tmp_path, monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/local/bin/{name}")
+    commands: list[list[str]] = []
+
+    def fake_runner(cmd: list[str]) -> None:
+        commands.append(list(cmd))
+        out_idx = next(i for i, tok in enumerate(cmd) if tok.startswith("--output="))
+        out_path = Path(cmd[out_idx].split("=", 1)[1])
+        out_path.write_bytes(_build_pmtiles_v3(metadata={"vector_layers": [{"id": "routes"}]}))
+
+    bands = (
+        BandConfig(name="city", min_zoom=11, max_zoom=13, reference_zoom=12.0),
+        BandConfig(name="urban", min_zoom=13, max_zoom=17, reference_zoom=14.0),
+    )
+    zooms = compute_band_tile_zooms(bands, max_tile_zoom=15)
+    artifacts = [
+        BandArtifact(band=b, scene=_sample_scene(b.name), tile_min_zoom=lo, tile_max_zoom=hi)
+        for b, (lo, hi) in zip(bands, zooms)
+    ]
+    meta = ArchiveMetadata(
+        bands=build_band_metadata(bands, 15),
+        routes=[{"route_id": "7", "route_short_name": "7", "color": "#0055aa"}],
+    )
+    out = tmp_path / "nested" / "map.pmtiles"
+    TippecanoePackager(detail=13, runner=fake_runner).package(artifacts, out, meta)
+
+    tip_cmds = [c for c in commands if Path(c[0]).name == "tippecanoe"]
+    join_cmds = [c for c in commands if Path(c[0]).name == "tile-join"]
+    assert len(tip_cmds) == 2
+    assert len(join_cmds) == 1
+
+    for cmd, (expected_min, expected_max) in zip(tip_cmds, [(11, 12), (13, 15)]):
+        for flag in (
+            "--no-line-simplification",
+            "--no-tiny-polygon-reduction",
+            "--no-tile-size-limit",
+            "--no-feature-limit",
+            "--drop-rate=1",
+            "--full-detail=13",
+            "--low-detail=13",
+            "--minimum-detail=13",
+            "--buffer=32",
+            f"--minimum-zoom={expected_min}",
+            f"--maximum-zoom={expected_max}",
+            "--force",
+        ):
+            assert flag in cmd
+        assert any(tok.startswith("--named-layer=") or tok.startswith("-L") for tok in cmd)
+
+    assert "--no-tile-size-limit" in join_cmds[0]
+    assert "--force" in join_cmds[0]
+    _, parsed_meta, _, _, _ = _read_pmtiles_v3(out)
+    assert parsed_meta["jarrett"] == meta.to_metadata_dict()
+
+
+@pytest.mark.skipif(
+    shutil.which("tippecanoe") is None or shutil.which("tile-join") is None,
+    reason="tippecanoe and tile-join are required for real PMTiles integration test",
+)
+def test_tippecanoe_packager_integration_builds_valid_pmtiles_v3(tmp_path):
+    bands = (
+        BandConfig(name="city", min_zoom=11, max_zoom=13, reference_zoom=12.0),
+        BandConfig(name="urban", min_zoom=13, max_zoom=17, reference_zoom=14.0),
+    )
+    zooms = compute_band_tile_zooms(bands, max_tile_zoom=14)
+    artifacts = [
+        BandArtifact(band=b, scene=_sample_scene(b.name), tile_min_zoom=lo, tile_max_zoom=hi)
+        for b, (lo, hi) in zip(bands, zooms)
+    ]
+    meta = ArchiveMetadata(
+        bands=build_band_metadata(bands, 14),
+        routes=[{"route_id": "7", "route_short_name": "7", "color": "#0055aa"}],
+        bounds=(-80.55, 43.42, -80.45, 43.48),
+    )
+    out = tmp_path / "real.pmtiles"
+    result = TippecanoePackager(detail=12).package(artifacts, out, meta)
+
+    assert result == out
+    assert out.exists() and out.stat().st_size > 127
+    hdr, parsed_meta, root, _, tiles = _read_pmtiles_v3(out)
+    assert hdr["version"] == 3
+    assert hdr["tile_type"] == 1  # MVT
+    assert hdr["min_zoom"] == 11
+    assert hdr["max_zoom"] == 14
+    assert len(root) > 0
+    assert len(tiles) > 0
+    layer_ids = {layer["id"] for layer in parsed_meta["vector_layers"]}
+    assert layer_ids == {"routes", "stations"}
+    assert parsed_meta["jarrett"] == meta.to_metadata_dict()
