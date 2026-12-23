@@ -578,6 +578,7 @@ def main(
             reference_zoom=band.reference_zoom,
             route_groups=route_groups,
             band_name=band.name,
+            labels=band.labels,
             shields=band.shields,
             order_priors=order_priors,
             station_catalog=base_catalog,

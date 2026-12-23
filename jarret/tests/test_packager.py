@@ -13,6 +13,7 @@ import pytest
 from shapely.geometry import LineString, Polygon
 
 from ..config import DEFAULT_BANDS, BandConfig
+from ..labels import StationLabel
 from ..packager import (
     ArchiveMetadata,
     BandArtifact,
@@ -220,6 +221,17 @@ def _sample_scene(band_name: str = "urban") -> MapScene:
         sort_key=10000.0,
         band=band_name,
     )
+    label = StationLabel(
+        name="Central",
+        raw_name="Central Station",
+        point=station.polygon.centroid,
+        sort_key=0.0,
+        is_hub=True,
+        anchor_class="ew",
+        clearance_px=12.5,
+        routes=("7", "301"),
+        band=band_name,
+    )
     return MapScene(
         strokes=[stroke],
         junctions=[junction],
@@ -229,6 +241,7 @@ def _sample_scene(band_name: str = "urban") -> MapScene:
         reference_zoom=14.0,
         pixel_size=3.47,
         shields=[shield],
+        labels=[label],
     )
 
 
@@ -263,7 +276,7 @@ def test_compute_band_tile_zooms_and_metadata_are_disjoint():
 def test_serialize_scene_layers_emits_scalar_mvt_properties():
     scene = _sample_scene("urban")
     layers = serialize_scene_layers(scene, "urban")
-    assert set(layers.keys()) == {"routes", "stations", "shields"}
+    assert set(layers.keys()) == {"routes", "stations", "shields", "labels"}
 
     routes = layers["routes"]
     assert len(routes) == 2
@@ -307,6 +320,23 @@ def test_serialize_scene_layers_emits_scalar_mvt_properties():
         "text_color": "#ffffff",
         "stroke-width": 3.0,
         "sort_key": 10000.0,
+    }
+
+    labels = layers["labels"]
+    assert len(labels) == 1
+    assert labels[0]["geometry"]["type"] == "Point"
+    lbl_props = labels[0]["properties"]
+    assert lbl_props == {
+        "kind": "station",
+        "band": "urban",
+        "name": "Central",
+        "raw_name": "Central Station",
+        "is_hub": True,
+        "anchor_class": "ew",
+        "clearance_px": 12.5,
+        "sort_key": 0.0,
+        "routes_pipe": "|7|301|",
+        "routes_json": '["7","301"]',
     }
 
     for feats in layers.values():
@@ -385,14 +415,16 @@ def test_tippecanoe_packager_uses_strict_preservation_flags_and_disjoint_zooms(t
 
     tip_cmds = [c for c in commands if Path(c[0]).name == "tippecanoe"]
     join_cmds = [c for c in commands if Path(c[0]).name == "tile-join"]
-    assert len(tip_cmds) == 4
+    assert len(tip_cmds) == 6
     assert len(join_cmds) == 1
 
     expected_runs = [
         (11, 12, "--buffer=32", "routes"),
         (11, 12, "--buffer=64", "shields"),
+        (11, 12, "--buffer=127", "labels"),
         (13, 15, "--buffer=32", "routes"),
         (13, 15, "--buffer=64", "shields"),
+        (13, 15, "--buffer=127", "labels"),
     ]
     for cmd, (expected_min, expected_max, expected_buf, expected_layer) in zip(tip_cmds, expected_runs):
         for flag in (
@@ -450,5 +482,5 @@ def test_tippecanoe_packager_integration_builds_valid_pmtiles_v3(tmp_path):
     assert len(root) > 0
     assert len(tiles) > 0
     layer_ids = {layer["id"] for layer in parsed_meta["vector_layers"]}
-    assert layer_ids == {"routes", "stations", "shields"}
+    assert layer_ids == {"routes", "stations", "shields", "labels"}
     assert parsed_meta["jarrett"] == meta.to_metadata_dict()

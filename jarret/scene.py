@@ -1,4 +1,5 @@
 """Planar (UTM) Map Scene representation, station placement, and GeoJSON export."""
+import json
 import math
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
@@ -8,7 +9,12 @@ import pyproj
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import linemerge, nearest_points, substring
 
-from .config import RouteShieldStyle, StationMarkerStyle, StationsConfig
+from .config import (
+    RouteShieldStyle,
+    StationLabelStyle,
+    StationMarkerStyle,
+    StationsConfig,
+)
 from .corridors import LayoutConfig
 from .graph import continuing_routes_at_node
 from .junctions import (
@@ -18,6 +24,7 @@ from .junctions import (
     round_corridor_corners,
     split_polyline_midpoint,
 )
+from .labels import StationLabel, build_station_labels
 from .shields import RouteShield, build_route_shields
 from .stations import StationCatalog, StationRecord
 from .util import cubic_bezier_points as _cubic_bezier_points
@@ -153,6 +160,12 @@ class StationMarker:
     merged_names: tuple[str, ...] = ()
 
 
+def _pipe_delimited(values) -> str:
+    if not values:
+        return ""
+    return "|" + "|".join(str(v) for v in values) + "|"
+
+
 @dataclass
 class MapScene:
     """Planar (UTM) transit map scene before WGS84 projection and GeoJSON export."""
@@ -165,6 +178,7 @@ class MapScene:
     reference_zoom: float | None = None
     pixel_size: float | None = None
     shields: list[RouteShield] = field(default_factory=list)
+    labels: list[StationLabel] = field(default_factory=list)
 
     def to_geojson(self):
         """Project this planar scene to WGS84 and return a GeoJSON FeatureCollection dict."""
@@ -244,6 +258,29 @@ class MapScene:
                         "sort_key": shield.sort_key,
                     },
                     "geometry": {"type": "LineString", "coordinates": coords},
+                }
+            )
+
+        for label in self.labels:
+            lon, lat = self.utm(label.point.x, label.point.y, inverse=True)
+            routes_list = list(label.routes)
+            features.append(
+                {
+                    "type": "Feature",
+                    "properties": {
+                        "kind": "station",
+                        "band": label.band,
+                        "name": label.name,
+                        "raw_name": label.raw_name,
+                        "is_hub": label.is_hub,
+                        "anchor_class": label.anchor_class,
+                        "clearance_px": label.clearance_px,
+                        "sort_key": label.sort_key,
+                        "routes": routes_list,
+                        "routes_pipe": _pipe_delimited(routes_list),
+                        "routes_json": json.dumps(routes_list, separators=(",", ":")),
+                    },
+                    "geometry": {"type": "Point", "coordinates": [lon, lat]},
                 }
             )
 
@@ -1531,6 +1568,8 @@ def build_scene(
     route_metadata: Mapping[str, Mapping[str, object]] | None = None,
     shield_routes: Collection[str] | None = None,
     shield_style: RouteShieldStyle | None = None,
+    label_style: StationLabelStyle | None = None,
+    label_mode: str = "all",
     band_name: str | None = None,
 ) -> MapScene:
     """Build a planar (UTM) MapScene from a laid-out graph: strokes, junctions, and stations."""
@@ -2407,6 +2446,17 @@ def build_scene(
         if shield_style is not None
         else []
     )
+    labels = (
+        build_station_labels(
+            station_markers,
+            label_style,
+            label_mode,
+            pixel_size,
+            band_name or "",
+        )
+        if label_style is not None
+        else []
+    )
     return MapScene(
         strokes=final_strokes,
         junctions=final_junctions,
@@ -2414,4 +2464,5 @@ def build_scene(
         utm=utm,
         band_name=band_name,
         shields=shields,
+        labels=labels,
     )

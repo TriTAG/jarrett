@@ -689,17 +689,36 @@
             type: "symbol",
             source: "jarrett",
             layout: {
+              "symbol-placement": "point",
               "text-field": ["coalesce", ["get", "name"], ""],
-              "text-size": ["case", ["==", ["get", "is_hub"], true], 12.5, 11],
-              "text-font": ["Noto Sans Regular"],
+              "text-size": ["case", ["==", ["get", "is_hub"], true], 13, 11],
+              "text-font": [
+                "case",
+                ["==", ["get", "is_hub"], true],
+                ["literal", ["Noto Sans Bold"]],
+                ["literal", ["Noto Sans Regular"]],
+              ],
+              "text-max-width": 10,
+              "text-justify": "auto",
+              "text-variable-anchor-offset": [
+                "match",
+                ["coalesce", ["get", "anchor_class"], "circle"],
+                "ew", ["literal", ["bottom", [0, -1.2], "top", [0, 1.2], "bottom-left", [0.85, -0.85], "bottom-right", [-0.85, -0.85], "top-left", [0.85, 0.85], "top-right", [-0.85, 0.85], "left", [1.2, 0], "right", [-1.2, 0]]],
+                "ns", ["literal", ["left", [1.2, 0], "right", [-1.2, 0], "top-left", [0.85, 0.85], "bottom-left", [0.85, -0.85], "top-right", [-0.85, 0.85], "bottom-right", [-0.85, -0.85], "bottom", [0, -1.2], "top", [0, 1.2]]],
+                "ne", ["literal", ["bottom-right", [-0.85, -0.85], "top-left", [0.85, 0.85], "bottom", [0, -1.2], "top", [0, 1.2], "right", [-1.2, 0], "left", [1.2, 0], "top-right", [-0.85, 0.85], "bottom-left", [0.85, -0.85]]],
+                "nw", ["literal", ["bottom-left", [0.85, -0.85], "top-right", [-0.85, 0.85], "bottom", [0, -1.2], "top", [0, 1.2], "left", [1.2, 0], "right", [-1.2, 0], "bottom-right", [-0.85, -0.85], "top-left", [0.85, 0.85]]],
+                ["literal", ["bottom", [0, -1.2], "top", [0, 1.2], "left", [1.2, 0], "right", [-1.2, 0], "bottom-left", [0.85, -0.85], "bottom-right", [-0.85, -0.85], "top-left", [0.85, 0.85], "top-right", [-0.85, 0.85]]],
+              ],
               "text-allow-overlap": false,
+              "text-ignore-placement": false,
+              "text-padding": 2,
               "symbol-sort-key": ["coalesce", ["get", "sort_key"], 0],
-              "text-offset": [0, 1.1],
             },
             paint: {
-              "text-color": "#0f172a",
+              "text-color": "#1e293b",
               "text-halo-color": "#ffffff",
               "text-halo-width": 1.5,
+              "text-halo-blur": 0.5,
             },
             metadata: { "jarrett:kind": "labels", "jarrett:band": bandName || null },
           },
@@ -1455,14 +1474,24 @@
   function getMatchDisplayInfo(match) {
     const props = match.properties || {};
     const sourceLayer = match.sourceLayer || "unknown";
-    const kind = props.kind || (sourceLayer === "stations" ? "station" : sourceLayer === "shields" ? "shield" : sourceLayer === "labels" ? "label" : props.junction ? "junction" : "stroke");
+    const kind =
+      sourceLayer === "labels"
+        ? "label"
+        : props.kind ||
+          (sourceLayer === "stations"
+            ? "station"
+            : sourceLayer === "shields"
+              ? "shield"
+              : props.junction
+                ? "junction"
+                : "stroke");
     const route = props.route !== undefined && props.route !== null && props.route !== "" ? String(props.route) : null;
 
     let title;
-    if (sourceLayer === "stations" || kind === "station") {
-      title = props.name || "Station";
-    } else if (sourceLayer === "labels" || kind === "label") {
+    if (sourceLayer === "labels" || kind === "label") {
       title = props.name || "Station Label";
+    } else if (sourceLayer === "stations" || kind === "station") {
+      title = props.name || "Station";
     } else if (sourceLayer === "shields" || kind === "shield") {
       title = `Shield ${props.label || route || ""}`.trim();
     } else if (route !== null) {

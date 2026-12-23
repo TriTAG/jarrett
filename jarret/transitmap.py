@@ -95,6 +95,7 @@ class SimpleMap():
                  directionalSuffixPattern=None, stations: StationsConfig | None = None,
                  route_groups: ResolvedRouteGroups | None = None,
                  band_name: str | None = None,
+                 labels: str = "all",
                  shields: str | tuple[str, ...] = "all",
                  order_priors: OrderingPriors | None = None,
                  station_catalog: StationCatalog | None = None,
@@ -117,6 +118,7 @@ class SimpleMap():
         self.style = style
         self.reference_zoom = float(reference_zoom)
         self.band_name = band_name
+        self.label_mode = labels
         route_meta = get_route_metadata(self.schedule)
         self.route_meta = route_meta
         resolved_groups = (
@@ -289,7 +291,7 @@ class SimpleMap():
         )
 
     def build_scene(self) -> MapScene:
-        """Build the planar (UTM) MapScene containing Route Strokes, Junction Curves, Station Markers, and Route Shields."""
+        """Build the planar (UTM) MapScene with strokes, junctions, stations, shields, and labels."""
         scene = build_scene(
             self.graph,
             self.config,
@@ -299,6 +301,8 @@ class SimpleMap():
             route_metadata=self.route_meta,
             shield_routes=self.shield_routes,
             shield_style=self.style.route_shield,
+            label_style=self.style.station_label,
+            label_mode=self.label_mode,
             band_name=self.band_name,
         )
         scene.band_name = self.band_name
