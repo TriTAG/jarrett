@@ -24,6 +24,8 @@ DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN = (
     r"\s*(?:\(\s*bus\s*\)|[-–]?\s*(?:GO(?:/UP)?(?:\s+Bus(?:\s+Terminal)?)?"
     r"|Bus\s+Terminal|Terminal(?:\s+\d+)?|Bus|GO(?:/UP)?))\s*$"
 )
+# Default MapLibre symbol-spacing (px) between repeated Route Shields along a line.
+DEFAULT_SHIELD_SPACING_PX = 800.0
 _HEX_COLOR_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
 _VALID_LABEL_MODES = frozenset({"all", "priority", "none"})
 _TOPOLOGY_DIM_FIELDS = (
@@ -330,7 +332,7 @@ class RouteShieldStyle:
 
     label_overrides: Mapping[str, str] = field(default_factory=dict)
     font_size: float = 10.0
-    spacing: float = 300.0
+    spacing: float = DEFAULT_SHIELD_SPACING_PX
     casing_color: str = "#ffffff"
     casing_width: float = 1.0
     padding: float = 2.0
@@ -868,7 +870,9 @@ def _parse_route_shield_style(raw: Mapping[str, object]) -> RouteShieldStyle:
         if "label_overrides" in raw
         else {},
         font_size=_expect_positive_float(raw.get("font_size", 10.0), f"{sec}.font_size"),
-        spacing=_expect_positive_float(raw.get("spacing", 300.0), f"{sec}.spacing"),
+        spacing=_expect_positive_float(
+            raw.get("spacing", DEFAULT_SHIELD_SPACING_PX), f"{sec}.spacing"
+        ),
         casing_color=_normalize_hex_hash(raw.get("casing_color", "#ffffff"), f"{sec}.casing_color"),
         casing_width=_expect_nonneg_float(raw.get("casing_width", 1.0), f"{sec}.casing_width"),
         padding=_expect_nonneg_float(raw.get("padding", 2.0), f"{sec}.padding"),
