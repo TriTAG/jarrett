@@ -13,7 +13,7 @@ After making changes that affect map generation, geometry, overlay specs, viewer
    .venv/bin/ruff check .
    node viewer/test_overlay.js
    ```
-2. Regenerate `test.geojson` (reusing cached `.topology_cache/` and `.gtfs_cache/` artifacts if available, or passing `--full-run` after topology/feed/roads changes):
+2. Regenerate `test.geojson` (reusing cached `.topology_cache/` and `.gtfs_cache/` artifacts if available, or passing `--refresh` to re-download remote feeds):
    ```bash
    .venv/bin/python -m jarret.jarrett --output test.geojson
    ```

@@ -93,10 +93,10 @@ Bands are processed in **fine-to-coarse** cascade order by default (`--band <nam
 ### 7. Packaging, Overlay Spec & GeoJSON Export (`packager.py`, `overlay.py`, `scene.py`)
 
 1. **PMTiles v3 packaging (`TilePackager` seam)**: `TippecanoePackager` (production adapter; `FakePackager` in tests) splits each band into three `tippecanoe` buffer groups (`32`: `routes`+`stations`, `64`: `shields`, `127`: `labels`, capped by `tippecanoe` v2.x) across disjoint integer tile zoom ranges (`[min_zoom, max_zoom - 1]` for non-top bands, `[min_zoom, min(max_zoom, max_tile_zoom)]` for the top band), runs `tippecanoe` with `--no-line-simplification --no-tiny-polygon-reduction --no-tile-size-limit --no-feature-limit --drop-rate=1`, merges via `tile-join --no-tile-size-limit --force`, and injects a `"jarrett"` key into the PMTiles v3 gzipped JSON metadata block via pure stdlib (`inject_pmtiles_metadata`).
-2. **Overlay spec JSON (`.overlay.json`, `overlay.py`)**: Emits a basemap-agnostic MapLibre style fragment referencing the shared kind-split MVT `source-layer`s with one style layer per `(kind, band)` (and station labels split by `(hub/non-hub, anchor_class)`, emitting hub layers after non-hub layers so hubs always win MapLibre collision checks over non-hubs):
+2. **Overlay spec JSON (`.overlay.json`, `overlay.py`)**: Emits a basemap-agnostic MapLibre style fragment referencing the shared kind-split MVT `source-layer`s with one style layer per `(kind, band)` (and station labels split into a non-hub and a hub layer, emitting the hub layer last so hubs always win MapLibre collision checks; within each layer `symbol-sort-key` ranks stations by importance):
    - Half-open `[minzoom, maxzoom)` bounds (omitting `maxzoom` on the top band for overzoom).
    - Provisional `line-width` curve shrinking exponentially below `reference_zoom` and holding at `stroke-width` above it (flat `["get", "stroke-width"]` when `min_zoom >= reference_zoom`).
-   - Continuous exponential `text-radial-offset` paired with per-class `text-variable-anchor` arrays so station labels smoothly track ground-locked markers across zooms.
+   - `text-variable-anchor-offset` expressions that pick the anchor order from `anchor_class` and scale each offset with `clearance_px` and zoom, so station labels follow ground-locked markers. MapLibre re-evaluates this layout property at whole zoom levels, so the gap changes in steps rather than continuously.
    - `interleave` hints (`before_layer`, `hide_basemap_transit`, `hide_basemap_road_shields`, `street_names_below_overlay`) and `light`/`dark` `theme_overrides`.
 3. **Single-band GeoJSON (`MapScene.to_geojson`)**: Projects all four feature kinds to WGS84 (retaining list properties on `StationMarker` polygons for compatibility) and attaches a top-level `"jarrett"` metadata block (`version`, `band`, `reference_zoom`, `pixel_size`).
 
@@ -130,7 +130,7 @@ Bands are processed in **fine-to-coarse** cascade order by default (`--band <nam
 | `jarret/labels.py` | 1-to-1 `StationLabel` formatting, suffix deduplication, merge wrapping, `anchor_class`, and `clearance_px` |
 | `jarret/shields.py` | Maximal non-branching `RouteShield` chains, station-footprint clipping, phase stagger, WCAG AA contrast |
 | `jarret/packager.py` | `TilePackager` protocol, `TippecanoePackager` & `FakePackager`, buffer-split GeoJSONSeq serialization, PMTiles v3 metadata injection |
-| `jarret/overlay.py` | Basemap-agnostic `.overlay.json` generator with per-band layers, `line-width` curve, and exponential radial label offsets |
+| `jarret/overlay.py` | Basemap-agnostic `.overlay.json` generator with per-band layers, `line-width` curve, and marker-tracking label offsets |
 | `jarret/util.py` | UTM projectors, canonical half-edge helpers, tangents, and ray intersection |
 | `jarret/audit.py` | Scale-aware anomaly detector (`jarrett-audit`) with hotspot clustering and shield/label metadata checks |
 
