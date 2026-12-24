@@ -291,6 +291,7 @@ def test_topology_dimensions_mutual_exclusion_and_px_defaults():
         scope=Dimension(10.0, "px"),
         merge_gap=Dimension(5.8, "px"),
         increment=Dimension(14.5, "px"),
+        carriageway_gap=Dimension(50.0, "m"),
     )
 
     cfg = parse_config(
@@ -320,6 +321,27 @@ def test_topology_dimensions_mutual_exclusion_and_px_defaults():
     assert resolved.scope == 40.0
     assert resolved.merge_gap == 0.0
     assert resolved.increment == 50.0
+
+    assert resolved.carriageway_gap == 50.0
+    assert resolved.base_scope == pytest.approx(54.6)
+
+    off = parse_config({"topology": {"carriageway_gap": 0.0}})
+    assert off.topology.resolve_metres(pixel_size=4.0).base_scope == 40.0
+    in_px = parse_config({"topology": {"carriageway_gap": 10.0}})
+    assert in_px.topology.resolve_metres(pixel_size=4.0).carriageway_gap == 40.0
+    with pytest.raises(ConfigError, match="carriageway_gap"):
+        parse_config(
+            {
+                "bands": [
+                    {
+                        "min_zoom": 13,
+                        "max_zoom": 17,
+                        "reference_zoom": 14,
+                        "topology": {"carriageway_gap": 10.0},
+                    }
+                ]
+            }
+        )
 
     with pytest.raises(ConfigError, match="Cannot specify both 'thickness' and 'thickness_m'"):
         parse_config({"topology": {"thickness": 2.3, "thickness_m": 8.0}})

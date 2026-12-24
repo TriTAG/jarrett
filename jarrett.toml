@@ -49,6 +49,7 @@ turn_threshold = 10.0
 scope = 10.0
 merge_gap = 5.8
 increment = 14.5
+carriageway_gap_m = 60.0
 
 [graph]
 # Connect ION light rail (301) and ION bus (302) where their termini meet.

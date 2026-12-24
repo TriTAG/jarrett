@@ -32,6 +32,7 @@ turn_threshold = 15.0
 scope = 14.5
 merge_gap = 16.0
 increment = 18.0
+carriageway_gap_m = 60.0
 
 [graph]
 manual_interlines = []

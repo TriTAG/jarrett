@@ -176,6 +176,7 @@ def _canonical_topo_params(topo_m: ResolvedTopologyConfig) -> dict[str, float]:
         "scope": round(float(topo_m.scope), _HASH_COORD_DECIMALS),
         "merge_gap": round(float(topo_m.merge_gap), _HASH_COORD_DECIMALS),
         "increment": round(float(topo_m.increment), _HASH_COORD_DECIMALS),
+        "carriageway_gap": round(float(topo_m.carriageway_gap), _HASH_COORD_DECIMALS),
     }
 
 
@@ -643,12 +644,13 @@ def build_multiscale_topologies(
             splitAtTeriminals=terminals,
             turnThreshold=fine_topo_m.turn_threshold,
             mergeGap=fine_topo_m.merge_gap,
+            carriagewayGap=fine_topo_m.carriageway_gap,
         )
         paths_fine_raw = nt.getMatchedRoutes(
             union_clean,
             G_fine_raw,
             increment=fine_topo_m.increment,
-            scope=fine_topo_m.scope,
+            scope=fine_topo_m.base_scope,
         )
         G_fine, paths_fine = normalize_topology(
             G_fine_raw,

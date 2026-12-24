@@ -37,7 +37,12 @@ _TOPOLOGY_DIM_FIELDS = (
     "merge_gap",
     "increment",
 )
-_NONNEG_DIM_FIELDS = frozenset({"merge_gap"})
+# Only used when building the finest Road Topology, so not overridable per band.
+_BASE_TOPOLOGY_DIM_FIELDS = ("carriageway_gap",)
+_NONNEG_DIM_FIELDS = frozenset({"merge_gap", "carriageway_gap"})
+# Ground distance between the carriageways of a divided highway: wide enough for
+# most Ontario freeway medians, narrower than a block between one-way streets.
+DEFAULT_CARRIAGEWAY_GAP_M = 50.0
 
 
 class ConfigError(ValueError):
@@ -281,6 +286,18 @@ class ResolvedTopologyConfig:
     scope: float
     merge_gap: float
     increment: float
+    carriageway_gap: float = 0.0
+
+    @property
+    def base_scope(self) -> float:
+        """Matching radius that still reaches a joined highway from its outer edge.
+
+        The median may widen to twice ``carriageway_gap``, which leaves each
+        carriageway up to ``carriageway_gap`` from the joined centreline.
+        """
+        if self.carriageway_gap <= 0:
+            return self.scope
+        return max(self.scope, self.carriageway_gap + self.thickness / 2)
 
 
 @dataclass(frozen=True)
@@ -293,6 +310,9 @@ class TopologyConfig:
     scope: Dimension = field(default_factory=lambda: Dimension(10.0, "px"))
     merge_gap: Dimension = field(default_factory=lambda: Dimension(5.8, "px"))
     increment: Dimension = field(default_factory=lambda: Dimension(14.5, "px"))
+    carriageway_gap: Dimension = field(
+        default_factory=lambda: Dimension(DEFAULT_CARRIAGEWAY_GAP_M, "m")
+    )
 
     def resolve_metres(self, pixel_size: float) -> ResolvedTopologyConfig:
         """Convert all spatial parameters to ground metres at *pixel_size* (m/px)."""
@@ -303,6 +323,7 @@ class TopologyConfig:
             scope=self.scope.to_metres(pixel_size),
             merge_gap=self.merge_gap.to_metres(pixel_size),
             increment=self.increment.to_metres(pixel_size),
+            carriageway_gap=self.carriageway_gap.to_metres(pixel_size),
         )
 
 
@@ -739,13 +760,17 @@ def _parse_dim_value(value: object, name: str, key: str) -> float:
     )
 
 
-def _parse_dimension_fields(raw: Mapping[str, object], section: str) -> dict[str, Dimension]:
+def _parse_dimension_fields(
+    raw: Mapping[str, object],
+    section: str,
+    fields: Sequence[str] = _TOPOLOGY_DIM_FIELDS,
+) -> dict[str, Dimension]:
     allowed = {"turn_threshold"}
-    for key in _TOPOLOGY_DIM_FIELDS:
+    for key in fields:
         allowed.update((key, f"{key}_m"))
     _check_keys(raw, allowed, section)
     parsed: dict[str, Dimension] = {}
-    for key in _TOPOLOGY_DIM_FIELDS:
+    for key in fields:
         m_key = f"{key}_m"
         if key in raw and m_key in raw:
             raise ConfigError(f"Cannot specify both {key!r} and {m_key!r} in {section}")
@@ -757,10 +782,11 @@ def _parse_dimension_fields(raw: Mapping[str, object], section: str) -> dict[str
 
 
 def _parse_topology(raw: Mapping[str, object]) -> TopologyConfig:
-    dims = _parse_dimension_fields(raw, "[topology]")
+    fields = (*_TOPOLOGY_DIM_FIELDS, *_BASE_TOPOLOGY_DIM_FIELDS)
+    dims = _parse_dimension_fields(raw, "[topology]", fields)
     defaults = TopologyConfig()
     kwargs: dict[str, object] = {
-        key: dims.get(key, getattr(defaults, key)) for key in _TOPOLOGY_DIM_FIELDS
+        key: dims.get(key, getattr(defaults, key)) for key in fields
     }
     kwargs["turn_threshold"] = _expect_positive_float(
         raw.get("turn_threshold", defaults.turn_threshold),
