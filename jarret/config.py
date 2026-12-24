@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import math
 import os
 import re
@@ -10,7 +11,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from .gtfs import parse_service_date
 from .route_groups import (
     ALL_ROUTES_GROUP,
     RouteGroupConfig,
@@ -28,6 +28,7 @@ DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN = (
 # Default MapLibre symbol-spacing (px) between repeated Route Shields along a line.
 DEFAULT_SHIELD_SPACING_PX = 800.0
 _HEX_COLOR_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _VALID_LABEL_MODES = frozenset({"all", "priority", "none"})
 _TOPOLOGY_DIM_FIELDS = (
     "thickness",
@@ -41,6 +42,28 @@ _NONNEG_DIM_FIELDS = frozenset({"merge_gap"})
 
 class ConfigError(ValueError):
     """Raised when a jarrett TOML configuration file is malformed or invalid."""
+
+
+def parse_service_date(value: object) -> datetime.date:
+    """Parse an ISO ``YYYY-MM-DD`` string or :class:`datetime.date` (rejecting datetimes and bools)."""
+    if not isinstance(value, (bool, datetime.datetime)):
+        if isinstance(value, datetime.date):
+            return value
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not _ISO_DATE_RE.fullmatch(cleaned):
+                raise ValueError(
+                    f"Invalid service_date {value!r}; expected ISO format YYYY-MM-DD."
+                )
+            try:
+                return datetime.date.fromisoformat(cleaned)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid service_date {value!r}; expected ISO format YYYY-MM-DD."
+                ) from exc
+    raise ValueError(
+        f"Expected a YYYY-MM-DD date string or date object, got {type(value).__name__}"
+    )
 
 
 def _is_url(value: str) -> bool:

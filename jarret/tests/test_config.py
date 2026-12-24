@@ -165,9 +165,31 @@ def test_inputs_service_date_validation_and_toml_date():
         parse_config({"inputs": {"service_date": datetime.date(2027, 1, 11)}}).inputs.service_date
         == "2027-01-11"
     )
-    for bad in ("2026-02-30", "bad-date", datetime.datetime(2026, 12, 14, 9, 0), True, 20261214):
+    for bad in (
+        "2026-02-30",
+        "20261214",
+        "2026-W51-1",
+        "bad-date",
+        datetime.datetime(2026, 12, 14, 9, 0),
+        True,
+        20261214,
+    ):
         with pytest.raises(ConfigError, match="inputs.service_date"):
             parse_config({"inputs": {"service_date": bad}})
+
+
+def test_config_module_does_not_import_gtfs_or_gtfs_kit():
+    import ast
+
+    cfg_path = Path(__file__).resolve().parents[1] / "config.py"
+    tree = ast.parse(cfg_path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name != "gtfs_kit"
+                assert not alias.name.endswith(".gtfs")
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module not in {"gtfs", "gtfs_kit"}
 
 
 def test_checked_in_grt_jarrett_toml_loads_cleanly():

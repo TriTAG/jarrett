@@ -342,6 +342,42 @@ topology_dir = "{(tmp_path / 'cache').as_posix()}"
         resolve_runtime_config(parse_args(["--config", str(cfg_path), "--service-date", "2026-99-99"]))
 
 
+def test_main_catches_service_date_error_but_propagates_other_value_errors(tmp_path, monkeypatch):
+    from .. import jarrett as cli_mod
+    from ..gtfs import ServiceDateError
+    from ..jarrett import main
+
+    cfg_path = tmp_path / "jarrett.toml"
+    cfg_path.write_text(
+        f"""
+[inputs]
+feeds = ["local.zip"]
+
+[output]
+geojson = "{(tmp_path / 'out.geojson').as_posix()}"
+
+[cache]
+topology_dir = "{(tmp_path / 'cache').as_posix()}"
+""",
+        encoding="utf-8",
+    )
+
+    def raise_service_date(*args, **kwargs):
+        raise ServiceDateError("no active trips")
+
+    monkeypatch.setattr(cli_mod, "getScheduleAndShapes", raise_service_date)
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--config", str(cfg_path), "--service-date", "2026-12-14"])
+    assert exc_info.value.code == 2
+
+    def raise_other_value_error(*args, **kwargs):
+        raise ValueError("unrelated bug")
+
+    monkeypatch.setattr(cli_mod, "getScheduleAndShapes", raise_other_value_error)
+    with pytest.raises(ValueError, match="unrelated bug"):
+        main(["--config", str(cfg_path), "--service-date", "2026-12-14"])
+
+
 def test_main_filters_route_shields_per_band_and_emits_geojson_features(tmp_path, monkeypatch):
     import json
 

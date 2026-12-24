@@ -33,6 +33,7 @@ from .corridors import (
 from .graph import TransitGraph
 from .gtfs import (
     DEFAULT_CACHE_DIR,
+    ServiceDateError,
     get_route_metadata,
     get_shape_points,
     get_stop_bounding_box,
@@ -474,7 +475,7 @@ def main(
             serviceDate=effective_service_date,
             fallbackToNearestWeekday=using_default_date,
         )
-    except ValueError as exc:
+    except ServiceDateError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
     if cfg.inputs.exclude_shapes:

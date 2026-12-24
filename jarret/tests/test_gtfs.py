@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 from ..gtfs import (
+    ServiceDateError,
     get_route_colors,
     get_route_metadata,
     get_route_stops,
@@ -177,7 +178,15 @@ def test_next_weekday_and_parse_service_date():
 
     assert parse_service_date("2026-12-14") == datetime.date(2026, 12, 14)
     assert parse_service_date(datetime.date(2026, 12, 14)) == datetime.date(2026, 12, 14)
-    for bad in ("2026-13-01", "not-a-date", datetime.datetime(2026, 12, 14, 8, 0), True, 20261214):
+    for bad in (
+        "2026-13-01",
+        "20261214",
+        "2026-W51-1",
+        "not-a-date",
+        datetime.datetime(2026, 12, 14, 8, 0),
+        True,
+        20261214,
+    ):
         with pytest.raises(ValueError):
             parse_service_date(bad)
 
@@ -205,7 +214,7 @@ def test_restrict_feed_to_service_date_and_fallback(tmp_path):
     f_new.to_file(p_new)
 
     # Multi-feed load filters each feed individually (2026-12-14 -> only f_old matches; f_new raises).
-    with pytest.raises(ValueError, match="2027-01-11 to 2027-01-11"):
+    with pytest.raises(ServiceDateError, match="2027-01-11 to 2027-01-11"):
         load_feeds([p_old, p_new], cache_dir=tmp_path / "cache", service_date="2026-12-14")
 
     # Fallback warns and selects nearest active weekday for f_new.
@@ -229,3 +238,132 @@ def test_restrict_feed_to_service_date_and_fallback(tmp_path):
     no_cal.calendar_dates = None
     no_cal.calendar = None
     assert set(restrict_feed_to_service_date(no_cal, "2026-12-14").routes["route_id"]) == {"nc"}
+
+
+def test_restrict_feed_fallback_calls_restrict_to_dates_once(monkeypatch):
+    feed = _make_sample_feed(route_id="sparse", service_id="sv_sparse")
+    feed.calendar = pd.DataFrame([
+        {
+            "service_id": "sv_sparse",
+            "monday": 1,
+            "tuesday": 1,
+            "wednesday": 1,
+            "thursday": 1,
+            "friday": 1,
+            "saturday": 0,
+            "sunday": 0,
+            "start_date": "20260101",
+            "end_date": "20260109",
+        }
+    ])
+    feed.calendar_dates = pd.DataFrame([
+        {"service_id": "sv_sparse", "date": "20260109", "exception_type": 2},
+        {"service_id": "sv_sparse", "date": "20260202", "exception_type": 1},
+    ])
+    calls: list[list[str]] = []
+    orig_restrict = feed.restrict_to_dates
+
+    def spy_restrict(dates):
+        calls.append(list(dates))
+        return orig_restrict(dates)
+
+    monkeypatch.setattr(feed, "restrict_to_dates", spy_restrict)
+    with pytest.warns(UserWarning, match="falling back to nearest active weekday 2026-01-08"):
+        restricted = restrict_feed_to_service_date(
+            feed,
+            "2026-01-20",
+            fallback_to_nearest_weekday=True,
+        )
+    assert calls == [["20260108"]]
+    assert set(restricted.routes["route_id"]) == {"sparse"}
+
+
+def test_load_feeds_shared_fallback_date_for_overlapping_feeds(tmp_path):
+    # Feed A active Mon Jan 5 - Fri Jan 9; Feed B active Wed Jan 7 - Wed Jan 14.
+    # Default target Tue Jan 20 -> both feeds should fall back together to shared Fri Jan 9.
+    f_a = _make_sample_feed(route_id="a", trip_id="ta", shape_id="sa", stop_id="sta", service_id="sva")
+    f_a.calendar = pd.DataFrame([
+        {
+            "service_id": "sva",
+            "monday": 1,
+            "tuesday": 1,
+            "wednesday": 1,
+            "thursday": 1,
+            "friday": 1,
+            "saturday": 0,
+            "sunday": 0,
+            "start_date": "20260105",
+            "end_date": "20260109",
+        }
+    ])
+    f_a.calendar_dates = None
+
+    f_b = _make_sample_feed(route_id="b", trip_id="tb", shape_id="sb", stop_id="stb", service_id="svb")
+    f_b.calendar = pd.DataFrame([
+        {
+            "service_id": "svb",
+            "monday": 1,
+            "tuesday": 1,
+            "wednesday": 1,
+            "thursday": 1,
+            "friday": 1,
+            "saturday": 0,
+            "sunday": 0,
+            "start_date": "20260107",
+            "end_date": "20260114",
+        },
+        {
+            "service_id": "svb_late",
+            "monday": 1,
+            "tuesday": 1,
+            "wednesday": 1,
+            "thursday": 1,
+            "friday": 1,
+            "saturday": 0,
+            "sunday": 0,
+            "start_date": "20260112",
+            "end_date": "20260114",
+        },
+    ])
+    f_b.routes = pd.concat(
+        [
+            f_b.routes,
+            pd.DataFrame([
+                {
+                    "route_id": "b_late",
+                    "agency_id": "grt",
+                    "route_short_name": "b_late",
+                    "route_long_name": "Route b_late",
+                    "route_type": 3,
+                    "route_color": "00ff00",
+                }
+            ]),
+        ],
+        ignore_index=True,
+    )
+    f_b.trips = pd.concat(
+        [
+            f_b.trips,
+            pd.DataFrame([
+                {"route_id": "b_late", "service_id": "svb_late", "trip_id": "tb_late", "shape_id": "sb"}
+            ]),
+        ],
+        ignore_index=True,
+    )
+    f_b.calendar_dates = None
+
+    p_a = tmp_path / "a.zip"
+    p_b = tmp_path / "b.zip"
+    f_a.to_file(p_a)
+    f_b.to_file(p_b)
+
+    with pytest.warns(UserWarning, match="shared nearest active weekday 2026-01-09"):
+        combined = load_feeds(
+            [p_a, p_b],
+            cache_dir=tmp_path / "cache",
+            service_date="2026-01-20",
+            fallback_to_nearest_weekday=True,
+        )
+    # Both feeds restricted to shared 2026-01-09: b_late (active only Jan 12-14) is excluded.
+    assert set(combined.routes["route_id"]) == {"a", "b"}
+    assert set(combined.trips["trip_id"]) == {"ta", "tb"}
