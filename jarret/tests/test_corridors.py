@@ -18,6 +18,7 @@ from ..corridors import (
     extract_corridor_orders,
     find_offsets,
     record_fine_orders,
+    separate_linked_parallel_blocks,
     separate_parallel_corridors,
     sort_routes,
 )
@@ -490,6 +491,62 @@ def test_separate_parallel_corridors_scales_proportionally_with_pixel_size():
     for (x1, y1), (x2, y2) in zip(coords_1x, coords_2x):
         assert x2 == pytest.approx(2.0 * x1, abs=1e-6)
         assert y2 == pytest.approx(2.0 * y1, abs=1e-6)
+
+
+def _linked_blocks_graph(street_gap: float) -> nx.Graph:
+    """Two one-block parallel streets joined by a cross street, each continuing at both ends."""
+    xy = {
+        1: (-2000.0, 0.0), 2: (0.0, 0.0), 3: (150.0, 0.0), 4: (150.0, -2000.0),
+        5: (-2000.0, street_gap), 6: (0.0, street_gap), 7: (150.0, street_gap),
+        8: (2000.0, street_gap),
+    }
+    slot = 50.0
+    g = nx.Graph()
+    for u, v, seq in (
+        (1, 2, ["301"]), (2, 3, ["301", "205"]), (3, 4, ["301", "205"]),
+        (5, 6, ["7"]), (6, 7, ["7", "205"]), (7, 8, ["7"]), (2, 6, ["205"]),
+    ):
+        e = (u, v, 0)
+        g.add_edge(
+            (u, e), (v, e), junction=False, geom=LineString([xy[u], xy[v]]),
+            sequence=seq, width=slot * len(seq),
+        )
+    return g
+
+
+def _node_points(g: nx.Graph) -> dict[int, set[tuple[float, float]]]:
+    points: dict[int, set[tuple[float, float]]] = {}
+    for a, b in g.edges:
+        a, b = (a, b) if a[0] == a[1][0] else (b, a)
+        coords = g.edges[a, b]["geom"].coords
+        for node, pt in ((a[0], coords[0]), (b[0], coords[-1])):
+            points.setdefault(node, set()).add((round(pt[0], 6), round(pt[1], 6)))
+    return points
+
+
+def test_separate_linked_parallel_blocks_makes_room_for_both_bundles():
+    """Blocks 60 m apart whose bundles need 100 m spread evenly and keep every node joined."""
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=12.5)
+    g = _linked_blocks_graph(60.0)
+    separate_linked_parallel_blocks(g, cfg)
+
+    points = _node_points(g)
+    assert all(len(pts) == 1 for pts in points.values()), points
+    assert points[2] == {(0.0, -20.0)}
+    assert points[3] == {(150.0, -20.0)}
+    assert points[6] == {(0.0, 80.0)}
+    assert points[7] == {(150.0, 80.0)}
+    # The far ends of the longer streets stay where they were.
+    assert points[1] == {(-2000.0, 0.0)}
+    assert points[8] == {(2000.0, 60.0)}
+
+
+def test_separate_linked_parallel_blocks_leaves_roomy_streets_alone():
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=12.5)
+    g = _linked_blocks_graph(120.0)
+    before = {e: g.edges[e]["geom"].wkt for e in g.edges}
+    separate_linked_parallel_blocks(g, cfg)
+    assert {e: g.edges[e]["geom"].wkt for e in g.edges} == before
 
 
 def test_sort_routes_soft_priors_preserve_order_on_symmetrical_corridor():
