@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import math
 import os
 import re
@@ -27,6 +28,7 @@ DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN = (
 # Default MapLibre symbol-spacing (px) between repeated Route Shields along a line.
 DEFAULT_SHIELD_SPACING_PX = 800.0
 _HEX_COLOR_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _VALID_LABEL_MODES = frozenset({"all", "priority", "none"})
 _TOPOLOGY_DIM_FIELDS = (
     "thickness",
@@ -40,6 +42,28 @@ _NONNEG_DIM_FIELDS = frozenset({"merge_gap"})
 
 class ConfigError(ValueError):
     """Raised when a jarrett TOML configuration file is malformed or invalid."""
+
+
+def parse_service_date(value: object) -> datetime.date:
+    """Parse an ISO ``YYYY-MM-DD`` string or :class:`datetime.date` (rejecting datetimes and bools)."""
+    if not isinstance(value, (bool, datetime.datetime)):
+        if isinstance(value, datetime.date):
+            return value
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not _ISO_DATE_RE.fullmatch(cleaned):
+                raise ValueError(
+                    f"Invalid service_date {value!r}; expected ISO format YYYY-MM-DD."
+                )
+            try:
+                return datetime.date.fromisoformat(cleaned)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid service_date {value!r}; expected ISO format YYYY-MM-DD."
+                ) from exc
+    raise ValueError(
+        f"Expected a YYYY-MM-DD date string or date object, got {type(value).__name__}"
+    )
 
 
 def _is_url(value: str) -> bool:
@@ -205,6 +229,7 @@ class InputsConfig:
     roads: str | None = None
     roundabouts: RoundaboutFilter = field(default_factory=RoundaboutFilter)
     download_timeout: int = 60
+    service_date: str | None = None
 
 
 @dataclass(frozen=True)
@@ -521,7 +546,7 @@ def _parse_matcher_list(value: object, name: str) -> tuple[dict[str, object], ..
 def _parse_inputs(raw: Mapping[str, object], base_dir: Path | None) -> InputsConfig:
     _check_keys(
         raw,
-        {"feeds", "exclude_shapes", "roads", "roundabouts", "download_timeout"},
+        {"feeds", "exclude_shapes", "roads", "roundabouts", "download_timeout", "service_date"},
         "[inputs]",
     )
     feeds = tuple(
@@ -540,6 +565,12 @@ def _parse_inputs(raw: Mapping[str, object], base_dir: Path | None) -> InputsCon
     timeout = _expect_int(raw.get("download_timeout", 60), "inputs.download_timeout")
     if timeout <= 0:
         raise ConfigError("inputs.download_timeout must be positive")
+    service_date: str | None = None
+    if "service_date" in raw:
+        try:
+            service_date = parse_service_date(raw["service_date"]).isoformat()
+        except ValueError as exc:
+            raise ConfigError(f"Invalid inputs.service_date: {exc}") from exc
 
     roundabouts = RoundaboutFilter()
     if "roundabouts" in raw:
@@ -560,6 +591,7 @@ def _parse_inputs(raw: Mapping[str, object], base_dir: Path | None) -> InputsCon
         roads=roads,
         roundabouts=roundabouts,
         download_timeout=timeout,
+        service_date=service_date,
     )
 
 

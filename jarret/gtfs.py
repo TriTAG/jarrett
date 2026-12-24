@@ -2,16 +2,149 @@
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import math
+import warnings
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Sequence
+from statistics import median_low
 
 import gtfs_kit as gk
 import pandas as pd
 import requests
 
+from .config import parse_service_date
+
 DEFAULT_CACHE_DIR = Path(".gtfs_cache")
+# Python weekday() numbering: Monday=0 .. Friday=4; Saturday=5, Sunday=6.
+_FIRST_WEEKEND_WEEKDAY = 5
+_GTFS_DATE_FMT = "%Y%m%d"
+# How far ahead to compare weekday trip counts when choosing a default date: long enough that a
+# two-week holiday period stays a minority of the weekdays considered.
+_TYPICAL_WINDOW_DAYS = 42
+
+
+class ServiceDateError(ValueError):
+    """Raised when a GTFS feed has no active trips on the requested service_date."""
+
+
+def next_weekday(today: datetime.date | None = None) -> datetime.date:
+    """Return the next Monday–Friday calendar date strictly after *today*."""
+    candidate = (today if today is not None else datetime.date.today()) + datetime.timedelta(
+        days=1
+    )
+    while candidate.weekday() >= _FIRST_WEEKEND_WEEKDAY:
+        candidate += datetime.timedelta(days=1)
+    return candidate
+
+
+def _trip_service_ids(feed: gk.Feed) -> set[str]:
+    if feed.trips is None or feed.trips.empty or "service_id" not in feed.trips.columns:
+        return set()
+    return set(feed.trips["service_id"].dropna())
+
+
+def _feed_has_active_trips(
+    feed: gk.Feed, date_obj: datetime.date, trip_sids: set[str]
+) -> bool:
+    if not trip_sids:
+        return False
+    active = feed.get_active_services(date_obj.strftime(_GTFS_DATE_FMT))
+    return bool(trip_sids.intersection(active))
+
+
+def _typical_weekday(
+    feeds: Sequence[gk.Feed], start: datetime.date
+) -> datetime.date | None:
+    """Return the first weekday from *start* with at least the median weekday trip count.
+
+    Skips statutory holidays and reduced holiday-period schedules without a holiday calendar.
+    Only weekdays on which every feed with calendar tables has active trips are considered;
+    returns None when there are none within ``_TYPICAL_WINDOW_DAYS``.
+    """
+    cal_feeds = [feed for feed in feeds if feed.get_dates()]
+    trip_counts = [feed.trips["service_id"].value_counts() for feed in cal_feeds]
+    totals: dict[datetime.date, int] = {}
+    for offset in range(_TYPICAL_WINDOW_DAYS):
+        day = start + datetime.timedelta(days=offset)
+        if day.weekday() >= _FIRST_WEEKEND_WEEKDAY:
+            continue
+        date_str = day.strftime(_GTFS_DATE_FMT)
+        per_feed = [
+            int(counts.reindex(feed.get_active_services(date_str), fill_value=0).sum())
+            for feed, counts in zip(cal_feeds, trip_counts)
+        ]
+        if per_feed and all(per_feed):
+            totals[day] = sum(per_feed)
+    if not totals:
+        return None
+    # median_low is always one of the observed counts, so at least one weekday qualifies.
+    typical = median_low(totals.values())
+    return next(day for day, total in totals.items() if total >= typical)
+
+
+def _sorted_candidate_dates(
+    dates: Iterable[datetime.date], target: datetime.date
+) -> list[datetime.date]:
+    return sorted(
+        dates,
+        key=lambda d: (
+            0 if d.weekday() < _FIRST_WEEKEND_WEEKDAY else 1,
+            abs((d - target).days),
+            d,
+        ),
+    )
+
+
+def restrict_feed_to_service_date(
+    feed: gk.Feed,
+    service_date: str | datetime.date,
+    *,
+    fallback_to_nearest_weekday: bool = False,
+    source_label: str = "<feed>",
+    _warning_stacklevel: int = 2,
+) -> gk.Feed:
+    """Restrict *feed* to trips and routes active on *service_date*.
+
+    Feeds without calendar tables (``get_dates()`` empty) are returned unchanged.
+    When no trips are active on *service_date*, raises :class:`ServiceDateError` showing
+    the feed's valid date range unless *fallback_to_nearest_weekday* is True, in which
+    case it warns and falls back to the nearest active weekday (or nearest active date
+    if the feed contains no active weekdays).
+    """
+    target = parse_service_date(service_date)
+    feed_dates = feed.get_dates(as_date_obj=True)
+    if not feed_dates:
+        return feed
+
+    trip_sids = _trip_service_ids(feed)
+    if _feed_has_active_trips(feed, target, trip_sids):
+        return feed.restrict_to_dates([target.strftime(_GTFS_DATE_FMT)])
+
+    start_iso = feed_dates[0].isoformat()
+    end_iso = feed_dates[-1].isoformat()
+    if not fallback_to_nearest_weekday:
+        raise ServiceDateError(
+            f"GTFS feed {source_label!r} has no active trips on service_date "
+            f"{target.isoformat()} (feed covers {start_iso} to {end_iso})."
+        )
+
+    for cand in _sorted_candidate_dates(feed_dates, target):
+        if _feed_has_active_trips(feed, cand, trip_sids):
+            kind = "weekday" if cand.weekday() < _FIRST_WEEKEND_WEEKDAY else "date"
+            warnings.warn(
+                f"GTFS feed {source_label!r} has no active trips on default service_date "
+                f"{target.isoformat()} (feed covers {start_iso} to {end_iso}); falling back "
+                f"to nearest active {kind} {cand.isoformat()}.",
+                UserWarning,
+                stacklevel=_warning_stacklevel,
+            )
+            return feed.restrict_to_dates([cand.strftime(_GTFS_DATE_FMT)])
+
+    raise ServiceDateError(
+        f"GTFS feed {source_label!r} has no active trips on any date in {start_iso} to {end_iso}."
+    )
 
 
 def download_feed(
@@ -63,12 +196,20 @@ def load_feeds(
     cache_dir: str | Path = DEFAULT_CACHE_DIR,
     refresh: bool = False,
     timeout: int = 60,
+    service_date: str | datetime.date | None = None,
+    *,
+    fallback_to_nearest_weekday: bool = False,
 ) -> gk.Feed:
-    """Load one or more GTFS URLs or local paths into a single ``gtfs_kit.Feed``."""
+    """Load one or more GTFS URLs or local paths into a single ``gtfs_kit.Feed``.
+
+    *service_date* restricts every feed to one date. With *fallback_to_nearest_weekday* it is only
+    a default: the first typical weekday from that date is used (see ``_typical_weekday``), or the
+    nearest active weekday when the feeds have none.
+    """
     if not sources:
         raise ValueError("At least one GTFS feed source must be provided")
 
-    feeds: list[gk.Feed] = []
+    raw_feeds: list[tuple[str, gk.Feed]] = []
     for source in sources:
         source_str = str(source)
         if source_str.startswith(("http://", "https://")):
@@ -77,7 +218,59 @@ def load_feeds(
             )
         else:
             path = Path(source)
-        feeds.append(gk.read_feed(path, dist_units=dist_units))
+        raw_feeds.append((source_str, gk.read_feed(path, dist_units=dist_units)))
+
+    if service_date is not None:
+        target = parse_service_date(service_date)
+        if fallback_to_nearest_weekday:
+            target = _typical_weekday([feed for _, feed in raw_feeds], target) or target
+            print(f"Using default GTFS service date {target.isoformat()}")
+        shared_cand: datetime.date | None = None
+        if fallback_to_nearest_weekday and len(raw_feeds) > 1:
+            cal_feeds: list[tuple[int, str, gk.Feed, list[datetime.date], set[str]]] = []
+            for idx, (source_str, feed) in enumerate(raw_feeds):
+                dates = feed.get_dates(as_date_obj=True)
+                if dates:
+                    cal_feeds.append((idx, source_str, feed, dates, _trip_service_ids(feed)))
+            if len(cal_feeds) > 1 and not all(
+                _feed_has_active_trips(feed, target, sids)
+                for _, _, feed, _, sids in cal_feeds
+            ):
+                common_dates = set.intersection(*(set(dates) for _, _, _, dates, _ in cal_feeds))
+                for cand in _sorted_candidate_dates(common_dates, target):
+                    if all(
+                        _feed_has_active_trips(feed, cand, sids)
+                        for _, _, feed, _, sids in cal_feeds
+                    ):
+                        shared_cand = cand
+                        break
+        if shared_cand is not None:
+            kind = "weekday" if shared_cand.weekday() < _FIRST_WEEKEND_WEEKDAY else "date"
+            warnings.warn(
+                f"Not all GTFS feeds have active trips on default service_date "
+                f"{target.isoformat()}; falling back across feeds to shared nearest active "
+                f"{kind} {shared_cand.isoformat()}.",
+                UserWarning,
+                stacklevel=2,
+            )
+            date_str = shared_cand.strftime(_GTFS_DATE_FMT)
+            feeds = [
+                feed.restrict_to_dates([date_str]) if feed.get_dates(as_date_obj=True) else feed
+                for _, feed in raw_feeds
+            ]
+        else:
+            feeds = [
+                restrict_feed_to_service_date(
+                    feed,
+                    target,
+                    fallback_to_nearest_weekday=fallback_to_nearest_weekday,
+                    source_label=source_str,
+                    _warning_stacklevel=3,
+                )
+                for source_str, feed in raw_feeds
+            ]
+    else:
+        feeds = [feed for _, feed in raw_feeds]
 
     if len(feeds) == 1:
         return feeds[0]

@@ -299,6 +299,85 @@ routes = ["all"]
     assert single_geo["jarrett"]["band"] == "urban"
 
 
+def test_service_date_cli_override_and_default_next_weekday(tmp_path, monkeypatch):
+    from .. import jarrett as cli_mod
+    from ..gtfs import next_weekday
+    from ..jarrett import main
+
+    calls: list[tuple[str | None, bool]] = []
+    _stub_pipeline_io(monkeypatch, tmp_path)
+    orig_get = cli_mod.getScheduleAndShapes
+
+    def spy_get(*args, **kwargs):
+        calls.append((kwargs.get("serviceDate"), kwargs.get("fallbackToNearestWeekday")))
+        return orig_get(*args, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "getScheduleAndShapes", spy_get)
+
+    cfg_path = tmp_path / "jarrett.toml"
+    cfg_path.write_text(
+        f"""
+[inputs]
+feeds = ["local.zip"]
+
+[output]
+geojson = "{(tmp_path / 'out.geojson').as_posix()}"
+
+[cache]
+topology_dir = "{(tmp_path / 'cache').as_posix()}"
+""",
+        encoding="utf-8",
+    )
+
+    # Without service_date, defaults to next_weekday() with fallback enabled.
+    main(["--config", str(cfg_path)])
+    assert calls[-1] == (next_weekday().isoformat(), True)
+
+    # Explicit --service-date disables fallback and passes exact ISO date.
+    main(["--config", str(cfg_path), "--service-date", "2026-12-14"])
+    assert calls[-1] == ("2026-12-14", False)
+
+    # Invalid --service-date raises ConfigError in resolve_runtime_config.
+    with pytest.raises(ConfigError, match="service-date"):
+        resolve_runtime_config(parse_args(["--config", str(cfg_path), "--service-date", "2026-99-99"]))
+
+
+def test_main_catches_service_date_error_but_propagates_other_value_errors(tmp_path, monkeypatch):
+    from .. import jarrett as cli_mod
+    from ..gtfs import ServiceDateError
+    from ..jarrett import main
+
+    cfg_path = tmp_path / "jarrett.toml"
+    cfg_path.write_text(
+        f"""
+[inputs]
+feeds = ["local.zip"]
+
+[output]
+geojson = "{(tmp_path / 'out.geojson').as_posix()}"
+
+[cache]
+topology_dir = "{(tmp_path / 'cache').as_posix()}"
+""",
+        encoding="utf-8",
+    )
+
+    def raise_service_date(*args, **kwargs):
+        raise ServiceDateError("no active trips")
+
+    monkeypatch.setattr(cli_mod, "getScheduleAndShapes", raise_service_date)
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--config", str(cfg_path), "--service-date", "2026-12-14"])
+    assert exc_info.value.code == 2
+
+    def raise_other_value_error(*args, **kwargs):
+        raise ValueError("unrelated bug")
+
+    monkeypatch.setattr(cli_mod, "getScheduleAndShapes", raise_other_value_error)
+    with pytest.raises(ValueError, match="unrelated bug"):
+        main(["--config", str(cfg_path), "--service-date", "2026-12-14"])
+
+
 def test_main_filters_route_shields_per_band_and_emits_geojson_features(tmp_path, monkeypatch):
     import json
 

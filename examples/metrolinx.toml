@@ -9,6 +9,8 @@ feeds = [
     "https://assets.metrolinx.com/raw/upload/Documents/Metrolinx/Open%20Data/UP-GTFS.zip",
 ]
 exclude_shapes = []
+# First full winter weekday after holidays (avoids overlapping board-change schedule periods).
+service_date = "2027-01-11"
 
 [output]
 pmtiles = "metrolinx.pmtiles"
