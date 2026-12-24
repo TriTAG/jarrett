@@ -8,7 +8,8 @@ feeds = [
 ]
 exclude_shapes = []
 roads = "Roads.geojson.json"
-service_date = "2026-12-14"
+# Regular winter weekday (holiday service ends 2027-01-01); the feed ends 2027-04-25.
+service_date = "2027-01-20"
 
 [inputs.roundabouts]
 include = [
@@ -30,6 +31,11 @@ gtfs_dir = ".gtfs_cache"
 
 [route_groups.ion]
 routes = ["301", "302"]
+
+# 3011 is the "301R ION Shuttle" that replaces ION trains during closures.
+[route_groups.regular]
+include = ["all"]
+exclude_routes = ["3011"]
 
 [route_groups.rapid]
 include = ["ion"]
@@ -113,4 +119,4 @@ name = "urban"
 min_zoom = 13
 max_zoom = 17
 reference_zoom = 14
-routes = ["all"]
+routes = ["regular"]
