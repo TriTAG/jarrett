@@ -543,5 +543,6 @@ def test_divided_highway_collapses_into_one_corridor(tmp_path, carriageway_gap_m
     east, west = (
         {canonical_edge(*edge) for edge in fine_bt.paths[sid]} for sid in ("eastbound", "westbound")
     )
+    # Each end of the joined stretch tapers back into two carriageways.
     shared_length = sum(fine_bt.graph.edges[edge]["length"] for edge in east & west)
-    assert shared_length == pytest.approx(5000.0 if collapsed else 0.0, abs=100.0)
+    assert shared_length == pytest.approx(5000.0 if collapsed else 0.0, abs=250.0)
