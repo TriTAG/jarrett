@@ -1133,6 +1133,9 @@ _CLUTTER_LOOP_MIN_ROUTES = 2
 # Longest loop perimeter (ground metres) collapsed when a terminal has one way in and
 # out, tuned on Hwy 407 Bus Terminal, whose two loops are 610 m and 640 m around.
 _SINGLE_ENTRANCE_LOOP_MAX_PERIMETER_M = 800.0
+# Length limits (ground metres) at or below this belong to street-level bands, where even a
+# short terminal driveway is worth drawing (the limit there is about 80 m).
+_STREET_LEVEL_SPUR_MAX_LENGTH_M = 120.0
 # Fewest edges in a trip that uses a terminal driveway and goes on to another street.
 _MIN_SPUR_TRIP_EDGES = 2
 # Fewer routes than this, counting those that pass through, still draw cleanly around a loop that size (e.g. the five at
@@ -1665,8 +1668,11 @@ def trimThroughRouteSpurs(
     than its ``minTurnaroundLength``. A route whose trips end in the terminal, arriving
     from one side and leaving towards the other, never doubles back within one trip and
     so keeps the driveway (e.g. GRT 203 at Cambridge Centre). Dead-end driveways up to
-    *maxLength* metres are removed when at least one route uses them that way.
+    *maxLength* metres are removed when at least one route uses them that way. Street-level
+    bands, where *maxLength* is small, are returned unchanged.
     """
+    if maxLength <= _STREET_LEVEL_SPUR_MAX_LENGTH_M:
+        return G, paths
     shape_to_routes = _build_shape_to_routes(schedule)
     U = nx.Graph()
     for path in paths.values():
