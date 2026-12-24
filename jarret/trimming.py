@@ -9,7 +9,12 @@ from shapely.geometry import LineString, Point
 from shapely.ops import nearest_points
 
 from .corridors import LayoutConfig
-from .graph import continuing_routes_at_node, interline_key, junction_route_pairs
+from .graph import (
+    add_junction_pass,
+    continuing_routes_at_node,
+    interline_key,
+    junction_route_pairs,
+)
 from .junctions import (
     _cross2d,
     are_non_crossing_at_node,
@@ -102,6 +107,45 @@ def _trimmed_offset_snapshot(graph, config: LayoutConfig, *, collect_segs=False,
     return node_points, node_dirs, seg_geoms
 
 
+def _pass_ends_by_visit(junc, route, trip_id, near):
+    """Map each visit *trip_id* makes to *near*'s edge onto the far ``(end, visit)`` it crosses *junc* to."""
+    ends = {}
+    for crossing in junc.get("passes", {}).get(route, {}).get(trip_id, ()):
+        near_visits = [visit for end, visit in crossing if end == near]
+        far_ends = [(end, visit) for end, visit in crossing if end != near]
+        if near_visits and far_ends:
+            ends.setdefault(near_visits[0], []).append(far_ends[0])
+    return ends
+
+
+def _match_trips_through_edge(juncA, A, juncB, B, route):
+    """Return the trips of *route* that cross *juncA*, edge *(A, B)* and *juncB* consecutively.
+
+    The result maps trip ids to their merged ``((endA, visitA), (endB, visitB))`` passes. A trip
+    running along the edge more than once only matches when a single visit uses both junctions.
+    Trips joined by block links, or lacking recorded passes on either side, match by id alone.
+    """
+    common = {t[0] for t in juncA["routes"][route]} & {t[0] for t in juncB["routes"][route]}
+    linked = {
+        tid
+        for junc in (juncA, juncB)
+        for pair in junc.get("block_pairs", {}).get(route, ())
+        for tid in pair
+    }
+    matched = {}
+    for tid in common:
+        endsA = _pass_ends_by_visit(juncA, route, tid, A)
+        endsB = _pass_ends_by_visit(juncB, route, tid, B)
+        merged = [
+            (farA, farB)
+            for visit in endsA.keys() & endsB.keys()
+            for farA, farB in product(endsA[visit], endsB[visit])
+        ]
+        if merged or tid in linked or not endsA or not endsB:
+            matched[tid] = merged
+    return matched
+
+
 def apply_edge_collapses(graph, to_kill):
     """Collapse short edges in *to_kill* that do not share endpoints in this pass."""
     touched = set()
@@ -125,11 +169,11 @@ def apply_edge_collapses(graph, to_kill):
             bpB = juncB.get("block_pairs", {})
             routes = {}
             block_pairs = {}
+            merged_passes = {}
             for r in set(routesA).intersection(routesB).intersection(ab_routes):
-                tripsA = {t[0] for t in routesA[r]}
-                tripsB = {t[0] for t in routesB[r]}
-                common = tripsA.intersection(tripsB)
+                common = _match_trips_through_edge(juncA, A, juncB, B, r)
                 if common:
+                    merged_passes[r] = common
                     merged_trips = set(common)
                     merged_bp = set()
                     for t1, t2 in bpA.get(r, set()) | bpB.get(r, set()):
@@ -180,6 +224,11 @@ def apply_edge_collapses(graph, to_kill):
                     existing_il = graph.edges[endA, endB].setdefault("interlines", {})
                     for k, cnt in interlines.items():
                         existing_il[k] = existing_il.get(k, 0) + cnt
+            merged_junc = graph.edges[endA, endB]
+            for r, trip_passes in merged_passes.items():
+                for tid, crossings in trip_passes.items():
+                    for (farA, visitA), (farB, visitB) in crossings:
+                        add_junction_pass(merged_junc, r, tid, farA, visitA, farB, visitB)
         for endA in orderA:
             order = graph.nodes[endA]["order"]
             i = order.index(A)

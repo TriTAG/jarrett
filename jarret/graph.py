@@ -65,6 +65,17 @@ def remove_route_from_edge(graph, route, fe):
         for nbr in graph.nodes[end].get("order", ()):
             if (end, nbr) in graph.edges:
                 graph.edges[end, nbr]["routes"].pop(route, None)
+                graph.edges[end, nbr].get("passes", {}).pop(route, None)
+
+
+def add_junction_pass(junc, route, trip_id, endA, visitA, endB, visitB):
+    """Record that *trip_id* crosses *junc* from its *visitA*-th edge visit to its *visitB*-th.
+
+    A trip may run along the same edge several times (e.g. in and out of a loop), so its id
+    alone does not tell which way in belongs to which way out; the visit numbers do.
+    """
+    trip_passes = junc.setdefault("passes", {}).setdefault(route, {}).setdefault(trip_id, set())
+    trip_passes.add(frozenset(((endA, visitA), (endB, visitB))))
 
 
 def build_topology_projection(graph):
@@ -173,6 +184,7 @@ class TransitGraph():
         for (route, shape_id), trip_id in rep_tid.items():
             count = pattern_counts[(route, shape_id)]
             lastNode = None
+            visit = 0
             for (u, v, i) in paths[shape_id]:
                 a, b, i = edgeKey(u, v, i)
                 A, B = (a, (a, b, i)), (b, (a, b, i))
@@ -191,7 +203,17 @@ class TransitGraph():
                         self._edge_trip_counts.get(count_key, 0) + count
                     )
                     if lastNode:
+                        visit += 1
                         c, C = lastNode
+                        add_junction_pass(
+                            self.graph.edges[(c, C), (u, (a, b, i))],
+                            route,
+                            trip_id,
+                            (c, C),
+                            visit - 1,
+                            (u, (a, b, i)),
+                            visit,
+                        )
                         if route not in self.graph.edges[(c, C), (u, (a, b, i))]['routes']:
                             self.graph.edges[(c, C), (u, (a, b, i))]['routes'][route] = []
                         trips = self.graph.edges[(c, C), (u, (a, b, i))]['routes'][route]
