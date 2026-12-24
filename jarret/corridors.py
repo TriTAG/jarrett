@@ -58,6 +58,13 @@ ILP_DEG2_GAP_ALIGNMENT_WEIGHT = 0.25
 ILP_BRANCH_ORDER_BASE_WEIGHT = 0.5
 # Fractional bonus on ILP_BRANCH_ORDER_BASE_WEIGHT for shallow-angle merges (scaled by max(0, dot)).
 ILP_SHALLOW_BRANCH_BONUS = 0.25
+# Penalty for two routes weaving between the branches of a loop instead of running concentrically.
+ILP_WOVEN_LOOP_WEIGHT = 0.25
+# Penalty for flipping two routes onto a loop branch, scaled by how much straighter it runs on from
+# the trunk than the other branch (the through- vs. turn-junction difference, without its cutoff).
+ILP_LOOP_STRAIGHT_FLIP_WEIGHT = 1.0
+# Number of branches at each end of a loop that two routes can run around concentrically.
+LOOP_BRANCH_COUNT = 2
 # Residual weight when a branch pair is already forced to cross regardless of corridor order.
 ILP_FORCED_BRANCH_CROSSING_WEIGHT = 0.05
 
@@ -611,6 +618,49 @@ def _add_lop_chain_vars(problem, cid, routes):
     return p_map
 
 
+def _shared_arms(graph, end, pair):
+    """Return the arms at *end* onto which both routes of *pair* continue."""
+    return [
+        o
+        for o in graph.nodes[end]["order"]
+        if pair
+        <= {rA for rA, rB, _ in junction_route_pairs(graph.edges[end, o], end, o) if rA == rB}
+    ]
+
+
+def _find_shared_loops(graph, chains, end_is_start):
+    """Find loops that a pair of routes shares both sides of, on the way between two trunks.
+
+    Returns ``{(trunk_end, branch_end, pair): loop_fork}`` for the two branches at each of the
+    loop's two trunk ends, where *loop_fork* identifies the trunk end and route pair.
+    """
+    opposite = {}
+    for ch in chains:
+        if not ch.is_cycle and ch.start_end != ch.end_end:
+            opposite[ch.start_end] = ch.end_end
+            opposite[ch.end_end] = ch.start_end
+
+    loops = {}
+    for trunk in end_is_start:
+        if trunk not in opposite:
+            continue
+        for pair in combinations(sorted(graph.edges[fullEdge(trunk)]["routes"]), 2):
+            routes = set(pair)
+            arms = _shared_arms(graph, trunk, routes)
+            if len(arms) != LOOP_BRANCH_COUNT or any(arm not in opposite for arm in arms):
+                continue
+            # Both branches must run on, unbroken, to one shared trunk at the far side.
+            far_trunks = [set(_shared_arms(graph, opposite[arm], routes)) for arm in arms]
+            if any(len(far) != 1 for far in far_trunks) or far_trunks[0] != far_trunks[1]:
+                continue
+            # A loop that returns to its own trunk already runs concentrically.
+            if trunk in far_trunks[0]:
+                continue
+            for arm in arms:
+                loops[trunk, arm, pair] = (trunk, pair)
+    return loops
+
+
 def sort_routes(
     graph,
     config: LayoutConfig,
@@ -636,6 +686,7 @@ def sort_routes(
                 edge_routes[canon] = routes
 
     chains, edge_to_chain, end_is_start = _contract_degree2_chains(graph, edge_routes)
+    shared_loops = _find_shared_loops(graph, chains, end_is_start)
     rsets = {e: frozenset(rs) for e, rs in edge_routes.items()}
     active_priors = order_priors
     if (
@@ -706,6 +757,7 @@ def sort_routes(
                         crossings.append(w_eff * (1 - var) if p_ref == 1 else w_eff * var)
 
         c_ctr = count()
+        loop_flips: dict[tuple, list] = {}
         node_ind = {}
 
         def _get_node_ind(nid):
@@ -805,7 +857,22 @@ def sort_routes(
                             problem += pa - pb <= c, ""
                             problem += pb - pa <= c, ""
                         problem += c <= y, ""
-                        crossings.append(w_pair * c)
+                        pair = tuple(sorted((r1_a, r2_a)))
+                        loop_fork = shared_loops.get((end, other, pair)) or shared_loops.get(
+                            (other, end, pair)
+                        )
+                        if loop_fork is None:
+                            crossings.append(w_pair * c)
+                        else:
+                            # Bound c from above too, so it is exactly 1 on a flip and 0 otherwise.
+                            if end_start == oth_start:
+                                problem += c <= 1 - pa + pb, ""
+                                problem += c <= 1 + pa - pb, ""
+                            else:
+                                problem += c <= pa + pb, ""
+                                problem += c <= 2 - pa - pb, ""
+                            straightness = max(0.0, -float(np.dot(d_end, arm_dirs[other])))
+                            loop_flips.setdefault(loop_fork, []).append((w_pair, straightness, c))
 
                     if (
                         is_deg2
@@ -895,6 +962,26 @@ def sort_routes(
                         if not already_crosses:
                             y = _get_node_ind(nid)
                             problem += expr <= y, ""
+
+        # Two routes sharing both sides of a loop must cross once where it opens, either between the
+        # branches (woven) or on the trunk, with one route inside the other all the way around
+        # (concentric, i.e. the order flips onto exactly one branch). Only a second flip is an
+        # avoidable crossing; between the other two, prefer concentric.
+        for flips in loop_flips.values():
+            n_flips = lpSum(c for _, _, c in flips)
+            extra = problem.add_variable(f"lx_{next(c_ctr)}", 0, None, cat="Continuous")
+            woven = problem.add_variable(f"lw_{next(c_ctr)}", 0, None, cat="Continuous")
+            problem += n_flips - 1 <= extra, ""
+            problem += 1 - n_flips <= woven, ""
+            crossings.append(min(w for w, _, _ in flips) * extra)
+            # Put the flip on whichever branch turns more.
+            least_straight = min(straightness for _, straightness, _ in flips)
+            crossings.extend(
+                ILP_LOOP_STRAIGHT_FLIP_WEIGHT * (straightness - least_straight) * c
+                for _, straightness, c in flips
+                if straightness > least_straight
+            )
+            crossings.append(ILP_WOVEN_LOOP_WEIGHT * woven)
 
         if crossings:
             problem.setObjective(lpSum(crossings))
