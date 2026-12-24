@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
 import networkx as nx
+import pandas as pd
 from shapely.geometry import LineString
 
 from ..topology import (
@@ -19,6 +21,7 @@ from ..topology import (
     directed_orientation,
     mergeColinearPassthroughs,
     normalize_topology,
+    trimThroughRouteSpurs,
     unpinchParallelCorridorBridges,
 )
 
@@ -727,3 +730,60 @@ def test_large_terminal_loop_is_kept_with_few_routes_or_two_entrances():
         collapsed, cpaths = collapseSingleEntranceTerminals(g, paths)
         assert set(collapsed.nodes) == set(g.nodes)
         assert cpaths == paths
+
+
+def _terminal_driveway_graph():
+    """A street 10-1-20 with a 150 m driveway from 1 to a terminal at 2 (GRT Cambridge Centre)."""
+    g = nx.MultiDiGraph()
+    coords = {10: (0.0, 1000.0), 1: (0.0, 0.0), 20: (0.0, -1000.0), 2: (150.0, 0.0)}
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(10, 1), (1, 20), (1, 2)]:
+        _add_bi_edge(g, coords, u, v)
+    return g
+
+
+def test_trim_through_route_spurs_runs_loop_route_straight_past_terminal():
+    """A route that ends in a terminal but carries on along the street skips the driveway."""
+    g = _terminal_driveway_graph()
+    paths = {
+        "203_in": [(20, 1, 0), (1, 2, 0)],
+        "203_out": [(2, 1, 0), (1, 10, 0)],
+        "302": [(20, 1, 0), (1, 10, 0)],
+    }
+    schedule = SimpleNamespace(
+        trips=pd.DataFrame(
+            {"route_id": ["203", "203", "302"], "shape_id": ["203_in", "203_out", "302"]}
+        )
+    )
+    lineage = EdgeLineage()
+    ng, npaths = trimThroughRouteSpurs(g, paths, schedule, maxLength=320.0, lineage=lineage)
+    assert 2 not in ng
+    assert npaths["203_in"] == [(20, 1, 0)]
+    assert npaths["203_out"] == [(1, 10, 0)]
+    assert npaths["302"] == paths["302"]
+    assert lineage.resolve(canonical_edge(1, 2, 0)) == ()
+    assert 2 in g
+
+    # Zoomed in, the driveway is long enough to read.
+    ng, npaths = trimThroughRouteSpurs(g, paths, schedule, maxLength=80.0)
+    assert 2 in ng and npaths == paths
+
+
+def test_trim_through_route_spurs_keeps_real_route_ends():
+    """A driveway stays when its routes turn back there, or when a trip uses nothing else."""
+    g = _terminal_driveway_graph()
+    turning_back = {"a": [(20, 1, 0), (1, 2, 0)], "b": [(10, 1, 0), (1, 2, 0)]}
+    ng, npaths = trimThroughRouteSpurs(g, turning_back, maxLength=320.0)
+    assert 2 in ng and npaths == turning_back
+
+    schedule = SimpleNamespace(
+        trips=pd.DataFrame({"route_id": ["r", "r", "s"], "shape_id": ["in", "out", "shuttle"]})
+    )
+    paths = {
+        "in": [(20, 1, 0), (1, 2, 0)],
+        "out": [(2, 1, 0), (1, 10, 0)],
+        "shuttle": [(1, 2, 0)],
+    }
+    ng, npaths = trimThroughRouteSpurs(g, paths, schedule, maxLength=320.0)
+    assert 2 in ng and npaths == paths
