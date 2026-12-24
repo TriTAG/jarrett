@@ -33,6 +33,7 @@ _STATION_BUS_RE = re.compile(DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN, re.IGNORECAS
 _STATION_PREFIX_RE = re.compile(r"^\s*UP\s+Express\s+", re.IGNORECASE)
 _RAIL_ONLY_SUFFIX_RE = re.compile(r"^\s*(?:[-–]\s*)?GO(?:/UP)?\s*$", re.IGNORECASE)
 _PAREN_SEGMENT_RE = re.compile(r"\(([^()]+)\)")
+_STATION_WORD_RE = re.compile(r"\bstation\b", re.IGNORECASE)
 # Fixed physical walking-transfer radius (metres) for connecting-route lookup and merge snapping.
 CONNECTING_ROUTE_RADIUS_M = 250.0
 # Sort sentinel placed after any valid GTFS stop_sequence.
@@ -114,7 +115,7 @@ def _connecting_keys_for_stop(
     dir_re: re.Pattern[str],
     bus_re: re.Pattern[str],
 ) -> list[tuple[str, bool]]:
-    """Return ``(canonical_key, is_bus_suffix)`` entries for a stop name and any parenthesized station tag."""
+    """Return ``(canonical_key, is_bus_suffix)`` entries for a stop name and any parenthesized qualifier."""
     base = normalize_station_name(name, dir_re)
     entries: list[tuple[str, bool]] = []
     seen: set[tuple[str, bool]] = set()
@@ -123,6 +124,15 @@ def _connecting_keys_for_stop(
         entry = (primary_key, is_bus)
         seen.add(entry)
         entries.append(entry)
+    # A stop named for its station plus a street corner, e.g. 'Frederick Station (Frederick / King)'.
+    # Only stops that say 'station' qualify; 'Main (Northbound)' would match unrelated places.
+    outer = _PAREN_SEGMENT_RE.sub("", base).strip()
+    if outer != base and _STATION_WORD_RE.search(outer):
+        outer_key, outer_is_bus = _strip_connecting_qualifiers(outer, dir_re, bus_re)
+        entry = (outer_key, outer_is_bus)
+        if outer_key and entry not in seen:
+            seen.add(entry)
+            entries.append(entry)
     for inner in _PAREN_SEGMENT_RE.findall(base):
         inner_key, inner_is_bus = _strip_connecting_qualifiers(inner, dir_re, bus_re)
         if inner_key:

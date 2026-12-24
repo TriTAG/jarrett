@@ -2126,6 +2126,7 @@ def build_scene(
                 slot_width=total_thickness,
             )
 
+            anchored_on_junc = False
             connected = []
             anchor_edges = {fe_anchor}
             if hub is not None:
@@ -2175,7 +2176,6 @@ def build_scene(
 
                 # If a single-route continuing edge ends just short of a junction-centered
                 # station (e.g. Brampton), anchor p0 on the rail JunctionCurve at cpt.
-                anchored_on_junc = False
                 if (
                     len(seq) == 1
                     and not dead_a
@@ -2272,7 +2272,8 @@ def build_scene(
             spine_extra_pts = []
             if missing_bus:
                 used_shared = False
-                if set(connected_routes) <= sroutes:
+                # A station anchored inside a junction reaches its connections from there.
+                if not anchored_on_junc and set(connected_routes) <= sroutes:
                     best_shared = None
                     for fe_sh, cg_sh in edge_centres.items():
                         seq_sh = graph.edges[fe_sh]["sequence"]
