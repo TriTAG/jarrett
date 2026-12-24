@@ -40,6 +40,10 @@ _Avoid_: Route link, extension link, block transfer
 A named, declarative set of transit routes matched by identifier or characteristic, optionally composed from other **Route Groups**; the built-in group `all` contains every route.
 _Avoid_: Route filter, route selector, route tier, route class
 
+**Service Level**:
+How often and for how much of the weekday a transit route runs, judged for the whole route and on each **Corridor**. From highest to lowest: Frequent (at or above the map's frequent threshold all day), All-day (less often, but all day), Peak-only (daytime service that does not last all day) and Infrequent (only early or late trips).
+_Avoid_: Route tier, frequency class, infrequent all-day, limited
+
 **Stopping Pattern**:
 How a transit route spaces its stops relative to parallel routes: conventional, **Limited Stop Express** or **Inter-city**. Independent of how often the route runs.
 _Avoid_: Express status, stop type, service type
