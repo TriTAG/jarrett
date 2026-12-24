@@ -10,6 +10,7 @@ from shapely.geometry import LineString
 from ..topology import (
     EdgeLineage,
     canonical_edge,
+    collapseClutterTerminalLoops,
     collapseMultiPortalTerminals,
     collapseParallelTransitBypasses,
     collapseRoundabouts,
@@ -450,19 +451,20 @@ def test_normalize_topology_scales_visual_clutter_with_caps_at_z8():
 def test_normalize_topology_keeps_physical_thresholds_fixed_at_z8():
     px_z8 = 222.0
 
-    # Two-sided terminal loop with perimeter ~760m (> fixed 400m maxCyclePerimeter) and
-    # >30 deg corners so mergeColinearPassthroughs does not simplify its bays.
-    # If physical thresholds scaled by px_z8/3.47 (~64x), it would falsely collapse.
+    # Two-sided terminal loop with perimeter ~1030m (> the 900m ground cap that
+    # collapseClutterTerminalLoops applies in coarse bands) and >30 deg corners so
+    # mergeColinearPassthroughs does not simplify its bays. If thresholds scaled by
+    # px_z8/3.47 (~64x) without a ground cap, it would falsely collapse.
     g = nx.MultiDiGraph()
     coords = {
-        10: (0.0, 400.0),
-        1: (0.0, 120.0),
-        3: (100.0, 50.0),
-        4: (100.0, -50.0),
-        2: (0.0, -120.0),
-        5: (-100.0, -50.0),
-        6: (-100.0, 50.0),
-        20: (0.0, -400.0),
+        10: (0.0, 600.0),
+        1: (0.0, 180.0),
+        3: (150.0, 75.0),
+        4: (150.0, -75.0),
+        2: (0.0, -180.0),
+        5: (-150.0, -75.0),
+        6: (-150.0, 75.0),
+        20: (0.0, -600.0),
     }
     for nid, (x, y) in coords.items():
         g.add_node(nid, x=x, y=y)
@@ -571,3 +573,52 @@ def test_bypass_collapse_maps_to_empty_when_all_replacements_backtrack_cancel():
     assert not ng.has_edge(1, 4)
     assert npaths["solo"] == []
     assert lineage.resolve((1, 4, 0)) == ()
+
+
+def test_collapse_clutter_terminal_loops_joins_routes_only_in_coarse_bands():
+    """Two routes sharing a large one-way terminal loop meet inline once it is tiny on screen."""
+    # Modelled on GRT 202/204 at The Boardwalk: ~730 m loop, bays 150 m off the street.
+    g = nx.MultiDiGraph()
+    coords = {
+        10: (0.0, 1000.0),
+        1: (0.0, 115.0),
+        2: (0.0, -115.0),
+        20: (0.0, -1000.0),
+        3: (-135.0, 115.0),
+        4: (-135.0, 0.0),
+        5: (-135.0, -115.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(10, 1), (1, 2), (2, 20), (1, 3), (3, 4), (4, 5), (5, 2)]:
+        _add_bi_edge(g, coords, u, v)
+    paths = {
+        "rA_in": [(10, 1, 0), (1, 2, 0), (2, 5, 0), (5, 4, 0)],
+        "rA_out": [(4, 3, 0), (3, 1, 0), (1, 10, 0)],
+        "rB_in": [(20, 2, 0), (2, 5, 0), (5, 4, 0)],
+        "rB_out": [(4, 3, 0), (3, 1, 0), (1, 2, 0), (2, 20, 0)],
+    }
+    px_z14, px_z12 = 3.5, 13.9
+
+    fine_g, fine_paths = collapseClutterTerminalLoops(g, paths, pixel_size=px_z14)
+    assert set(fine_g.nodes) == set(coords)
+    assert fine_paths == paths
+
+    lineage = EdgeLineage()
+    cg, cpaths = collapseClutterTerminalLoops(g, paths, pixel_size=px_z12, lineage=lineage)
+    (hub,) = set(cg.nodes) - set(coords)
+    assert set(cg.nodes) == {10, 1, hub, 2, 20}
+    assert (cg.nodes[hub]["x"], cg.nodes[hub]["y"]) == (0.0, 0.0)
+    assert cpaths["rA_in"] == [(10, 1, 0), (1, hub, 0)]
+    assert cpaths["rA_out"] == [(hub, 1, 0), (1, 10, 0)]
+    assert cpaths["rB_in"] == [(20, 2, 0), (2, hub, 0)]
+    assert cpaths["rB_out"] == [(hub, 2, 0), (2, 20, 0)]
+    assert lineage.resolve(canonical_edge(10, 1, 0)) is None
+    for edge, _ in lineage.resolve(canonical_edge(5, 4, 0)):
+        assert cg.has_edge(edge[0], edge[1], key=edge[2])
+
+    # A loop used by a single terminating route keeps its shape.
+    lone = {sid: p for sid, p in paths.items() if sid == "rA_in"}
+    lone_g, lone_paths = collapseClutterTerminalLoops(g, lone, pixel_size=px_z12)
+    assert set(lone_g.nodes) == set(coords)
+    assert lone_paths == lone
