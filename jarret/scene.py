@@ -53,6 +53,11 @@ STATION_APPROACH_RAY_MARGIN_SLOTS = 2.2
 STATION_SLIDE_GAP_SLOTS = 3.0
 # Overshoot trim radius and minimum transect search radius floor (~120 m at z14).
 STATION_SEARCH_RADIUS_FLOOR_SLOTS = 8.5
+# Station search reach in Route Slots and ground-metre floor for urban bands.
+STATION_SEARCH_DIST_SLOTS = 6.5
+STATION_SEARCH_DIST_FLOOR_M = 150.0
+# Legacy urban ground-metre floor for snapping a Station Catalog entry to its served stroke.
+DEFAULT_STATION_SNAP_DIST_M = 500.0
 # Fixed physical walking-transfer radius for GTFS connecting-stop lookup (never scaled with zoom).
 GTFS_CONNECTING_STOP_RADIUS_M = 250.0
 
@@ -1616,7 +1621,7 @@ def build_scene(
     *,
     station_catalog: StationCatalog | None = None,
     stations: StationsConfig | None = None,
-    max_snap_dist: float = 500.0,
+    max_snap_dist: float | None = None,
     route_metadata: Mapping[str, Mapping[str, object]] | None = None,
     shield_routes: Collection[str] | None = None,
     shield_style: RouteShieldStyle | None = None,
@@ -1722,7 +1727,14 @@ def build_scene(
 
     if station_catalog is not None and station_catalog.stations:
         max_adjacent_gap = 1.5 * total_thickness
-        station_search_dist = max(150.0, 6.5 * total_thickness)
+        station_search_dist = max(
+            STATION_SEARCH_DIST_FLOOR_M, STATION_SEARCH_DIST_SLOTS * total_thickness
+        )
+        effective_max_snap_dist = (
+            float(max_snap_dist)
+            if max_snap_dist is not None
+            else max(DEFAULT_STATION_SNAP_DIST_M, station_search_dist)
+        )
         parallel_bridge_dist = max(75.0, 6.5 * total_thickness)
         gtfs_conn_dist = GTFS_CONNECTING_STOP_RADIUS_M
         overshoot_dist = STATION_SEARCH_RADIUS_FLOOR_SLOTS * total_thickness
@@ -1764,7 +1776,7 @@ def build_scene(
                     dist = g.distance(cpt)
                     if best is None or dist < best[0]:
                         best = (dist, fe, cgeom)
-            if best is None or best[0] > max_snap_dist:
+            if best is None or best[0] > effective_max_snap_dist:
                 continue
 
             _, fe_anchor, centre_geom = best

@@ -104,6 +104,7 @@ class TransitGraph():
             if allowed_routes is None
             else frozenset(str(r) for r in allowed_routes)
         )
+        self._edge_trip_counts: dict[tuple[tuple, str], int] = {}
         print('build graph')
         self._buildGraph(graph)
         print('map trips to graph')
@@ -152,6 +153,8 @@ class TransitGraph():
         """Determine which routes run along which segments."""
         if self.schedule.trips is None or self.schedule.trips.empty:
             return
+        rep_tid: dict[tuple[str, str], str] = {}
+        pattern_counts: dict[tuple[str, str], int] = {}
         for trip in self.schedule.trips.itertuples(index=False):
             shape_id = None if pd.isna(trip.shape_id) else str(trip.shape_id)
             if not shape_id or shape_id not in paths:
@@ -159,7 +162,16 @@ class TransitGraph():
             route = str(trip.route_id)
             if self.allowed_routes is not None and route not in self.allowed_routes:
                 continue
-            trip_id = str(trip.trip_id)
+            pattern_key = (route, shape_id)
+            if pattern_key not in rep_tid:
+                rep_tid[pattern_key] = str(trip.trip_id)
+                pattern_counts[pattern_key] = 1
+            else:
+                pattern_counts[pattern_key] += 1
+
+        self._edge_trip_counts = {}
+        for (route, shape_id), trip_id in rep_tid.items():
+            count = pattern_counts[(route, shape_id)]
             lastNode = None
             for (u, v, i) in paths[shape_id]:
                 a, b, i = edgeKey(u, v, i)
@@ -174,6 +186,10 @@ class TransitGraph():
                         trips.append((trip_id, 1))
                     else:
                         trips.append((trip_id, -1))
+                    count_key = (fullEdge(A), route)
+                    self._edge_trip_counts[count_key] = (
+                        self._edge_trip_counts.get(count_key, 0) + count
+                    )
                     if lastNode:
                         c, C = lastNode
                         if route not in self.graph.edges[(c, C), (u, (a, b, i))]['routes']:
@@ -184,9 +200,15 @@ class TransitGraph():
                         else:
                             trips.append((trip_id, -1))
                 lastNode = (v, (a, b, i))
-        self._linkBlocks(paths)
+
+        start_times = (
+            get_trip_start_times(self.schedule)
+            if 'block_id' in self.schedule.trips.columns
+            else None
+        )
+        self._linkBlocks(paths, rep_tid=rep_tid, start_times=start_times)
         self._linkHeadToTailEnds()
-        self._linkInterlines(paths)
+        self._linkInterlines(paths, start_times=start_times)
         self._linkManualInterlines(self.manual_interlines)
 
     @staticmethod
@@ -213,7 +235,7 @@ class TransitGraph():
         """Remove *route* from topology edge *ek* and all junctions incident to its endpoints."""
         remove_route_from_edge(self.graph, route, ((ek[0], ek), (ek[1], ek)))
 
-    def _linkInterlines(self, paths, max_dist=120.0, max_gap=80.0):
+    def _linkInterlines(self, paths, max_dist=120.0, max_gap=80.0, *, start_times=None):
         """Detect interlined routes with nearby dangling ends and connect them cleanly.
 
         Handles three geometric configurations for interlined dangling-end pairs:
@@ -232,7 +254,8 @@ class TransitGraph():
         topo_g, pos = build_topology_projection(self.graph)
 
         # Collect cross-route block transitions and their handoff locations.
-        start_times = get_trip_start_times(self.schedule)
+        if start_times is None:
+            start_times = get_trip_start_times(self.schedule)
         blocks = {}
         for trip in self.schedule.trips.itertuples(index=False):
             if pd.isna(trip.block_id) or str(trip.block_id).strip() == '':
@@ -280,12 +303,14 @@ class TransitGraph():
 
         # Score and classify candidate dangling-end pairs.
         candidates = []
+        dijk_cache: dict[int, tuple[dict[int, float], dict[int, list[int]]]] = {}
         for i in range(len(dangling)):
             r1, end1 = dangling[i]
             u1, ek1 = end1
             if u1 not in pos:
                 continue
-            n1 = len(self.graph.edges[fullEdge(end1)]['routes'][r1])
+            fe1 = fullEdge(end1)
+            n1 = self._edge_trip_counts.get((fe1, r1), len(self.graph.edges[fe1]['routes'][r1]))
             for j in range(i + 1, len(dangling)):
                 r2, end2 = dangling[j]
                 if r1 == r2:
@@ -296,7 +321,8 @@ class TransitGraph():
                 dist = math.hypot(pos[u1][0] - pos[u2][0], pos[u1][1] - pos[u2][1])
                 if dist > max_dist:
                     continue
-                n2 = len(self.graph.edges[fullEdge(end2)]['routes'][r2])
+                fe2 = fullEdge(end2)
+                n2 = self._edge_trip_counts.get((fe2, r2), len(self.graph.edges[fe2]['routes'][r2]))
                 mx = (pos[u1][0] + pos[u2][0]) * 0.5
                 my = (pos[u1][1] + pos[u2][1]) * 0.5
                 c12 = sum(
@@ -319,13 +345,15 @@ class TransitGraph():
                         candidates.append((f1 + f2, -dist, 'MEET', r1, end1, r2, end2, None, None, c12 + c21))
                     continue
 
-                try:
-                    sp = nx.shortest_path(topo_g, u1, u2, weight='length')
-                    sp_len = nx.shortest_path_length(topo_g, u1, u2, weight='length')
-                except nx.NetworkXNoPath:
+                if u1 not in dijk_cache:
+                    dijk_cache[u1] = nx.single_source_dijkstra(
+                        topo_g, u1, cutoff=max_dist, weight='length'
+                    )
+                dists, sp_paths = dijk_cache[u1]
+                if u2 not in dists:
                     continue
-                if sp_len > max_dist:
-                    continue
+                sp_len = dists[u2]
+                sp = sp_paths[u2]
 
                 sp_eks = []
                 for a, b in zip(sp[:-1], sp[1:]):
@@ -539,19 +567,21 @@ class TransitGraph():
                             if self._is_dangling_end(ra, end_a) and self._is_dangling_end(rb, end_b):
                                 self._add_interline(end_a, ra, end_b, rb, count=100)
 
-    def _linkBlocks(self, paths):
+    def _linkBlocks(self, paths, *, rep_tid=None, start_times=None):
         if self.schedule.trips is None or self.schedule.trips.empty:
             return
         has_block = 'block_id' in self.schedule.trips.columns
         if not has_block:
             return
-        start_times = get_trip_start_times(self.schedule)
+        if start_times is None:
+            start_times = get_trip_start_times(self.schedule)
         blocks = {}
         for trip in self.schedule.trips.itertuples(index=False):
             if pd.isna(trip.block_id) or str(trip.block_id).strip() == '':
                 continue
             bid = str(trip.block_id)
             blocks.setdefault(bid, []).append(trip)
+        seen_links: set[tuple[str, str, str]] = set()
         for bid, trips in blocks.items():
             trips = sorted(trips, key=lambda t: start_times.get(str(t.trip_id), 0.0))
             for t1, t2 in zip(trips[:-1], trips[1:]):
@@ -573,11 +603,19 @@ class TransitGraph():
                 x, y, j = p2[0]
                 if (r1 == r2 and v == x and
                    (u, v, i) != (x, y, j) and u != y):
+                    if rep_tid is not None:
+                        link_key = (r1, s1, s2)
+                        if link_key in seen_links:
+                            continue
+                        seen_links.add(link_key)
+                        tid1 = rep_tid.get((r1, s1), str(t1.trip_id))
+                        tid2 = rep_tid.get((r1, s2), str(t2.trip_id))
+                    else:
+                        tid1, tid2 = str(t1.trip_id), str(t2.trip_id)
                     A = edgeKey(u, v, i)
                     B = edgeKey(x, y, j)
                     junc = self.graph.edges[(v, A), (x, B)]
                     jtrips = junc['routes'].setdefault(r1, [])
-                    tid1, tid2 = str(t1.trip_id), str(t2.trip_id)
                     direction = 1 if A < B else -1
                     jtrips.append((tid1, direction))
                     jtrips.append((tid2, direction))
@@ -663,25 +701,30 @@ class TransitGraph():
         if not cand_routes:
             return
 
-        topo_g, _ = build_topology_projection(self.graph)
+        topo_g, pos = build_topology_projection(self.graph)
+        dijk_cache: dict[int, tuple[dict[int, float], dict[int, list[int]]]] = {}
 
         for r in cand_routes:
             candidates = []
             for end_arr, arr_tids in rem_arr[r]:
                 ua = end_arr[0]
-                if ua not in topo_g:
+                if ua not in topo_g or ua not in pos:
                     continue
                 for end_dep, dep_tids in rem_dep[r]:
                     ud = end_dep[0]
-                    if ua == ud or ud not in topo_g:
+                    if ua == ud or ud not in topo_g or ud not in pos:
                         continue
-                    try:
-                        sp = nx.shortest_path(topo_g, ua, ud, weight='length')
-                        sp_len = nx.shortest_path_length(topo_g, ua, ud, weight='length')
-                    except nx.NetworkXNoPath:
+                    if math.hypot(pos[ua][0] - pos[ud][0], pos[ua][1] - pos[ud][1]) > max_gap:
                         continue
-                    if sp_len > max_gap:
+                    if ua not in dijk_cache:
+                        dijk_cache[ua] = nx.single_source_dijkstra(
+                            topo_g, ua, cutoff=max_gap, weight='length'
+                        )
+                    dists, sp_paths = dijk_cache[ua]
+                    if ud not in dists:
                         continue
+                    sp_len = dists[ud]
+                    sp = sp_paths[ud]
                     sp_eks = []
                     for a, b in zip(sp[:-1], sp[1:]):
                         best_k = min(topo_g[a][b], key=lambda k: topo_g[a][b][k]['length'])
