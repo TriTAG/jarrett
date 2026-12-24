@@ -625,8 +625,8 @@ def test_collapse_clutter_terminal_loops_joins_routes_only_in_coarse_bands():
     assert lone_paths == lone
 
 
-def _large_terminal_loop(n_routes: int, second_exit: bool = False):
-    """Build a 150 m square one-way terminal loop whose routes all enter at node 1."""
+def _large_terminal_loop(n_terminating: int, second_exit: bool = False):
+    """Build a 150 m square terminal loop entered at node 1, plus one route passing through."""
     coords = {
         0: (-400.0, 0.0),
         9: (-50.0, 400.0),
@@ -646,7 +646,7 @@ def _large_terminal_loop(n_routes: int, second_exit: bool = False):
     for u, v in edges:
         _add_bi_edge(g, coords, u, v)
     paths = {}
-    for i in range(n_routes):
+    for i in range(n_terminating):
         paths[f"r{i}"] = [(0, 1, 0), (1, 2, 0), (2, 3, 0), (3, 4, 0)]
     paths["through"] = [
         (0, 1, 0), (1, 2, 0), (2, 3, 0), (3, 4, 0), (4, 5, 0), (5, 2, 0), (2, 1, 0), (1, 9, 0),
@@ -655,7 +655,8 @@ def _large_terminal_loop(n_routes: int, second_exit: bool = False):
 
 
 def test_large_single_entrance_terminal_collapses_onto_its_entrance():
-    g, paths = _large_terminal_loop(n_routes=6)
+    # Five routes end here and a sixth passes through; all six share the loop.
+    g, paths = _large_terminal_loop(n_terminating=5)
     # The 600 m loop is beyond the limit for ordinary terminals.
     untouched, _ = collapseTerminalStations(g, paths)
     assert set(untouched.nodes) == set(g.nodes)
@@ -671,8 +672,8 @@ def test_large_single_entrance_terminal_collapses_onto_its_entrance():
 
 def test_large_terminal_loop_is_kept_with_few_routes_or_two_entrances():
     for g, paths in (
-        _large_terminal_loop(n_routes=5),
-        _large_terminal_loop(n_routes=6, second_exit=True),
+        _large_terminal_loop(n_terminating=4),
+        _large_terminal_loop(n_terminating=5, second_exit=True),
     ):
         collapsed, cpaths = collapseSingleEntranceTerminals(g, paths)
         assert set(collapsed.nodes) == set(g.nodes)
