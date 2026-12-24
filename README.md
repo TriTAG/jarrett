@@ -1,6 +1,6 @@
 # jarrett
 
-Frequent transit network map generator — turns GTFS schedules (and optional municipal road data) into multi-zoom schematic transit maps packaged as static-hostable PMTiles v3 archives plus MapLibre GL JS overlay specs (`.overlay.json`), with parallel non-overlapping route lines, smooth rounded corners, interline handoffs, station markers, route shields, and station name labels. Single-band GeoJSON exports are retained for inspection and automated auditing.
+Frequent transit network map generator — turns GTFS schedules (and optional municipal road data) into multi-zoom schematic transit maps packaged as static-hostable PMTiles v3 archives plus MapLibre GL JS overlay specs (`.overlay.json`), with parallel non-overlapping Route Strokes, smooth rounded corners, interline handoffs, station markers, route shields, and station name labels. Single-band GeoJSON exports are retained for inspection and automated auditing.
 
 ## Current State of the Map
 
@@ -63,7 +63,7 @@ You can also run without a config file by passing one or more GTFS zip paths, di
 jarrett --feeds path/to/gtfs.zip --output my_map.geojson --full-run
 ```
 
-> **Caching:** Road Topology and map-matching artifacts are cached per content hash under `cache.topology_dir` (default `.topology_cache/`): `fine_<hash>.pickle` (shared across `--band` and full multi-zoom builds) and `band_<name>_<hash>.pickle` for each coarser Zoom Band. Pass `--recompute-bands` to reuse `G_fine` while rebuilding coarser bands, `--full-run` to recompute everything, or `--clean-cache` to remove cached pickles.
+> **Caching:** Road Topology and map-matching artifacts are cached per content hash under `cache.topology_dir` (default `.topology_cache/`): `fine_<hash>.pickle` (shared across `--band` and full multi-zoom builds) and `band_<name>_<hash>.pickle` for each coarser Zoom Band. Pass `--recompute-bands` to reuse the fine Road Topology (`G_fine`) while rebuilding coarser bands, `--full-run` to recompute everything, or `--clean-cache` to remove cached pickles.
 
 ### 2. Inspect the map in the local viewer
 
@@ -84,7 +84,7 @@ python3 viewer/server.py --config examples/metrolinx.toml --open
 python3 viewer/server.py grt.pmtiles --open
 ```
 
-See [viewer/README.md](viewer/README.md) for OpenFreeMap basemaps, CARTO proxy setup, Zoom Band HUD controls, route filtering, live reload, and standalone static hosting.
+See [viewer/README.md](viewer/README.md) for OpenFreeMap basemaps, CARTO proxy setup, Zoom Band HUD controls, Route Group selection, live reload, and standalone static hosting.
 
 ### 3. Audit a generated GeoJSON band
 
@@ -107,7 +107,7 @@ You can invoke the generator as `jarrett` or `python -m jarret.jarrett`.
 | `--config PATH` | Path to a TOML config file. If omitted, `./jarrett.toml` is auto-loaded when present. |
 | `--feeds SOURCE [SOURCE ...]` | Override `inputs.feeds` with one or more GTFS zip/directory paths or HTTP(S) URLs. |
 | `--roads PATH` | Override `inputs.roads` (optional GeoJSON road network for roundabout extraction). |
-| `--output PATH` | Override output path (format inferred from `.pmtiles` or `.geojson` extension). |
+| `--output PATH` | Override output path (format inferred from `.pmtiles`, `.geojson`, or `.json` extension). |
 | `--band NAME` | Zoom Band name to render for single-band GeoJSON export (defaults to finest band). |
 | `--cache-dir DIR` | Override `cache.topology_dir` directory for content-addressed topology pickles. |
 | `--gtfs-cache DIR` | Override `cache.gtfs_dir` directory for cached remote GTFS downloads. |
@@ -123,7 +123,7 @@ You can invoke the generator as `jarrett` or `python -m jarret.jarrett`.
 
 1. Copy [jarrett.toml](jarrett.toml) (urban bus/LRT) or [examples/metrolinx.toml](examples/metrolinx.toml) (regional rail/bus) as a starting point.
 2. Set `[inputs].feeds` to your agency's GTFS URL(s) or local zip path(s), and update `[output].pmtiles`, `[output].geojson`, and `[cache].topology_dir`.
-3. Define named `[route_groups.<name>]` sets, contiguous `[[bands]]` (in 512 px MapLibre zoom numbering), `[stations]`, and `[[style.route_rules]]` for your agency's routes and service tiers.
+3. Define named `[route_groups.<name>]` sets, contiguous `[[bands]]` (in 512 px MapLibre zoom numbering), `[stations]`, and `[[style.route_rules]]` for your agency's routes and Route Groups.
 4. Run `jarrett --config my_agency.toml`, then open the result with `python3 viewer/server.py --config my_agency.toml --open`.
 5. Iterate on `[stations]`, `[style]`, and band overrides while reusing cached `.topology_cache/` artifacts; pass `--recompute-bands` or `--full-run` after changing `[topology]`, feeds, or roads.
 
