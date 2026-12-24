@@ -58,7 +58,7 @@ from .packager import (
 )
 from .route_groups import ResolvedRouteGroups
 from .stations import StationCatalog
-from .topology import pruneShapeEndDefects
+from .topology import pruneShapeEndDefects, removeReplayedSections
 from .transitmap import SimpleMap, prepare_band_station_catalog
 from .util import utm_projector_for_lon, utm_projector_for_schedule
 
@@ -492,6 +492,7 @@ def main(
     bounds = (bb[1], bb[0], bb[3], bb[2])
 
     raw_linestrings = linestrings
+    raw_linestrings = removeReplayedSections(raw_linestrings)
     linestrings = pruneShapeEndDefects(raw_linestrings)
 
     cascade_order = sorted(

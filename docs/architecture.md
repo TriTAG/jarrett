@@ -17,7 +17,7 @@ See [GLOSSARY.md](../GLOSSARY.md) for definitions of the domain terms used throu
 ```mermaid
 flowchart TD
     A["TOML Config + CLI Flags<br/>(config.py, route_groups.py, jarrett.py)"] --> B["Load GTFS Feeds & Roads<br/>(gtfs.py, util.py)"]
-    B --> C["Pre-match Shape Cleanup<br/>pruneShapeEndDefects (topology.py)"]
+    B --> C["Pre-match Shape Cleanup<br/>removeReplayedSections, pruneShapeEndDefects (topology.py)"]
     C --> D["Hybrid Multi-Scale Road Topology & Keyed Cache<br/>(multiscale.py, topology.py, network_topology)"]
     D --> E["Fine-to-Coarse Zoom Band Cascade<br/>OrderingPriors & outward Station Thinning"]
     E --> F["TransitGraph Construction<br/>pattern-deduplicated half-edge graph (graph.py)"]
@@ -47,7 +47,7 @@ flowchart TD
 
 ### 2. Pre-Matching Shape Cleanup (`topology.py`)
 
-`pruneShapeEndDefects()` detects and trims defective straight-line exporter jumps near the start or end of GTFS shapes before building the base **Road Topology**.
+`removeReplayedSections()` drops a street section that a GTFS shape traces twice in a row, along with the straight jump back to its start. `pruneShapeEndDefects()` then detects and trims defective straight-line exporter jumps near the start or end of GTFS shapes before building the base **Road Topology**.
 
 ### 3. Hybrid Multi-Scale Road Topology & Keyed Cache (`multiscale.py`, `topology.py`, `network-topology`)
 
@@ -119,7 +119,7 @@ Bands are processed in **fine-to-coarse** cascade order by default (`--band <nam
 | `jarret/route_groups.py` | Named **Route Group** validation, topological union-minus-exclusion evaluation, and band nesting warnings |
 | `jarret/gtfs.py` | Remote GTFS download/cache, `gtfs-kit` multi-feed loading, metadata, stop ordering, and parent-station helpers |
 | `jarret/multiscale.py` | Hybrid `G_fine -> G_b` builder, bidirectional signed `ProvenanceMap`, and content-addressed `TopologyCache` |
-| `jarret/topology.py` | `pruneShapeEndDefects()`, `normalize_topology()`, `EdgeLineage` tracking, and px-scaled vs. metre-fixed cleanup passes |
+| `jarret/topology.py` | `removeReplayedSections()`, `pruneShapeEndDefects()`, `normalize_topology()`, `EdgeLineage` tracking, and px-scaled vs. metre-fixed cleanup passes |
 | `jarret/graph.py` | Pattern-deduplicated half-edge `TransitGraph`, band `allowed_routes` filtering, block linking, bounded-Dijkstra **Interline** linking |
 | `jarret/transitmap.py` | `SimpleMap` coordinator and `prepare_band_station_catalog()` (band filter → **Station Merge** → **Station Thinning**) |
 | `jarret/corridors.py` | 512 px `pixel_size_for_zoom`, **Route Style Rule** resolution, ILP ordering with `OrderingPriors`, offsets, parallel separation |
