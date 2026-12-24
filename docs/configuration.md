@@ -46,7 +46,7 @@ Legacy keys are rejected with descriptive `ConfigError` messages:
 | `exclude_shapes` | `list[str]` | `[]` | GTFS `shape_id` strings to omit before **Road Topology** construction and map-matching. |
 | `roads` | `str` (optional) | omitted (`None`) | Path to a GeoJSON file of road centerlines used for roundabout extraction. Skipped if omitted or missing. |
 | `download_timeout` | `int` | `60` | HTTP timeout in seconds when downloading remote GTFS feeds. Must be positive. |
-| `service_date` | `str` or TOML date (optional) | next weekday | ISO `YYYY-MM-DD` date used to restrict each GTFS feed to active trips and routes. Defaults to the next Monday–Friday strictly after today (falling back with a warning to the feed's nearest active weekday if out of range for a cached feed). An explicit `service_date` with zero active trips raises an error showing the feed's valid date range. |
+| `service_date` | `str` or TOML date (optional) | next typical weekday | ISO `YYYY-MM-DD` date used to restrict each GTFS feed to active trips and routes. Defaults to the first Monday–Friday after today with at least the median weekday trip count over the next six weeks, which skips statutory holidays and reduced holiday schedules (falling back with a warning to the feed's nearest active weekday if out of range for a cached feed). An explicit `service_date` with zero active trips raises an error showing the feed's valid date range. |
 
 ### `[inputs.roundabouts]`
 

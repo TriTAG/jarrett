@@ -8,6 +8,7 @@ import math
 import warnings
 from collections.abc import Iterable, Sequence
 from pathlib import Path
+from statistics import median_low
 
 import gtfs_kit as gk
 import pandas as pd
@@ -19,6 +20,9 @@ DEFAULT_CACHE_DIR = Path(".gtfs_cache")
 # Python weekday() numbering: Monday=0 .. Friday=4; Saturday=5, Sunday=6.
 _FIRST_WEEKEND_WEEKDAY = 5
 _GTFS_DATE_FMT = "%Y%m%d"
+# How far ahead to compare weekday trip counts when choosing a default date: long enough that a
+# two-week holiday period stays a minority of the weekdays considered.
+_TYPICAL_WINDOW_DAYS = 42
 
 
 class ServiceDateError(ValueError):
@@ -48,6 +52,36 @@ def _feed_has_active_trips(
         return False
     active = feed.get_active_services(date_obj.strftime(_GTFS_DATE_FMT))
     return bool(trip_sids.intersection(active))
+
+
+def _typical_weekday(
+    feeds: Sequence[gk.Feed], start: datetime.date
+) -> datetime.date | None:
+    """Return the first weekday from *start* with at least the median weekday trip count.
+
+    Skips statutory holidays and reduced holiday-period schedules without a holiday calendar.
+    Only weekdays on which every feed with calendar tables has active trips are considered;
+    returns None when there are none within ``_TYPICAL_WINDOW_DAYS``.
+    """
+    cal_feeds = [feed for feed in feeds if feed.get_dates()]
+    trip_counts = [feed.trips["service_id"].value_counts() for feed in cal_feeds]
+    totals: dict[datetime.date, int] = {}
+    for offset in range(_TYPICAL_WINDOW_DAYS):
+        day = start + datetime.timedelta(days=offset)
+        if day.weekday() >= _FIRST_WEEKEND_WEEKDAY:
+            continue
+        date_str = day.strftime(_GTFS_DATE_FMT)
+        per_feed = [
+            int(counts.reindex(feed.get_active_services(date_str), fill_value=0).sum())
+            for feed, counts in zip(cal_feeds, trip_counts)
+        ]
+        if per_feed and all(per_feed):
+            totals[day] = sum(per_feed)
+    if not totals:
+        return None
+    # median_low is always one of the observed counts, so at least one weekday qualifies.
+    typical = median_low(totals.values())
+    return next(day for day, total in totals.items() if total >= typical)
 
 
 def _sorted_candidate_dates(
@@ -166,7 +200,12 @@ def load_feeds(
     *,
     fallback_to_nearest_weekday: bool = False,
 ) -> gk.Feed:
-    """Load one or more GTFS URLs or local paths into a single ``gtfs_kit.Feed``."""
+    """Load one or more GTFS URLs or local paths into a single ``gtfs_kit.Feed``.
+
+    *service_date* restricts every feed to one date. With *fallback_to_nearest_weekday* it is only
+    a default: the first typical weekday from that date is used (see ``_typical_weekday``), or the
+    nearest active weekday when the feeds have none.
+    """
     if not sources:
         raise ValueError("At least one GTFS feed source must be provided")
 
@@ -183,6 +222,9 @@ def load_feeds(
 
     if service_date is not None:
         target = parse_service_date(service_date)
+        if fallback_to_nearest_weekday:
+            target = _typical_weekday([feed for _, feed in raw_feeds], target) or target
+            print(f"Using default GTFS service date {target.isoformat()}")
         shared_cand: datetime.date | None = None
         if fallback_to_nearest_weekday and len(raw_feeds) > 1:
             cal_feeds: list[tuple[int, str, gk.Feed, list[datetime.date], set[str]]] = []

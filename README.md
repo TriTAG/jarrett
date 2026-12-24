@@ -106,7 +106,7 @@ You can invoke the generator as `jarrett` or `python -m jarret.jarrett`.
 | --- | --- |
 | `--config PATH` | Path to a TOML config file. If omitted, `./jarrett.toml` is auto-loaded when present. |
 | `--feeds SOURCE [SOURCE ...]` | Override `inputs.feeds` with one or more GTFS zip/directory paths or HTTP(S) URLs. |
-| `--service-date YYYY-MM-DD` | Filter each GTFS feed to trips and routes active on this ISO date (defaults to next weekday). |
+| `--service-date YYYY-MM-DD` | Filter each GTFS feed to trips and routes active on this ISO date (defaults to the next typical weekday). |
 | `--roads PATH` | Override `inputs.roads` (optional GeoJSON road network for roundabout extraction). |
 | `--output PATH` | Override output path (format inferred from `.pmtiles`, `.geojson`, or `.json` extension). |
 | `--band NAME` | Zoom Band name to render for single-band GeoJSON export (defaults to finest band). |

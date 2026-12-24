@@ -367,3 +367,36 @@ def test_load_feeds_shared_fallback_date_for_overlapping_feeds(tmp_path):
     # Both feeds restricted to shared 2026-01-09: b_late (active only Jan 12-14) is excluded.
     assert set(combined.routes["route_id"]) == {"a", "b"}
     assert set(combined.trips["trip_id"]) == {"ta", "tb"}
+
+
+def test_load_feeds_default_date_skips_holidays_and_reduced_service(tmp_path, capsys):
+    # Thu Dec 24 - Fri Jan 1 runs reduced service (one trip, none on Dec 25); regular service has three.
+    feed = _make_sample_feed(route_id="r", trip_id="t_hol", shape_id="s", stop_id="st", service_id="hol")
+    feed.trips = pd.concat(
+        [feed.trips, *(feed.trips.assign(trip_id=f"t{i}", service_id="reg") for i in range(3))],
+        ignore_index=True,
+    )
+    feed.stop_times = pd.concat(
+        [feed.stop_times, *(feed.stop_times.assign(trip_id=f"t{i}") for i in range(3))],
+        ignore_index=True,
+    )
+    holiday = [d for d in pd.date_range("2026-12-24", "2027-01-01") if d.day != 25]
+    regular = pd.date_range("2027-01-02", "2027-02-28")
+    feed.calendar = None
+    feed.calendar_dates = pd.DataFrame(
+        [
+            {"service_id": sid, "date": d.strftime("%Y%m%d"), "exception_type": 1}
+            for sid, days in (("hol", holiday), ("reg", regular))
+            for d in days
+        ]
+    )
+    path = tmp_path / "feed.zip"
+    feed.to_file(path)
+
+    default = load_feeds([path], service_date="2026-12-24", fallback_to_nearest_weekday=True)
+    assert set(default.trips["trip_id"]) == {"t0", "t1", "t2"}
+    assert "2027-01-04" in capsys.readouterr().out
+
+    # An explicit date is used exactly as given.
+    explicit = load_feeds([path], service_date="2026-12-24")
+    assert set(explicit.trips["trip_id"]) == {"t_hol"}

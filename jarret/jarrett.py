@@ -246,7 +246,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--service-date",
         default=None,
-        help="GTFS service date (YYYY-MM-DD) for filtering active trips/routes; defaults to next weekday.",
+        help="GTFS service date (YYYY-MM-DD) for filtering active trips/routes; defaults to the next typical weekday.",
     )
     parser.add_argument(
         "--roads",
