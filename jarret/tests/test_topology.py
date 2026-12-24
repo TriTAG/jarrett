@@ -14,6 +14,7 @@ from ..topology import (
     collapseMultiPortalTerminals,
     collapseParallelTransitBypasses,
     collapseRoundabouts,
+    collapseSingleEntranceTerminals,
     collapseTerminalStations,
     directed_orientation,
     mergeColinearPassthroughs,
@@ -622,3 +623,57 @@ def test_collapse_clutter_terminal_loops_joins_routes_only_in_coarse_bands():
     lone_g, lone_paths = collapseClutterTerminalLoops(g, lone, pixel_size=px_z12)
     assert set(lone_g.nodes) == set(coords)
     assert lone_paths == lone
+
+
+def _large_terminal_loop(n_routes: int, second_exit: bool = False):
+    """Build a 150 m square one-way terminal loop whose routes all enter at node 1."""
+    coords = {
+        0: (-400.0, 0.0),
+        9: (-50.0, 400.0),
+        1: (-50.0, 0.0),
+        2: (0.0, 0.0),
+        3: (150.0, 0.0),
+        4: (150.0, 150.0),
+        5: (0.0, 150.0),
+        6: (150.0, 400.0),
+    }
+    edges = [(0, 1), (9, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 2)]
+    if second_exit:
+        edges.append((4, 6))
+    g = nx.MultiDiGraph()
+    for nid in {n for edge in edges for n in edge}:
+        g.add_node(nid, x=coords[nid][0], y=coords[nid][1])
+    for u, v in edges:
+        _add_bi_edge(g, coords, u, v)
+    paths = {}
+    for i in range(n_routes):
+        paths[f"r{i}"] = [(0, 1, 0), (1, 2, 0), (2, 3, 0), (3, 4, 0)]
+    paths["through"] = [
+        (0, 1, 0), (1, 2, 0), (2, 3, 0), (3, 4, 0), (4, 5, 0), (5, 2, 0), (2, 1, 0), (1, 9, 0),
+    ]
+    return g, paths
+
+
+def test_large_single_entrance_terminal_collapses_onto_its_entrance():
+    g, paths = _large_terminal_loop(n_routes=6)
+    # The 600 m loop is beyond the limit for ordinary terminals.
+    untouched, _ = collapseTerminalStations(g, paths)
+    assert set(untouched.nodes) == set(g.nodes)
+
+    lineage = EdgeLineage()
+    collapsed, cpaths = collapseSingleEntranceTerminals(g, paths, lineage=lineage)
+    # The 50 m neck is absorbed too, so routes end or pass through at the junction.
+    assert set(collapsed.nodes) == {0, 9, 1}
+    assert cpaths["r0"] == [(0, 1, 0)]
+    assert cpaths["through"] == [(0, 1, 0), (1, 9, 0)]
+    assert lineage.resolve(canonical_edge(3, 4, 0)) == ()
+
+
+def test_large_terminal_loop_is_kept_with_few_routes_or_two_entrances():
+    for g, paths in (
+        _large_terminal_loop(n_routes=5),
+        _large_terminal_loop(n_routes=6, second_exit=True),
+    ):
+        collapsed, cpaths = collapseSingleEntranceTerminals(g, paths)
+        assert set(collapsed.nodes) == set(g.nodes)
+        assert cpaths == paths

@@ -231,6 +231,7 @@ Calibration baseline: GRT urban band (`z_ML = 14`, `pixel_size = 3.47 m`, 1 Rout
 | `topology.py` | `pruneShapeEndDefects` (`250 m`, `250 m`, `30 m`, `50 m`) | Raw GTFS exporter jump heuristic run before `G_fine`. |
 | `topology.py` | `collapseTerminalStations` (`180 m`, `110 m`, `400 m`, `60 m`, `25 m`, `160 m`) | Physical bus-terminal building footprints (#8). |
 | `topology.py` | `collapseClutterTerminalLoops` ground cap (`900 m`; its `60 px` limit scales) | Keeps coarse bands from absorbing whole city blocks. |
+| `topology.py` | `collapseSingleEntranceTerminals` (`800 m`) | Larger bus-terminal loops with one entrance (e.g. Hwy 407 Bus Terminal), too tight for six or more routes. |
 | `topology.py` | `collapseMultiPortalTerminals` (`180 m`, `80 m`, `250 m`, `900 m`, `400 m`, `60 m`, `100 m`, `55 m`, `200 m`) | Physical mall/interchange complex dimensions (#8). |
 | `topology.py` | `collapseRoundabouts` (`15 m`, `15 m`) | Physical municipal roundabout radii (#8). |
 | `graph.py` | `_linkInterlines` (`120 m`, `80 m`, `150 m`), `_linkHeadToTailEnds` (`80 m`), `align_along_route_station_terminals` (`250 m`, `100 m`) | Physical vehicle layover, bay transfer, and station hub walking distances. |
