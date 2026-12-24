@@ -1120,6 +1120,15 @@ def mergeColinearPassthroughs(
 _SINGLE_PORTAL_MIN_JUNCTION_DEGREE = 3
 # Degenerate vector norm guard for axis normalization.
 _AXIS_NORM_EPS = 1e-6
+# Ground-metre perimeter cap for terminal loops collapsed as physical infrastructure.
+_TERMINAL_LOOP_MAX_PERIMETER_M = 400.0
+# Terminal loops up to this perimeter (px at Reference Zoom) are too small to read as
+# separate streets: the station pill covers most of the loop, leaving only stray forks.
+_CLUTTER_LOOP_MAX_PERIMETER_PX = 60.0
+# Ground cap (m) on the above, so coarse Zoom Bands never absorb whole city blocks.
+_CLUTTER_LOOP_MAX_PERIMETER_M = 900.0
+# Fewest terminating routes for a clutter-sized terminal loop to collapse.
+_CLUTTER_LOOP_MIN_ROUTES = 2
 
 
 def collapseTerminalStations(
@@ -1129,7 +1138,7 @@ def collapseTerminalStations(
     minRoutes=3,
     clusterDist=180.0,
     localRadius=110.0,
-    maxCyclePerimeter=400.0,
+    maxCyclePerimeter=_TERMINAL_LOOP_MAX_PERIMETER_M,
     spurRadius=60.0,
     minOffsetForT=25.0,
     minStemLength=160.0,
@@ -1159,7 +1168,8 @@ def collapseTerminalStations(
       (perpendicular offset >= *minOffsetForT*), the interior loop is replaced
       by a T-junction node ``J`` on ``p0 -- p1`` with a perpendicular station
       stub ``J -- H`` of length at least *minStemLength*, and all routes
-      serving the zone are routed into ``H``.
+      serving the zone are routed into ``H``. Pass ``minOffsetForT=None`` to
+      always use the inline hub instead.
     """
     G = G.copy()
     cleaned_paths = {sid: list(p) for sid, p in paths.items()}
@@ -1421,6 +1431,41 @@ def collapseTerminalStations(
                 lineage.compose_step(step_map)
 
     return G, cleaned_paths
+
+
+def collapseClutterTerminalLoops(
+    G,
+    paths,
+    schedule=None,
+    *,
+    pixel_size: float,
+    lineage: EdgeLineage | None = None,
+):
+    """Collapse shared terminal loops that are too small to read at *pixel_size* (m/px).
+
+    :func:`collapseTerminalStations` sizes terminals in ground metres, so a
+    larger one-way loop, or one shared by only two of a Zoom Band's routes,
+    survives into coarse bands where it draws as forks poking out of the station
+    pill. Such loops become an inline hub on the street spine, without a station
+    stub. Fine bands, where the pixel limit is within the ground-metre limit
+    already applied, are returned unchanged.
+    """
+    max_perimeter = min(
+        _CLUTTER_LOOP_MAX_PERIMETER_PX * pixel_size, _CLUTTER_LOOP_MAX_PERIMETER_M
+    )
+    if max_perimeter <= _TERMINAL_LOOP_MAX_PERIMETER_M:
+        return G, paths
+    return collapseTerminalStations(
+        G,
+        paths,
+        schedule,
+        minRoutes=_CLUTTER_LOOP_MIN_ROUTES,
+        # No node on a loop is further than half its perimeter from a terminal on it.
+        localRadius=max_perimeter / 2,
+        maxCyclePerimeter=max_perimeter,
+        minOffsetForT=None,
+        lineage=lineage,
+    )
 
 
 def collapseMultiPortalTerminals(
@@ -2081,7 +2126,8 @@ def normalize_topology(
 
     When *pixel_size* (m/px) is supplied, visual-clutter thresholds scale with
     screen pixels (with upper caps) while physical-infrastructure thresholds
-    (terminal complexes and roundabouts) remain fixed in ground metres.
+    (terminal complexes and roundabouts) remain fixed in ground metres. Terminal
+    loops left over that are too small to read at that scale are collapsed too.
     When *track_lineage* is ``True``, returns ``(G, paths, EdgeLineage)``.
     """
     lineage = EdgeLineage() if track_lineage else None
@@ -2133,6 +2179,10 @@ def normalize_topology(
         )
     G, paths = collapseTerminalStations(G, paths, schedule, lineage=lineage)
     G, paths = collapseMultiPortalTerminals(G, paths, schedule, lineage=lineage)
+    if pixel_size is not None:
+        G, paths = collapseClutterTerminalLoops(
+            G, paths, schedule, pixel_size=float(pixel_size), lineage=lineage
+        )
     if roundabouts:
         G, paths = collapseRoundabouts(G, paths, roundabouts, lineage=lineage)
     G, paths = unpinchParallelCorridorBridges(
