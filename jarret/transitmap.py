@@ -48,8 +48,13 @@ def prepare_band_station_catalog(
     manual_station_override: bool = False,
     route_weights: Mapping[str, float] | None = None,
     schedule=None,
+    map_routes: Collection[str] | None = None,
 ) -> StationCatalog:
-    """Apply band visibility, Couplet Station Merge, and Station Thinning in order."""
+    """Apply band visibility, Couplet Station Merge, and Station Thinning in order.
+
+    Stations are ranked by all of *map_routes* (the routes drawn in any Zoom Band;
+    default: every route in *station_catalog*), not only by this band's *drawn_routes*.
+    """
     catalog = station_catalog
     if catalog.stations:
         catalog = catalog.filter_for_band(drawn_routes)
@@ -85,6 +90,8 @@ def prepare_band_station_catalog(
         allowed_routes=drawn_routes,
         prev_band_survivors=prev_band_survivors,
         manual_override=manual_station_override,
+        interchange_catalog=station_catalog,
+        interchange_routes=map_routes,
     )
 
 
@@ -105,7 +112,8 @@ class SimpleMap():
                  fine_paths=None,
                  prev_band_survivors: Collection[str] | None = None,
                  manual_station_override: bool = False,
-                 route_weights: Mapping[str, float] | None = None):
+                 route_weights: Mapping[str, float] | None = None,
+                 map_routes: Collection[str] | None = None):
         self.graph = transitGraph.clone_graph()
         self.schedule = transitGraph.schedule
         if style is None:
@@ -221,6 +229,7 @@ class SimpleMap():
             manual_station_override=manual_station_override,
             route_weights=route_weights,
             schedule=self.schedule,
+            map_routes=map_routes,
         )
         self.surviving_station_names: tuple[str, ...] = tuple(
             st.name for st in self.station_catalog.stations

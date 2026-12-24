@@ -28,7 +28,7 @@ from ..stations import (
     merge_couplet_stations,
     thin_stations,
 )
-from ..transitmap import SimpleMap
+from ..transitmap import SimpleMap, prepare_band_station_catalog
 
 _UTM17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
 
@@ -1273,3 +1273,45 @@ def test_merge_couplet_stations_ignores_closer_incidental_stub_with_tiny_overlap
 
 
 
+
+
+def test_band_thinning_ranks_stations_by_routes_hidden_in_the_band():
+    """A rail-only band keeps the busy bus terminal, not its minor terminus neighbour."""
+    g = _make_line_graph({1: (0.0, 0.0), 2: (1000.0, 0.0)}, [(1, 2)])
+    catalog = StationCatalog(
+        stations=(
+            StationRecord(name="Minor", stop_ids=["m"], station_routes=["301"], x=100.0, y=0.0, is_terminus=True, stop_sequence_by_route={"301": 1}),
+            StationRecord(name="Terminal", stop_ids=["t"], station_routes=["301"], x=150.0, y=0.0, stop_sequence_by_route={"301": 2}),
+            StationRecord(name="Shuttle Stop", stop_ids=["s"], station_routes=["301"], x=200.0, y=0.0, stop_sequence_by_route={"301": 3}),
+        ),
+        _stops_by_key={
+            "terminal": ((150.0, 0.0, ("7", "8")),),
+            "shuttle stop": ((200.0, 0.0, ("901", "902", "903")),),
+        },
+    )
+    res = prepare_band_station_catalog(
+        catalog,
+        LayoutConfig.from_style(StyleConfig(), {}, 0.0, reference_zoom=14.0),
+        StationsConfig(min_spacing=100.0),
+        drawn_routes={"301"},
+        coarse_graph=g,
+        # 901-903 are drawn in no Zoom Band, so they must not add importance.
+        map_routes={"301", "7", "8"},
+    )
+    assert [st.name for st in res.stations] == ["Terminal"]
+    assert res.stations[0].station_routes == ["301"]
+
+
+def test_interchange_routes_for_merged_station_uses_constituent_positions():
+    """Constituents farther than the lookup radius from their mean still count their routes."""
+    catalog = StationCatalog(
+        stations=(
+            StationRecord(name="A", stop_ids=["a"], station_routes=["301"], x=0.0, y=0.0),
+            StationRecord(name="B", stop_ids=["b"], station_routes=["301"], x=800.0, y=0.0),
+        ),
+        _stops_by_key={"a": ((0.0, 0.0, ("7",)),), "b": ((800.0, 0.0, ("8",)),)},
+    )
+    merged = StationRecord(
+        name="A / B", stop_ids=["a", "b"], station_routes=["301"], x=400.0, y=0.0, merged_names=("A", "B")
+    )
+    assert catalog.interchange_routes_for(merged) == {"301", "7", "8"}

@@ -1203,6 +1203,67 @@ def test_apply_edge_collapses_preserves_block_turnaround_across_chained_collapse
     assert "205" not in tg.graph.edges[(2, e_other), (4, e3)]["routes"]
 
 
+def _graph_with_shared_loop_entry(paths):
+    """Highway 1, street 6 and loop 3-4-5 meeting at the short link 2-3, as at Highway 8 and King."""
+    coords = {
+        1: (300.0, 0.0),
+        2: (20.0, 0.0),
+        3: (0.0, 0.0),
+        4: (-200.0, 300.0),
+        5: (100.0, 300.0),
+        6: (0.0, -300.0),
+    }
+    G = nx.MultiDiGraph()
+    for n, (x, y) in coords.items():
+        G.add_node(n, x=x, y=y)
+    for u, v in ((1, 2), (2, 3), (3, 4), (4, 5), (5, 2), (6, 3)):
+        for a, b in ((u, v), (v, u)):
+            ls = LineString([coords[a], coords[b]])
+            G.add_edge(a, b, key=0, geom=ls, length=ls.length, terminal=False)
+    trips_df = pd.DataFrame(
+        [{"route_id": "302", "trip_id": f"t_{sid}", "shape_id": sid} for sid in paths]
+    )
+    schedule = SimpleNamespace(trips=trips_df, stop_times=pd.DataFrame(), routes=pd.DataFrame())
+    return TransitGraph(G, paths, schedule).graph
+
+
+def test_apply_edge_collapses_does_not_bisect_loop_entered_and_left_over_same_edge():
+    """A trip crossing a collapsed edge twice keeps its two crossings apart.
+
+    Routes 206 and 302 cross the link where Highway 8 meets King before and after their loop.
+    Joining the first crossing's way in to the second's way out drew a line across the loop.
+    """
+    # Highway -> link -> ramp -> King -> link again -> street.
+    graph = _graph_with_shared_loop_entry(
+        {"loop": [(1, 2, 0), (2, 3, 0), (3, 4, 0), (4, 5, 0), (5, 2, 0), (2, 3, 0), (3, 6, 0)]}
+    )
+    link, highway, ramp = (2, 3, 0), (1, 2, 0), (3, 4, 0)
+    loop_end, street = (2, 5, 0), (3, 6, 0)
+
+    apply_edge_collapses(graph, [((2, link), (3, link))])
+
+    assert "302" in graph.edges[(2, highway), (3, ramp)]["routes"]
+    assert "302" in graph.edges[(2, loop_end), (3, street)]["routes"]
+    assert "302" not in graph.edges[(2, loop_end), (3, ramp)]["routes"]
+    assert "302" not in graph.edges[(2, highway), (3, street)]["routes"]
+
+
+def test_apply_edge_collapses_keeps_crossings_apart_across_chained_collapses():
+    """Merged junctions still know which crossing they came from when a neighbour collapses next."""
+    graph = _graph_with_shared_loop_entry(
+        {"loop": [(1, 2, 0), (2, 3, 0), (3, 4, 0), (4, 5, 0), (5, 2, 0), (2, 3, 0), (3, 6, 0)]}
+    )
+    link, highway, ramp = (2, 3, 0), (1, 2, 0), (3, 4, 0)
+    king, loop_end, street = (4, 5, 0), (2, 5, 0), (3, 6, 0)
+
+    apply_edge_collapses(graph, [((2, link), (3, link))])
+    apply_edge_collapses(graph, [((2, loop_end), (5, loop_end))])
+
+    assert "302" in graph.edges[(5, king), (3, street)]["routes"]
+    assert "302" not in graph.edges[(5, king), (3, ramp)]["routes"]
+    assert "302" not in graph.edges[(5, king), (2, highway)]["routes"]
+
+
 def test_link_head_to_tail_ends_closes_interlined_loop_and_survives_collapse():
     """A route whose arriving and departing dangling ends meet at a hub closes cleanly even without same-route blocks."""
     # Chain: 1 --e0-- 2 --e1-- 3 (hub) --e2-- 4

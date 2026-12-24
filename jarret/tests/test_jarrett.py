@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import math
+from types import SimpleNamespace
+
 import networkx as nx
+import pandas as pd
 import pytest
 from shapely.geometry import LineString
 
@@ -1107,8 +1111,22 @@ def test_collapse_multi_portal_terminals_clusters_nearby_rail_spur_and_adj_cycle
         "rail": [(101, 2, 0), (2, 20, 0)],
     }
 
+    # GTFS route_type 2 marks "rail" as the corridor the platform aligns with.
+    schedule = SimpleNamespace(
+        trips=pd.DataFrame({"shape_id": list(paths), "route_id": list(paths)}),
+        routes=pd.DataFrame(
+            {"route_id": list(paths), "route_type": [2 if r == "rail" else 3 for r in paths]}
+        ),
+    )
+
     cg, cpaths = collapseMultiPortalTerminals(
-        g, paths, minRoutes=5, minPortals=4, clusterDist=150.0, euclidClusterDist=80.0
+        g,
+        paths,
+        schedule,
+        minRoutes=5,
+        minPortals=4,
+        clusterDist=150.0,
+        euclidClusterDist=80.0,
     )
 
     # Rail spur (20) and driveway triangle corners (11, 12) are absorbed; portal 4 remains.
@@ -1183,6 +1201,66 @@ def test_collapse_multi_portal_terminals_three_portal_with_opposite_side_through
     ]
     assert cpaths["nw1"][-1] == (w_node, m_node, 0)
     assert cpaths["e1"][-1] == (e_node, m_node, 0)
+
+
+def test_collapse_multi_portal_terminals_does_not_fold_side_approach():
+    """Equally busy portals must not leave a side approach doubling back to its end.
+
+    Coordinates follow Ainslie Terminal: the south-west and east portals carry the same
+    number of routes, and the south-west one is farther from the bays, so aiming the
+    platform at the busiest, farthest portal sends the north-west routes past the
+    midpoint and back.
+    """
+    g = nx.MultiDiGraph()
+    coords = {
+        # External approaches
+        100: (-65.0, -242.0),  # south-west
+        101: (-27.0, 300.0),   # north-west
+        102: (250.0, -31.0),   # east
+        # Portals
+        1: (-55.0, -48.0),
+        2: (-43.0, 57.0),
+        3: (54.0, 31.0),
+        # Interior bus bay loop
+        10: (-34.0, -3.0),
+        11: (15.0, 42.0),
+        12: (17.0, -24.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [
+        (100, 1), (101, 2), (102, 3),
+        (1, 10), (10, 2), (2, 11), (11, 3), (3, 12), (12, 1),
+    ]:
+        ls = LineString([coords[u], coords[v]])
+        rev = LineString([coords[v], coords[u]])
+        g.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g.add_edge(v, u, key=0, geom=rev, length=rev.length, terminal=False)
+
+    paths = {
+        "sw1": [(100, 1, 0), (1, 12, 0)],
+        "sw2": [(100, 1, 0), (1, 10, 0)],
+        "nw1": [(101, 2, 0), (2, 10, 0)],
+        "e1": [(102, 3, 0), (3, 11, 0)],
+        "e2": [(102, 3, 0), (3, 12, 0)],
+    }
+
+    cg, cpaths = collapseMultiPortalTerminals(g, paths, minRoutes=5, minPortals=3)
+
+    end_by_route = {r: p[-1][0] for r, p in cpaths.items()}
+    assert len({p[-1][1] for p in cpaths.values()}) == 1
+    assert end_by_route["nw1"] == end_by_route["sw1"] == end_by_route["sw2"]
+    assert end_by_route["e1"] == end_by_route["e2"] != end_by_route["nw1"]
+
+    # The old axis turned the north-west routes by about 130 degrees at the platform end.
+    max_turn_deg = 120.0
+    for path in cpaths.values():
+        (a, b, _), (_, c, _) = path[-2:]
+        xy = [(cg.nodes[n]["x"], cg.nodes[n]["y"]) for n in (a, b, c)]
+        h_in = math.atan2(xy[1][1] - xy[0][1], xy[1][0] - xy[0][0])
+        h_out = math.atan2(xy[2][1] - xy[1][1], xy[2][0] - xy[1][0])
+        turn = abs(math.degrees(math.remainder(h_out - h_in, math.tau)))
+        assert turn < max_turn_deg
 
 
 def _roundabout_ring(cx: float, cy: float, r: float = 20.0) -> list[LineString]:

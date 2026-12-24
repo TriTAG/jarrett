@@ -173,7 +173,7 @@ flowchart TD
 - **Station Merge** (runs before thinning): when a band's Road Topology folds a Couplet into one Corridor (detected via `ProvenanceMap`), merge paired stations that serve opposite directions of the same route and map onto the same coarse Corridor within one Station Marker length. Name the merged station `A / B` (GTFS order) and retain `merged_names = (A, B)` for label formatting.
 - **Station Thinning** (runs second, opt-in via `stations.min_spacing` in px at Reference Zoom): measure spacing along each shared route (stations sharing no route never compete). Survival priority:
   1. `circular` or `stations.priority` (never dropped)
-  2. Higher interchange weight (`sum` over meeting routes of `stations.route_weights`, highest matching Route Group wins, default `1.0`)
+  2. Higher interchange weight (`sum` over meeting routes, including those hidden in this band but drawn in another, of `stations.route_weights`, highest matching Route Group wins, default `1.0`)
   3. Route termini
   4. Stable GTFS `stop_sequence` order
 - **Nested outward**: thinning runs from the finest band outward; each coarser band considers only stations surviving the finer band (for a merged station `A / B`, either constituent having survived qualifies). Manual per-band station list overrides may intentionally bypass nesting.
@@ -230,6 +230,7 @@ Calibration baseline: GRT urban band (`z_ML = 14`, `pixel_size = 3.47 m`, 1 Rout
 | --- | --- | --- |
 | `topology.py` | `pruneShapeEndDefects` (`250 m`, `250 m`, `30 m`, `50 m`) | Raw GTFS exporter jump heuristic run before `G_fine`. |
 | `topology.py` | `collapseTerminalStations` (`180 m`, `110 m`, `400 m`, `60 m`, `25 m`, `160 m`) | Physical bus-terminal building footprints (#8). |
+| `topology.py` | `collapseClutterTerminalLoops` ground cap (`900 m`; its `60 px` limit scales) | Keeps coarse bands from absorbing whole city blocks. |
 | `topology.py` | `collapseMultiPortalTerminals` (`180 m`, `80 m`, `250 m`, `900 m`, `400 m`, `60 m`, `100 m`, `55 m`, `200 m`) | Physical mall/interchange complex dimensions (#8). |
 | `topology.py` | `collapseRoundabouts` (`15 m`, `15 m`) | Physical municipal roundabout radii (#8). |
 | `graph.py` | `_linkInterlines` (`120 m`, `80 m`, `150 m`), `_linkHeadToTailEnds` (`80 m`), `align_along_route_station_terminals` (`250 m`, `100 m`) | Physical vehicle layover, bay transfer, and station hub walking distances. |
