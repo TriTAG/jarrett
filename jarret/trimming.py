@@ -480,11 +480,25 @@ def run_trim_collapses(graph, config: LayoutConfig):
         apply_edge_collapses(graph, to_kill)
 
 
+def _splits_without_crossing(graph, trunk, end_a, routes_a, end_b, routes_b):
+    """Return True when *trunk*'s routes part for *end_a* and *end_b* without crossing each other."""
+    trunk_routes = graph.edges[fullEdge(trunk)]["sequence"]
+    pairs = [
+        (r_a, r_b)
+        for r_a, r_b in product(trunk_routes, repeat=2)
+        if r_a in routes_a and r_b in routes_b
+    ]
+    return bool(pairs) and all(
+        are_non_crossing_at_node(graph, trunk, r_a, end_a, r_b, end_b) for r_a, r_b in pairs
+    )
+
+
 def _is_crowded_branch_stub(graph, edge, config: LayoutConfig):
     """Return True when *edge* is a short branch that bends before clearing a sibling branch.
 
     The stub must lead from a fork to a plain bend. No trim within it can separate its routes from
-    the sibling's, because the two bundles still overlap where the stub ends.
+    the sibling's, because the two bundles still overlap where the stub ends. Branches whose routes
+    must cross each other at the fork are left alone, since they overlap wherever they are drawn.
     """
     stub = graph.edges[edge]
     if stub["geom"].length > TRIM_CROWDED_STUB_MAX_SLOTS * config.total_thickness:
@@ -499,7 +513,6 @@ def _is_crowded_branch_stub(graph, edge, config: LayoutConfig):
             continue
         _, fork_dir = getDirection(stub["geom"], firstNode(fork))
         bend_pt, _ = getDirection(stub["geom"], firstNode(bend))
-        arm_routes = [set(graph.edges[fullEdge(n)]["routes"]) for n in graph.nodes[fork]["order"]]
         for sibling in graph.nodes[fork]["order"]:
             branch = graph.edges[fullEdge(sibling)]
             if not routes.isdisjoint(branch["routes"]):
@@ -508,8 +521,8 @@ def _is_crowded_branch_stub(graph, edge, config: LayoutConfig):
             if float(np.dot(fork_dir, sibling_dir)) <= 0.0:
                 continue
             if not any(
-                not routes.isdisjoint(trunk) and not trunk.isdisjoint(branch["routes"])
-                for trunk in arm_routes
+                _splits_without_crossing(graph, trunk, fork, routes, sibling, branch["routes"])
+                for trunk in graph.nodes[fork]["order"]
             ):
                 continue
             needed = 0.5 * (stub["width"] + branch["width"])
