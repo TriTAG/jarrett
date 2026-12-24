@@ -53,6 +53,11 @@ TRIM_T_STUB_KEEP_SLOTS = 1.5
 TRIM_MAX_OVERSHOOT_SLOTS = 3.6
 # Floor on max extra corner radius in resolve_pinched_corners (~120 m at z14).
 TRIM_MAX_EXTRA_RADIUS_SLOTS = 8.5
+# Longest branch stub that may be absorbed into its fork when it runs too close to a sibling branch
+# (~60 m at z14). Matches PARALLEL_CORRIDOR_MIN_LENGTH_SLOTS, above which a branch counts as a corridor.
+TRIM_CROWDED_STUB_MAX_SLOTS = 4.3
+# Fraction of the full bundle spacing below which a stub counts as crowding its sibling branch.
+TRIM_CROWDED_STUB_CLEARANCE_FRACTION = 0.9
 
 
 def slice_edge_geom(geom, trim_start, trim_end, *, simplify_tol: float = 1.0):
@@ -473,6 +478,71 @@ def run_trim_collapses(graph, config: LayoutConfig):
         if not to_kill:
             break
         apply_edge_collapses(graph, to_kill)
+
+
+def _splits_without_crossing(graph, trunk, end_a, routes_a, end_b, routes_b):
+    """Return True when *trunk*'s routes part for *end_a* and *end_b* without crossing each other."""
+    trunk_routes = graph.edges[fullEdge(trunk)]["sequence"]
+    pairs = [
+        (r_a, r_b)
+        for r_a, r_b in product(trunk_routes, repeat=2)
+        if r_a in routes_a and r_b in routes_b
+    ]
+    return bool(pairs) and all(
+        are_non_crossing_at_node(graph, trunk, r_a, end_a, r_b, end_b) for r_a, r_b in pairs
+    )
+
+
+def _is_crowded_branch_stub(graph, edge, config: LayoutConfig):
+    """Return True when *edge* is a short branch that bends before clearing a sibling branch.
+
+    The stub must lead from a fork to a plain bend. No trim within it can separate its routes from
+    the sibling's, because the two bundles still overlap where the stub ends. Branches whose routes
+    must cross each other at the fork are left alone, since they overlap wherever they are drawn.
+    """
+    stub = graph.edges[edge]
+    if stub["geom"].length > TRIM_CROWDED_STUB_MAX_SLOTS * config.total_thickness:
+        return False
+    routes = set(stub["routes"])
+    if not routes:
+        return False
+    for fork, bend in (edge, edge[::-1]):
+        if len(graph.nodes[bend]["order"]) != 1:
+            continue
+        if not all(routes <= continuing_routes_at_node(graph, n, routes) for n in edge):
+            continue
+        _, fork_dir = getDirection(stub["geom"], firstNode(fork))
+        bend_pt, _ = getDirection(stub["geom"], firstNode(bend))
+        for sibling in graph.nodes[fork]["order"]:
+            branch = graph.edges[fullEdge(sibling)]
+            if not routes.isdisjoint(branch["routes"]):
+                continue
+            _, sibling_dir = getDirection(branch["geom"], firstNode(sibling))
+            if float(np.dot(fork_dir, sibling_dir)) <= 0.0:
+                continue
+            if not any(
+                _splits_without_crossing(graph, trunk, fork, routes, sibling, branch["routes"])
+                for trunk in graph.nodes[fork]["order"]
+            ):
+                continue
+            needed = 0.5 * (stub["width"] + branch["width"])
+            if Point(bend_pt).distance(branch["geom"]) < needed * TRIM_CROWDED_STUB_CLEARANCE_FRACTION:
+                return True
+    return False
+
+
+def collapse_crowded_branch_stubs(graph, config: LayoutConfig):
+    """Absorb crowded branch stubs so each fork curves straight onto the branch beyond the bend."""
+    while True:
+        to_kill = [
+            edge
+            for edge in graph.edges
+            if not graph.edges[edge]["junction"] and _is_crowded_branch_stub(graph, edge, config)
+        ]
+        if not to_kill:
+            break
+        apply_edge_collapses(graph, to_kill)
+        run_trim_collapses(graph, config)
 
 
 def resolve_reversal_trims(graph, config: LayoutConfig):
@@ -1285,6 +1355,7 @@ def balance_t_stub_radii(graph, config: LayoutConfig):
 def trim_and_collapse_edges(graph, config: LayoutConfig):
     """Run all edge-trim and collapse passes and slice every surviving corridor geometry."""
     run_trim_collapses(graph, config)
+    collapse_crowded_branch_stubs(graph, config)
     resolve_reversal_trims(graph, config)
     resolve_corner_overshoots(graph, config)
     resolve_branch_clearances(graph, config)
