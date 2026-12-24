@@ -11,7 +11,14 @@ import pandas as pd
 import pytest
 from shapely.geometry import LineString
 
-from ..config import BandConfig, JarrettConfig, ResolvedTopologyConfig, StyleConfig
+from ..config import (
+    BandConfig,
+    Dimension,
+    JarrettConfig,
+    ResolvedTopologyConfig,
+    StyleConfig,
+    TopologyConfig,
+)
 from ..multiscale import (
     BandTopology,
     ProvenanceMap,
@@ -512,3 +519,29 @@ def test_topology_cache_treats_corrupt_pickles_as_miss_and_band_hash_tracks_pixe
     h2 = compute_band_hash("fine1", topo, ["7"], band_pixel_size=13.87)
     assert h1 != h2
 
+
+
+@pytest.mark.parametrize(("carriageway_gap_m", "collapsed"), [(50.0, True), (0.0, False)])
+def test_divided_highway_collapses_into_one_corridor(tmp_path, carriageway_gap_m, collapsed):
+    route_meta = {"40": {"route_id": "40", "route_short_name": "40", "route_type": 3}}
+    cfg = JarrettConfig(
+        bands=(BandConfig(name="urban", min_zoom=11, max_zoom=17, reference_zoom=14.0),),
+        topology=TopologyConfig(carriageway_gap=Dimension(carriageway_gap_m, "m")),
+    )
+    clean = {
+        "eastbound": LineString([(0.0, 0.0), (5000.0, 0.0)]),
+        "westbound": LineString([(5000.0, 40.0), (0.0, 40.0)]),
+    }
+    fine_bt, _ = build_multiscale_topologies(
+        cfg,
+        route_groups=ResolvedRouteGroups.from_metadata({}, route_meta),
+        schedule=_make_schedule([("eastbound", "40"), ("westbound", "40")]),
+        clean_linestrings=clean,
+        latitude=43.5,
+        cache_dir=tmp_path,
+    )
+    east, west = (
+        {canonical_edge(*edge) for edge in fine_bt.paths[sid]} for sid in ("eastbound", "westbound")
+    )
+    shared_length = sum(fine_bt.graph.edges[edge]["length"] for edge in east & west)
+    assert shared_length == pytest.approx(5000.0 if collapsed else 0.0, abs=100.0)

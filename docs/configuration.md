@@ -138,6 +138,7 @@ Parameters passed to `network_topology.getNetworkTopology()` and `network_topolo
 | `scope` | `scope_m` | `10.0` px | Candidate edge search radius during HMM/Viterbi map-matching (must be positive). |
 | `merge_gap` | `merge_gap_m` | `5.8` px | Morphological closing gap for merging narrow parallel slivers; `0.0` disables (non-negative). |
 | `increment` | `increment_m` | `14.5` px | Nominal sampling interval along each shape during map-matching (must be positive). |
+| `carriageway_gap` | `carriageway_gap_m` | `50.0` m | Largest distance between the two directions of a divided highway that are drawn as one **Corridor**; `0.0` disables (non-negative). The median may widen to twice this between two joined stretches. Applies only when building the finest **Road Topology**, which every **Zoom Band** derives from, so it cannot be set per band. Map-matching there uses a `scope` of at least `carriageway_gap` plus half of `thickness`. |
 
 ---
 
