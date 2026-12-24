@@ -3,6 +3,7 @@ import json
 import math
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
+from itertools import combinations
 
 import numpy as np
 import pyproj
@@ -138,6 +139,56 @@ def _nearest_split_trunk(graph, fe_branch, two_way_routes, edge_centres, cpt):
             if best is None or dist < best[0]:
                 best = (dist, fe_nb)
     return None if best is None else best[1]
+
+
+def _split_point(graph, nodes, route, curves, overlap_tol):
+    """Return where *route*'s two directions visibly part at one of *nodes*, or None.
+
+    A split joins a corridor carrying both directions to one-way corridors. *curves* maps
+    ``(node, node, route)`` to a drawn **Junction Curve**; curves within *overlap_tol* of each
+    other still look like one line.
+    """
+    for node in nodes:
+        fe = fullEdge(node)
+        if route not in graph.edges[fe]["sequence"] or _is_one_way_edge(graph, fe, route):
+            continue
+        branches = []
+        for nb in graph.nodes[node].get("order", ()):
+            curve = curves.get((node, nb, route))
+            if curve is not None and _is_one_way_edge(graph, fullEdge(nb), route):
+                branches.append(curve)
+        if len(branches) < 2:
+            continue
+        first, second = branches[:2]
+        shared = first.intersection(second.buffer(overlap_tol))
+        pieces = [p for p in getattr(shared, "geoms", (shared,)) if p.geom_type == "LineString"]
+        start = Point(first.coords[0])
+        piece = min(pieces, key=start.distance, default=None)
+        if piece is None:
+            return first.coords[0]
+        return max(piece.coords, key=lambda pt: first.project(Point(pt)))
+    return None
+
+
+def _shared_split_points(graph, fe_anchor, two_way_routes, connecting, curves, cpt, overlap_tol):
+    """Return ``{route: point}`` where a station's and its connections' directions split together.
+
+    Considers the junctions at either end of *fe_anchor* and returns the one nearest *cpt*, or an
+    empty dict when no route in *connecting* splits at the same junction as the station's own.
+    """
+    best = None
+    for node in fe_anchor:
+        around = graph.nodes[node].get("order", ())
+        own = {r: _split_point(graph, (node,), r, curves, overlap_tol) for r in two_way_routes}
+        others = {r: _split_point(graph, around, r, curves, overlap_tol) for r in connecting}
+        own = {r: pt for r, pt in own.items() if pt is not None}
+        others = {r: pt for r, pt in others.items() if pt is not None}
+        if not own or not others:
+            continue
+        dist = min(cpt.distance(Point(pt)) for pt in own.values())
+        if best is None or dist < best[0]:
+            best = (dist, {**own, **others})
+    return {} if best is None else best[1]
 
 
 def _closer_junction_curve(junctions, sroutes, cpt, centre_geom, end_idx, slot_width):
@@ -1841,12 +1892,17 @@ def build_scene(
     junc_curves = build_junction_curves(graph, node_points, node_dirs, config)
     resolve_branch_crossings(graph, junc_curves, seg_geoms, config)
 
+    # Same-route Junction Curves by (from node, to node, route), drawn in that direction.
+    split_curves = {}
     for info in junc_curves.values():
         rA, rB = info["routeA"], info["routeB"]
         filler = "bezier" if info["used_fallback"] else ""
         valid_pts = [pt for pt in info["pts"] if pt[0] < 1e29]
         if len(valid_pts) < 2:
             continue
+        if rA == rB:
+            split_curves[info["A"], info["B"], rA] = LineString(valid_pts)
+            split_curves[info["B"], info["A"], rA] = LineString(valid_pts[::-1])
         colorA = config.route_hex_color(rA)
         colorB = config.route_hex_color(rB)
         thickA = config.route_line_thickness(rA)
@@ -2203,6 +2259,51 @@ def build_scene(
                         )
                     )
                 continue
+
+            # Where the station's route and its connections all split at one junction, the pill
+            # joins their split points.
+            split_points = _shared_split_points(
+                graph,
+                fe_anchor,
+                two_way_routes,
+                gtfs_connecting - sroutes,
+                split_curves,
+                cpt,
+                0.5 * config.thickness * pixel_size,
+            )
+            if split_points:
+                p_a, p_b = max(
+                    combinations(sorted(split_points.values()), 2), key=lambda pq: math.dist(*pq)
+                )
+                spine = LineString([p_a, p_b])
+                if spine.length > 0.0 and spine.distance(cpt) <= junc_snap_dist:
+                    cap_radius = (
+                        max(config.route_line_thickness(r) for r in split_points) / 2.0 + spacing
+                    ) * pixel_size
+                    poly = spine.buffer(cap_radius, cap_style=1, quad_segs=32)
+                    touching = {
+                        item.route
+                        for item in line_items
+                        if item.route in gtfs_connecting and item.geometry.intersects(poly)
+                    }
+                    d_x, d_y = np.subtract(p_b, p_a)
+                    station_markers.append(
+                        _make_station_marker(
+                            name=station.name,
+                            polygon=poly,
+                            stop_ids=station.stop_ids,
+                            station_routes=sorted(sroutes),
+                            routes=sorted(sroutes | set(split_points) | touching),
+                            style=marker_style,
+                            marker_kind="pill",
+                            corridor_angle_deg=_corridor_angle_deg((-d_y, d_x)),
+                            pill_half_len_m=0.5 * float(spine.length) + float(cap_radius),
+                            is_hub=is_hub_station,
+                            sort_key=station.sort_key,
+                            merged_names=station.merged_names,
+                        )
+                    )
+                    continue
 
             margin = min(base_cap_radius, centre_geom.length / 2.0)
             dead_a = _is_dead_end_node(graph, fe_anchor[0], seq)

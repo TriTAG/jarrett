@@ -2577,3 +2577,60 @@ def test_station_pill_turns_to_reach_connection_just_past_its_cross_section():
     for route_geom in (rail.geometry, bus.geometry, LineString([(-200.0, 80.0), (300.0, 80.0)])):
         assert route_geom.distance(spine) <= 0.5 * cap + 1e-6
     assert turned(400.0) is None
+
+
+def test_station_pill_joins_points_where_station_and_connection_split():
+    """When 301 and 205 both split at the station's junction, the pill joins their forks (Borden pattern).
+
+    Route 7 on the next street is not a connection, so the pill must not reach for it.
+    """
+    e_w, e_n, e_s, e_e = (0, 1, 0), (2, 1, 0), (1, 3, 0), (1, 4, 0)
+    e_7 = (5, 6, 0)
+    west, north, south, east = (1, e_w), (1, e_n), (1, e_s), (1, e_e)
+    out, back = ("out", 1), ("back", -1)
+    g = nx.Graph()
+    for node in ((0, e_w), (2, e_n), (3, e_s), (4, e_e), (5, e_7), (6, e_7)):
+        g.add_node(node, order=[])
+    arms = [west, north, east, south]
+    for node in arms:
+        g.add_node(node, order=[a for a in arms if a != node])
+    for far, near, coords, routes in (
+        ((0, e_w), west, [(-300.0, 0.0), (-40.0, 0.0)], {"301": [out, back]}),
+        ((2, e_n), north, [(0.0, 60.0), (0.0, 40.0)], {"205": [out, back]}),
+        ((3, e_s), south, [(0.0, -40.0), (0.0, -400.0)], {"301": [out], "205": [out]}),
+        ((4, e_e), east, [(40.0, 0.0), (400.0, 0.0)], {"301": [back], "205": [back]}),
+        ((5, e_7), (6, e_7), [(-300.0, 25.0), (-60.0, 25.0)], {"7": [out, back]}),
+    ):
+        g.add_edge(
+            far, near, junction=False,
+            geom=LineString([(540000.0 + x, 4810000.0 + y) for x, y in coords]),
+            sequence=list(routes), width=14.0 * len(routes), routes=routes,
+            offsets=dict(zip(routes, (-7.0, 7.0) if len(routes) == 2 else (0.0,))),
+        )
+    for a, b, routes in (
+        (west, south, {"301": [out]}), (west, east, {"301": [back]}),
+        (north, south, {"205": [out]}), (north, east, {"205": [back]}),
+        (west, north, {}), (south, east, {}),
+    ):
+        g.add_edge(a, b, junction=True, routes=routes, interlines={})
+
+    x, y = 539995.0, 4810000.0
+    catalog = StationCatalog(
+        stations=(StationRecord("Fork Station", ["s"], ["301"], x, y),),
+        _stops_by_key={"fork station": ((x, y, ("205", "301")),)},
+        _stop_route_directions={("s", "301"): frozenset({0, 1})},
+    )
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=3.5, min_radius=10.0,
+        route_colors={"7": "666666", "205": "666666", "301": "006bb7"},
+    )
+    scene = build_scene(g, cfg, _UTM17, station_catalog=catalog, stations=StationsConfig())
+    (st,) = scene.stations
+    assert set(st.routes) == {"205", "301"}
+    assert st.marker_kind == "pill"
+    # Both directions of each route leave from the pill.
+    for route in ("205", "301"):
+        curves = [j.geometry for j in scene.junctions if j.route == route]
+        assert len(curves) == 2
+        assert all(curve.intersects(st.polygon) for curve in curves), route
+    assert max(abs(v) for v in (st.polygon.bounds[0] - x, st.polygon.bounds[1] - y)) <= 80.0
