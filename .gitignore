@@ -17,3 +17,4 @@ crossings.lp
 .env.*
 !.env.example
 map_issues/
+scratch/

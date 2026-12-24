@@ -907,6 +907,104 @@ def test_collapse_terminal_stations_creates_t_stub_for_off_street_loop():
     ]
 
 
+def test_collapse_terminal_stations_collapses_single_portal_balloon_loop():
+    """Single-portal balloon terminal loops collapse directly onto the anchor node."""
+    # Subcase A: short driveway neck (23m <= spurRadius) into a street T-junction.
+    g = nx.MultiDiGraph()
+    coords = {
+        10: (150.0, -50.0),   # east approach
+        20: (-120.0, -140.0), # southwest approach
+        2: (0.0, 0.0),        # street junction J
+        1: (10.0, 20.6),      # loop portal (~23m NNE of J, <= spurRadius=60m)
+        3: (60.0, 45.0),      # bay 1
+        4: (40.0, 95.0),      # bay 2
+        5: (-10.0, 75.0),     # bay 3
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(10, 2), (20, 2), (2, 1), (1, 3), (3, 4), (4, 5), (5, 1)]:
+        ls = LineString([coords[u], coords[v]])
+        rev = LineString([coords[v], coords[u]])
+        g.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        g.add_edge(v, u, key=0, geom=rev, length=rev.length, terminal=False)
+
+    paths = {
+        "rA_in": [(10, 2, 0), (2, 1, 0), (1, 3, 0)],
+        "rA_out": [(3, 4, 0), (4, 5, 0), (5, 1, 0), (1, 2, 0), (2, 10, 0)],
+        "rB_in": [(20, 2, 0), (2, 1, 0), (1, 3, 0), (3, 4, 0)],
+        "rB_out": [(4, 5, 0), (5, 1, 0), (1, 2, 0), (2, 20, 0)],
+        "rC_in": [(10, 2, 0), (2, 1, 0), (1, 5, 0)],
+        "rC_out": [(5, 1, 0), (1, 2, 0), (2, 10, 0)],
+        "rD_thru": [
+            (10, 2, 0),
+            (2, 1, 0),
+            (1, 3, 0),
+            (3, 4, 0),
+            (4, 5, 0),
+            (5, 1, 0),
+            (1, 2, 0),
+            (2, 10, 0),
+        ],
+        "rF_through_loop": [
+            (10, 2, 0),
+            (2, 1, 0),
+            (1, 3, 0),
+            (3, 4, 0),
+            (4, 5, 0),
+            (5, 1, 0),
+            (1, 2, 0),
+            (2, 20, 0),
+        ],
+        "rE_bypass": [(10, 2, 0), (2, 20, 0)],
+    }
+
+    cg, cpaths = collapseTerminalStations(g, paths, minRoutes=3, spurRadius=60.0)
+
+    for removed in (1, 3, 4, 5):
+        assert removed not in cg
+    assert set(cg.nodes) == {10, 20, 2}
+
+    assert cpaths["rA_in"] == [(10, 2, 0)]
+    assert cpaths["rA_out"] == [(2, 10, 0)]
+    assert cpaths["rB_in"] == [(20, 2, 0)]
+    assert cpaths["rB_out"] == [(2, 20, 0)]
+    assert cpaths["rC_in"] == [(10, 2, 0)]
+    assert cpaths["rC_out"] == [(2, 10, 0)]
+    assert cpaths["rD_thru"] == [(10, 2, 0), (2, 10, 0)]
+    assert cpaths["rF_through_loop"] == [(10, 2, 0), (2, 20, 0)]
+    assert cpaths["rE_bypass"] == [(10, 2, 0), (2, 20, 0)]
+
+    # Subcase B: single long approach (200m > spurRadius), portal 1 stays anchored.
+    gb = nx.MultiDiGraph()
+    coords_b = {
+        10: (-200.0, 0.0),
+        1: (0.0, 0.0),
+        3: (40.0, 40.0),
+        4: (80.0, 0.0),
+        5: (40.0, -40.0),
+    }
+    for nid, (x, y) in coords_b.items():
+        gb.add_node(nid, x=x, y=y)
+    for u, v in [(10, 1), (1, 3), (3, 4), (4, 5), (5, 1)]:
+        ls = LineString([coords_b[u], coords_b[v]])
+        rev = LineString([coords_b[v], coords_b[u]])
+        gb.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        gb.add_edge(v, u, key=0, geom=rev, length=rev.length, terminal=False)
+
+    paths_b = {
+        "r1_in": [(10, 1, 0), (1, 3, 0)],
+        "r1_out": [(3, 4, 0), (4, 5, 0), (5, 1, 0), (1, 10, 0)],
+        "r2_in": [(10, 1, 0), (1, 3, 0), (3, 4, 0)],
+        "r2_out": [(4, 5, 0), (5, 1, 0), (1, 10, 0)],
+        "r3_in": [(10, 1, 0), (1, 5, 0)],
+        "r3_out": [(5, 1, 0), (1, 10, 0)],
+    }
+    cgb, cpaths_b = collapseTerminalStations(gb, paths_b, minRoutes=3, spurRadius=60.0)
+    assert set(cgb.nodes) == {10, 1}
+    assert cpaths_b["r1_in"] == [(10, 1, 0)]
+    assert cpaths_b["r1_out"] == [(1, 10, 0)]
+
+
 def test_collapse_multi_portal_terminals_builds_mated_platform():
     """All-terminating 4-portal hub collapses into a W--M--E parallel platform."""
     g = nx.MultiDiGraph()

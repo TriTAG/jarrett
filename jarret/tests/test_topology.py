@@ -147,6 +147,47 @@ def test_edge_lineage_tracks_terminal_station_collapse():
     assert cpaths["rA_in"][-1] == (1, hub, 0)
 
 
+def test_edge_lineage_tracks_single_portal_terminal_collapse():
+    g = nx.MultiDiGraph()
+    coords = {
+        10: (150.0, -50.0),
+        20: (-120.0, -140.0),
+        2: (0.0, 0.0),
+        1: (10.0, 20.6),
+        3: (60.0, 45.0),
+        4: (40.0, 95.0),
+        5: (-10.0, 75.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(10, 2), (20, 2), (2, 1), (1, 3), (3, 4), (4, 5), (5, 1)]:
+        _add_bi_edge(g, coords, u, v)
+
+    paths = {
+        "rA_in": [(10, 2, 0), (2, 1, 0), (1, 3, 0)],
+        "rA_out": [(3, 4, 0), (4, 5, 0), (5, 1, 0), (1, 2, 0), (2, 10, 0)],
+        "rB_in": [(20, 2, 0), (2, 1, 0), (1, 3, 0)],
+        "rC_in": [(10, 2, 0), (2, 1, 0), (1, 5, 0)],
+    }
+    lineage = EdgeLineage()
+    cg, cpaths = collapseTerminalStations(g, paths, minRoutes=3, spurRadius=60.0, lineage=lineage)
+    assert set(cg.nodes) == {10, 20, 2}
+
+    # External approaches untouched.
+    assert lineage.resolve(canonical_edge(10, 2, 0)) is None
+    assert lineage.resolve(canonical_edge(20, 2, 0)) is None
+    # Absorbed driveway neck and all internal loop edges resolve to deleted ().
+    for old_edge in (
+        canonical_edge(2, 1, 0),
+        canonical_edge(1, 3, 0),
+        canonical_edge(3, 4, 0),
+        canonical_edge(4, 5, 0),
+        canonical_edge(5, 1, 0),
+    ):
+        assert lineage.resolve(old_edge) == ()
+    assert cpaths["rA_in"] == [(10, 2, 0)]
+
+
 def test_edge_lineage_tracks_multi_portal_terminal_collapse():
     g = nx.MultiDiGraph()
     coords = {
