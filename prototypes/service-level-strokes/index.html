@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<!-- PROTOTYPE, throwaway. Three ways to draw Service Level on Route Strokes, switchable on real GRT and
+     Metrolinx layouts, for TriTAG/jarrett issue 10. Layouts come from build.py. -->
+<html lang="en"><head><meta charset="utf-8">
+<title>Stroke style prototype</title>
+<meta name="claude:search" content="A prototype transit map that flips between three ways of drawing how often each route runs: line weight and dashes, fading colour, and cased or hollow lines. Pan and zoom the GRT and Metrolinx maps, and switch the marks for limited-stop routes and rail. Also called a frequency map style comparison.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.css">
+<style>
+:root{color-scheme:light;--bg:#fff;--ink:#14181f;--mute:#59616e;--line:#d5d9e0;--on:#14181f;--onink:#fff}
+:root[data-ground=dark]{color-scheme:dark;--bg:#171b22;--ink:#f1f3f6;--mute:#a3abb8;--line:#39414d;--on:#f1f3f6;--onink:#14181f}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.4 "Helvetica Neue",Helvetica,Arial,sans-serif;display:grid;grid-template-columns:300px minmax(0,1fr);overflow:hidden}
+aside{padding:18px 18px 90px;overflow-y:auto;border-right:1px solid var(--line)}
+h1{font-size:22px;line-height:1.1;margin:0 0 6px}p{margin:0 0 14px;color:var(--mute)}
+fieldset{border:0;padding:0;margin:0 0 14px}legend{font-weight:600;padding:0;margin-bottom:5px}
+.seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{flex:1;min-height:40px;border:0;border-left:1px solid var(--line);background:none;color:inherit;font:inherit;font-size:14px;cursor:pointer;padding:4px 6px}
+.seg button:first-child{border-left:0}.seg button[aria-pressed=true]{background:var(--on);color:var(--onink)}
+button:focus-visible{outline:3px solid #2f7bff;outline-offset:-3px}
+#key{display:grid;gap:9px;margin:0 0 16px}#key div{display:grid;grid-template-columns:84px 1fr;gap:12px;align-items:center}#key svg{width:84px;height:16px}
+#main{position:relative}#map{position:absolute;inset:0}
+#bar{position:absolute;left:50%;bottom:22px;transform:translateX(-50%);display:flex;align-items:center;background:#d3164f;color:#fff;border-radius:99px;box-shadow:0 4px 16px #0006;z-index:5;max-width:calc(100% - 20px)}
+#bar button{width:48px;height:48px;border:0;background:none;color:inherit;font-size:22px;cursor:pointer;flex:none}
+#name{min-width:215px;text-align:center;font-weight:600}
+#msg{position:absolute;inset:0;display:grid;place-items:center;pointer-events:none;color:var(--mute)}#msg:empty{display:none}
+@media(max-width:720px){body{grid-template-columns:minmax(0,1fr);grid-template-rows:58vh minmax(0,1fr)}#main{order:-1}aside{border:0;border-top:1px solid var(--line);padding-bottom:20px}#name{min-width:170px;font-size:14px}}
+</style></head><body>
+<aside>
+<h1>How should lines show frequency?</h1>
+<p id="blurb"></p>
+<div id="key"></div>
+<div id="opts"></div>
+<p>Service Levels are worked out from the January 2027 schedules. The street background is only on the GRT map. Arrow keys switch styles.</p>
+</aside>
+<div id="main"><div id="map"></div><div id="msg">Loading the map…</div>
+<div id="bar"><button id="prev" aria-label="Previous style">←</button><span id="name"></span><button id="next" aria-label="Next style">→</button></div></div>
+<script src="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.js"></script>
+<script>{
+const LV=['frequent','all_day','peak_only','infrequent'];
+const LABEL={frequent:'Frequent',all_day:'All-day',peak_only:'Peak-only',infrequent:'Infrequent'};
+// w: px at the Reference Zoom. fade: share of the ground colour mixed in. dash: in line widths.
+const V={
+ a:{name:'A · Weight and dashes',blurb:'Thicker means more often. Dashes mean rush hour only. Every line keeps its full colour.',
+    w:[6,3.5,2.5,1.5],fade:[0,0,0,.4],dash:{peak_only:[2.6,1.4]}},
+ b:{name:'B · Fading colour',blurb:'Full colour means more often, and lines fade toward the background as service thins out. Every line is solid and widths differ only a little.',
+    w:[5,4,3,2],fade:[0,.4,.65,.78],dash:{}},
+ c:{name:'C · Outlined and hollow',blurb:'Frequent lines get a dark outline. Peak-only lines are hollow. No dashes and no fading.',
+    w:[6,3.5,3.5,1.5],fade:[0,0,0,0],dash:{},cased:1,hollow:1},
+ today:{name:'Today’s map',blurb:'What Jarrett draws now, for comparison. Only ION, route 7 and the 200s, or the trains, are twice as wide. Of the settings below, only the map and background apply here.',
+    w:[3,3,3,3],fade:[0,0,0,0],dash:{}}};
+const ORDER=['a','b','c','today'];
+const BYLEVEL={frequent:'#c8102e',all_day:'#1f4e9c',peak_only:'#7a5195',infrequent:'#6b7280'};
+const S={v:ORDER.includes(location.hash.slice(1))?location.hash.slice(1):'a',map:'grt',boost:'boost',x:'none',col:'grey',ground:'light'};
+const OPTS=[['map','Map',[['grt','GRT'],['mx','GO and UP']]],
+ ['boost','ION and trains',[['boost','1.5× wider'],['plain','Same as buses']]],
+ ['x','Limited Stop Express (GRT)',[['none','No mark'],['centre','White centre'],['stitch','Stitched']]],
+ ['col','Routes with no GTFS colour (GRT)',[['grey','Grey'],['level','By level']]],
+ ['ground','Background',[['light','Light'],['dark','Dark']]]];
+const $=i=>document.getElementById(i);
+const GROUND={light:{bg:'#f4f4f1',road:'#dcdcd6',case:'#14181f'},dark:{bg:'#12161c',road:'#2a313b',case:'#ffffff'}};
+const rgb=h=>[1,3,5].map(i=>parseInt(h.slice(i,i+2),16));
+const mix=(h,g,t)=>{const a=rgb(h),b=rgb(g);return '#'+a.map((x,i)=>Math.round(x+(b[i]-x)*t).toString(16).padStart(2,'0')).join('')};
+const map=new maplibregl.Map({container:'map',style:{version:8,sources:{},layers:[{id:'bg',type:'background',paint:{'background-color':GROUND.light.bg}}]},center:[-80.5,43.45],zoom:12,attributionControl:false,fadeDuration:0,maxPitch:0,dragRotate:false});
+map.addControl(new maplibregl.NavigationControl({showCompass:false}),'top-right');
+window.protoMap=map;
+const cache={};
+const load=f=>cache[f]??=fetch(f).then(r=>{if(!r.ok)throw Error(f+' '+r.status);return r.json()});
+// Each map is one Zoom Band; the real viewer never shows it below its min_zoom.
+const HOME={grt:{center:[-80.505,43.452],zoom:13.6,min:13},mx:{center:[-79.62,43.64],zoom:11.5,min:11}};
+function colour(p){
+  const v=V[S.v],g=GROUND[S.ground].bg;
+  let c=p.c;
+  if(S.v!=='today'&&S.col==='level'&&c==='#666666')c=BYLEVEL[p.lv];
+  if(S.ground==='dark')c=mix(c,'#ffffff',.3);
+  return [c,mix(c,g,v.fade[LV.indexOf(p.lv)])];
+}
+function pill(p){
+  const [c]=colour(p),id='s'+p.n+c;
+  if(!map.hasImage(id)){
+    const k=2,cv=document.createElement('canvas'),x=cv.getContext('2d'),f=`700 ${11*k}px Helvetica,Arial,sans-serif`;
+    x.font=f;const w=x.measureText(p.n).width+10*k,h=16*k;cv.width=w+2*k;cv.height=h+2*k;
+    x.fillStyle='#fff';x.beginPath();x.roundRect(0,0,w+2*k,h+2*k,5*k);x.fill();
+    x.fillStyle=c;x.beginPath();x.roundRect(k,k,w,h,4*k);x.fill();
+    const [r,g,b]=rgb(c);x.font=f;x.fillStyle=r*.3+g*.59+b*.11>150?'#000':'#fff';x.textAlign='center';x.textBaseline='middle';x.fillText(p.n,cv.width/2,cv.height/2+k*.5);
+    map.addImage(id,x.getImageData(0,0,cv.width,cv.height),{pixelRatio:k});
+  }
+  return id;
+}
+let lastMap=null,job=0;
+async function draw(){
+  const me=++job,v=V[S.v],G=GROUND[S.ground];
+  document.documentElement.dataset.ground=S.ground;
+  $('name').textContent=v.name;$('blurb').textContent=v.blurb;controls();key();
+  const file=`${S.map}-${S.v}-${S.v==='today'?'plain':S.boost}.json`;
+  let d,roads=null;
+  try{[d,roads]=await Promise.all([load(file),S.map==='grt'?load('roads.json'):null])}
+  catch(e){$('msg').textContent='The map data did not load ('+e.message+').';return}
+  if(me!==job)return;
+  $('msg').textContent='';
+  for(const l of map.getStyle().layers)if(l.id!=='bg')map.removeLayer(l.id);
+  for(const s of Object.keys(map.getStyle().sources))map.removeSource(s);
+  map.setPaintProperty('bg','background-color',G.bg);
+  const ref=d.ref;
+  // Decided width rule (issue 9): shrink with the map below the Reference Zoom, hold above it.
+  const W=e=>['interpolate',['exponential',2],['zoom'],ref-4,['*',e,1/16],ref,e];
+  if(roads){map.addSource('roads',{type:'geojson',data:roads});
+    for(const [k,z,w] of [['Minor',13,.8],['Major',10,1.6],['Highway',7,3]])map.addLayer({id:'road'+k,type:'line',source:'roads',minzoom:z,filter:['==',['get','k'],k],paint:{'line-color':G.road,'line-width':['interpolate',['linear'],['zoom'],10,w*.5,15,w*2]}})}
+  const fs=d.features.map(f=>{const p=f.properties;return p.k==='line'?{...f,properties:{...p,col:colour(p)[1],icon:pill(p)}}:f});
+  map.addSource('t',{type:'geojson',data:{type:'FeatureCollection',features:fs},tolerance:.1});
+  const w=['get','w'];
+  const line=(id,filter,width,color,extra={},cap='round')=>map.addLayer({id,type:'line',source:'t',filter:['all',['==',['get','k'],'line'],...filter],layout:{'line-cap':cap,'line-join':'round'},paint:{'line-color':color,'line-width':W(width),...extra}});
+  for(const lv of [...LV].reverse()){
+    const is=['==',['get','lv'],lv],dash=v.dash[lv];
+    if(v.cased&&lv==='frequent'){line('case',[is],w,G.case);line('l-'+lv,[is],['-',w,2],['get','col'])}
+    else line('l-'+lv,[is],w,['get','col'],dash?{'line-dasharray':dash}:{},dash?'butt':'round');
+    if(v.hollow&&lv==='peak_only')line('hollow',[is],['*',w,.45],G.bg);
+  }
+  if(S.x!=='none'&&S.v!=='today')line('x',[['==',['get','x'],1]],['max',1,['*',w,.28]],G.bg,S.x==='stitch'?{'line-dasharray':[5,4]}:{},'butt');
+  map.addLayer({id:'st',type:'fill',source:'t',filter:['==',['get','k'],'station'],minzoom:ref-2.5,paint:{'fill-color':S.ground==='dark'?'#0f172a':'#fff'}});
+  map.addLayer({id:'sto',type:'line',source:'t',filter:['==',['get','k'],'station'],minzoom:ref-2.5,paint:{'line-color':S.ground==='dark'?'#e2e8f0':'#1e293b','line-width':W(2)}});
+  map.addLayer({id:'sh',type:'symbol',source:'t',filter:['==',['get','k'],'line'],minzoom:ref-2.2,layout:{'symbol-placement':'line','symbol-spacing':260,'icon-image':['get','icon'],'icon-rotation-alignment':'viewport','icon-padding':6,'symbol-sort-key':['match',['get','lv'],'frequent',0,'all_day',1,2]}});
+  if(lastMap!==S.map){lastMap=S.map;const h=HOME[S.map];map.setMinZoom(0);map.jumpTo(h);map.setMinZoom(h.min)}
+}
+function key(){
+  const v=V[S.v],G=GROUND[S.ground],base=S.map==='grt'?'#666666':'#00853e';
+  $('key').innerHTML=LV.map((lv,i)=>{
+    const p={c:base,lv},[,c]=colour(p),w=v.w[i],L=(x,s,d='')=>`<line x1="4" x2="80" y1="8" y2="8" stroke="${s}" stroke-width="${x}" ${d?`stroke-dasharray="${d.map(n=>n*w).join(' ')}"`:''}/>`;
+    let g=L(w,c,v.dash[lv]);
+    if(v.cased&&i===0)g=L(w,G.case)+L(w-2,c);
+    if(v.hollow&&i===2)g+=L(w*.45,G.bg);
+    return `<div><svg viewBox="0 0 84 16" aria-hidden="true">${g}</svg><span>${LABEL[lv]}, ${w} px</span></div>`}).join('');
+}
+function controls(){
+  $('opts').innerHTML=OPTS.map(([k,t,o])=>`<fieldset><legend>${t}</legend><div class="seg">${o.map(([v,n])=>`<button data-k="${k}" data-v="${v}" id="o-${k}-${v}" aria-pressed="${S[k]===v}">${n}</button>`).join('')}</div></fieldset>`).join('');
+}
+$('opts').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;S[b.dataset.k]=b.dataset.v;const id=b.id;draw();$(id)?.focus()});
+const go=n=>{S.v=ORDER[(ORDER.indexOf(S.v)+n+ORDER.length)%ORDER.length];history.replaceState(null,'','#'+S.v);draw()};
+$('prev').onclick=()=>go(-1);$('next').onclick=()=>go(1);
+addEventListener('keydown',e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();e.stopPropagation();go(e.key==='ArrowLeft'?-1:1)}},true);
+addEventListener('hashchange',()=>{const h=location.hash.slice(1);if(ORDER.includes(h)&&h!==S.v){S.v=h;draw()}});
+controls();key();$('name').textContent=V[S.v].name;$('blurb').textContent=V[S.v].blurb;
+map.on('load',draw);
+}</script></body></html>
