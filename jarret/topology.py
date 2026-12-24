@@ -1466,6 +1466,10 @@ _RAIL_HEADING_LOOKBACK_M = 200.0
 # Distance (metres) back from a portal over which its street approach heading is measured;
 # long enough to ignore the small kinks that map matching leaves at a portal.
 _PORTAL_HEADING_LOOKBACK_M = 30.0
+# Longest trip (metres) a route may make out of a terminal and back before the streets it
+# uses count as separate from the terminal. The link between two driveways at Conestoga
+# Station is about 85 m.
+_TERMINAL_EXCURSION_MAX_LENGTH_M = 150.0
 
 
 def _turn_angle(d_in, d_out) -> float:
@@ -1672,6 +1676,34 @@ def collapseSingleEntranceTerminals(
     )
 
 
+def _absorb_path_excursions(U, paths, zone, max_length):
+    """Return *zone* grown by the short trips that paths make out of it and back.
+
+    Buses often leave a terminal by one driveway and re-enter by another a few metres
+    along. If that link stays outside the zone, both driveways become portals, and every
+    route on it is drawn leaving the platform and doubling straight back.
+    """
+    zone = set(zone)
+    changed = True
+    while changed:
+        changed = False
+        for path in paths:
+            outside: list[int] | None = None  # nodes since the path last left the zone
+            length = 0.0
+            for u, v, _ in path:
+                if u in zone:
+                    outside, length = [], 0.0
+                if outside is None:
+                    continue
+                length += U[u][v]["length"]
+                if v not in zone:
+                    outside.append(v)
+                elif outside and length <= max_length:
+                    zone.update(outside)
+                    changed = True
+    return zone
+
+
 def collapseMultiPortalTerminals(
     G,
     paths,
@@ -1686,6 +1718,7 @@ def collapseMultiPortalTerminals(
     spurRadius=60.0,
     platformHalfLength=100.0,
     closePortalDist=55.0,
+    maxExcursionLength=_TERMINAL_EXCURSION_MAX_LENGTH_M,
     *,
     lineage: EdgeLineage | None = None,
 ):
@@ -1843,6 +1876,10 @@ def collapseMultiPortalTerminals(
                         for nbr in U.neighbors(n)
                     ):
                         zone.update(best_path[1])
+
+        zone = _absorb_path_excursions(
+            U, paths.values(), zone, maxExcursionLength
+        )
 
         for zcomp in list(nx.connected_components(U.subgraph(zone))):
             if zcomp & collapsed_nodes or not (zcomp <= set(G.nodes)):

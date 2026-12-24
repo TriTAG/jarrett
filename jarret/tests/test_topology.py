@@ -238,6 +238,55 @@ def test_edge_lineage_tracks_multi_portal_terminal_collapse():
     assert cpaths["e1"][-1] == (e_node, m_node, 0)
 
 
+def test_multi_portal_terminal_absorbs_link_between_its_driveways():
+    """A bus that leaves by one driveway and re-enters by another stays in the terminal."""
+    g = nx.MultiDiGraph()
+    link = 20
+    coords = {
+        100: (-300.0, 0.0),
+        101: (0.0, 300.0),
+        102: (-100.0, -300.0),
+        103: (300.0, 130.0),
+        1: (-90.0, 0.0),
+        2: (-10.0, 80.0),
+        3: (-60.0, -80.0),
+        4: (100.0, -15.0),
+        10: (-25.0, 10.0),
+        11: (25.0, 10.0),
+        12: (0.0, -30.0),
+        link: (60.0, 130.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [
+        (100, 1), (101, 2), (102, 3), (103, link),
+        (1, 2), (2, 4), (4, 12), (12, 3), (3, 1),
+        (1, 10), (10, 11), (11, 4), (10, 12),
+        (4, link), (link, 2),
+    ]:
+        _add_bi_edge(g, coords, u, v)
+
+    paths = {
+        "w1": [(100, 1, 0), (1, 10, 0)],
+        "s1": [(102, 3, 0), (3, 12, 0)],
+        "e1": [(103, link, 0), (link, 4, 0), (4, 11, 0)],
+        "e2": [(103, link, 0), (link, 2, 0), (2, 1, 0), (1, 10, 0)],
+        "n1": [(11, 4, 0), (4, link, 0), (link, 2, 0), (2, 101, 0)],
+    }
+    # The link node is just out of reach of the bays, so only the paths tie it to the hub.
+    cg, cpaths = collapseMultiPortalTerminals(
+        g, paths, minRoutes=4, localRadius=200.0, maxExcursionLength=240.0
+    )
+
+    assert 4 not in cg  # an inner driveway, not a separate way in
+    assert set(cg.nodes) - set(coords), "the terminal was not collapsed"
+    for path in cpaths.values():
+        nodes = [path[0][0], *(v for _, v, _ in path)]
+        assert len(nodes) == len(set(nodes)), f"path doubles back: {nodes}"
+    # Both ways in from the east share one street into the platform.
+    assert cpaths["e1"] == cpaths["e2"]
+
+
 def test_edge_lineage_tracks_consecutive_roundabout_collapses():
     g = nx.MultiDiGraph()
     coords = {

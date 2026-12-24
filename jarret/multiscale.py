@@ -30,7 +30,7 @@ from .topology import (
     normalize_topology,
 )
 
-TOPOLOGY_CACHE_VERSION = 4
+TOPOLOGY_CACHE_VERSION = 5
 _BAND_SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _HASH_LEN = 16
 # Coordinate/parameter rounding precision for stable SHA-256 cache keys.
