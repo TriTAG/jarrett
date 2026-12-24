@@ -550,6 +550,10 @@ def main(
             )
         return base_catalog_cache[cat_key]
 
+    # Stations are ranked by the routes of the whole map, so that a bus terminal keeps
+    # its importance in bands that only draw rail.
+    map_routes = frozenset().union(*(route_groups.members(b.routes) for b in cfg.bands))
+
     # Station Thinning always nests outward (finest -> coarsest) even under
     # the experimental coarse_to_fine ordering cascade.
     survivors_by_band: dict[str, tuple[str, ...] | None] = {}
@@ -583,6 +587,7 @@ def main(
                 manual_station_override=manual_b,
                 route_weights=rb_b.stations.route_weights,
                 schedule=schedule,
+                map_routes=map_routes,
             )
             outward_prev = tuple(st.name for st in prepared_b.stations)
 
@@ -637,6 +642,7 @@ def main(
             prev_band_survivors=band_prev,
             manual_station_override=manual_override,
             route_weights=resolved_band.stations.route_weights,
+            map_routes=map_routes,
         )
         M.record_fine_orders(prior_fine_orders)
         if cascade_direction != "coarse_to_fine":
