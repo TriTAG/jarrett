@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Collection, Mapping, Sequence
-from itertools import combinations
+from itertools import combinations, groupby
 
 import networkx as nx
 import numpy as np
@@ -15,6 +15,13 @@ from shapely.strtree import STRtree
 from .util import getDirection
 
 CanonicalEdge = tuple[int, int, int]
+
+# Two traces of the same street section in one GTFS shape reuse the feed's own street geometry,
+# so they agree far more closely than this (metres); separate streets never do.
+_REPLAY_MATCH_TOL_M = 1.0
+# A replay jumps straight back over the section it repeats, so the jump is nearly as long as the
+# section. The straight closing side of a loop driven twice is a smaller share of its lap.
+_REPLAY_MIN_JUMP_RATIO = 0.6
 
 
 def canonical_edge(u: int, v: int, key: int = 0) -> CanonicalEdge:
@@ -141,6 +148,46 @@ def _build_undirected_road_graph(G, *, with_geometry: bool = False) -> nx.Graph:
             if not U.has_edge(u, v) or length < U[u][v]["length"]:
                 U.add_edge(u, v, length=length)
     return U
+
+
+def _find_replayed_section(coords) -> tuple[int, int] | None:
+    """Return ``(j, k)`` where ``coords[j:k + 1]`` retraces the section just before it, if any."""
+
+    visits: dict[tuple[float, ...], list[int]] = {}
+    for n, c in enumerate(coords):
+        visits.setdefault(c, []).append(n)
+
+    for j in range(2, len(coords) - 1):
+        section_end, restart = coords[j - 1], coords[j]
+        i = max((n for n in visits[restart] if n < j - 1), default=None)
+        k = min((n for n in visits[section_end] if n > j), default=None)
+        if i is None or k is None:
+            continue
+        section = LineString(coords[i:j])
+        if math.dist(section_end, restart) < _REPLAY_MIN_JUMP_RATIO * section.length:
+            continue
+        if section.hausdorff_distance(LineString(coords[j : k + 1])) <= _REPLAY_MATCH_TOL_M:
+            return j, k
+    return None
+
+
+def removeReplayedSections(linestrings):
+    """Drop street sections that a GTFS shape traces twice in a row.
+
+    GTFS exporters occasionally emit one inter-stop section twice: the shape reaches the end of
+    the section, jumps straight back to its start, and follows it again. The jump is not a street,
+    and drawing it splits the route in two. Keep the first trace and continue from its end.
+    """
+    cleaned = {}
+    for sid, ls in linestrings.items():
+        coords = [c for c, _ in groupby(ls.coords)]
+        found = False
+        while (replay := _find_replayed_section(coords)) is not None:
+            j, k = replay
+            del coords[j : k + 1]
+            found = True
+        cleaned[sid] = LineString(coords) if found else ls
+    return cleaned
 
 
 def pruneShapeEndDefects(

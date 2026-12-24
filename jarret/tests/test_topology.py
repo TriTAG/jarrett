@@ -21,6 +21,7 @@ from ..topology import (
     directed_orientation,
     mergeColinearPassthroughs,
     normalize_topology,
+    removeReplayedSections,
     trimThroughRouteSpurs,
     unpinchParallelCorridorBridges,
 )
@@ -787,3 +788,34 @@ def test_trim_through_route_spurs_keeps_real_route_ends():
     }
     ng, npaths = trimThroughRouteSpurs(g, paths, schedule, maxLength=320.0)
     assert 2 in ng and npaths == paths
+
+
+def test_remove_replayed_section_drops_the_jump_back():
+    # GRT route 19: the shape follows Albert from Weber to Longwood, jumps back to Weber,
+    # and follows the same block again (the first trace has an extra vertex at the stop).
+    before = [(-268.0, 141.0), (24.0, 90.0)]
+    after = [(-217.0, -165.0), (-251.0, -211.0)]
+    weber, longwood = (72.0, 76.0), (-108.0, -84.0)
+    bend = [(53.0, 38.0), (21.0, 1.0), (-4.0, -18.0)]
+    stop = (62.5, 57.0)
+    first_trace = [weber, stop, stop, *bend, longwood]
+    shape = LineString([*before, *first_trace, weber, *bend, longwood, *after])
+
+    cleaned = removeReplayedSections({"190041": shape})["190041"]
+
+    assert list(cleaned.coords) == [*before, weber, stop, *bend, longwood, *after]
+
+
+def test_remove_replayed_section_keeps_real_repeats():
+    loop = [(0.0, 0.0), (200.0, 0.0), (200.0, 200.0), (0.0, 200.0)]
+    shapes = {
+        "loop_driven_twice": LineString([(-300.0, 0.0), *loop, *loop, (-300.0, 200.0)]),
+        "out_and_back": LineString([(0.0, 0.0), (100.0, 5.0), (200.0, 0.0), (100.0, 5.0), (0.0, 0.0)]),
+        "loop_then_same_street": LineString([*loop, (0.0, 0.0), (200.0, 0.0), (400.0, 0.0)]),
+    }
+
+    cleaned = removeReplayedSections(shapes)
+
+    assert {sid: list(ls.coords) for sid, ls in cleaned.items()} == {
+        sid: list(ls.coords) for sid, ls in shapes.items()
+    }
