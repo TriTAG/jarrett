@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 
 import gtfs_kit as gk
 import networkx as nx
@@ -2286,3 +2287,110 @@ def test_station_scene_tip_snap_penetration_scales_with_slot_width():
     assert p2[0] == pytest.approx(2.0 * p1[0], abs=1e-6)
     assert p2[1] == pytest.approx(2.0 * p1[1], abs=1e-6)
 
+
+
+def _is_straight_pill(poly, cap_radius: float) -> bool:
+    """A straight pill's area is fully determined by its cap radius and long side."""
+    a, b, c = poly.minimum_rotated_rectangle.exterior.coords[:3]
+    short_side, long_side = sorted((math.dist(a, b), math.dist(b, c)))
+    expected = math.pi * cap_radius**2 + 2.0 * cap_radius * (long_side - 2.0 * cap_radius)
+    return (
+        short_side == pytest.approx(2.0 * cap_radius, rel=0.02)
+        and poly.area == pytest.approx(expected, rel=0.02)
+    )
+
+
+def test_station_interline_hub_with_third_arm_centers_pill_between_handoff_routes():
+    """A bus arm joining a 301/302 handoff must not push the pill off the hub or stretch it.
+
+    Geometry follows Fairway Station in the GRT city band, relative to its GTFS location:
+    301 arrives from the west, 206 and 302 from the east, and 7 comes down from the north.
+    """
+    x0, y0 = 545134.8, 4807871.0
+    slot = 55.5
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=slot / 4.0, min_radius=40.0)
+    e_east, e_west, e_north, e_mall = (1, 2, 0), (2, 3, 0), (4, 2, 0), (4, 5, 0)
+    east, west, north = (2, e_east), (2, e_west), (2, e_north)
+    turn_a, turn_b = (4, e_north), (4, e_mall)
+
+    g = nx.Graph()
+    for node, order in (
+        ((1, e_east), []),
+        (east, [north, west]),
+        (west, [east, north]),
+        ((3, e_west), []),
+        (north, [west, east]),
+        (turn_a, [turn_b]),
+        (turn_b, [turn_a]),
+        ((5, e_mall), []),
+    ):
+        g.add_node(node, order=order, trim=0.0)
+    for a, b, coords, offsets in (
+        ((1, e_east), east, [(604, -50), (204, -50), (58, -43)], {"206": -slot / 2, "302": slot / 2}),
+        (west, (3, e_west), [(-50, -36), (-550, -151)], {"301": 0.0}),
+        (turn_a, north, [(77, 203), (-28, -49)], {"7": 0.0}),
+        (turn_b, (5, e_mall), [(54, 256), (-252, 372)], {"7": 0.0}),
+    ):
+        g.add_edge(
+            a, b, junction=False,
+            geom=LineString([(x0 + x, y0 + y) for x, y in coords]),
+            sequence=list(offsets), offsets=offsets, width=slot * len(offsets),
+            routes={r: [("t", 1)] for r in offsets},
+        )
+    g.add_edge(turn_a, turn_b, junction=True, routes={"7": [("t", 1)]}, interlines={})
+    g.add_edge(
+        east, west, junction=True, routes={},
+        interlines={((east, "302"), (west, "301")): [("il", 1)]},
+    )
+    g.add_edge(east, north, junction=True, routes={}, interlines={})
+    g.add_edge(west, north, junction=True, routes={}, interlines={})
+
+    catalog = _make_direct_bus_station_catalog(
+        x0, y0, [("s_bus", "Harbour Station GO Bus", x0 + 60.0, y0)],
+        station_routes=["301", "302"],
+        trip_stops={"301": ["s_rail"], "302": ["s_rail"], "206": ["s_bus"], "7": ["s_bus"]},
+    )
+    scene = build_scene(g, cfg, _UTM17, station_catalog=catalog, stations=StationsConfig())
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    assert set(st.routes) == {"206", "301", "302", "7"}
+    assert _is_straight_pill(st.polygon, (cfg.thickness / 2.0 + cfg.spacing) * cfg.pixel_size)
+    # Centred between the ends of 301 (x = -50) and 206/302 (x = 58).
+    assert st.polygon.centroid.x - x0 == pytest.approx(4.0, abs=slot / 4)
+    # Route 7 comes down to the pill; the pill does not reach up to 7's turn at y = 203.
+    assert st.polygon.bounds[3] - y0 < 100.0
+    # 301 is the only route showing west of the pill and 302 never pokes out on that side.
+    pill_west = st.polygon.bounds[0]
+    assert all(ls.bounds[0] > pill_west for ls in _scene_route_lines(scene, "302"))
+    for route in ("206", "301", "302", "7"):
+        assert min(ls.distance(st.polygon) for ls in _scene_route_lines(scene, route)) == 0.0
+
+
+def test_pill_reaching_off_axis_bus_corridor_stays_straight():
+    """Bridging to a bus corridor off the pill's cross-section must not bend the marker."""
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=3.5)
+    g = nx.Graph()
+    for u, v, coords, offs, width in (
+        (0, 1, [(540000.0, 4810000.0), (540400.0, 4810000.0)], {"302": -7.0, "51": 7.0}, 28.0),
+        (2, 3, [(540230.0, 4809960.0), (540400.0, 4809790.0)], {"67": 0.0}, 14.0),
+    ):
+        e = (u, v, 0)
+        g.add_node((u, e), order=[])
+        g.add_node((v, e), order=[])
+        g.add_edge(
+            (u, e), (v, e), junction=False, geom=LineString(coords),
+            sequence=list(offs), offsets=offs, width=width,
+        )
+    catalog = _make_direct_bus_station_catalog(
+        540200.0, 4810000.0,
+        [("s_bus", "Harbour Station GO Bus", 540200.0, 4809960.0)],
+        station_routes=["302"],
+        trip_stops={"302": ["s_rail"], "51": ["s_bus"], "67": ["s_bus"]},
+    )
+    scene = build_scene(g, cfg, _UTM17, station_catalog=catalog, stations=StationsConfig())
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    assert set(st.routes) == {"302", "51", "67"}
+    assert _is_straight_pill(st.polygon, (cfg.thickness / 2.0 + cfg.spacing) * cfg.pixel_size)
+    for route in ("302", "51", "67"):
+        assert min(ls.distance(st.polygon) for ls in _scene_route_lines(scene, route)) == 0.0

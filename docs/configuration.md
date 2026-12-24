@@ -164,7 +164,7 @@ Controls **Station Catalog** discovery, marker shapes, stop-name normalization, 
 | `connecting_bus_suffix_pattern` | `str` | `'\s*(?:\(\s*bus\s*\)\|[-–]?\s*(?:GO(?:/UP)?(?:\s+Bus(?:\s+Terminal)?)?\|Bus\s+Terminal\|Terminal(?:\s+\d+)?\|Bus\|GO(?:/UP)?))\s*$'` | Case-insensitive regex stripped when matching nearby connecting bus/terminal stops (within fixed 250 m). |
 | `min_spacing` | `float` (optional) | omitted (`None`) | Along-route minimum spacing in **px at Reference Zoom** enabling nested-outward **Station Thinning** (must be positive). |
 | `priority` | `list[str]` | `[]` | Station names treated as hubs (never dropped by **Station Thinning** and eligible for `labels = "priority"`). |
-| `route_weights` | `dict[str, float]` | `{}` | Table `[stations.route_weights]` mapping **Route Group** names to non-negative interchange weights used when ranking competing stations (highest matching group wins; default weight `1.0`). |
+| `route_weights` | `dict[str, float]` | `{}` | Table `[stations.route_weights]` mapping **Route Group** names to non-negative interchange weights used when ranking competing stations (highest matching group wins; default weight `1.0`). Routes drawn in any **Zoom Band** count in every band. |
 
 ---
 

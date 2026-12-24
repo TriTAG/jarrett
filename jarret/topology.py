@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
+from itertools import combinations
 
 import networkx as nx
 import numpy as np
@@ -1433,6 +1434,164 @@ def collapseTerminalStations(
     return G, cleaned_paths
 
 
+# Mated-platform proportions, tuned on Fairway Station: the platform covers this share
+# of the span between its extreme portals, but never less than the minimum half-length
+# (metres), and shifts this fraction of the way from the bays toward the approaches.
+_PLATFORM_SPAN_FRACTION = 0.8
+_PLATFORM_MIN_HALF_LENGTH_M = 40.0
+_PLATFORM_LATERAL_SHIFT_FRACTION = 0.25
+# Portals this close to the platform midpoint (as a fraction of its half-length) can join
+# either end of a rail-aligned platform.
+_PLATFORM_MID_BAND_FRACTION = 0.25
+# Distance (metres) back from the rail portal over which the rail corridor heading is measured.
+_RAIL_HEADING_LOOKBACK_M = 200.0
+# Distance (metres) back from a portal over which its street approach heading is measured;
+# long enough to ignore the small kinks that map matching leaves at a portal.
+_PORTAL_HEADING_LOOKBACK_M = 30.0
+
+
+def _turn_angle(d_in, d_out) -> float:
+    """Return the unsigned angle (radians) turned between two headings."""
+    cross = d_in[0] * d_out[1] - d_in[1] * d_out[0]
+    return abs(math.atan2(cross, float(np.dot(d_in, d_out))))
+
+
+def _place_platform(portal_xy, center, axis, lateral, max_half_length):
+    """Return ``(midpoint, half_length)`` of a platform along unit vector *axis*.
+
+    The midpoint is centred between the extreme portals along *axis*, and moved off
+    the bay centroid *center* by a fraction of the signed *lateral* distance.
+    """
+    normal = np.array([-axis[1], axis[0]])
+    alongs = [float(np.dot(xy - center, axis)) for xy in portal_xy]
+    half_span = (max(alongs) - min(alongs)) / 2
+    half_length = min(
+        max_half_length,
+        max(_PLATFORM_MIN_HALF_LENGTH_M, _PLATFORM_SPAN_FRACTION * half_span),
+    )
+    midpoint = (
+        center
+        + (min(alongs) + max(alongs)) / 2 * axis
+        + _PLATFORM_LATERAL_SHIFT_FRACTION * lateral * normal
+    )
+    return midpoint, half_length
+
+
+def _portal_approach_headings(G, portal_edges):
+    """Return ``{portal: [(unit heading into the zone, route count), ...]}``."""
+    headings: dict[int, list[tuple[np.ndarray, int]]] = {}
+    for (portal, outer, key), routes in sorted(portal_edges.items()):
+        if G.has_edge(outer, portal, key):
+            coords = G[outer][portal][key]["geom"].coords
+        else:
+            coords = list(reversed(G[portal][outer][key]["geom"].coords))
+        geom = LineString(coords)
+        back = geom.interpolate(max(0.0, geom.length - _PORTAL_HEADING_LOOKBACK_M))
+        heading = np.array(geom.coords[-1]) - np.array([back.x, back.y])
+        norm = float(np.linalg.norm(heading))
+        if norm > _AXIS_NORM_EPS:
+            headings.setdefault(portal, []).append((heading / norm, len(routes)))
+    return headings
+
+
+def _rail_aligned_platform(
+    G, U, zone, portal_xy, portal_routes, p_rail, center, max_half_length
+):
+    """Return ``(axis, midpoint, half_length, east, west)`` along the incoming rail corridor.
+
+    The east end faces the portal with the most routes. Portals beside the midpoint go to
+    whichever end has fewer routes.
+    """
+    p_major = max(
+        portal_xy,
+        key=lambda p: (len(portal_routes[p]), math.dist(portal_xy[p], center)),
+    )
+    to_major = portal_xy[p_major] - center
+    major_dist = float(np.linalg.norm(to_major))
+    if major_dist < _AXIS_NORM_EPS:
+        return None
+    axis = to_major / major_dist
+    ext = next((nb for nb in U.neighbors(p_rail) if nb not in zone), None)
+    if ext is not None and G.has_edge(ext, p_rail):
+        geom = G[ext][p_rail][next(iter(G[ext][p_rail]))]["geom"]
+        back = geom.interpolate(max(0.0, geom.length - _RAIL_HEADING_LOOKBACK_M))
+        end = geom.interpolate(geom.length)
+        rail = np.array([end.x - back.x, end.y - back.y])
+        rail_len = float(np.linalg.norm(rail))
+        if rail_len > _AXIS_NORM_EPS:
+            axis = rail / rail_len
+            if float(np.dot(axis, to_major)) < 0:
+                axis = -axis
+    normal = np.array([-axis[1], axis[0]])
+    midpoint, half_length = _place_platform(
+        portal_xy.values(), center, axis, float(np.dot(to_major, normal)), max_half_length
+    )
+
+    east, west, beside = [], [], []
+    for p, xy in portal_xy.items():
+        along = float(np.dot(xy - midpoint, axis))
+        across = float(np.dot(xy - midpoint, normal))
+        if abs(along) <= _PLATFORM_MID_BAND_FRACTION * half_length or abs(across) > abs(along):
+            beside.append(p)
+        else:
+            (east if along > 0 else west).append(p)
+    for p in beside:
+        east_count = sum(len(portal_routes[q]) for q in east)
+        west_count = sum(len(portal_routes[q]) for q in west)
+        (east if east_count < west_count else west).append(p)
+    return axis, midpoint, half_length, east, west
+
+
+def _least_turning_platform(
+    portal_xy: Mapping[int, np.ndarray],
+    headings: Mapping[int, Sequence[tuple[np.ndarray, int]]],
+    thru_pairs: Collection[tuple[int, int]],
+    center: np.ndarray,
+    max_half_length: float,
+):
+    """Return ``(axis, midpoint, half_length, east, west)`` for the straightest platform.
+
+    Tries every split of the portals into two ends, aligning the platform with the line
+    between the centroids of the two groups. The winner has the smallest total turn,
+    summed over routes, from the street approach through the platform end to its
+    midpoint, so that no approach has to double back to reach its end. Splits that put
+    both portals of a through-running route on one end are skipped. Returns ``None``
+    when no split is usable.
+    """
+    first, *others = sorted(portal_xy)
+    best = None
+    for size in range(len(others)):
+        for mates in combinations(others, size):
+            west = [first, *mates]
+            east = [p for p in others if p not in mates]
+            if any((a in west) == (b in west) for a, b in thru_pairs):
+                continue
+            west_mid = np.mean([portal_xy[p] for p in west], axis=0)
+            axis = np.mean([portal_xy[p] for p in east], axis=0) - west_mid
+            norm = float(np.linalg.norm(axis))
+            if norm <= _AXIS_NORM_EPS:
+                continue
+            axis = axis / norm
+            lateral = float(np.dot(west_mid - center, (-axis[1], axis[0])))
+            midpoint, half_length = _place_platform(
+                portal_xy.values(), center, axis, lateral, max_half_length
+            )
+            total_turn = 0.0
+            for side, inward in ((west, axis), (east, -axis)):
+                end = midpoint - half_length * inward
+                for p in side:
+                    to_end = end - portal_xy[p]
+                    for heading, n_routes in headings.get(p, ()):
+                        total_turn += n_routes * (
+                            _turn_angle(heading, to_end) + _turn_angle(to_end, inward)
+                            if float(np.linalg.norm(to_end)) > _AXIS_NORM_EPS
+                            else _turn_angle(heading, inward)
+                        )
+            if best is None or total_turn < best[0] - _AXIS_NORM_EPS:
+                best = (total_turn, axis, midpoint, half_length, east, west)
+    return None if best is None else best[1:]
+
+
 def collapseClutterTerminalLoops(
     G,
     paths,
@@ -1492,7 +1651,9 @@ def collapseMultiPortalTerminals(
     dense crossing webs. When a compact multi-cycle terminal complex has at
     least *minRoutes* terminating routes, at least *minPortals* boundary portals,
     and zero through-running shapes, this replaces the interior with a three-node
-    parallel platform ``W -- M -- E`` aligned with the rail/major corridor axis.
+    parallel platform ``W -- M -- E``. The platform follows the incoming rail
+    corridor when there is one, and otherwise the axis that makes the approaching
+    routes turn least.
     Routes from opposite sides of the hub meet head-to-head at midpoint ``M``.
     """
     G = G.copy()
@@ -1661,6 +1822,7 @@ def collapseMultiPortalTerminals(
             # and exits on opposite ends of the mated platform (checked below).
             thru_pairs: list[tuple[int, int]] = []
             portal_routes: dict[int, set[str]] = {p: set() for p in portals}
+            portal_edges: dict[tuple[int, int, int], set[str]] = {}
             for sid, path in cleaned_paths.items():
                 if not path:
                     continue
@@ -1686,11 +1848,13 @@ def collapseMultiPortalTerminals(
                         else:
                             idx_t += 1
                 rset = shape_to_routes.get(sid, {sid})
-                for u, v, _ in path:
+                for u, v, k in path:
                     if u in zcomp and v not in zcomp and u in portal_routes:
                         portal_routes[u].update(rset)
+                        portal_edges.setdefault((u, v, k), set()).update(rset)
                     elif v in zcomp and u not in zcomp and v in portal_routes:
                         portal_routes[v].update(rset)
+                        portal_edges.setdefault((v, u, k), set()).update(rset)
 
             # Keep only portals actually used by matched routes.
             active_portals = [p for p in portals if portal_routes[p]]
@@ -1701,95 +1865,43 @@ def collapseMultiPortalTerminals(
             cx = sum(G.nodes[n]["x"] for n in z_terms) / len(z_terms)
             cy = sum(G.nodes[n]["y"] for n in z_terms) / len(z_terms)
 
-            p_major = max(
-                active_portals,
-                key=lambda p: (
-                    len(portal_routes[p]),
-                    math.hypot(G.nodes[p]["x"] - cx, G.nodes[p]["y"] - cy),
-                ),
-            )
-            mx_v = G.nodes[p_major]["x"] - cx
-            my_v = G.nodes[p_major]["y"] - cy
-            m_len = math.hypot(mx_v, my_v)
-            if m_len < 1e-6:
-                continue
-
-            # Determine platform axis: prefer incoming rail corridor tangent if present.
-            ux, uy = mx_v / m_len, my_v / m_len
+            center = np.array([cx, cy])
+            portal_xy = {
+                p: np.array([G.nodes[p]["x"], G.nodes[p]["y"]]) for p in active_portals
+            }
             rail_portals = [p for p in active_portals if portal_routes[p] & rail_routes]
             if rail_portals:
-                p_rail = rail_portals[0]
-                ext_nbrs = [nb for nb in U.neighbors(p_rail) if nb not in zcomp]
-                if ext_nbrs:
-                    ext = ext_nbrs[0]
-                    ek = next(iter(G[ext][p_rail])) if G.has_edge(ext, p_rail) else None
-                    if ek is not None:
-                        geom = G[ext][p_rail][ek]["geom"]
-                        p_back = geom.interpolate(max(0.0, geom.length - 200.0))
-                        p_end = geom.interpolate(geom.length)
-                        dx_r, dy_r = p_end.x - p_back.x, p_end.y - p_back.y
-                        r_len = math.hypot(dx_r, dy_r)
-                        if r_len > 1e-6:
-                            ux, uy = dx_r / r_len, dy_r / r_len
-                            if ux * mx_v + uy * my_v < 0:
-                                ux, uy = -ux, -uy
-
-            nx_v, ny_v = -uy, ux
-            # Center M longitudinally between the extreme portals along (ux, uy),
-            # and shift slightly toward p_major's lateral side (inline fit).
-            alongs = [
-                (G.nodes[p]["x"] - cx) * ux + (G.nodes[p]["y"] - cy) * uy
-                for p in active_portals
-            ]
-            mid_along = 0.5 * (min(alongs) + max(alongs))
-            half_span = 0.5 * (max(alongs) - min(alongs))
-            half_len = min(platformHalfLength, max(40.0, 0.8 * half_span))
-            major_perp = mx_v * nx_v + my_v * ny_v
-            lat_shift = 0.25 * major_perp
-            m_x = cx + mid_along * ux + lat_shift * nx_v
-            m_y = cy + mid_along * uy + lat_shift * ny_v
-            w_x = m_x - half_len * ux
-            w_y = m_y - half_len * uy
-            e_x = m_x + half_len * ux
-            e_y = m_y + half_len * uy
-
-            mid_band = 0.25 * half_len
-            east_portals = []
-            west_portals = []
-            mid_portals = []
-            for p in active_portals:
-                dx_p = G.nodes[p]["x"] - m_x
-                dy_p = G.nodes[p]["y"] - m_y
-                proj = dx_p * ux + dy_p * uy
-                perp = dx_p * nx_v + dy_p * ny_v
-                if abs(proj) <= mid_band or abs(perp) > abs(proj):
-                    mid_portals.append(p)
-                elif proj > 0:
-                    east_portals.append(p)
-                else:
-                    west_portals.append(p)
-            # Assign near-midline portals (e.g. due north/south of M) to balance route counts.
-            for p in mid_portals:
-                e_cnt = sum(len(portal_routes[q]) for q in east_portals)
-                w_cnt = sum(len(portal_routes[q]) for q in west_portals)
-                if e_cnt < w_cnt:
-                    east_portals.append(p)
-                else:
-                    west_portals.append(p)
+                layout = _rail_aligned_platform(
+                    G,
+                    U,
+                    zcomp,
+                    portal_xy,
+                    portal_routes,
+                    rail_portals[0],
+                    center,
+                    platformHalfLength,
+                )
+            else:
+                layout = _least_turning_platform(
+                    portal_xy,
+                    _portal_approach_headings(G, portal_edges),
+                    thru_pairs,
+                    center,
+                    platformHalfLength,
+                )
+            if layout is None:
+                continue
+            axis, midpoint, half_len, east_portals, west_portals = layout
             if not east_portals or not west_portals:
                 continue
+            m_x, m_y = midpoint
+            w_x, w_y = midpoint - half_len * axis
+            e_x, e_y = midpoint + half_len * axis
 
             # Reject hubs where any through-running shape enters and exits on the
             # same end of the platform (which would create a U-turn at M).
             east_set = set(east_portals)
-            west_set = set(west_portals)
-            if any(
-                not (
-                    (s_p in west_set and e_p in east_set)
-                    or (s_p in east_set and e_p in west_set)
-                )
-                for s_p, e_p in thru_pairs
-            ):
+            if any((s_p in east_set) == (e_p in east_set) for s_p, e_p in thru_pairs):
                 continue
 
             collapsed_nodes.update(zcomp)
