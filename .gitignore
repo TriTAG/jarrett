@@ -10,6 +10,9 @@ build/
 crossings.lp
 *.pickle
 .gtfs_cache/
+.topology_cache/
+*.pmtiles
+*.overlay.json
 .env
 .env.*
 !.env.example
