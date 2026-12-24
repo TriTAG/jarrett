@@ -125,7 +125,7 @@ You can invoke the generator as `jarrett` or `python -m jarret.jarrett`.
 2. Set `[inputs].feeds` to your agency's GTFS URL(s) or local zip path(s), and update `[output].pmtiles`, `[output].geojson`, and `[cache].topology_dir`.
 3. Define named `[route_groups.<name>]` sets, contiguous `[[bands]]` (in 512 px MapLibre zoom numbering), `[stations]`, and `[[style.route_rules]]` for your agency's routes and Route Groups.
 4. Run `jarrett --config my_agency.toml`, then open the result with `python3 viewer/server.py --config my_agency.toml --open`.
-5. Iterate on `[stations]`, `[style]`, and band overrides while reusing cached `.topology_cache/` artifacts; pass `--recompute-bands` or `--full-run` after changing `[topology]`, feeds, or roads.
+5. Iterate on `[stations]`, `[style]`, and band overrides while reusing cached `.topology_cache/` artifacts; changes to `[topology]`, feeds, or roads rebuild the affected artifacts automatically. Pass `--refresh` to re-download remote feeds.
 
 ---
 

@@ -7,8 +7,13 @@ on:
     branches: [main]
 
 jobs:
-  test:
+  checks:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.11 resolves to PuLP 3.x; PuLP 4 needs Python 3.12+.
+        python-version: ["3.11", "3.13"]
 
     steps:
       - uses: actions/checkout@v4
@@ -16,7 +21,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
           cache: pip
 
       - name: Install dependencies
@@ -30,3 +35,13 @@ jobs:
 
       - name: Run tests
         run: pytest -v
+
+  # Temporary: the ruleset on `main` still requires a check named `test`.
+  # Remove once it requires `checks (3.11)` and `checks (3.13)` instead.
+  test:
+    runs-on: ubuntu-latest
+    needs: checks
+    if: always()
+    steps:
+      - name: Require every matrix run to pass
+        run: test "${{ needs.checks.result }}" = "success"
