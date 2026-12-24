@@ -56,6 +56,12 @@ STATION_SEARCH_RADIUS_FLOOR_SLOTS = 8.5
 # Station search reach in Route Slots and ground-metre floor for urban bands.
 STATION_SEARCH_DIST_SLOTS = 6.5
 STATION_SEARCH_DIST_FLOOR_M = 150.0
+# Extra length allowed when turning a pill off its cross-section to reach one more connection.
+STATION_TURN_EXTRA_SLOTS = 1.0
+# Share of the cap radius within which a turned pill must pass each route, so none just grazes it.
+STATION_TURN_REACH_FRAC = 0.5
+# Spacing between the endpoints tried when turning a pill.
+STATION_TURN_SAMPLE_SLOTS = 0.25
 # Arc-length tolerance (metres) for treating a projected stop as sitting at a corridor's end.
 CORRIDOR_END_EPS_M = 1e-3
 # Reach from a corridor end to a Junction Curve that may anchor a junction-centered station.
@@ -156,6 +162,16 @@ def _closer_junction_curve(junctions, sroutes, cpt, centre_geom, end_idx, slot_w
     return None if best is None else best[1]
 
 
+def _has_station_interline(graph, node, nb, sroutes) -> bool:
+    """Return True if two different station routes hand off to each other between *node* and *nb*."""
+    if (node, nb) not in graph.edges:
+        return False
+    return any(
+        r1 != r2 and r1 in sroutes and r2 in sroutes
+        for (_, r1), (_, r2) in graph.edges[node, nb].get("interlines", {})
+    )
+
+
 def _find_head_to_head_hub(
     graph,
     fe_anchor,
@@ -179,37 +195,45 @@ def _find_head_to_head_hub(
         if dist_to_end > max_dist:
             continue
         nbrs = graph.nodes[node].get("order", ())
-        if len(nbrs) != 1:
-            continue
-        nb = nbrs[0]
-        fe_opp = fullEdge(nb)
-        if fe_opp == fe_anchor or fe_opp not in edge_centres:
-            continue
-        seq_b = graph.edges[fe_opp]["sequence"]
-        if not seq_b:
-            continue
-        term_a = set(seq_a) - continuing_routes_at_node(graph, node, seq_a)
-        term_b = set(seq_b) - continuing_routes_at_node(graph, nb, seq_b)
-        if not ((term_a & sroutes) or (term_b & sroutes) or (term_a and term_b)):
-            continue
+        for nb in nbrs:
+            fe_opp = fullEdge(nb)
+            if fe_opp == fe_anchor or fe_opp not in edge_centres:
+                continue
+            handoff = _has_station_interline(graph, node, nb, sroutes)
+            # A third arm makes the node an ordinary intersection, unless the station's
+            # own routes hand off to each other across it.
+            if len(nbrs) != 1 and not handoff:
+                continue
+            seq_b = graph.edges[fe_opp]["sequence"]
+            if not seq_b:
+                continue
+            term_a = set(seq_a) - continuing_routes_at_node(graph, node, seq_a)
+            term_b = set(seq_b) - continuing_routes_at_node(graph, nb, seq_b)
+            if not (
+                handoff
+                or (term_a & sroutes)
+                or (term_b & sroutes)
+                or (term_a and term_b)
+            ):
+                continue
 
-        cg_opp = edge_centres[fe_opp]
-        p_a = np.array(centre_geom.coords[0 if idx == 0 else -1], dtype=float)
-        p_b = np.array(cg_opp.coords[0 if nb == fe_opp[0] else -1], dtype=float)
-        gap = float(np.linalg.norm(p_b - p_a))
-        eff_max_gap = max_gap
-        if term_a and term_b and max_two_sided_gap is not None and cpt is not None:
-            mid_pt = Point(0.5 * (p_a + p_b))
-            if float(mid_pt.distance(cpt)) <= d_anchor_cpt + two_sided_tol:
-                eff_max_gap = max(eff_max_gap, max_two_sided_gap)
-        if gap > eff_max_gap:
-            continue
-        t_a = _tangent_at_dist(centre_geom, 0.0 if idx == 0 else centre_geom.length)
-        t_b = _tangent_at_dist(cg_opp, 0.0 if nb == fe_opp[0] else cg_opp.length)
-        if abs(float(np.dot(t_a, t_b))) < 0.85:
-            continue
-        if best is None or dist_to_end < best[0]:
-            best = (dist_to_end, node, nb, fe_opp)
+            cg_opp = edge_centres[fe_opp]
+            p_a = np.array(centre_geom.coords[0 if idx == 0 else -1], dtype=float)
+            p_b = np.array(cg_opp.coords[0 if nb == fe_opp[0] else -1], dtype=float)
+            gap = float(np.linalg.norm(p_b - p_a))
+            eff_max_gap = max_gap
+            if term_a and term_b and max_two_sided_gap is not None and cpt is not None:
+                mid_pt = Point(0.5 * (p_a + p_b))
+                if float(mid_pt.distance(cpt)) <= d_anchor_cpt + two_sided_tol:
+                    eff_max_gap = max(eff_max_gap, max_two_sided_gap)
+            if gap > eff_max_gap:
+                continue
+            t_a = _tangent_at_dist(centre_geom, 0.0 if idx == 0 else centre_geom.length)
+            t_b = _tangent_at_dist(cg_opp, 0.0 if nb == fe_opp[0] else cg_opp.length)
+            if abs(float(np.dot(t_a, t_b))) < 0.85:
+                continue
+            if best is None or dist_to_end < best[0]:
+                best = (dist_to_end, node, nb, fe_opp)
     return None if best is None else best[1:]
 
 
@@ -1651,6 +1675,78 @@ def _clip_station_dangling_overshoots(
                 del line_items[idx_rm]
 
 
+def _straight_station_spine(
+    p_start, p_end, far_pt, routes, line_items, cap_radius: float
+) -> LineString:
+    """Return a straight pill spine for a cross-section that also has to reach *far_pt*.
+
+    A spine bent through all three points would not draw as a pill. Of the cross-section
+    itself and the chords from either end to *far_pt*, take the one whose pill touches the
+    most *routes*, then the shortest.
+    """
+
+    def _score(spine):
+        touched = {
+            item.route
+            for item in line_items
+            if item.route in routes and item.geometry.distance(spine) <= cap_radius
+        }
+        return len(touched), -spine.length
+
+    chords = ((p_start, p_end), (p_start, far_pt), (p_end, far_pt))
+    return max((LineString(chord) for chord in chords), key=_score)
+
+
+def _turned_station_spine(
+    poly, spine_len, sroutes, connected_routes, missing_routes, line_items, cap_radius, slot_width
+) -> LineString | None:
+    """Return a similar-length spine that also reaches a missing route, or None.
+
+    Tries straight spines from a station route inside *poly* to a nearby route in
+    *missing_routes*. Each must still touch every route in *connected_routes*.
+    """
+    max_len = spine_len + STATION_TURN_EXTRA_SLOTS * slot_width
+    step = STATION_TURN_SAMPLE_SLOTS * slot_width
+    reach = STATION_TURN_REACH_FRAC * cap_radius
+
+    def _samples(area, routes):
+        points = []
+        for item in line_items:
+            if item.route not in routes:
+                continue
+            part = item.geometry.intersection(area)
+            for piece in getattr(part, "geoms", (part,)):
+                if piece.geom_type != "LineString" or piece.is_empty:
+                    continue
+                count = max(1, math.ceil(piece.length / step))
+                points += [
+                    piece.interpolate(i / count, normalized=True) for i in range(count + 1)
+                ]
+        return points
+
+    starts = _samples(poly, sroutes)
+    ends = _samples(poly.buffer(max_len), missing_routes)
+    wanted = set(connected_routes) | set(missing_routes)
+    nearby = [
+        item
+        for item in line_items
+        if item.route in wanted and item.geometry.distance(poly) <= max_len + cap_radius
+    ]
+    best = None
+    for p_a in starts:
+        for p_b in ends:
+            if not STATION_TURN_SAMPLE_SLOTS * slot_width < p_a.distance(p_b) <= max_len:
+                continue
+            spine = LineString([p_a, p_b])
+            touched = {it.route for it in nearby if it.geometry.distance(spine) <= reach}
+            if not set(connected_routes) <= touched:
+                continue
+            score = (len(touched), -spine.length)
+            if best is None or score > best[0]:
+                best = (score, spine)
+    return None if best is None else best[1]
+
+
 def _make_station_marker(
     *,
     name,
@@ -2268,6 +2364,20 @@ def build_scene(
             p_end = p0 + d_max * n
             connected_routes = sorted({item[3] for item in connected} | sroutes)
 
+            if hub is not None:
+                # Every arm of a terminal hub ends at the pill, including arms at an angle to
+                # it. Do not stretch the pill to another point farther back along such a route.
+                hub_spine = LineString([p_start, p_end])
+                connected_routes = sorted(
+                    set(connected_routes)
+                    | {
+                        item.route
+                        for item in line_items
+                        if item.route in gtfs_connecting
+                        and item.geometry.distance(hub_spine) <= cap_radius
+                    }
+                )
+
             missing_bus = gtfs_connecting - set(connected_routes)
             spine_extra_pts = []
             if missing_bus:
@@ -2324,7 +2434,7 @@ def build_scene(
                     transect_added = []
                     for item in line_items:
                         r_b = item.route
-                        if r_b not in missing_bus or item_edges[id(item)] & branch_edges:
+                        if r_b not in missing_bus or item_edges.get(id(item), set()) & branch_edges:
                             continue
                         g_b = item.geometry
                         hit = _transect_signed_distance(transect_wide, g_b, p0, n)
@@ -2393,7 +2503,7 @@ def build_scene(
                             r_b = item.route
                             if (
                                 r_b not in missing_bus
-                                or item_edges[id(item)] & branch_edges
+                                or item_edges.get(id(item), set()) & branch_edges
                             ):
                                 continue
                             g_b = item.geometry
@@ -2463,22 +2573,12 @@ def build_scene(
             pill_tangent = t
             if spine_extra_pts:
                 far_pt = spine_extra_pts[0]
-                if float(np.linalg.norm(far_pt - p_start)) < float(
-                    np.linalg.norm(far_pt - p_end)
-                ):
-                    spine_coords = [far_pt, p_start, p_end]
-                else:
-                    spine_coords = [p_start, p_end, far_pt]
-                poly = LineString(spine_coords).buffer(
-                    cap_radius, cap_style=1, quad_segs=32
-                ).convex_hull
-                span_len = max(
-                    float(np.linalg.norm(spine_coords[a] - spine_coords[b]))
-                    for a in range(len(spine_coords))
-                    for b in range(a + 1, len(spine_coords))
+                spine = _straight_station_spine(
+                    p_start, p_end, far_pt, connected_routes, line_items, cap_radius
                 )
+                poly = spine.buffer(cap_radius, cap_style=1, quad_segs=32)
                 marker_kind = "pill"
-                pill_half_len_m = 0.5 * span_len + float(cap_radius)
+                pill_half_len_m = 0.5 * float(spine.length) + float(cap_radius)
             elif float(np.linalg.norm(p_end - p_start)) < 1e-3:
                 poly = Point(p_start).buffer(cap_radius, quad_segs=32)
                 marker_kind = "circle"
@@ -2562,6 +2662,48 @@ def build_scene(
                                 best_slide = (score, cand_poly, cand_routes, t_end)
                 if best_slide is not None:
                     _, poly, connected_routes, pill_tangent = best_slide
+                else:
+                    reachable = [
+                        item
+                        for item in line_items
+                        if not item_edges.get(id(item), set()) & branch_edges
+                    ]
+                    # Routes that end nearby are drawn up to the pill later, by
+                    # _snap_station_dangling_tips; turning would pull the pill away from them.
+                    missing_routes = gtfs_connecting - set(connected_routes)
+                    ends_nearby = any(
+                        poly.distance(Point(node_points[node][r])) <= overshoot_dist
+                        for fe in edge_centres
+                        for node in fe
+                        for r in set(graph.edges[fe]["sequence"])
+                        - continuing_routes_at_node(graph, node, graph.edges[fe]["sequence"])
+                        if r in missing_routes
+                    )
+                    spine = None if ends_nearby else _turned_station_spine(
+                        poly,
+                        float(np.linalg.norm(p_end - p_start)),
+                        sroutes,
+                        connected_routes,
+                        missing_routes,
+                        reachable,
+                        cap_radius,
+                        total_thickness,
+                    )
+                    if spine is not None:
+                        poly = spine.buffer(cap_radius, cap_style=1, quad_segs=32)
+                        marker_kind = "pill"
+                        pill_half_len_m = 0.5 * float(spine.length) + float(cap_radius)
+                        d_x, d_y = np.subtract(spine.coords[1], spine.coords[0])
+                        pill_tangent = np.array([-d_y, d_x]) / spine.length
+                        connected_routes = sorted(
+                            set(connected_routes)
+                            | {
+                                item.route
+                                for item in reachable
+                                if item.route in gtfs_connecting
+                                and item.geometry.intersects(poly)
+                            }
+                        )
 
             filtered_routes = sorted(set(connected_routes) & drawn_routes)
             if filtered_routes:
