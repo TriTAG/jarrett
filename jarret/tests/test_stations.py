@@ -2364,3 +2364,33 @@ def test_station_interline_hub_with_third_arm_centers_pill_between_handoff_route
     assert all(ls.bounds[0] > pill_west for ls in _scene_route_lines(scene, "302"))
     for route in ("206", "301", "302", "7"):
         assert min(ls.distance(st.polygon) for ls in _scene_route_lines(scene, route)) == 0.0
+
+
+def test_pill_reaching_off_axis_bus_corridor_stays_straight():
+    """Bridging to a bus corridor off the pill's cross-section must not bend the marker."""
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=3.5)
+    g = nx.Graph()
+    for u, v, coords, offs, width in (
+        (0, 1, [(540000.0, 4810000.0), (540400.0, 4810000.0)], {"302": -7.0, "51": 7.0}, 28.0),
+        (2, 3, [(540230.0, 4809960.0), (540400.0, 4809790.0)], {"67": 0.0}, 14.0),
+    ):
+        e = (u, v, 0)
+        g.add_node((u, e), order=[])
+        g.add_node((v, e), order=[])
+        g.add_edge(
+            (u, e), (v, e), junction=False, geom=LineString(coords),
+            sequence=list(offs), offsets=offs, width=width,
+        )
+    catalog = _make_direct_bus_station_catalog(
+        540200.0, 4810000.0,
+        [("s_bus", "Harbour Station GO Bus", 540200.0, 4809960.0)],
+        station_routes=["302"],
+        trip_stops={"302": ["s_rail"], "51": ["s_bus"], "67": ["s_bus"]},
+    )
+    scene = build_scene(g, cfg, _UTM17, station_catalog=catalog, stations=StationsConfig())
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    assert set(st.routes) == {"302", "51", "67"}
+    assert _is_straight_pill(st.polygon, (cfg.thickness / 2.0 + cfg.spacing) * cfg.pixel_size)
+    for route in ("302", "51", "67"):
+        assert min(ls.distance(st.polygon) for ls in _scene_route_lines(scene, route)) == 0.0

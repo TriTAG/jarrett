@@ -1597,6 +1597,28 @@ def _clip_station_dangling_overshoots(
                 del line_items[idx_rm]
 
 
+def _straight_station_spine(
+    p_start, p_end, far_pt, routes, line_items, cap_radius: float
+) -> LineString:
+    """Return a straight pill spine for a cross-section that also has to reach *far_pt*.
+
+    A spine bent through all three points would not draw as a pill. Of the cross-section
+    itself and the chords from either end to *far_pt*, take the one whose pill touches the
+    most *routes*, then the shortest.
+    """
+
+    def _score(spine):
+        touched = {
+            item.route
+            for item in line_items
+            if item.route in routes and item.geometry.distance(spine) <= cap_radius
+        }
+        return len(touched), -spine.length
+
+    chords = ((p_start, p_end), (p_start, far_pt), (p_end, far_pt))
+    return max((LineString(chord) for chord in chords), key=_score)
+
+
 def _make_station_marker(
     *,
     name,
@@ -2381,22 +2403,12 @@ def build_scene(
             pill_tangent = t
             if spine_extra_pts:
                 far_pt = spine_extra_pts[0]
-                if float(np.linalg.norm(far_pt - p_start)) < float(
-                    np.linalg.norm(far_pt - p_end)
-                ):
-                    spine_coords = [far_pt, p_start, p_end]
-                else:
-                    spine_coords = [p_start, p_end, far_pt]
-                poly = LineString(spine_coords).buffer(
-                    cap_radius, cap_style=1, quad_segs=32
-                ).convex_hull
-                span_len = max(
-                    float(np.linalg.norm(spine_coords[a] - spine_coords[b]))
-                    for a in range(len(spine_coords))
-                    for b in range(a + 1, len(spine_coords))
+                spine = _straight_station_spine(
+                    p_start, p_end, far_pt, connected_routes, line_items, cap_radius
                 )
+                poly = spine.buffer(cap_radius, cap_style=1, quad_segs=32)
                 marker_kind = "pill"
-                pill_half_len_m = 0.5 * span_len + float(cap_radius)
+                pill_half_len_m = 0.5 * float(spine.length) + float(cap_radius)
             elif float(np.linalg.norm(p_end - p_start)) < 1e-3:
                 poly = Point(p_start).buffer(cap_radius, quad_segs=32)
                 marker_kind = "circle"
