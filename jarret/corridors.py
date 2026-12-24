@@ -1214,6 +1214,146 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
         )
 
 
+# Minimum |cos(angle)| between two blocks to treat them as neighbouring parallel streets (~32 deg).
+LINKED_BLOCK_MIN_ALIGNMENT_DOT = 0.85
+# Maximum |cos(angle)| between a block and the cross street linking it to its neighbour (60 deg).
+LINKED_BLOCK_MAX_LINK_DOT = 0.5
+# Minimum block length for its strokes to run visibly beside the neighbouring street's.
+LINKED_BLOCK_MIN_LENGTH_SLOTS = 1.0
+# Largest extent of the group of short edges that may move together with a block.
+LINKED_BLOCK_MAX_GROUP_SLOTS = 8.0
+# Distance over which longer edges leaving a moved block blend back to their own street.
+LINKED_BLOCK_BLEND_SLOTS = 10.0
+
+
+def _outgoing_dir(geom, from_start):
+    """Return the unit chord direction of *geom* leaving its start (or its end)."""
+    a, b = (geom.coords[0], geom.coords[-1]) if from_start else (geom.coords[-1], geom.coords[0])
+    d = np.array(b, dtype=float) - np.array(a, dtype=float)
+    norm = float(np.linalg.norm(d))
+    return d / norm if norm > 1e-9 else None
+
+
+def _blend_edge_ends(geom, push_start, push_end, blend_len, max_seg):
+    """Displace the ends of *geom*, fading each push to zero within *blend_len*."""
+    pts = _densify_coords(list(geom.coords), max_seg=max_seg)
+    cum_s = [0.0]
+    for a, b in zip(pts[:-1], pts[1:]):
+        cum_s.append(cum_s[-1] + float(np.linalg.norm(b - a)))
+    total_len = cum_s[-1]
+    reach = max(min(blend_len, total_len), 1e-9)
+    return LineString(
+        [
+            tuple(
+                p
+                + push_start * max(0.0, 1.0 - s / reach)
+                + push_end * max(0.0, 1.0 - (total_len - s) / reach)
+            )
+            for p, s in zip(pts, cum_s)
+        ]
+    )
+
+
+def separate_linked_parallel_blocks(graph, config: LayoutConfig):
+    """Move neighbouring one-block corridors apart where a short cross street joins them.
+
+    When two parallel streets are closer than their bundles are wide, the bundles would be drawn
+    over each other. ``separate_parallel_corridors`` leaves corridors joined by a cross street
+    alone, since pushing one edge would tear it from the shared node. Here each block moves
+    rigidly with its nodes and short neighbours, which lengthens the cross street instead.
+    """
+    slot_w = config.total_thickness
+    max_block_len = PARALLEL_CORRIDOR_MIN_LENGTH_SLOTS * slot_w
+    min_block_len = LINKED_BLOCK_MIN_LENGTH_SLOTS * slot_w
+    max_group_extent = LINKED_BLOCK_MAX_GROUP_SLOTS * slot_w
+
+    edges = [
+        fullEdge(edge[0])
+        for edge in graph.edges
+        if not graph.edges[edge]["junction"] and graph.edges[edge].get("width", 0.0) > 0.0
+    ]
+    incident = {}
+    node_xy = {}
+    for fe in edges:
+        geom = graph.edges[fe]["geom"]
+        for side, coord in ((0, geom.coords[0]), (1, geom.coords[-1])):
+            incident.setdefault(fe[side][0], []).append((fe, side))
+            node_xy[fe[side][0]] = np.array(coord, dtype=float)
+
+    def _group(block, link):
+        """Nodes that move with *block*: those reachable over short edges other than *link*."""
+        group = {block[0][0], block[1][0]}
+        stack = list(group)
+        while stack:
+            for fe, side in incident[stack.pop()]:
+                other = fe[1 - side][0]
+                if fe == link or other in group or graph.edges[fe]["geom"].length >= max_block_len:
+                    continue
+                group.add(other)
+                stack.append(other)
+        xy = np.array([node_xy[n] for n in group])
+        extent = float(np.linalg.norm(xy.max(axis=0) - xy.min(axis=0)))
+        return group if extent <= max_group_extent else None
+
+    node_push = {}
+    for link in edges:
+        u, v = link[0][0], link[1][0]
+        link_vec = node_xy[v] - node_xy[u]
+        link_len = float(np.linalg.norm(link_vec))
+        if u == v or link_len < 1e-3:
+            continue
+        link_dir = link_vec / link_len
+        best = None
+        for (block_u, side_u), (block_v, side_v) in product(incident[u], incident[v]):
+            if link in (block_u, block_v) or block_u == block_v:
+                continue
+            du, dv = graph.edges[block_u], graph.edges[block_v]
+            if any(
+                not min_block_len <= d["geom"].length < max_block_len for d in (du, dv)
+            ):
+                continue
+            if len(set(du["sequence"]) | set(dv["sequence"])) < 2:
+                continue
+            dir_u = _outgoing_dir(du["geom"], side_u == 0)
+            dir_v = _outgoing_dir(dv["geom"], side_v == 0)
+            if dir_u is None or dir_v is None:
+                continue
+            if float(np.dot(dir_u, dir_v)) < LINKED_BLOCK_MIN_ALIGNMENT_DOT:
+                continue
+            if abs(float(np.dot(dir_u, link_dir))) > LINKED_BLOCK_MAX_LINK_DOT:
+                continue
+            need = 0.5 * (du["width"] + dv["width"]) - du["geom"].distance(dv["geom"])
+            if need > 1e-6 and (best is None or need > best[0]):
+                best = (need, block_u, block_v, du["width"], dv["width"])
+        if best is None:
+            continue
+        need, block_u, block_v, width_u, width_v = best
+        group_u, group_v = _group(block_u, link), _group(block_v, link)
+        if group_u is None or group_v is None or group_u & group_v:
+            continue
+        if (group_u | group_v) & node_push.keys():
+            continue
+        # The narrower block gives way; equal blocks share the move.
+        share_u = 0.5 if abs(width_u - width_v) <= 1e-6 else float(width_u < width_v)
+        node_push.update((n, -share_u * need * link_dir) for n in group_u)
+        node_push.update((n, (1.0 - share_u) * need * link_dir) for n in group_v)
+
+    still = np.zeros(2)
+    for fe in edges:
+        push_a, push_b = node_push.get(fe[0][0]), node_push.get(fe[1][0])
+        if push_a is None and push_b is None:
+            continue
+        geom = graph.edges[fe]["geom"]
+        short = geom.length < max_block_len
+        graph.edges[fe]["geom"] = _blend_edge_ends(
+            geom,
+            still if push_a is None else push_a,
+            still if push_b is None else push_b,
+            geom.length if short else LINKED_BLOCK_BLEND_SLOTS * slot_w,
+            PARALLEL_CORRIDOR_DENSIFY_STEP_SLOTS * slot_w,
+        ).simplify(config.total_thickness * PARALLEL_CORRIDOR_SIMPLIFY_SLOTS)
+
+
 def layout_corridors(
     graph,
     config: LayoutConfig,
@@ -1224,4 +1364,5 @@ def layout_corridors(
     """Run full corridor layout: route ordering, transverse offsets, and parallel separation."""
     sort_routes(graph, config, time_limit=time_limit, order_priors=order_priors)
     find_offsets(graph, config)
+    separate_linked_parallel_blocks(graph, config)
     separate_parallel_corridors(graph, config)
