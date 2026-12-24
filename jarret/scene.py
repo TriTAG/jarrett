@@ -20,6 +20,7 @@ from .corridors import LayoutConfig
 from .graph import continuing_routes_at_node
 from .junctions import (
     build_junction_curves,
+    is_hairpin,
     oriented_offset_curve,
     resolve_branch_crossings,
     round_corridor_corners,
@@ -1888,6 +1889,17 @@ def _make_station_marker(
     )
 
 
+def _hub_extent_line(info) -> LineString:
+    """Return the line that a circular hub must reach to cover junction curve *info*.
+
+    A hairpin counts as the chord across its ends: its curve bulges toward the hub's centre, which
+    would shrink the circle and leave the turn uncovered.
+    """
+    if is_hairpin(info["dA"], info["dB"]):
+        return LineString([info["ptA"], info["ptB"]])
+    return info["ls"]
+
+
 def build_scene(
     graph,
     config: LayoutConfig,
@@ -2220,9 +2232,10 @@ def build_scene(
                     if junc_curves:
                         for info in junc_curves.values():
                             if info["A"] in junc_nodes or info["B"] in junc_nodes:
-                                inc_lines.append((info["routeA"], info["ls"]))
+                                ls = _hub_extent_line(info)
+                                inc_lines.append((info["routeA"], ls))
                                 if info["routeB"] != info["routeA"]:
-                                    inc_lines.append((info["routeB"], info["ls"]))
+                                    inc_lines.append((info["routeB"], ls))
 
                     center_pt = Point(p_center)
                     for r, g_adj in _adjacent_terminating_bus_lines(

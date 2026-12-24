@@ -23,6 +23,14 @@ JUNCTION_ENDPOINT_TOL_MIN_M = 0.5
 # Colinear tangent intersection tolerance when checking sibling fillets (~0.1 m at z14).
 JUNCTION_LINE_TOL_SLOTS = 0.008
 JUNCTION_LINE_TOL_MIN_M = 0.1
+# Dot of the two corridors' directions away from a junction above which the turn between them is a
+# hairpin: corridors under 60 degrees apart (cos(60 deg) = 0.5).
+HAIRPIN_MIN_TANGENT_DOT = 0.5
+# Bezier handle length of a skewed hairpin, as a fraction of the distance between its two ends.
+HAIRPIN_HANDLE_CHORDS = 0.6
+# Least sideways separation of a hairpin's two ends, as a fraction of the distance between them.
+# With less room than this, a curve would fold back onto itself.
+HAIRPIN_MIN_LATERAL = 0.25
 
 
 def _cross2d(a, b):
@@ -50,6 +58,11 @@ def split_polyline_midpoint(pts):
             return first, second
         acc += slen
     return arr, arr
+
+
+def is_hairpin(dA, dB):
+    """Return True if a curve joining two ends with inward tangents *dA* and *dB* doubles back."""
+    return float(np.dot(dA, dB)) > HAIRPIN_MIN_TANGENT_DOT
 
 
 def build_junction_points(
@@ -122,6 +135,11 @@ def build_junction_points(
         return cubic_bezier_points(ptA, ptA + handle * tA, ptB - handle * tB, ptB), True
     if dotA >= -0.2 and dotB >= -0.2 and np.dot(tA, tB) < 0.2:
         handle = min(chord_len * 0.6, max(radius, handle_floor))
+        return cubic_bezier_points(ptA, ptA + handle * tA, ptB - handle * tB, ptB), True
+    lateral = min(abs(_cross2d(tA, u_chord)), abs(_cross2d(tB, u_chord)))
+    if is_hairpin(dA, dB) and lateral >= HAIRPIN_MIN_LATERAL:
+        # Skewed hairpin: a straight chord would cut across the turn and kink at both ends.
+        handle = chord_len * HAIRPIN_HANDLE_CHORDS
         return cubic_bezier_points(ptA, ptA + handle * tA, ptB - handle * tB, ptB), True
     return [ptA, ptB], True
 

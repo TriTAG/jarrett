@@ -6,6 +6,7 @@ import math
 
 import networkx as nx
 import numpy as np
+import pytest
 from shapely.geometry import LineString
 from shapely.ops import unary_union
 
@@ -18,6 +19,7 @@ from ..junctions import (
     oriented_offset_curve,
     resolve_branch_crossings,
 )
+from ..scene import _hub_extent_line
 from ..trimming import (
     calc_edge_trim,
     resolve_corner_overshoots,
@@ -233,6 +235,39 @@ def test_build_junction_points_avoids_microsegment_and_endpoint_crossing_jitter(
     )
     assert fb_str
     assert not curves_strictly_cross(LineString(pts_arc), LineString(pts_str))
+
+
+def _skewed_hairpin():
+    """Two corridors 30 degrees apart whose ends are staggered, like route 204 at Central Station."""
+    ptA, ptB = np.array([0.0, 0.0]), np.array([-95.0, 95.0])
+    dA = np.array([math.cos(math.radians(-18.0)), math.sin(math.radians(-18.0))])
+    dB = np.array([math.cos(math.radians(12.0)), math.sin(math.radians(12.0))])
+    pts, fallback = build_junction_points(
+        ptA, dA, ptB, dB, radius=40.0, right=False, angle=math.radians(30.0),
+        max_angle=math.radians(20.0), slot_width=55.0,
+    )
+    return ptA, dA, ptB, dB, np.array(pts), fallback
+
+
+def test_build_junction_points_curves_skewed_hairpin():
+    """A staggered hairpin leaves both ends smoothly instead of cutting straight across the turn."""
+    ptA, dA, ptB, dB, pts, fallback = _skewed_hairpin()
+    assert fallback
+    assert pts[0] == pytest.approx(ptA) and pts[-1] == pytest.approx(ptB)
+    start, end = pts[1] - pts[0], pts[-2] - pts[-1]
+    min_smooth_dot = 0.9
+    assert np.dot(start / np.linalg.norm(start), -dA) > min_smooth_dot
+    assert np.dot(end / np.linalg.norm(end), -dB) > min_smooth_dot
+    assert LineString(pts).is_simple
+
+
+def test_hub_extent_line_ignores_hairpin_bulge():
+    """A hub covering a hairpin is sized to the turn's ends, not to its inward bulge."""
+    ptA, dA, ptB, dB, pts, _ = _skewed_hairpin()
+    info = {"ptA": ptA, "dA": dA, "ptB": ptB, "dB": dB, "ls": LineString(pts)}
+    assert _hub_extent_line(info).equals(LineString([ptA, ptB]))
+    # A right-angle turn still counts as drawn.
+    assert _hub_extent_line({**info, "dB": np.array([-dA[1], dA[0]])}) is info["ls"]
 
 
 def test_resolve_branch_crossings_milton_derry_preserves_concentric_bundle():
