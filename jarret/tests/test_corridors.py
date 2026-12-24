@@ -324,6 +324,56 @@ def test_sort_routes_junction_deduplication_and_calibrated_weights():
     assert obj == pytest.approx(2.25)
 
 
+def test_sort_routes_runs_routes_concentrically_around_shared_loop():
+    """Two routes using both sides of a loop keep one inside the other instead of weaving."""
+    coords = {
+        1: (0.0, 0.0),
+        2: (200.0, 0.0),
+        3: (300.0, 100.0),
+        4: (300.0, -100.0),
+        5: (400.0, 0.0),
+        6: (600.0, 0.0),
+    }
+    G = nx.MultiDiGraph()
+    for nid, (x, y) in coords.items():
+        G.add_node(nid, x=x, y=y)
+    for u, v in ((1, 2), (2, 3), (3, 5), (2, 4), (4, 5), (5, 6)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        G.add_edge(v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False)
+
+    paths = {
+        "out": [(1, 2, 0), (2, 3, 0), (3, 5, 0), (5, 6, 0)],
+        "back": [(6, 5, 0), (5, 4, 0), (4, 2, 0), (2, 1, 0)],
+    }
+    routes = ["A", "B"]
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in routes]),
+        trips=pd.DataFrame(
+            [{"route_id": r, "trip_id": f"{r}_{s}", "shape_id": s} for r in routes for s in paths]
+        ),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    tg = TransitGraph(G, paths, schedule)
+    sort_routes(tg.graph, _make_config(routes))
+
+    # Going around from node 2 through 3 to 5 and back through 4, the same route stays inside.
+    def _order_walking(u, v):
+        seq = tg.graph.edges[fullEdge((u, edgeKey(u, v, 0)))]["sequence"]
+        return list(seq) if firstNode((u, edgeKey(u, v, 0))) else list(reversed(seq))
+
+    ring = [_order_walking(u, v) for u, v in ((2, 3), (3, 5), (5, 4), (4, 2))]
+    assert all(order == ring[0] for order in ring)
+    # Each end of the loop has exactly the one unavoidable crossing.
+    for trunk, node, arms in ((1, 2, (3, 4)), (6, 5, (3, 4))):
+        end = (node, edgeKey(node, trunk, 0))
+        flips = [
+            _junction_crossing_count(tg.graph, end, (node, edgeKey(node, arm, 0))) for arm in arms
+        ]
+        assert sum(flips) == 1
+
+
 def test_sort_routes_single_route_edges_bypass_milp():
     """Single-route edges get populated directly without creating MILP chain variables."""
     coords = {1: (0.0, 0.0), 2: (100.0, 0.0), 3: (200.0, 0.0)}
