@@ -12,3 +12,5 @@ done; done; done | xargs -P4 -L1 sh -c '.venv/bin/python $P/build.py $W/$0.pickl
 for m in mx grt; do .venv/bin/python $P/build.py $W/$m.pickle $W/site/$m-today-plain.json today 3,3,3,3 2>&1 | tail -n 1 & done; wait
 .venv/bin/python $P/roads.py Roads.geojson.json $W/site/roads.json
 cp $P/index.html $W/site/
+# The page loads MapLibre from its own folder, because viewers may block outside scripts.
+for f in js css; do curl -fsSL -o $W/site/maplibre-gl.$f https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.2/dist/maplibre-gl.$f || echo "copy maplibre-gl.$f from npm into $W/site"; done

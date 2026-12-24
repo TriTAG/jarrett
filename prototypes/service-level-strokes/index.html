@@ -5,7 +5,7 @@
 <title>Stroke style prototype</title>
 <meta name="claude:search" content="A prototype transit map that flips between three ways of drawing how often each route runs: line weight and dashes, fading colour, and cased or hollow lines. Pan and zoom the GRT and Metrolinx maps, and switch the marks for limited-stop routes and rail. Also called a frequency map style comparison.">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.css">
+<link rel="stylesheet" href="maplibre-gl.css">
 <style>
 :root{color-scheme:light;--bg:#fff;--ink:#14181f;--mute:#59616e;--line:#d5d9e0;--on:#14181f;--onink:#fff}
 :root[data-ground=dark]{color-scheme:dark;--bg:#171b22;--ink:#f1f3f6;--mute:#a3abb8;--line:#39414d;--on:#f1f3f6;--onink:#14181f}
@@ -36,7 +36,8 @@ button:focus-visible{outline:3px solid #2f7bff;outline-offset:-3px}
 </aside>
 <div id="main"><div id="map"></div><div id="msg">Loading the map…</div>
 <div id="bar"><button id="prev" aria-label="Previous style">←</button><span id="name"></span><button id="next" aria-label="Next style">→</button></div></div>
-<script src="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.js"></script>
+<script>addEventListener('error',e=>{document.getElementById('msg').textContent='The map could not start: '+(e.message||'a file did not load')},true)</script>
+<script src="maplibre-gl.js"></script>
 <script>{
 const LV=['frequent','all_day','peak_only','infrequent'];
 const LABEL={frequent:'Frequent',all_day:'All-day',peak_only:'Peak-only',infrequent:'Infrequent'};
@@ -65,6 +66,7 @@ const mix=(h,g,t)=>{const a=rgb(h),b=rgb(g);return '#'+a.map((x,i)=>Math.round(x
 const map=new maplibregl.Map({container:'map',style:{version:8,sources:{},layers:[{id:'bg',type:'background',paint:{'background-color':GROUND.light.bg}}]},center:[-80.5,43.45],zoom:12,attributionControl:false,fadeDuration:0,maxPitch:0,dragRotate:false});
 map.addControl(new maplibregl.NavigationControl({showCompass:false}),'top-right');
 window.protoMap=map;
+map.on('error',e=>{$('msg').textContent='Map error: '+(e.error?.message||'unknown')});
 const cache={};
 const load=f=>cache[f]??=fetch(f).then(r=>{if(!r.ok)throw Error(f+' '+r.status);return r.json()});
 // Each map is one Zoom Band; the real viewer never shows it below its min_zoom.
