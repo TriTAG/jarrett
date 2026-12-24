@@ -23,7 +23,13 @@ from ..corridors import LayoutConfig, pixel_size_for_zoom
 from ..graph import TransitGraph
 from ..gtfs import get_parent_stations, get_route_metadata
 from ..route_groups import ResolvedRouteGroups, RouteGroupConfig
-from ..scene import build_scene
+from ..scene import (
+    JunctionCurve,
+    RouteStroke,
+    StationMarker,
+    _clip_station_dangling_overshoots,
+    build_scene,
+)
 from ..stations import (
     StationCatalog,
     StationRecord,
@@ -762,6 +768,46 @@ def test_terminal_arrival_edge_preserved_so_terminating_route_reaches_pill():
     r33_lines = _scene_route_lines(scene, "33")
     assert r33_lines
     assert min(ls.distance(poly) for ls in r33_lines) == 0.0
+
+
+def test_clip_station_overshoots_keeps_branch_joining_sibling_curve_midway():
+    # Where a route forks just past a station, the branch fillet leaves its sibling junction
+    # curve partway along instead of at an endpoint. That tip is attached, so clipping must not
+    # sever the branch between the station and the fork.
+    fork = (0.0, 0.0)
+    midway = (20.0, 20.0)
+    branch_start = (20.0, 60.0)
+    station_pt = (20.0, 100.0)
+
+    def _items():
+        return [
+            RouteStroke("301", LineString([(0.0, -200.0), fork]), "#006bb7", 3.0),
+            JunctionCurve("301", LineString([fork, midway, (60.0, 30.0)]), "#006bb7", 3.0),
+            RouteStroke("301", LineString([(60.0, 30.0), (300.0, 30.0)]), "#006bb7", 3.0),
+            JunctionCurve("301", LineString([midway, branch_start]), "#006bb7", 3.0),
+            RouteStroke("301", LineString([branch_start, (20.0, 300.0)]), "#006bb7", 3.0),
+        ]
+
+    station = StationMarker(
+        name="Frederick Station",
+        polygon=Point(station_pt).buffer(5.0),
+        stop_ids=["6113"],
+        station_routes=["301"],
+        routes=["301"],
+    )
+    config = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=1.0)
+
+    line_items = _items()
+    _clip_station_dangling_overshoots(line_items, [station], config)
+    assert [item.geometry.wkt for item in line_items] == [
+        item.geometry.wkt for item in _items()
+    ]
+
+    # Without the sibling curve the same tip really is loose, and is still clipped to the pill.
+    loose_items = _items()[3:]
+    _clip_station_dangling_overshoots(loose_items, [station], config)
+    assert len(loose_items) == 1
+    assert Point(loose_items[0].geometry.coords[0]).within(station.polygon)
 
 
 def test_clip_station_overshoots_shifts_nearby_interline_into_pill():

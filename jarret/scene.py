@@ -1071,14 +1071,28 @@ def _clip_segment_at_poly(ls, poly, end_i):
 
 
 def _dangling_tip_other_hits(
-    by_route, route, idx, p_tip, removed_indices=(), *, endpoint_tol: float = 1.0
+    by_route,
+    route,
+    idx,
+    p_tip,
+    removed_indices=(),
+    *,
+    endpoint_tol: float = 1.0,
+    midway_joins_attach: bool = False,
 ):
-    """Return ``(is_dangling_in_route, other_hits)`` for segment endpoint *p_tip*."""
-    segs = by_route.get(route, ())
-    for idx2, pts2, _ in segs:
-        if idx2 != idx and idx2 not in removed_indices and (
+    """Return ``(is_dangling_in_route, other_hits)`` for segment endpoint *p_tip*.
+
+    With *midway_joins_attach*, a tip also counts as attached where it meets another segment of
+    *route* partway along, as a branch fillet does when it leaves its sibling junction curve.
+    """
+    tip = Point(p_tip)
+    for idx2, pts2, ls2 in by_route.get(route, ()):
+        if idx2 == idx or idx2 in removed_indices:
+            continue
+        if (
             float(np.linalg.norm(pts2[0] - p_tip)) <= endpoint_tol
             or float(np.linalg.norm(pts2[-1] - p_tip)) <= endpoint_tol
+            or (midway_joins_attach and ls2.distance(tip) <= endpoint_tol)
         ):
             return False, []
     other_hits = [
@@ -1314,6 +1328,8 @@ def _snap_station_dangling_tips(
                 for end_i, p_tip in ((0, pts[0]), (-1, pts[-1])):
                     if poly.contains(Point(p_tip)):
                         continue
+                    # A branch tip joining its route midway may still extend into the pill, so
+                    # only endpoint joins count as attached here.
                     is_dangling, other_hits = _dangling_tip_other_hits(
                         by_route, r, idx, p_tip, endpoint_tol=endpoint_tol
                     )
@@ -1508,7 +1524,13 @@ def _clip_station_dangling_overshoots(
                     if poly.contains(Point(p_tip)):
                         continue
                     is_dangling, other_hits = _dangling_tip_other_hits(
-                        by_route, r, idx, p_tip, removed_indices, endpoint_tol=endpoint_tol
+                        by_route,
+                        r,
+                        idx,
+                        p_tip,
+                        removed_indices,
+                        endpoint_tol=endpoint_tol,
+                        midway_joins_attach=True,
                     )
                     if not is_dangling:
                         continue
