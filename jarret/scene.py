@@ -56,6 +56,13 @@ STATION_SEARCH_RADIUS_FLOOR_SLOTS = 8.5
 # Station search reach in Route Slots and ground-metre floor for urban bands.
 STATION_SEARCH_DIST_SLOTS = 6.5
 STATION_SEARCH_DIST_FLOOR_M = 150.0
+# Arc-length tolerance (metres) for treating a projected stop as sitting at a corridor's end.
+CORRIDOR_END_EPS_M = 1e-3
+# Reach from a corridor end to a Junction Curve that may anchor a junction-centered station.
+STATION_JUNCTION_REACH_SLOTS = 2.0
+# Extra distance from the stop allowed when moving a both-direction station off a one-way branch
+# onto the trunk it splits from; larger moves would misplace stations that sit well past a split.
+STATION_TRUNK_DETOUR_SLOTS = 1.0
 # Legacy urban ground-metre floor for snapping a Station Catalog entry to its served stroke.
 DEFAULT_STATION_SNAP_DIST_M = 500.0
 # Fixed physical walking-transfer radius for GTFS connecting-stop lookup (never scaled with zoom).
@@ -82,6 +89,71 @@ def _transect_signed_distance(transect, geom, p0, n):
 def _is_dead_end_node(graph, node, routes):
     """Return True if none of *routes* continue through any junction incident to *node*."""
     return len(continuing_routes_at_node(graph, node, routes)) == 0
+
+
+def _is_one_way_edge(graph, fe, route):
+    """Return True if every trip of *route* on corridor *fe* runs in the same direction."""
+    signs = {sign for _, sign in graph.edges[fe].get("routes", {}).get(route, ())}
+    return len(signs) == 1 and 0 not in signs
+
+
+def _is_one_way_branch(graph, fe, two_way_routes):
+    """Return True if *fe* carries only one direction of a route in *two_way_routes*."""
+    return any(
+        _is_one_way_edge(graph, fe, r)
+        for r in two_way_routes & set(graph.edges[fe]["sequence"])
+    )
+
+
+def _nearest_split_trunk(graph, fe_branch, two_way_routes, edge_centres, cpt):
+    """Return the nearest corridor to *cpt* that *fe_branch* splits from, or None.
+
+    A trunk carries both directions of a route in *two_way_routes* that continues onto it from
+    *fe_branch*.
+    """
+    best = None
+    for node in fe_branch:
+        for nb in graph.nodes[node].get("order", ()):
+            fe_nb = fullEdge(nb)
+            if (
+                fe_nb == fe_branch
+                or fe_nb not in edge_centres
+                or (node, nb) not in graph.edges
+            ):
+                continue
+            shared = two_way_routes & set(graph.edges[node, nb].get("routes", ()))
+            if not any(
+                _is_one_way_edge(graph, fe_branch, r)
+                and not _is_one_way_edge(graph, fe_nb, r)
+                for r in shared
+            ):
+                continue
+            dist = float(edge_centres[fe_nb].distance(cpt))
+            if best is None or dist < best[0]:
+                best = (dist, fe_nb)
+    return None if best is None else best[1]
+
+
+def _closer_junction_curve(junctions, sroutes, cpt, centre_geom, end_idx, slot_width):
+    """Return the served **Junction Curve** at one corridor end passing nearest *cpt*, or None.
+
+    The curve must pass closer to *cpt* than *centre_geom* does.
+    """
+    end_pt = Point(centre_geom.coords[0 if end_idx == 0 else -1])
+    max_dist = float(centre_geom.distance(cpt)) - STATION_MATCH_TOL_SLOTS * slot_width
+    best = None
+    for item in junctions:
+        if item.route not in sroutes:
+            continue
+        dist = float(item.geometry.distance(cpt))
+        if (
+            dist < max_dist
+            and float(item.geometry.distance(end_pt))
+            <= STATION_JUNCTION_REACH_SLOTS * slot_width
+            and (best is None or dist < best[0])
+        ):
+            best = (dist, item.geometry)
+    return None if best is None else best[1]
 
 
 def _find_head_to_head_hub(
@@ -1631,6 +1703,7 @@ def build_scene(
 ) -> MapScene:
     """Build a planar (UTM) MapScene from a laid-out graph: strokes, junctions, and stations."""
     strokes: list[RouteStroke] = []
+    item_edges: dict[int, set] = {}
     junctions: list[JunctionCurve] = []
     seg_geoms = {}
     edge_centres = {}
@@ -1667,6 +1740,7 @@ def build_scene(
                     stroke_opacity=1,
                 )
             )
+            item_edges[id(strokes[-1])] = {fullEdge(A)}
 
     junc_curves = build_junction_curves(graph, node_points, node_dirs, config)
     resolve_branch_crossings(graph, junc_curves, seg_geoms, config)
@@ -1682,6 +1756,7 @@ def build_scene(
         thickA = config.route_line_thickness(rA)
         thickB = config.route_line_thickness(rB)
         interline = (rA, rB) if info["is_interline"] else None
+        joined_edges = {fullEdge(info["A"]), fullEdge(info["B"])}
         if not info["is_interline"] or rA == rB:
             junctions.append(
                 JunctionCurve(
@@ -1694,6 +1769,7 @@ def build_scene(
                     interline=interline,
                 )
             )
+            item_edges[id(junctions[-1])] = joined_edges
         else:
             ptsA, ptsB = split_polyline_midpoint(valid_pts)
             for half_pts, col, thick, route in (
@@ -1713,6 +1789,7 @@ def build_scene(
                         interline=interline,
                     )
                 )
+                item_edges[id(junctions[-1])] = joined_edges
 
     stations_cfg = stations or StationsConfig()
     circular_stations = {name.strip().lower() for name in stations_cfg.circular if name.strip()}
@@ -1739,7 +1816,6 @@ def build_scene(
         gtfs_conn_dist = GTFS_CONNECTING_STOP_RADIUS_M
         overshoot_dist = STATION_SEARCH_RADIUS_FLOOR_SLOTS * total_thickness
         search_radius_floor = STATION_SEARCH_RADIUS_FLOOR_SLOTS * total_thickness
-        junc_anchor_margin = STATION_MATCH_TOL_SLOTS * total_thickness
         tip_match_tol = STATION_TIP_MATCH_TOL_SLOTS * total_thickness
         slide_gap_max = STATION_SLIDE_GAP_SLOTS * total_thickness
         junc_snap_dist = max(100.0, 4.0 * total_thickness)
@@ -1785,6 +1861,31 @@ def build_scene(
             if not seq:
                 continue
 
+            # Where a route's two directions split onto separate streets, a station serving
+            # both belongs on the trunk before the split, not on one of the branches.
+            two_way_routes = {
+                r for r in sroutes if len(station_catalog.stop_route_directions(station, r)) > 1
+            }
+            if _is_one_way_branch(graph, fe_anchor, two_way_routes):
+                fe_trunk = _nearest_split_trunk(
+                    graph, fe_anchor, two_way_routes, edge_centres, cpt
+                )
+                if fe_trunk is not None and (
+                    edge_centres[fe_trunk].distance(cpt)
+                    <= centre_geom.distance(cpt) + STATION_TRUNK_DETOUR_SLOTS * total_thickness
+                ):
+                    fe_anchor = fe_trunk
+                    centre_geom = edge_centres[fe_anchor]
+                    ed = graph.edges[fe_anchor]
+                    seq = ed["sequence"]
+            anchor_on_branch = _is_one_way_branch(graph, fe_anchor, two_way_routes)
+            # Corridors a trunk station must not reach across the split to touch.
+            branch_edges = (
+                set()
+                if anchor_on_branch
+                else {fe for fe in edge_centres if _is_one_way_branch(graph, fe, two_way_routes)}
+            )
+
             proj_s = centre_geom.project(cpt)
 
             if len(seq) == 1:
@@ -1793,9 +1894,21 @@ def build_scene(
                     d_end = proj_s if idx == 0 else (centre_geom.length - proj_s)
                     if d_end > spur_promo_dist:
                         continue
+                    # The stop sits in the junction itself; promoting would pull it away.
+                    if (
+                        d_end <= CORRIDOR_END_EPS_M
+                        and _closer_junction_curve(
+                            junctions, sroutes, cpt, centre_geom, idx, total_thickness
+                        )
+                        is not None
+                    ):
+                        best_promo = None
+                        break
                     for nb in graph.nodes[node].get("order", ()):
                         fe_nb = fullEdge(nb)
                         if fe_nb == fe_anchor or fe_nb not in edge_centres:
+                            continue
+                        if fe_nb in branch_edges:
                             continue
                         seq_nb = graph.edges[fe_nb]["sequence"]
                         if len(seq_nb) > len(seq) and (sroutes & set(seq_nb)):
@@ -2067,25 +2180,20 @@ def build_scene(
                     len(seq) == 1
                     and not dead_a
                     and not dead_b
-                    and ((proj_s <= 1e-3) or (centre_geom.length - proj_s <= 1e-3))
-                ):
-                    end_pt = Point(
-                        centre_geom.coords[0 if proj_s <= 1e-3 else -1]
+                    and (
+                        proj_s <= CORRIDOR_END_EPS_M
+                        or centre_geom.length - proj_s <= CORRIDOR_END_EPS_M
                     )
-                    d_anchor_cpt = float(centre_geom.distance(cpt))
-                    best_j_anchor = None
-                    for item in junctions:
-                        if item.route not in sroutes:
-                            continue
-                        d_j = float(item.geometry.distance(cpt))
-                        if (
-                            d_j + junc_anchor_margin < d_anchor_cpt
-                            and float(item.geometry.distance(end_pt)) <= 2.0 * total_thickness
-                        ):
-                            if best_j_anchor is None or d_j < best_j_anchor[0]:
-                                best_j_anchor = (d_j, item.geometry)
-                    if best_j_anchor is not None:
-                        _, j_geom = best_j_anchor
+                ):
+                    j_geom = _closer_junction_curve(
+                        junctions,
+                        sroutes,
+                        cpt,
+                        centre_geom,
+                        0 if proj_s <= CORRIDOR_END_EPS_M else 1,
+                        total_thickness,
+                    )
+                    if j_geom is not None:
                         s_j = float(j_geom.project(cpt))
                         p0 = np.array(j_geom.interpolate(s_j).coords[0], dtype=float)
                         t = _tangent_at_dist(j_geom, s_j)
@@ -2105,17 +2213,17 @@ def build_scene(
                         if g is not None
                         else None
                     )
-                    if hit is not None and abs(hit[0] - expected_d) <= 2.0 * total_thickness:
-                        signed_d = hit[0]
-                    elif anchored_on_junc:
+                    if anchored_on_junc:
                         signed_d = 0.0
+                    elif hit is not None and abs(hit[0] - expected_d) <= 2.0 * total_thickness:
+                        signed_d = hit[0]
                     else:
                         signed_d = expected_d
                     connected.append((signed_d, hw, thick_px, r))
 
             candidates = []
             for (fe2, r2), g2 in seg_geoms.items():
-                if fe2 in anchor_edges:
+                if fe2 in anchor_edges or fe2 in branch_edges:
                     continue
                 hit = _transect_signed_distance(transect, g2, p0, n)
                 if hit is None:
@@ -2171,6 +2279,8 @@ def build_scene(
                         sh_set = set(seq_sh)
                         if not (sh_set & sroutes) or not (missing_bus <= sh_set):
                             continue
+                        if fe_sh in branch_edges:
+                            continue
                         d_sh = cg_sh.distance(cpt)
                         if d_sh <= station_search_dist:
                             cand = (len(sh_set & missing_bus), -d_sh, fe_sh, cg_sh)
@@ -2213,7 +2323,7 @@ def build_scene(
                     transect_added = []
                     for item in line_items:
                         r_b = item.route
-                        if r_b not in missing_bus:
+                        if r_b not in missing_bus or item_edges[id(item)] & branch_edges:
                             continue
                         g_b = item.geometry
                         hit = _transect_signed_distance(transect_wide, g_b, p0, n)
@@ -2280,7 +2390,10 @@ def build_scene(
                         bus_hits = {}
                         for item in line_items:
                             r_b = item.route
-                            if r_b not in missing_bus:
+                            if (
+                                r_b not in missing_bus
+                                or item_edges[id(item)] & branch_edges
+                            ):
                                 continue
                             g_b = item.geometry
                             d_b = float(g_b.distance(pill_geom))
@@ -2394,14 +2507,21 @@ def build_scene(
             ):
                 best_slide = None
                 for end_idx, s_end in ((0, 0.0), (1, centre_geom.length)):
+                    node_end = fe_anchor[end_idx]
+                    at_split = any(
+                        fullEdge(nb) in branch_edges
+                        for nb in graph.nodes[node_end].get("order", ())
+                    )
+                    if at_split:
+                        # Stop one cap radius short so the marker stays clear of the branches.
+                        s_end = margin if end_idx == 0 else centre_geom.length - margin
                     p_end_c = np.array(
                         centre_geom.interpolate(s_end).coords[0], dtype=float
                     )
                     t_end = _tangent_at_dist(centre_geom, s_end)
                     n_end = np.array([-t_end[1], t_end[0]], dtype=float)
                     slide_centers = [(0, p_end_c)]
-                    node_end = fe_anchor[end_idx]
-                    for nb in graph.nodes[node_end].get("order", ()):
+                    for nb in () if at_split else graph.nodes[node_end].get("order", ()):
                         fe_nb = fullEdge(nb)
                         if fe_nb == fe_anchor or fe_nb not in edge_centres:
                             continue

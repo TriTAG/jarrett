@@ -2286,3 +2286,127 @@ def test_station_scene_tip_snap_penetration_scales_with_slot_width():
     assert p2[0] == pytest.approx(2.0 * p1[0], abs=1e-6)
     assert p2[1] == pytest.approx(2.0 * p1[1], abs=1e-6)
 
+
+
+def _direction_split_scene(stop_xy, directions, branch_bus=False):
+    """Build a scene where 301 splits at x=540600 into one-way north and south branches."""
+    e_t, e_n, e_s = (0, 1, 0), (1, 2, 0), (1, 3, 0)
+    t0, t1 = (0, e_t), (1, e_t)
+    n1, n2 = (1, e_n), (2, e_n)
+    s1, s3 = (1, e_s), (3, e_s)
+    out, back = ("out", 1), ("back", -1)
+
+    g = nx.Graph()
+    for node, order in ((t0, []), (n2, []), (s3, []), (t1, [n1, s1]), (n1, [s1, t1]), (s1, [t1, n1])):
+        g.add_node(node, order=order)
+    g.add_edge(
+        t0, t1, junction=False,
+        geom=LineString([(540000.0, 4810000.0), (540600.0, 4810000.0)]),
+        sequence=["301"], offsets={"301": 0.0}, width=14.0, routes={"301": [out, back]},
+    )
+    n_routes = {"301": [out]}
+    if branch_bus:
+        n_routes["205"] = [("bus", 1)]
+    g.add_edge(
+        n1, n2, junction=False,
+        geom=LineString([(540605.0, 4810005.0), (540900.0, 4810300.0)]),
+        sequence=list(n_routes),
+        offsets={"301": -7.0, "205": 7.0} if branch_bus else {"301": 0.0},
+        width=14.0 * len(n_routes), routes=n_routes,
+    )
+    g.add_edge(
+        s1, s3, junction=False,
+        geom=LineString([(540605.0, 4809995.0), (540900.0, 4809700.0)]),
+        sequence=["301"], offsets={"301": 0.0}, width=14.0, routes={"301": [back]},
+    )
+    g.add_edge(t1, n1, junction=True, routes={"301": [out]}, interlines={})
+    g.add_edge(t1, s1, junction=True, routes={"301": [back]}, interlines={})
+    g.add_edge(n1, s1, junction=True, routes={}, interlines={})
+
+    x, y = stop_xy
+    conn = ("205", "301") if branch_bus else ("301",)
+    catalog = StationCatalog(
+        stations=(StationRecord("Split Station", ["s"], ["301"], x, y),),
+        _stops_by_key={"split station": ((x, y, conn),)},
+        _stop_route_directions={("s", "301"): frozenset(directions)},
+    )
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=3.5, min_radius=10.0,
+        route_colors={"205": "666666", "301": "006bb7"},
+    )
+    scene = build_scene(g, cfg, _UTM17, station_catalog=catalog, stations=StationsConfig())
+    assert len(scene.stations) == 1
+    return scene.stations[0]
+
+
+def test_two_way_station_at_direction_split_sits_on_trunk():
+    """A station serving both directions sits before the split even when a branch is nearer (Borden pattern)."""
+    stop = (540607.0, 4810005.0)
+    both = _direction_split_scene(stop, {0, 1})
+    assert both.polygon.bounds[2] <= 540601.0, f"Marker reaches a branch: {both.polygon.bounds}"
+    # A station serving one direction stays on its own branch.
+    one = _direction_split_scene(stop, {0})
+    assert one.polygon.centroid.x > 540601.0
+
+
+def test_two_way_station_on_trunk_not_moved_to_branch_for_connecting_bus():
+    """A connecting bus found only along a one-way branch does not pull the station off the trunk (Mill pattern)."""
+    st = _direction_split_scene((540500.0, 4810000.0), {0, 1}, branch_bus=True)
+    assert st.polygon.bounds[2] <= 540600.0, f"Marker reaches a branch: {st.polygon.bounds}"
+    assert st.polygon.distance(Point(540500.0, 4810000.0)) <= 1.0
+
+
+def test_station_in_junction_stays_on_curve_instead_of_wider_corridor():
+    """A stop beside a Junction Curve is not promoted to a wider corridor farther away (Frederick pattern)."""
+    e_a, e_b, e_c, e_d = (0, 1, 0), (1, 2, 0), (1, 3, 0), (3, 4, 0)
+    a0, a1 = (0, e_a), (1, e_a)
+    b1, b2 = (1, e_b), (2, e_b)
+    c1, c3 = (1, e_c), (3, e_c)
+    d3, d4 = (3, e_d), (4, e_d)
+    g = nx.Graph()
+    for node, order in ((a0, []), (b2, []), (c3, [d3]), (d3, [c3]), (d4, []), (a1, [b1, c1]), (b1, [c1, a1]), (c1, [a1, b1])):
+        g.add_node(node, order=order)
+    # Junction trims leave a wide gap around (540000, 4810000); the stop sits on the A-B curve.
+    g.add_edge(
+        a0, a1, junction=False,
+        geom=LineString([(539500.0, 4810000.0), (539940.0, 4810000.0)]),
+        sequence=["301"], offsets={"301": 0.0}, width=14.0, routes={"301": [("t0", 1), ("t1", -1)]},
+    )
+    g.add_edge(
+        b1, b2, junction=False,
+        geom=LineString([(540100.0, 4810080.0), (540400.0, 4810320.0)]),
+        sequence=["7", "301"], offsets={"7": -7.0, "301": 7.0}, width=28.0,
+        routes={"7": [("t2", 1)], "301": [("t0", 1)]},
+    )
+    g.add_edge(
+        c1, c3, junction=False,
+        geom=LineString([(539950.0, 4809990.0), (539940.0, 4809600.0)]),
+        sequence=["301"], offsets={"301": 0.0}, width=14.0, routes={"301": [("t1", -1)]},
+    )
+    g.add_edge(
+        d3, d4, junction=False,
+        geom=LineString([(539940.0, 4809590.0), (539930.0, 4809200.0)]),
+        sequence=["301"], offsets={"301": 0.0}, width=14.0, routes={"301": [("t1", -1)]},
+    )
+    g.add_edge(c3, d3, junction=True, routes={"301": [("t1", -1)]}, interlines={})
+    g.add_edge(a1, b1, junction=True, routes={"301": [("t0", 1)]}, interlines={})
+    g.add_edge(a1, c1, junction=True, routes={"301": [("t1", -1)]}, interlines={})
+    g.add_edge(b1, c1, junction=True, routes={}, interlines={})
+
+    stop = Point(540010.0, 4810020.0)
+    catalog = StationCatalog(
+        stations=(StationRecord("Curve Station", ["s"], ["301"], stop.x, stop.y),),
+        _stops_by_key={"curve station": ((stop.x, stop.y, ("301",)),)},
+        _stop_route_directions={("s", "301"): frozenset({0})},
+    )
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=3.5, min_radius=10.0,
+        route_colors={"7": "666666", "301": "006bb7"},
+    )
+    scene = build_scene(g, cfg, _UTM17, station_catalog=catalog, stations=StationsConfig())
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    offset = st.polygon.centroid.distance(stop)
+    assert offset <= 25.0, f"Marker is {offset:.0f} m from its stop"
+    curves = [j.geometry for j in scene.junctions if j.route == "301"]
+    assert min(c.distance(st.polygon.centroid) for c in curves) <= 1.0
