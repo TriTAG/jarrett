@@ -4,12 +4,14 @@ from __future__ import annotations
 import math
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
+from functools import lru_cache
 from itertools import combinations, count, product
 from typing import TYPE_CHECKING
 
 import networkx as nx
 import numpy as np
-from pulp import PULP_CBC_CMD, LpProblem, LpVariable, lpSum
+from cbcbox import cbc_bin_path
+from pulp import COIN_CMD, LpProblem, lpSum
 from pulp import value as lpvalue
 from shapely.geometry import LineString, Point
 
@@ -589,11 +591,17 @@ def _contract_degree2_chains(graph, edge_routes):
     return chains, edge_to_chain, end_is_start
 
 
+@lru_cache(maxsize=1)
+def _cbc_path():
+    """Return the CBC executable bundled by ``pulp[cbc]`` (PuLP 3.x does not locate it itself)."""
+    return cbc_bin_path()
+
+
 def _add_lop_chain_vars(problem, cid, routes):
     """Create pairwise binary LOP ordering variables and 3-cycle transitivity constraints."""
     p_map = {}
     for (i1, r1), (i2, r2) in combinations(enumerate(routes), 2):
-        p_map[r1, r2] = LpVariable(f"p_{cid}_{i1}_{i2}", cat="Binary")
+        p_map[r1, r2] = problem.add_variable(f"p_{cid}_{i1}_{i2}", cat="Binary")
     for a, b, c in combinations(routes, 3):
         p_ab = p_map[a, b]
         p_bc = p_map[b, c]
@@ -703,7 +711,7 @@ def sort_routes(
         def _get_node_ind(nid):
             y = node_ind.get(nid)
             if y is None:
-                y = LpVariable(f"yn_{len(node_ind)}", 0, 1, cat="Continuous")
+                y = problem.add_variable(f"yn_{len(node_ind)}", 0, 1, cat="Continuous")
                 node_ind[nid] = y
                 crossings.append(ILP_NODE_CROSSING_PENALTY * y)
             return y
@@ -789,7 +797,7 @@ def sort_routes(
                         pa = p_edge[r1_a, r2_a] if r1_a < r2_a else 1 - p_edge[r2_a, r1_a]
                         pb = p_other[r1_b, r2_b] if r1_b < r2_b else 1 - p_other[r2_b, r1_b]
                         y = _get_node_ind(nid)
-                        c = LpVariable(f"c_{next(c_ctr)}", 0, 1, cat="Continuous")
+                        c = problem.add_variable(f"c_{next(c_ctr)}", 0, 1, cat="Continuous")
                         if end_start == oth_start:
                             problem += pa + pb - 1 <= c, ""
                             problem += 1 - pa - pb <= c, ""
@@ -827,7 +835,7 @@ def sort_routes(
                             da = pos_a[r2_a] - pos_a[r1_a]
                             db = pos_b[r2_b] - pos_b[r1_b]
                             diff = (da + db) if end_start == oth_start else (da - db)
-                            g_var = LpVariable(
+                            g_var = problem.add_variable(
                                 f"g_{next(c_ctr)}", 0, None, cat="Continuous"
                             )
                             problem += diff <= g_var, ""
@@ -890,7 +898,7 @@ def sort_routes(
 
         if crossings:
             problem.setObjective(lpSum(crossings))
-            problem.solve(PULP_CBC_CMD(msg=False, timeLimit=time_limit))
+            problem.solve(COIN_CMD(path=_cbc_path(), msg=False, timeLimit=time_limit))
             obj = lpvalue(problem.objective)
             if obj is not None:
                 total_obj += obj

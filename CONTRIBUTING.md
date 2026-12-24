@@ -18,7 +18,7 @@
    ```
    If your change affects map generation, geometry or styling, also regenerate and audit `test.geojson` (see `AGENTS.md`).
 4. Push the branch and open a pull request against `main`.
-5. The `test` CI check (lint + tests) must pass before merging.
-6. Merge once the check is green. Repository admins can force-merge a PR if needed.
+5. The `checks (3.11)` and `checks (3.13)` CI checks (lint + tests on each Python version) must pass before merging.
+6. Merge once both checks are green. Repository admins can force-merge a PR if needed.
 
 Note: Jarrett depends on [network-topology](https://github.com/TriTAG/network-topology); CI installs it from its `main` branch.
