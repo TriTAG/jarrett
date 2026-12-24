@@ -1195,6 +1195,19 @@ def _outward_tip_dir(pts, end_i):
     return None
 
 
+def _cap_pokes_out_far_side(pts, end_i, poly, half_width: float) -> bool:
+    """True when a tip inside *poly* stops so near the side ahead that its round cap sticks out.
+
+    Only the side the line is heading for counts. A tip that has just entered *poly* is also close
+    to the boundary, but there the cap lies over the line itself.
+    """
+    d_out = _outward_tip_dir(pts, end_i)
+    if d_out is None:
+        return False
+    p_tip = pts[end_i]
+    return not poly.contains(LineString([p_tip, p_tip + half_width * d_out]))
+
+
 def _clip_segment_at_poly(ls, poly, end_i):
     """Split *ls* at its intersection centroid with *poly*, returning ``(clipped, stub)``."""
     inter = ls.intersection(poly)
@@ -1656,6 +1669,7 @@ def _clip_station_dangling_overshoots(
         poly = st.polygon
         for r in list(st.routes):
             segs = by_route.get(r, [])
+            half_width = 0.5 * config.route_line_thickness(r) * config.pixel_size
             pts_by_idx = {idx: pts for idx, pts, _ in segs if idx not in removed_indices}
             pos_by_idx = {idx: pos_i for pos_i, (idx, _, _) in enumerate(segs)}
 
@@ -1663,7 +1677,10 @@ def _clip_station_dangling_overshoots(
                 if idx in removed_indices:
                     continue
                 for end_i, p_tip in ((0, pts[0]), (-1, pts[-1])):
-                    if poly.contains(Point(p_tip)):
+                    tip_inside = poly.contains(Point(p_tip))
+                    if tip_inside and not _cap_pokes_out_far_side(
+                        pts, end_i, poly, half_width
+                    ):
                         continue
                     is_dangling, other_hits = _dangling_tip_other_hits(
                         by_route,
@@ -1675,6 +1692,9 @@ def _clip_station_dangling_overshoots(
                         midway_joins_attach=True,
                     )
                     if not is_dangling:
+                        continue
+                    # An interline handoff inside the pill is already where it belongs.
+                    if tip_inside and other_hits:
                         continue
                     if poly.distance(Point(p_tip)) > max_overshoot:
                         continue
