@@ -173,7 +173,7 @@ flowchart TD
 - **Station Merge** (runs before thinning): when a band's Road Topology folds a Couplet into one Corridor (detected via `ProvenanceMap`), merge paired stations that serve opposite directions of the same route and map onto the same coarse Corridor within one Station Marker length. Name the merged station `A / B` (GTFS order) and retain `merged_names = (A, B)` for label formatting.
 - **Station Thinning** (runs second, opt-in via `stations.min_spacing` in px at Reference Zoom): measure spacing along each shared route (stations sharing no route never compete). Survival priority:
   1. `circular` or `stations.priority` (never dropped)
-  2. Higher interchange weight (`sum` over meeting routes of `stations.route_weights`, highest matching Route Group wins, default `1.0`)
+  2. Higher interchange weight (`sum` over meeting routes, including those hidden in this band but drawn in another, of `stations.route_weights`, highest matching Route Group wins, default `1.0`)
   3. Route termini
   4. Stable GTFS `stop_sequence` order
 - **Nested outward**: thinning runs from the finest band outward; each coarser band considers only stations surviving the finer band (for a merged station `A / B`, either constituent having survived qualifies). Manual per-band station list overrides may intentionally bypass nesting.

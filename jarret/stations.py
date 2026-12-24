@@ -493,6 +493,22 @@ class StationCatalog:
                             found.update(srts)
         return found
 
+    def interchange_routes_for(self, station: StationRecord) -> set[str]:
+        """Return every route in this catalog that serves or connects at *station*.
+
+        A merged ``A / B`` station is looked up through its constituents, each at its own
+        position, because their averaged position can be out of range of every stop.
+        """
+        stop_ids = frozenset(station.stop_ids)
+        constituents = [
+            st for st in self.stations if not stop_ids.isdisjoint(st.stop_ids)
+        ] or [station]
+        found = set(station.station_routes)
+        for st in constituents:
+            found.update(st.station_routes)
+            found |= self.connecting_routes_for(st)
+        return found
+
 
 def _canonical_edge_geoms(graph: nx.MultiDiGraph | None):
     """Extract canonical undirected edge geometries from a MultiDiGraph."""
@@ -871,12 +887,19 @@ def thin_stations(
     allowed_routes: Collection[str] | None = None,
     prev_band_survivors: Collection[str] | None = None,
     manual_override: bool = False,
+    interchange_catalog: StationCatalog | None = None,
+    interchange_routes: Collection[str] | None = None,
 ) -> StationCatalog:
     """Apply opt-in along-route Station Thinning and assign deterministic ``sort_key`` and ``is_hub``.
 
     Runs nested outward when *prev_band_survivors* is given and *manual_override* is False:
     a station (or merged ``A / B`` station) qualifies only if its name or any constituent
     name in ``merged_names`` survived the finer band.
+
+    Interchange weight counts the *allowed_routes* meeting at each station. Pass the
+    unfiltered *interchange_catalog* to count its routes instead (only those in
+    *interchange_routes*, when given), so a terminal keeps its importance in bands that
+    hide most of its routes.
     """
     if not catalog.stations:
         return catalog
@@ -896,6 +919,14 @@ def thin_stations(
     )
     weights = route_weights if route_weights is not None else {}
     allowed = None if allowed_routes is None else frozenset(str(r) for r in allowed_routes)
+    weight_catalog, counted = catalog, allowed
+    if interchange_catalog is not None:
+        weight_catalog = interchange_catalog
+        counted = (
+            None
+            if interchange_routes is None
+            else frozenset(str(r) for r in interchange_routes)
+        )
 
     scored: list[tuple[tuple[object, ...], StationRecord, frozenset[str], bool]] = []
     for st in candidates:
@@ -905,11 +936,9 @@ def thin_stations(
             if allowed is None
             else frozenset(r for r in st.station_routes if r in allowed)
         )
-        meeting_routes = set(drawn_station_routes) | catalog.connecting_routes_for(
-            st, max_dist=CONNECTING_ROUTE_RADIUS_M
-        )
-        if allowed is not None:
-            meeting_routes &= allowed
+        meeting_routes = weight_catalog.interchange_routes_for(st)
+        if counted is not None:
+            meeting_routes &= counted
         interchange_weight = sum(
             _route_weight(r, weights, resolved_groups) for r in meeting_routes
         )
