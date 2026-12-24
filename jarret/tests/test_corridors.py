@@ -120,8 +120,12 @@ def test_contract_degree2_chains_orientation_reversal_and_projection():
         (1, edgeKey(5, 1, 0), edgeKey(1, 8, 0)),
     ):
         assert _junction_crossing_count(tg.graph, (bend_node, ek1), (bend_node, ek2)) == 0
-    assert tg.graph.edges[fullEdge((2, edgeKey(2, 5, 0)))]["sequence"] == ["C", "B", "A"]
-    assert tg.graph.edges[fullEdge((2, edgeKey(10, 2, 0)))]["sequence"] == ["A", "B", "C"]
+    # B terminates at both chain ends, so its slot is an arbitrary tie between solver versions;
+    # only C-before-A and the reversal across the orientation flip are determined.
+    seq = tg.graph.edges[fullEdge((2, edgeKey(2, 5, 0)))]["sequence"]
+    assert sorted(seq) == ["A", "B", "C"]
+    assert seq.index("C") < seq.index("A")
+    assert tg.graph.edges[fullEdge((2, edgeKey(10, 2, 0)))]["sequence"] == seq[::-1]
 
 
 def test_contract_degree2_chains_skips_interline_swap_and_terminating_route():
