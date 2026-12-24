@@ -7,6 +7,7 @@ import math
 import networkx as nx
 import numpy as np
 from shapely.geometry import LineString
+from shapely.ops import unary_union
 
 from ..corridors import LayoutConfig
 from ..junctions import (
@@ -1250,3 +1251,67 @@ def test_trim_and_collapse_edges_scales_proportionally_with_pixel_size():
         assert y2 == pytest.approx(2.0 * y1, abs=1e-6)
 
 
+
+
+def _fork_with_short_branch_stub(bend, far):
+    """Return a fork where route A bends at *bend*, a short way past the split from route B."""
+    trunk, stub, a_arm, b_arm = (1, 2, 0), (2, 3, 0), (3, 4, 0), (2, 5, 0)
+    t2, s2, b2 = (2, trunk), (2, stub), (2, b_arm)
+    s3, a3 = (3, stub), (3, a_arm)
+    routes_a, routes_b = {"A": [("ta", 1)]}, {"B": [("tb", 1)]}
+    slot = 97.08
+    g = nx.Graph()
+    for node, order in {
+        (1, trunk): [], t2: [s2, b2], s2: [b2, t2], b2: [t2, s2],
+        s3: [a3], a3: [s3], (4, a_arm): [], (5, b_arm): [],
+    }.items():
+        g.add_node(node, order=order, trim=0.0)
+    g.add_edge(
+        (1, trunk), t2, junction=False,
+        geom=LineString([(-642.0, 289.0), (-326.0, 175.0), (-84.0, -12.0)]),
+        sequence=["A", "B"], offsets={"A": -slot / 2, "B": slot / 2}, width=2 * slot,
+        routes={**routes_a, **routes_b},
+    )
+    for ends, coords, routes in (
+        ((s2, s3), [(-84.0, -12.0), bend], routes_a),
+        ((a3, (4, a_arm)), [bend, far], routes_a),
+        ((b2, (5, b_arm)), [(-84.0, -12.0), (426.0, 174.0), (925.0, 289.0)], routes_b),
+    ):
+        (name,) = routes
+        g.add_edge(
+            *ends, junction=False, geom=LineString(coords),
+            sequence=[name], offsets={name: 0.0}, width=slot, routes=routes,
+        )
+    g.add_edge(t2, s2, junction=True, routes=dict(routes_a))
+    g.add_edge(t2, b2, junction=True, routes=dict(routes_b))
+    g.add_edge(s2, b2, junction=True, routes={})
+    g.add_edge(s3, a3, junction=True, routes=dict(routes_a))
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=13.87, min_radius=40.2,
+        max_angle=math.radians(20.0), route_widths={"A": 6.0, "B": 6.0},
+    )
+    return g, cfg
+
+
+def test_branch_that_bends_before_clearing_its_sibling_does_not_overlap_it():
+    """Route 201 turns onto Manitou just after leaving 301; at city zoom it was drawn over 301."""
+    from ..scene import build_scene
+    from ..util import utm_projector_for_lon
+
+    g, cfg = _fork_with_short_branch_stub(bend=(60.0, -32.0), far=(421.0, -492.0))
+    trim_and_collapse_edges(g, cfg)
+    scene = build_scene(g, cfg, utm_projector_for_lon(-80.45))
+    drawn = {
+        route: unary_union(
+            [f.geometry for f in (*scene.strokes, *scene.junctions) if f.route == route]
+        )
+        for route in ("A", "B")
+    }
+    assert drawn["A"].geom_type in ("LineString", "MultiLineString")
+    assert drawn["A"].distance(drawn["B"]) >= 6.0 * cfg.pixel_size
+
+
+def test_branch_stub_that_clears_its_sibling_is_kept():
+    g, cfg = _fork_with_short_branch_stub(bend=(20.0, -200.0), far=(421.0, -492.0))
+    trim_and_collapse_edges(g, cfg)
+    assert any(node[0] == 3 for node in g.nodes)
