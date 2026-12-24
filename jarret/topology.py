@@ -1130,6 +1130,12 @@ _CLUTTER_LOOP_MAX_PERIMETER_PX = 60.0
 _CLUTTER_LOOP_MAX_PERIMETER_M = 900.0
 # Fewest terminating routes for a clutter-sized terminal loop to collapse.
 _CLUTTER_LOOP_MIN_ROUTES = 2
+# Longest loop perimeter (ground metres) collapsed when a terminal has one way in and
+# out, tuned on Hwy 407 Bus Terminal, whose two loops are 610 m and 640 m around.
+_SINGLE_ENTRANCE_LOOP_MAX_PERIMETER_M = 800.0
+# Fewer routes than this, counting those that pass through, still draw cleanly around a loop that size (e.g. the five at
+# Sunrise Centre).
+_SINGLE_ENTRANCE_LOOP_MIN_ROUTES = 6
 
 
 def collapseTerminalStations(
@@ -1144,6 +1150,8 @@ def collapseTerminalStations(
     minOffsetForT=25.0,
     minStemLength=160.0,
     *,
+    maxPortals=2,
+    minServingRoutes=0,
     lineage: EdgeLineage | None = None,
 ):
     """Collapse 1- or 2-portal multi-route terminal loops into an anchor or hub.
@@ -1171,6 +1179,9 @@ def collapseTerminalStations(
       stub ``J -- H`` of length at least *minStemLength*, and all routes
       serving the zone are routed into ``H``. Pass ``minOffsetForT=None`` to
       always use the inline hub instead.
+
+    Zones with more than *maxPortals* portals, or used by fewer than
+    *minServingRoutes* routes (terminating or passing through), are left alone.
     """
     G = G.copy()
     cleaned_paths = {sid: list(p) for sid, p in paths.items()}
@@ -1263,8 +1274,15 @@ def collapseTerminalStations(
             # Only collapse single-portal balloon loops (1 portal) and two-sided
             # terminal loops (2 portals); multi-portal (>2) hubs create
             # high-degree star junctions with acute angles.
-            if len(portals) not in (1, 2):
+            if not 1 <= len(portals) <= min(maxPortals, 2):
                 continue
+            if minServingRoutes > 0:
+                serving = set()
+                for sid, path in cleaned_paths.items():
+                    if any(u in zcomp and v in zcomp for u, v, _ in path):
+                        serving |= shape_to_routes.get(sid, {sid})
+                if len(serving) < minServingRoutes:
+                    continue
 
             is_single_portal = len(portals) == 1
             if is_single_portal:
@@ -1623,6 +1641,33 @@ def collapseClutterTerminalLoops(
         localRadius=max_perimeter / 2,
         maxCyclePerimeter=max_perimeter,
         minOffsetForT=None,
+        lineage=lineage,
+    )
+
+
+def collapseSingleEntranceTerminals(
+    G,
+    paths,
+    schedule=None,
+    *,
+    lineage: EdgeLineage | None = None,
+):
+    """Collapse larger terminal loops that every route enters and leaves by one street.
+
+    A bundle of routes needs far more room to turn than one bus, so it folds over
+    itself on a one-way loop that :func:`collapseTerminalStations` considers large
+    enough to draw (e.g. Hwy 407 Bus Terminal). With a single entrance the loop links
+    nothing else, so it can shrink onto the entrance without disconnecting a route.
+    """
+    return collapseTerminalStations(
+        G,
+        paths,
+        schedule,
+        minServingRoutes=_SINGLE_ENTRANCE_LOOP_MIN_ROUTES,
+        # No node on a loop is further than half its perimeter from a terminal on it.
+        localRadius=_SINGLE_ENTRANCE_LOOP_MAX_PERIMETER_M / 2,
+        maxCyclePerimeter=_SINGLE_ENTRANCE_LOOP_MAX_PERIMETER_M,
+        maxPortals=1,
         lineage=lineage,
     )
 
@@ -2291,6 +2336,7 @@ def normalize_topology(
         )
     G, paths = collapseTerminalStations(G, paths, schedule, lineage=lineage)
     G, paths = collapseMultiPortalTerminals(G, paths, schedule, lineage=lineage)
+    G, paths = collapseSingleEntranceTerminals(G, paths, schedule, lineage=lineage)
     if pixel_size is not None:
         G, paths = collapseClutterTerminalLoops(
             G, paths, schedule, pixel_size=float(pixel_size), lineage=lineage
