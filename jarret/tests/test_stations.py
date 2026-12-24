@@ -2681,3 +2681,32 @@ def test_station_pill_joins_points_where_station_and_connection_split():
         assert len(curves) == 2
         assert all(curve.intersects(st.polygon) for curve in curves), route
     assert max(abs(v) for v in (st.polygon.bounds[0] - x, st.polygon.bounds[1] - y)) <= 80.0
+
+
+@pytest.mark.parametrize(("bend", "expect_at_join"), [(0.0, True), (400.0, False)])
+def test_station_sits_at_join_of_corridors_only_when_they_run_straight_on(bend, expect_at_join):
+    """A stop at the join of two in-line corridors is not pushed back (Cambridge Centre)."""
+    e1, e2 = (0, 1, 0), (1, 2, 0)
+    a0, a1, b1, b2 = (0, e1), (1, e1), (1, e2), (2, e2)
+    join = (540600.0, 4810000.0)
+    g = nx.Graph()
+    for node, order in ((a0, []), (a1, [b1]), (b1, [a1]), (b2, [])):
+        g.add_node(node, order=order)
+    trips = [("out", 1), ("back", -1)]
+    for ends, coords in (
+        ((a0, a1), [(540000.0, 4810000.0), join]),
+        ((b1, b2), [join, (541200.0, 4810000.0 + bend)]),
+    ):
+        g.add_edge(
+            *ends, junction=False, geom=LineString(coords), sequence=["203", "302"],
+            offsets={"203": -7.0, "302": 7.0}, width=28.0, routes={"203": trips, "302": trips},
+        )
+    g.add_edge(a1, b1, junction=True, routes={"203": trips, "302": trips}, interlines={})
+    catalog = StationCatalog(
+        stations=(StationRecord("Join Station", ["s"], ["302"], *join),),
+        _stops_by_key={"join station": ((*join, ("302",)),)},
+    )
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=3.5, min_radius=10.0)
+    scene = build_scene(g, cfg, _UTM17, station_catalog=catalog, stations=StationsConfig())
+    distance = scene.stations[0].polygon.centroid.distance(Point(join))
+    assert (distance < 1.0) == expect_at_join

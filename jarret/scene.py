@@ -65,6 +65,8 @@ STATION_TURN_REACH_FRAC = 0.5
 STATION_TURN_SAMPLE_SLOTS = 0.25
 # Arc-length tolerance (metres) for treating a projected stop as sitting at a corridor's end.
 CORRIDOR_END_EPS_M = 1e-3
+# Least cosine between two corridors' headings (about 10 degrees) for a pill to sit at their join.
+STATION_STRAIGHT_ON_MIN_COS = 0.985
 # Reach from a corridor end to a Junction Curve that may anchor a junction-centered station.
 STATION_JUNCTION_REACH_SLOTS = 2.0
 # Extra distance from the stop allowed when moving a both-direction station off a one-way branch
@@ -96,6 +98,17 @@ def _transect_signed_distance(transect, geom, p0, n):
 def _is_dead_end_node(graph, node, routes):
     """Return True if none of *routes* continue through any junction incident to *node*."""
     return len(continuing_routes_at_node(graph, node, routes)) == 0
+
+
+def _corridor_runs_straight_on(graph, node, routes, edge_centres, node_dirs):
+    """Return True if all *routes* carry on in line, and nothing else joins, past *node*."""
+    nbrs = [nb for nb in graph.nodes[node].get("order", ()) if fullEdge(nb) in edge_centres]
+    return (
+        len(nbrs) == 1
+        and set(graph.edges[fullEdge(nbrs[0])]["sequence"]) == set(routes)
+        and len(continuing_routes_at_node(graph, node, routes)) == len(set(routes))
+        and float(np.dot(node_dirs[node], node_dirs[nbrs[0]])) <= -STATION_STRAIGHT_ON_MIN_COS
+    )
 
 
 def _is_one_way_edge(graph, fe, route):
@@ -2388,7 +2401,14 @@ def build_scene(
                 elif dead_b and not dead_a and (centre_geom.length - proj_s) <= dead_snap_max:
                     s = centre_geom.length
                 else:
-                    s = max(margin, min(centre_geom.length - margin, proj_s))
+                    # Keep the pill off a corridor's end unless the corridor carries straight on.
+                    margin_a, margin_b = (
+                        0.0
+                        if _corridor_runs_straight_on(graph, end, seq, edge_centres, node_dirs)
+                        else margin
+                        for end in fe_anchor
+                    )
+                    s = max(margin_a, min(centre_geom.length - margin_b, proj_s))
                 p0 = np.array(centre_geom.interpolate(s).coords[0], dtype=float)
                 t = _tangent_at_dist(centre_geom, s)
                 n = np.array([-t[1], t[0]], dtype=float)

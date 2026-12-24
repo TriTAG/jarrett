@@ -1133,6 +1133,11 @@ _CLUTTER_LOOP_MIN_ROUTES = 2
 # Longest loop perimeter (ground metres) collapsed when a terminal has one way in and
 # out, tuned on Hwy 407 Bus Terminal, whose two loops are 610 m and 640 m around.
 _SINGLE_ENTRANCE_LOOP_MAX_PERIMETER_M = 800.0
+# Length limits (ground metres) at or below this belong to street-level bands, where even a
+# short terminal driveway is worth drawing (the limit there is about 80 m).
+_STREET_LEVEL_SPUR_MAX_LENGTH_M = 120.0
+# Fewest edges in a trip that uses a terminal driveway and goes on to another street.
+_MIN_SPUR_TRIP_EDGES = 2
 # Fewer routes than this, counting those that pass through, still draw cleanly around a loop that size (e.g. the five at
 # Sunrise Centre).
 _SINGLE_ENTRANCE_LOOP_MIN_ROUTES = 6
@@ -1647,6 +1652,76 @@ def collapseClutterTerminalLoops(
         minOffsetForT=None,
         lineage=lineage,
     )
+
+
+def trimThroughRouteSpurs(
+    G,
+    paths,
+    schedule=None,
+    *,
+    maxLength: float,
+    lineage: EdgeLineage | None = None,
+):
+    """End trips on the street when their route only dips into a terminal and carries on.
+
+    :func:`pruneSpuriousReversals` runs a trip straight past a terminal driveway shorter
+    than its ``minTurnaroundLength``. A route whose trips end in the terminal, arriving
+    from one side and leaving towards the other, never doubles back within one trip and
+    so keeps the driveway (e.g. GRT 203 at Cambridge Centre). Dead-end driveways up to
+    *maxLength* metres are removed when at least one route uses them that way. Street-level
+    bands, where *maxLength* is small, are returned unchanged.
+    """
+    if maxLength <= _STREET_LEVEL_SPUR_MAX_LENGTH_M:
+        return G, paths
+    shape_to_routes = _build_shape_to_routes(schedule)
+    U = nx.Graph()
+    for path in paths.values():
+        U.add_edges_from((u, v) for u, v, _ in path)
+
+    # {(tip, base): {route: nodes its trips come from or go to beyond the base}}
+    onward: dict[tuple[int, int], dict[str, set[int]]] = {}
+    for sid, path in paths.items():
+        if len(path) < _MIN_SPUR_TRIP_EDGES:
+            continue
+        for (tip, base), beyond in (
+            (path[0][:2], path[1][1]),
+            ((path[-1][1], path[-1][0]), path[-2][0]),
+        ):
+            for route in shape_to_routes.get(sid, {sid}):
+                onward.setdefault((tip, base), {}).setdefault(route, set()).add(beyond)
+
+    spurs: set[CanonicalEdge] = set()
+    for (tip, base), by_route in onward.items():
+        if U.degree(tip) != 1 or all(len(nodes) == 1 for nodes in by_route.values()):
+            continue
+        edges = {
+            canonical_edge(u, v, k): data["geom"].length
+            for u, v, k, data in G.edges(tip, keys=True, data=True)
+            if v == base
+        } | {
+            canonical_edge(u, v, k): data["geom"].length
+            for u, v, k, data in G.in_edges(tip, keys=True, data=True)
+            if u == base
+        }
+        if max(edges.values()) < maxLength:
+            spurs.update(edges)
+    # A trip that never leaves the driveway would vanish with it.
+    for path in paths.values():
+        edges = {canonical_edge(*e) for e in path}
+        if edges <= spurs:
+            spurs -= edges
+    if not spurs:
+        return G, paths
+
+    G = G.copy()
+    cleaned_paths = {
+        sid: [e for e in path if canonical_edge(*e) not in spurs] for sid, path in paths.items()
+    }
+    G.remove_edges_from([e for e in G.edges(keys=True) if canonical_edge(*e) in spurs])
+    G.remove_nodes_from(list(nx.isolates(G)))
+    if lineage is not None:
+        lineage.compose_step({edge: () for edge in spurs})
+    return G, cleaned_paths
 
 
 def collapseSingleEntranceTerminals(
@@ -2377,6 +2452,9 @@ def normalize_topology(
     if pixel_size is not None:
         G, paths = collapseClutterTerminalLoops(
             G, paths, schedule, pixel_size=float(pixel_size), lineage=lineage
+        )
+        G, paths = trimThroughRouteSpurs(
+            G, paths, schedule, maxLength=rev_min_len, lineage=lineage
         )
     if roundabouts:
         G, paths = collapseRoundabouts(G, paths, roundabouts, lineage=lineage)
