@@ -40,6 +40,18 @@ _Avoid_: Route link, extension link, block transfer
 A named, declarative set of transit routes matched by identifier or characteristic, optionally composed from other **Route Groups**; the built-in group `all` contains every route.
 _Avoid_: Route filter, route selector, route tier, route class
 
+**Stopping Pattern**:
+How a transit route spaces its stops relative to parallel routes: conventional, **Limited Stop Express** or **Inter-city**. Independent of how often the route runs.
+_Avoid_: Express status, stop type, service type
+
+**Limited Stop Express**:
+The **Stopping Pattern** of a route that passes stops served by parallel routes and spaces its own stops more widely than conventional service.
+_Avoid_: Express, limited, limited-stop, rapid
+
+**Inter-city**:
+The **Stopping Pattern** of a route that covers much of its distance in long gaps without stops, typically between towns.
+_Avoid_: Regional, commuter, coach
+
 **Route Style Rule**:
 A declarative rule that applies visual styling to the **Route Strokes** and **Junction Curves** of the routes in one or more **Route Groups**.
 _Avoid_: Thick route, style override, route tier
