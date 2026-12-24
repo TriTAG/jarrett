@@ -1115,6 +1115,13 @@ def mergeColinearPassthroughs(
     return G, cleaned_paths
 
 
+# Minimum undirected degree of an external neighbor for it to count as a street
+# junction when absorbing a short single-edge driveway neck of a 1-portal loop.
+_SINGLE_PORTAL_MIN_JUNCTION_DEGREE = 3
+# Degenerate vector norm guard for axis normalization.
+_AXIS_NORM_EPS = 1e-6
+
+
 def collapseTerminalStations(
     G,
     paths,
@@ -1129,22 +1136,30 @@ def collapseTerminalStations(
     *,
     lineage: EdgeLineage | None = None,
 ):
-    """Collapse two-sided multi-route terminal loops into a central hub or T-stub.
+    """Collapse 1- or 2-portal multi-route terminal loops into an anchor or hub.
 
-    Bus terminals built around two sides of a building (with two boundary
-    portals) often have routes looping around both sides and terminating at
-    separate bus-bay nodes, producing tangled overlapping paths. This detects
-    compact cyclic zones with at least *minRoutes* distinct terminating routes
-    and exactly two boundary portals.
+    Bus terminals built around a building loop (with one or two boundary
+    portals) often have routes looping around and terminating at separate
+    bus-bay nodes, producing tangled overlapping paths. This detects compact
+    cyclic zones with at least *minRoutes* distinct terminating routes and
+    either one or two boundary portals.
 
-    - When the terminal bays sit inline with the two portals (perpendicular
-      offset < *minOffsetForT*), the interior loop is replaced by a single
-      central hub node ``H`` connected to both portals (``p0 -- H -- p1``).
-    - When the terminal bays are offset off the street spine (perpendicular
-      offset >= *minOffsetForT*), the interior loop is replaced by a T-junction
-      node ``J`` on ``p0 -- p1`` with a perpendicular station stub ``J -- H``
-      of length at least *minStemLength*, and all routes serving the zone are
-      routed into ``H``.
+    - For a single-portal balloon loop (1 portal), if the portal connects via
+      a single short driveway neck (length <= *spurRadius*) to an uncollapsed
+      street junction (degree >= 3), the neck is absorbed into the zone so the
+      junction becomes the anchor. The loop collapses directly onto the anchor
+      node with no synthetic stub, so terminating routes end on the approach
+      corridor at the anchor and through-running loop routes pass cleanly
+      through it.
+    - For a two-sided terminal loop (2 portals) whose bays sit inline with the
+      two portals (perpendicular offset < *minOffsetForT*), the interior loop
+      is replaced by a single central hub node ``H`` connected to both portals
+      (``p0 -- H -- p1``).
+    - For a two-sided terminal loop whose bays are offset off the street spine
+      (perpendicular offset >= *minOffsetForT*), the interior loop is replaced
+      by a T-junction node ``J`` on ``p0 -- p1`` with a perpendicular station
+      stub ``J -- H`` of length at least *minStemLength*, and all routes
+      serving the zone are routed into ``H``.
     """
     G = G.copy()
     cleaned_paths = {sid: list(p) for sid, p in paths.items()}
@@ -1234,31 +1249,55 @@ def collapseTerminalStations(
             portals = sorted(
                 n for n in zcomp if any(nbr not in zcomp for nbr in U.neighbors(n))
             )
-            # Only collapse two-sided terminal loops (2 portals) into a single
-            # straight spine p0 -- H -- p1; multi-portal (>2) hubs create
+            # Only collapse single-portal balloon loops (1 portal) and two-sided
+            # terminal loops (2 portals); multi-portal (>2) hubs create
             # high-degree star junctions with acute angles.
-            if len(portals) != 2:
-                continue
-            interior = zcomp - set(portals)
-            if not interior:
+            if len(portals) not in (1, 2):
                 continue
 
-            p0, p1 = portals
-            x0, y0 = G.nodes[p0]["x"], G.nodes[p0]["y"]
-            x1, y1 = G.nodes[p1]["x"], G.nodes[p1]["y"]
-            dx, dy = x1 - x0, y1 - y0
-            spine_len = math.hypot(dx, dy)
+            is_single_portal = len(portals) == 1
+            if is_single_portal:
+                p0 = portals[0]
+                ext_nbrs = [nbr for nbr in U.neighbors(p0) if nbr not in zcomp]
+                anchor = p0
+                if len(ext_nbrs) == 1:
+                    ext = ext_nbrs[0]
+                    if (
+                        ext not in collapsed_nodes
+                        and U[p0][ext]["length"] <= spurRadius
+                        and U.degree(ext) >= _SINGLE_PORTAL_MIN_JUNCTION_DEGREE
+                    ):
+                        zcomp = set(zcomp) | {ext}
+                        anchor = ext
+                        portals = [anchor]
+                interior = zcomp - {anchor}
+                if not interior:
+                    continue
+                use_t = False
+            else:
+                interior = zcomp - set(portals)
+                if not interior:
+                    continue
 
-            use_t = False
-            if spine_len > 1e-6 and minOffsetForT is not None:
-                ux, uy = dx / spine_len, dy / spine_len
-                nx_v, ny_v = -uy, ux
-                z_terms = [n for n in zcomp if n in term_routes_at_node]
-                cx = sum(G.nodes[n]["x"] for n in z_terms) / len(z_terms)
-                cy = sum(G.nodes[n]["y"] for n in z_terms) / len(z_terms)
-                along = (cx - x0) * ux + (cy - y0) * uy
-                perp = (cx - x0) * nx_v + (cy - y0) * ny_v
-                use_t = abs(perp) >= minOffsetForT
+                p0, p1 = portals
+                x0, y0 = G.nodes[p0]["x"], G.nodes[p0]["y"]
+                x1, y1 = G.nodes[p1]["x"], G.nodes[p1]["y"]
+                dx, dy = x1 - x0, y1 - y0
+                spine_len = math.hypot(dx, dy)
+
+                use_t = False
+                if spine_len > _AXIS_NORM_EPS and minOffsetForT is not None:
+                    ux, uy = dx / spine_len, dy / spine_len
+                    nx_v, ny_v = -uy, ux
+                    z_terms = [n for n in zcomp if n in term_routes_at_node]
+                    cx = sum(G.nodes[n]["x"] for n in z_terms) / len(z_terms)
+                    cy = sum(G.nodes[n]["y"] for n in z_terms) / len(z_terms)
+                    along = (cx - x0) * ux + (cy - y0) * uy
+                    perp = (cx - x0) * nx_v + (cy - y0) * ny_v
+                    use_t = abs(perp) >= minOffsetForT
+
+                hx = 0.5 * (x0 + x1)
+                hy = 0.5 * (y0 + y1)
 
             collapsed_nodes.update(zcomp)
             internal_edges = [
@@ -1269,9 +1308,9 @@ def collapseTerminalStations(
             G.remove_edges_from(internal_edges)
             G.remove_nodes_from(interior)
 
-            if not use_t:
-                hx = 0.5 * (x0 + x1)
-                hy = 0.5 * (y0 + y1)
+            if is_single_portal:
+                pass
+            elif not use_t:
                 hub = next_id
                 next_id += 1
                 junc = hub
@@ -1345,7 +1384,7 @@ def collapseTerminalStations(
                         run_end = path[j - 1][1]
                         starts_in = idx == 0
                         ends_in = j == m
-                        if starts_in and ends_in:
+                        if is_single_portal or (starts_in and ends_in):
                             repl = []
                         elif starts_in:
                             repl = (
