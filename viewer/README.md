@@ -36,7 +36,7 @@ python3 viewer/server.py --config jarrett.toml --host 0.0.0.0 --port 8000
 python3 viewer/server.py path/to/map.pmtiles --port 8080 --open
 ```
 
-When `--config` is passed, `viewer/server.py` prefers `[output].pmtiles` (with `[output.overlay].path` or `<pmtiles>.overlay.json`) over `[output].geojson`.
+When `--config` is passed, `viewer/server.py` prefers `[output].pmtiles` (with `[output.overlay].path` or `<stem>.overlay.json`) over `[output].geojson`.
 
 ## HTTP Endpoints
 
@@ -65,7 +65,7 @@ To enable the CARTO raster presets without committing credentials or exposing th
 - **Zoom Band HUD**: Shows the live MapLibre 512 px zoom level, active **Zoom Band** (and its **Reference Zoom**), and an `overzoom` indicator above `max_tile_zoom`.
 - **Basemap Interleaving & Layering**: Composed through `viewer/static/jarrett-overlay.js`, splicing `routes` → `stations` below basemap place labels, moving basemap street names below transit, hiding redundant basemap transit POIs (keeping railway lines) and highway road shields, and placing `shields` → `labels` on top.
 - **Display Controls**: Defaults to **Original Styled Colors** (plus **Distinct Color by Route** and **Highlight by Stroke Width**), with toggles for curves & corners, legacy junction debug colors, stations, station labels, **Route Shields**, basemap transit POIs, line width scale, and opacity.
-- **Route Filtering**: Reads the route catalog directly from PMTiles metadata (or GeoJSON features), with search, individual toggles, and `only` isolation.
+- **Route Selection**: Reads the route catalog directly from PMTiles metadata (or GeoJSON features), with search, individual toggles, and `only` isolation.
 - **Feature Inspector**: Tolerance-box click selection with an overlap picker when multiple **Route Strokes**, **Junction Curves**, **Station Markers**, **Route Shields**, or labels overlap.
 - **Live Reload & Drag-and-Drop**: Cache-busting reload and 2-second auto-reload polling (`ETag`/`mtime`), plus drag-and-drop for local `.pmtiles` archives and `.geojson` files.
 - **Map Issue Flagging & Triage**: Click **+ Flag Map Issue** to draw a bounding box (or capture the current view) into gitignored `map_issues/`, storing the affected map/config, bbox, `zoom`, `band`, description, comments, `classification`, `github_issue`, and `status`. Clicking **Zoom** on a saved issue restores its bounding box and zoom level.

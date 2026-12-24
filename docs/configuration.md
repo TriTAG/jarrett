@@ -4,7 +4,7 @@ Jarrett is configured with a declarative TOML file (by default `./jarrett.toml` 
 
 - **Strict validation:** Unknown section names or keys raise a `ConfigError` at startup.
 - **Relative paths:** Any relative file or directory path in `[inputs]`, `[output]`, `[output.overlay]`, or `[cache]` is resolved relative to the **directory containing the TOML file**, not the current working directory. `http://` and `https://` URLs are left unchanged.
-- **Defaults:** Every section and key except `inputs.feeds` has a default value. At least one GTFS feed must be provided via `[inputs].feeds` or `--feeds`, and at least one output target must be set via `[output].pmtiles`, `[output].geojson`, or `--output`.
+- **Defaults:** Every section and key except `inputs.feeds` has a default value. At least one GTFS feed must be provided via `[inputs].feeds` or `--feeds`, and at least one output target must be set via `[output].pmtiles`, `[output].geojson`, or `--output` (except standalone `--clean-cache`, which requires neither feeds nor outputs).
 - **512 px MapLibre zoom numbering:** All zoom levels (`min_zoom`, `max_zoom`, `reference_zoom`, `max_tile_zoom`) use MapLibre GL JS 512 px tile numbering (`z_ML = z_256 - 1`).
 
 See [jarrett.toml](../jarrett.toml) (Region of Waterloo / Grand River Transit, urban scale) and [examples/metrolinx.toml](../examples/metrolinx.toml) (GO Transit & UP Express, regional scale) for complete working examples.
@@ -78,7 +78,7 @@ Controls the basemap-agnostic MapLibre overlay spec JSON written alongside `outp
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `path` | `str` (optional) | `<pmtiles>.overlay.json` | Custom output path for the overlay spec JSON. |
+| `path` | `str` (optional) | `<stem>.overlay.json` | Custom output path for the overlay spec JSON (defaults to replacing the PMTiles suffix, e.g., `grt.pmtiles` → `grt.overlay.json`). |
 | `basemap` | `str` | `"positron"` | OpenFreeMap preset name (`"positron"`, `"dark"`, `"liberty"`) or explicit style URL passed into `default_basemap`. |
 | `glyphs_fallback` | `str` (optional) | OpenFreeMap fonts URL | Fallback glyphs URL template used when a basemap (e.g., raster or blank) defines no `glyphs`. |
 | `before_layer` | `str` (optional) | omitted (`None`) | Explicit basemap layer ID before which `routes` and `stations` are interleaved (defaults to the first symbol layer). |
@@ -203,12 +203,12 @@ Controls **Station Catalog** discovery, marker shapes, stop-name normalization, 
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `label_overrides` | `dict[str, str]` | `{}` | Map from `route_id` or `route_short_name` to badge text override. |
-| `font_size` | `float` | `10.0` | Badge font size in px (must be positive). |
+| `label_overrides` | `dict[str, str]` | `{}` | Map from `route_id` or `route_short_name` to **Route Shield** text override. |
+| `font_size` | `float` | `10.0` | **Route Shield** font size in px (must be positive). |
 | `spacing` | `float` | `800.0` | MapLibre `symbol-spacing` between repeated shields along a line, in px (must be positive). |
-| `casing_color` | `str` | `"#ffffff"` | 6-digit hex badge halo/casing color. |
-| `casing_width` | `float` | `1.0` | Badge halo/casing width in px (non-negative). |
-| `padding` | `float` | `2.0` | Badge padding in px (non-negative). |
+| `casing_color` | `str` | `"#ffffff"` | 6-digit hex shield halo/casing color. |
+| `casing_width` | `float` | `1.0` | Shield halo/casing width in px (non-negative). |
+| `padding` | `float` | `2.0` | Shield padding in px (non-negative). |
 | `station_clearance_px` | `float` | `4.0` | Buffer around **Station Marker** polygons where **Route Shield** lines are clipped (non-negative). |
 
 ### `[[style.route_rules]]`
@@ -264,7 +264,7 @@ Each `[[bands]]` entry accepts partial overrides inheriting unset keys from the 
 | --- | --- |
 | `--feeds ...` | Overrides `inputs.feeds`. |
 | `--roads PATH` | Overrides `inputs.roads`. |
-| `--output PATH` | Infers format from `.pmtiles` or `.geojson` extension and clears the other target. |
+| `--output PATH` | Infers format from `.pmtiles`, `.geojson`, or `.json` extension and clears the other target. |
 | `--band NAME` | Selects target **Zoom Band** for single-band GeoJSON export (defaults to finest band). |
 | `--cache-dir DIR` | Overrides `cache.topology_dir`. |
 | `--gtfs-cache DIR` | Overrides `cache.gtfs_dir`. |
