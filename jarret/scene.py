@@ -84,6 +84,16 @@ def _is_dead_end_node(graph, node, routes):
     return len(continuing_routes_at_node(graph, node, routes)) == 0
 
 
+def _has_station_interline(graph, node, nb, sroutes) -> bool:
+    """Return True if two different station routes hand off to each other between *node* and *nb*."""
+    if (node, nb) not in graph.edges:
+        return False
+    return any(
+        r1 != r2 and r1 in sroutes and r2 in sroutes
+        for (_, r1), (_, r2) in graph.edges[node, nb].get("interlines", {})
+    )
+
+
 def _find_head_to_head_hub(
     graph,
     fe_anchor,
@@ -107,37 +117,45 @@ def _find_head_to_head_hub(
         if dist_to_end > max_dist:
             continue
         nbrs = graph.nodes[node].get("order", ())
-        if len(nbrs) != 1:
-            continue
-        nb = nbrs[0]
-        fe_opp = fullEdge(nb)
-        if fe_opp == fe_anchor or fe_opp not in edge_centres:
-            continue
-        seq_b = graph.edges[fe_opp]["sequence"]
-        if not seq_b:
-            continue
-        term_a = set(seq_a) - continuing_routes_at_node(graph, node, seq_a)
-        term_b = set(seq_b) - continuing_routes_at_node(graph, nb, seq_b)
-        if not ((term_a & sroutes) or (term_b & sroutes) or (term_a and term_b)):
-            continue
+        for nb in nbrs:
+            fe_opp = fullEdge(nb)
+            if fe_opp == fe_anchor or fe_opp not in edge_centres:
+                continue
+            handoff = _has_station_interline(graph, node, nb, sroutes)
+            # A third arm makes the node an ordinary intersection, unless the station's
+            # own routes hand off to each other across it.
+            if len(nbrs) != 1 and not handoff:
+                continue
+            seq_b = graph.edges[fe_opp]["sequence"]
+            if not seq_b:
+                continue
+            term_a = set(seq_a) - continuing_routes_at_node(graph, node, seq_a)
+            term_b = set(seq_b) - continuing_routes_at_node(graph, nb, seq_b)
+            if not (
+                handoff
+                or (term_a & sroutes)
+                or (term_b & sroutes)
+                or (term_a and term_b)
+            ):
+                continue
 
-        cg_opp = edge_centres[fe_opp]
-        p_a = np.array(centre_geom.coords[0 if idx == 0 else -1], dtype=float)
-        p_b = np.array(cg_opp.coords[0 if nb == fe_opp[0] else -1], dtype=float)
-        gap = float(np.linalg.norm(p_b - p_a))
-        eff_max_gap = max_gap
-        if term_a and term_b and max_two_sided_gap is not None and cpt is not None:
-            mid_pt = Point(0.5 * (p_a + p_b))
-            if float(mid_pt.distance(cpt)) <= d_anchor_cpt + two_sided_tol:
-                eff_max_gap = max(eff_max_gap, max_two_sided_gap)
-        if gap > eff_max_gap:
-            continue
-        t_a = _tangent_at_dist(centre_geom, 0.0 if idx == 0 else centre_geom.length)
-        t_b = _tangent_at_dist(cg_opp, 0.0 if nb == fe_opp[0] else cg_opp.length)
-        if abs(float(np.dot(t_a, t_b))) < 0.85:
-            continue
-        if best is None or dist_to_end < best[0]:
-            best = (dist_to_end, node, nb, fe_opp)
+            cg_opp = edge_centres[fe_opp]
+            p_a = np.array(centre_geom.coords[0 if idx == 0 else -1], dtype=float)
+            p_b = np.array(cg_opp.coords[0 if nb == fe_opp[0] else -1], dtype=float)
+            gap = float(np.linalg.norm(p_b - p_a))
+            eff_max_gap = max_gap
+            if term_a and term_b and max_two_sided_gap is not None and cpt is not None:
+                mid_pt = Point(0.5 * (p_a + p_b))
+                if float(mid_pt.distance(cpt)) <= d_anchor_cpt + two_sided_tol:
+                    eff_max_gap = max(eff_max_gap, max_two_sided_gap)
+            if gap > eff_max_gap:
+                continue
+            t_a = _tangent_at_dist(centre_geom, 0.0 if idx == 0 else centre_geom.length)
+            t_b = _tangent_at_dist(cg_opp, 0.0 if nb == fe_opp[0] else cg_opp.length)
+            if abs(float(np.dot(t_a, t_b))) < 0.85:
+                continue
+            if best is None or dist_to_end < best[0]:
+                best = (dist_to_end, node, nb, fe_opp)
     return None if best is None else best[1:]
 
 
@@ -2159,6 +2177,20 @@ def build_scene(
             p_start = p0 + d_min * n
             p_end = p0 + d_max * n
             connected_routes = sorted({item[3] for item in connected} | sroutes)
+
+            if hub is not None:
+                # Every arm of a terminal hub ends at the pill, including arms at an angle to
+                # it. Do not stretch the pill to another point farther back along such a route.
+                hub_spine = LineString([p_start, p_end])
+                connected_routes = sorted(
+                    set(connected_routes)
+                    | {
+                        item.route
+                        for item in line_items
+                        if item.route in gtfs_connecting
+                        and item.geometry.distance(hub_spine) <= cap_radius
+                    }
+                )
 
             missing_bus = gtfs_connecting - set(connected_routes)
             spine_extra_pts = []
