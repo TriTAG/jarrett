@@ -22,6 +22,8 @@ from ..overlay import (
     write_overlay_spec,
 )
 
+_ANCHOR_CLASSES = ("ew", "ns", "ne", "nw", "circle")
+
 
 def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
     cfg = parse_config(
@@ -70,30 +72,31 @@ def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
 
     under = spec["layers"]["under_labels"]
     over = spec["layers"]["over_labels"]
-    anchor_classes = ("ew", "ns", "ne", "nw", "circle")
     assert [layer["source-layer"] for layer in over] == [
         "shields",
         "shields",
         "shields",
-        *(["labels"] * (3 * len(anchor_classes))),
+        *(["labels"] * (3 * 2 * len(_ANCHOR_CLASSES))),
+    ]
+    expected_label_ids = [
+        f"jarrett-labels-{band_name}{hub_suffix}-{cls}"
+        for band_name in ("metro", "city", "urban")
+        for hub_suffix in ("", "-hub")
+        for cls in _ANCHOR_CLASSES
     ]
     assert [layer["id"] for layer in over] == [
         "jarrett-shields-metro",
         "jarrett-shields-city",
         "jarrett-shields-urban",
-        *(
-            f"jarrett-labels-{band_name}-{cls}"
-            for band_name in ("metro", "city", "urban")
-            for cls in anchor_classes
-        ),
+        *expected_label_ids,
     ]
     shields_by_band = {
         layer["metadata"]["jarrett:band"]: layer
         for layer in over
         if layer["source-layer"] == "shields"
     }
-    labels_by_band_and_class = {
-        (layer["metadata"]["jarrett:band"], layer["id"].rsplit("-", 1)[-1]): layer
+    labels_by_id = {
+        layer["id"]: layer
         for layer in over
         if layer["source-layer"] == "labels"
     }
@@ -104,6 +107,7 @@ def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
         "nw": ["bottom-left", "top-right"],
         "circle": ["bottom", "top", "left", "right"],
     }
+    over_ids = [layer["id"] for layer in over]
     for band_name, min_z, max_z, end_z in (
         ("metro", 9, 11, 11),
         ("city", 11, 13, 13),
@@ -137,52 +141,80 @@ def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
         assert paint["icon-halo-color"] == "#ffffff"
         assert paint["text-color"] == ["get", "text_color"]
 
-        for cls_name in anchor_classes:
-            lbl = labels_by_band_and_class[(band_name, cls_name)]
-            assert lbl["type"] == "symbol"
-            assert lbl["source"] == "jarrett"
-            assert lbl["source-layer"] == "labels"
-            assert lbl["filter"] == [
-                "all",
-                ["==", ["get", "band"], band_name],
-                ["==", ["coalesce", ["get", "anchor_class"], "circle"], cls_name],
-            ]
-            assert lbl["metadata"] == {"jarrett:kind": "labels", "jarrett:band": band_name}
-            assert lbl["minzoom"] == min_z
-            if max_z is None:
-                assert "maxzoom" not in lbl
-            else:
-                assert lbl["maxzoom"] == max_z
-            lbl_layout = lbl["layout"]
-            lbl_paint = lbl["paint"]
-            assert lbl_layout["symbol-placement"] == "point"
-            assert lbl_layout["symbol-sort-key"] == ["get", "sort_key"]
-            assert lbl_layout["text-field"] == ["get", "name"]
-            assert lbl_layout["text-font"] == [
-                "case",
-                ["==", ["get", "is_hub"], True],
-                ["literal", ["Noto Sans Bold"]],
-                ["literal", ["Noto Sans Regular"]],
-            ]
-            assert lbl_layout["text-size"][0] == "interpolate"
-            assert lbl_layout["text-size"][3] < lbl_layout["text-size"][5]
-            assert lbl_layout["text-max-width"] == 10.0
-            assert lbl_layout["text-justify"] == "auto"
-            assert lbl_layout["text-allow-overlap"] is False
-            assert lbl_layout["text-ignore-placement"] is False
-            assert "text-variable-anchor-offset" not in lbl_layout
-            expected_first = expected_first_anchors[cls_name]
-            assert lbl_layout["text-variable-anchor"][: len(expected_first)] == expected_first
-            assert len(lbl_layout["text-variable-anchor"]) == 8
-            radial = lbl_layout["text-radial-offset"]
-            assert radial[0] == "interpolate"
-            assert radial[1] == ["exponential", 2]
-            assert radial[2] == ["zoom"]
-            assert radial[3] == min_z
-            assert radial[5] == end_z
-            assert lbl_paint["text-color"] == "#1e293b"
-            assert lbl_paint["text-halo-color"] == "#ffffff"
-            assert lbl_paint["text-halo-width"] == 1.5
+        # Every hub layer must come after every non-hub layer (including non-hub circle stops)
+        # so hub labels always win MapLibre reverse-order symbol collisions.
+        max_non_hub_idx = max(
+            over_ids.index(f"jarrett-labels-{band_name}-{c}") for c in _ANCHOR_CLASSES
+        )
+        min_hub_idx = min(
+            over_ids.index(f"jarrett-labels-{band_name}-hub-{c}") for c in _ANCHOR_CLASSES
+        )
+        assert min_hub_idx > max_non_hub_idx
+
+        for is_hub, hub_suffix, expected_font, expected_font_size in (
+            (False, "", ["Noto Sans Regular"], 11.0),
+            (True, "-hub", ["Noto Sans Bold"], 13.0),
+        ):
+            expected_hub_filter = (
+                ["==", ["get", "is_hub"], True]
+                if is_hub
+                else ["!=", ["get", "is_hub"], True]
+            )
+            for cls_name in _ANCHOR_CLASSES:
+                lbl = labels_by_id[f"jarrett-labels-{band_name}{hub_suffix}-{cls_name}"]
+                assert lbl["type"] == "symbol"
+                assert lbl["source"] == "jarrett"
+                assert lbl["source-layer"] == "labels"
+                assert lbl["filter"] == [
+                    "all",
+                    ["==", ["get", "band"], band_name],
+                    expected_hub_filter,
+                    ["==", ["coalesce", ["get", "anchor_class"], "circle"], cls_name],
+                ]
+                assert lbl["metadata"] == {"jarrett:kind": "labels", "jarrett:band": band_name}
+                assert lbl["minzoom"] == min_z
+                if max_z is None:
+                    assert "maxzoom" not in lbl
+                else:
+                    assert lbl["maxzoom"] == max_z
+                lbl_layout = lbl["layout"]
+                lbl_paint = lbl["paint"]
+                assert lbl_layout["symbol-placement"] == "point"
+                assert lbl_layout["symbol-sort-key"] == ["get", "sort_key"]
+                assert lbl_layout["text-field"] == ["get", "name"]
+                assert lbl_layout["text-font"] == expected_font
+                assert lbl_layout["text-size"][0] == "interpolate"
+                assert lbl_layout["text-size"][3] < lbl_layout["text-size"][5]
+                assert lbl_layout["text-size"][4] == round(expected_font_size * 0.9, 2)
+                assert lbl_layout["text-size"][6] == expected_font_size
+                assert lbl_layout["text-max-width"] == 10.0
+                assert lbl_layout["text-justify"] == "auto"
+                assert lbl_layout["text-allow-overlap"] is False
+                assert lbl_layout["text-ignore-placement"] is False
+                assert "text-variable-anchor-offset" not in lbl_layout
+                expected_first = expected_first_anchors[cls_name]
+                assert lbl_layout["text-variable-anchor"][: len(expected_first)] == expected_first
+                assert len(lbl_layout["text-variable-anchor"]) == 8
+                radial = lbl_layout["text-radial-offset"]
+                assert radial[0] == "interpolate"
+                assert radial[1] == ["exponential", 2]
+                assert radial[2] == ["zoom"]
+                assert radial[3] == min_z
+                assert radial[4][2] == round(expected_font_size * 0.9, 2)
+                if max_z is None:
+                    # Top multi-zoom band uses 3 stops: min_z, band max_zoom, overzoom end_z.
+                    assert len(radial) == 9
+                    assert radial[5] == 17
+                    assert radial[6][2] == expected_font_size
+                    assert radial[7] == end_z
+                    assert radial[8][2] == expected_font_size
+                else:
+                    assert len(radial) == 7
+                    assert radial[5] == end_z
+                    assert radial[6][2] == expected_font_size
+                assert lbl_paint["text-color"] == "#1e293b"
+                assert lbl_paint["text-halo-color"] == "#ffffff"
+                assert lbl_paint["text-halo-width"] == 1.5
     assert [layer["source-layer"] for layer in under] == [
         "routes",
         "routes",
@@ -314,14 +346,14 @@ def test_overlay_skips_shield_layer_when_band_shields_is_none():
     )
     spec = build_overlay_spec(cfg, [cfg.resolve_band(b) for b in cfg.bands], [], None)
     over = spec["layers"]["over_labels"]
-    anchor_classes = ("ew", "ns", "ne", "nw", "circle")
     assert [layer["id"] for layer in over] == [
         "jarrett-shields-metro",
         "jarrett-shields-urban",
         *(
-            f"jarrett-labels-{band_name}-{cls}"
+            f"jarrett-labels-{band_name}{hub_suffix}-{cls}"
             for band_name in ("region", "metro", "urban")
-            for cls in anchor_classes
+            for hub_suffix in ("", "-hub")
+            for cls in _ANCHOR_CLASSES
         ),
     ]
     metro = over[0]
@@ -353,15 +385,15 @@ def test_overlay_skips_label_layer_when_band_labels_is_none():
     )
     spec = build_overlay_spec(cfg, [cfg.resolve_band(b) for b in cfg.bands], [], None)
     over = spec["layers"]["over_labels"]
-    anchor_classes = ("ew", "ns", "ne", "nw", "circle")
     assert [layer["id"] for layer in over] == [
+        *(f"jarrett-labels-metro-hub-{cls}" for cls in _ANCHOR_CLASSES),
         *(
-            f"jarrett-labels-{band_name}-{cls}"
-            for band_name in ("metro", "urban")
-            for cls in anchor_classes
+            f"jarrett-labels-urban{hub_suffix}-{cls}"
+            for hub_suffix in ("", "-hub")
+            for cls in _ANCHOR_CLASSES
         ),
     ]
-    urban = over[len(anchor_classes)]
+    urban = over[len(_ANCHOR_CLASSES)]
     assert urban["id"] == "jarrett-labels-urban-ew"
     assert urban["layout"]["text-radial-offset"][0] == "interpolate"
     assert urban["layout"]["text-max-width"] == 8.0
@@ -390,14 +422,30 @@ def test_overlay_single_zoom_band_omits_degenerate_text_size_interpolate():
     by_id = {layer["id"]: layer for layer in spec["layers"]["over_labels"]}
     shield_size = by_id["jarrett-shields-single"]["layout"]["text-size"]
     label_layout = by_id["jarrett-labels-single-ew"]["layout"]
-    label_size = label_layout["text-size"]
+    hub_layout = by_id["jarrett-labels-single-hub-ew"]["layout"]
     assert isinstance(shield_size, float)
-    assert label_size[0] == "case"
+    assert label_layout["text-size"] == 11.0
+    assert hub_layout["text-size"] == 13.0
     assert label_layout["text-radial-offset"][0] == "interpolate"
     assert label_layout["text-radial-offset"][3] == 14
     assert label_layout["text-radial-offset"][5] == 18
+    assert label_layout["text-radial-offset"][4][2] == 11.0
+    assert hub_layout["text-radial-offset"][4][2] == 13.0
+    # Top band respects max_tile_zoom above default overzoom max zoom (18).
+    over_max = build_label_radial_offset_expression(
+        cfg.bands[0], 11.0, is_top=True, max_tile_zoom=19
+    )
+    assert over_max[5] == 19
     # Non-top single-zoom band with reference_zoom == min_zoom omits degenerate interpolate.
     non_top_radial = build_label_radial_offset_expression(
-        cfg.bands[0], 11.0, 13.0, is_top=False
+        cfg.bands[0], 11.0, is_top=False
     )
     assert non_top_radial[0] == "/"
+    assert non_top_radial[2] == 11.0
+    # Non-top single-zoom band with reference_zoom != min_zoom scales base_px directly.
+    shifted_band = BandConfig(name="shifted", min_zoom=13, max_zoom=13, reference_zoom=14.0)
+    shifted_radial = build_label_radial_offset_expression(shifted_band, 11.0, is_top=False)
+    assert shifted_radial[0] == "/"
+    assert shifted_radial[1][0] == "*"
+    assert shifted_radial[1][2] == 0.5
+    assert shifted_radial[2] == 11.0

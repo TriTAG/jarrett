@@ -339,6 +339,7 @@ const tests = [
   testRegisterShieldSpriteCanvasSdf,
   testStaleBeforeLayerWarnsAndFallsBack,
   testHideBasemapTransitFalseAndPmtilesPrefixAndNoMutation,
+  testSpecInterleaveSnakeCaseFields,
 ];
 
 function testStaleBeforeLayerWarnsAndFallsBack() {
@@ -415,6 +416,22 @@ function testStreetNamesBelowOverlayAndOptOut() {
   });
   const optOutIds = optOut.layers.map((l) => l.id);
   assert.ok(optOutIds.indexOf("highway-name-major") > optOutIds.indexOf("jarrett-stations-outline-local"));
+}
+
+function testSpecInterleaveSnakeCaseFields() {
+  const basemap = sampleVectorBasemap();
+  const overlay = sampleOverlaySpec();
+  overlay.interleave = Object.assign({}, overlay.interleave, {
+    hide_basemap_road_shields: false,
+    street_names_below_overlay: false,
+  });
+
+  const composed = JarrettOverlay.composeStyle(basemap, overlay);
+  const byId = Object.fromEntries(composed.layers.map((l) => [l.id, l]));
+  assert.notStrictEqual(byId["highway-shield-non-us"].layout?.visibility, "none");
+  assert.notStrictEqual(byId.road_shield_us.layout?.visibility, "none");
+  const ids = composed.layers.map((l) => l.id);
+  assert.ok(ids.indexOf("highway-name-major") > ids.indexOf("jarrett-stations-outline-local"));
 }
 
 for (const fn of tests) {

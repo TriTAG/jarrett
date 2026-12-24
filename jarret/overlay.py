@@ -21,15 +21,17 @@ _ANCHOR_ORDERS: dict[str, tuple[str, ...]] = {
     "nw": ("bottom-left", "top-right", "bottom", "top", "left", "right", "bottom-right", "top-left"),
     "circle": ("bottom", "top", "left", "right", "bottom-left", "bottom-right", "top-left", "top-right"),
 }
-_LABEL_ANCHOR_CLASSES: tuple[str, ...] = ("ew", "ns", "ne", "nw", "circle")
+_LABEL_ANCHOR_CLASSES: tuple[str, ...] = tuple(_ANCHOR_ORDERS)
 # Minimum radial label clearance (px) at Reference Zoom.
 _LABEL_MIN_BASE_PX = 6.0
-# Trim 1 px from clearance_px's 4 px padding so labels track ~3 px off the pill at Reference Zoom.
+# Trim 1 px from clearance_px's 4 px padding so labels track ~3 px off the Station Marker at Reference Zoom.
 _LABEL_CLEARANCE_TRIM_PX = 1.0
+# Fallback clearance_px when a label feature omits clearance_px (matches minimum pill + padding).
 _LABEL_FALLBACK_CLEARANCE_PX = 12.0
 # Match viewer/static/app.js GEOJSON_LABEL_MAX_ZOOM so top-band overzoomed labels track markers.
 _OVERZOOM_LABEL_MAX_ZOOM = 18
-_ZOOM_SCALE_BASE = 2.0
+# Web Mercator tile scale doubles per zoom level (2^(z - reference_zoom)).
+_ZOOM_SCALE_BASE = 2
 # Provisional min-zoom text-size ramp factors and label typography spacing defaults.
 _SHIELD_MIN_ZOOM_FONT_SCALE = 0.85
 _LABEL_MIN_ZOOM_FONT_SCALE = 0.9
@@ -53,7 +55,7 @@ def resolve_basemap_url(basemap: str) -> str:
 
 
 def default_overlay_path(pmtiles_path: str | Path, overlay_cfg: OverlayConfig) -> Path:
-    """Return the configured overlay JSON path or ``<pmtiles>.overlay.json`` beside *pmtiles_path*."""
+    """Return the configured overlay JSON path or ``<stem>.overlay.json`` beside *pmtiles_path*."""
     if overlay_cfg.path is not None:
         return Path(overlay_cfg.path)
     return Path(pmtiles_path).with_suffix(".overlay.json")
@@ -116,59 +118,83 @@ def _apply_zoom_bounds(layer: dict[str, object], min_zoom: int, max_zoom: int, i
 def build_label_radial_offset_expression(
     band: BandConfig,
     font_size: float,
-    hub_font_size: float,
     *,
     is_top: bool,
+    max_tile_zoom: int | None = None,
 ) -> list[object]:
-    """Return a continuous exponential ``text-radial-offset`` expression (in ems) for *band*.
+    """Return a smooth base-2 exponential ``text-radial-offset`` expression (in ems) for *band*.
 
-    Uses unclamped base-2 exponential interpolation so station labels track ground-locked
-    marker edges smoothly across every zoom level (extending to ``_OVERZOOM_LABEL_MAX_ZOOM``
-    on the top band).
+    Interpolates up to ``end_z`` (``max(band.max_zoom, max_tile_zoom, _OVERZOOM_LABEL_MAX_ZOOM)``
+    on the top band; MapLibre clamps above ``end_z``) and divides by the active font size so
+    labels track both the ``text-size`` ramp within the band and ground-locked marker edges.
     """
-    base_px: list[object] = [
-        "max",
-        _LABEL_MIN_BASE_PX,
-        [
-            "-",
-            ["coalesce", ["get", "clearance_px"], _LABEL_FALLBACK_CLEARANCE_PX],
-            _LABEL_CLEARANCE_TRIM_PX,
-        ],
-    ]
-    font_expr: list[object] = [
-        "case",
-        ["==", ["get", "is_hub"], True],
-        float(hub_font_size),
-        float(font_size),
-    ]
+    min_z = int(band.min_zoom)
+    max_z = int(band.max_zoom)
     ref_z = float(band.reference_zoom)
-    start_z = int(band.min_zoom)
     end_z = (
-        max(int(band.max_zoom), _OVERZOOM_LABEL_MAX_ZOOM)
+        max(
+            max_z,
+            int(max_tile_zoom) if max_tile_zoom is not None else _OVERZOOM_LABEL_MAX_ZOOM,
+            _OVERZOOM_LABEL_MAX_ZOOM,
+        )
         if is_top
-        else int(band.max_zoom)
+        else max_z
     )
-    if start_z >= end_z:
-        scale = _ZOOM_SCALE_BASE ** (float(start_z) - ref_z)
-        if scale == 1.0:
-            return ["/", base_px, font_expr]
-        return ["/", ["*", base_px, scale], font_expr]
+    full_font = round(float(font_size), _SIZE_DECIMALS)
+    min_font = (
+        round(float(font_size) * _LABEL_MIN_ZOOM_FONT_SCALE, _SIZE_DECIMALS)
+        if min_z < max_z
+        else full_font
+    )
 
-    scale_min = _ZOOM_SCALE_BASE ** (float(start_z) - ref_z)
-    scale_max = _ZOOM_SCALE_BASE ** (float(end_z) - ref_z)
+    def _make_base_px() -> list[object]:
+        return [
+            "max",
+            _LABEL_MIN_BASE_PX,
+            [
+                "-",
+                ["coalesce", ["get", "clearance_px"], _LABEL_FALLBACK_CLEARANCE_PX],
+                _LABEL_CLEARANCE_TRIM_PX,
+            ],
+        ]
+
+    def _offset_at(z: int, active_font: float) -> list[object]:
+        scale = float(_ZOOM_SCALE_BASE) ** (float(z) - ref_z)
+        if scale == 1.0:
+            return ["/", _make_base_px(), active_font]
+        return ["/", ["*", _make_base_px(), scale], active_font]
+
+    if min_z >= end_z:
+        return _offset_at(min_z, full_font)
+
+    if min_z < max_z < end_z:
+        return [
+            "interpolate",
+            ["exponential", _ZOOM_SCALE_BASE],
+            ["zoom"],
+            min_z,
+            _offset_at(min_z, min_font),
+            max_z,
+            _offset_at(max_z, full_font),
+            end_z,
+            _offset_at(end_z, full_font),
+        ]
+
     return [
         "interpolate",
-        ["exponential", 2],
+        ["exponential", _ZOOM_SCALE_BASE],
         ["zoom"],
-        start_z,
-        ["/", ["*", base_px, scale_min], font_expr],
+        min_z,
+        _offset_at(min_z, min_font),
         end_z,
-        ["/", ["*", base_px, scale_max], font_expr],
+        _offset_at(end_z, full_font),
     ]
 
 
 def _build_band_layers(
     resolved_bands: Sequence[ResolvedBandConfig],
+    *,
+    max_tile_zoom: int,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     route_layers: list[dict[str, object]] = []
     station_layers: list[dict[str, object]] = []
@@ -316,91 +342,95 @@ def _build_band_layers(
 
         if band.labels != "none":
             label_style = rb.style.station_label
-            font_size = float(label_style.font_size)
-            hub_font_size = float(label_style.hub_font_size)
-            radial_offset = build_label_radial_offset_expression(
-                band,
-                font_size,
-                hub_font_size,
-                is_top=is_top,
-            )
-            text_size_expr: list[object] = (
-                [
-                    "interpolate",
-                    ["linear"],
-                    ["zoom"],
-                    int(band.min_zoom),
-                    [
-                        "case",
-                        ["==", ["get", "is_hub"], True],
-                        round(hub_font_size * _LABEL_MIN_ZOOM_FONT_SCALE, _SIZE_DECIMALS),
-                        round(font_size * _LABEL_MIN_ZOOM_FONT_SCALE, _SIZE_DECIMALS),
-                    ],
-                    int(band.max_zoom),
-                    [
-                        "case",
-                        ["==", ["get", "is_hub"], True],
-                        round(hub_font_size, _SIZE_DECIMALS),
-                        round(font_size, _SIZE_DECIMALS),
-                    ],
-                ]
-                if int(band.min_zoom) < int(band.max_zoom)
-                else [
-                    "case",
-                    ["==", ["get", "is_hub"], True],
-                    round(hub_font_size, _SIZE_DECIMALS),
-                    round(font_size, _SIZE_DECIMALS),
-                ]
-            )
-            for anchor_class in _LABEL_ANCHOR_CLASSES:
-                label_layers.append(
-                    _apply_zoom_bounds(
-                        {
-                            "id": f"jarrett-labels-{band.name}-{anchor_class}",
-                            "type": "symbol",
-                            "source": SOURCE_ID,
-                            "source-layer": "labels",
-                            "filter": [
-                                "all",
-                                band_filter,
-                                [
-                                    "==",
-                                    ["coalesce", ["get", "anchor_class"], "circle"],
-                                    anchor_class,
-                                ],
-                            ],
-                            "layout": {
-                                "symbol-placement": "point",
-                                "symbol-sort-key": ["get", "sort_key"],
-                                "text-field": ["get", "name"],
-                                "text-font": [
-                                    "case",
-                                    ["==", ["get", "is_hub"], True],
-                                    ["literal", ["Noto Sans Bold"]],
-                                    ["literal", ["Noto Sans Regular"]],
-                                ],
-                                "text-size": text_size_expr,
-                                "text-max-width": float(label_style.max_width),
-                                "text-justify": "auto",
-                                "text-variable-anchor": list(_ANCHOR_ORDERS[anchor_class]),
-                                "text-radial-offset": radial_offset,
-                                "text-allow-overlap": False,
-                                "text-ignore-placement": False,
-                                "text-padding": _LABEL_PADDING_PX,
-                            },
-                            "paint": {
-                                "text-color": label_style.text_color,
-                                "text-halo-color": label_style.halo_color,
-                                "text-halo-width": float(label_style.halo_width),
-                                "text-halo-blur": _LABEL_HALO_BLUR_PX,
-                            },
-                            "metadata": {"jarrett:kind": "labels", "jarrett:band": band.name},
-                        },
-                        band.min_zoom,
-                        band.max_zoom,
-                        is_top,
+            # MapLibre places symbol layers in reverse draw order; emit non-hub layers before hub
+            # layers so every hub label always beats every non-hub label (including circle stops).
+            label_tiers: list[tuple[str, list[object], list[str], float]] = []
+            if band.labels == "all":
+                label_tiers.append(
+                    (
+                        f"jarrett-labels-{band.name}",
+                        ["!=", ["get", "is_hub"], True],
+                        ["Noto Sans Regular"],
+                        float(label_style.font_size),
                     )
                 )
+            label_tiers.append(
+                (
+                    f"jarrett-labels-{band.name}-hub",
+                    ["==", ["get", "is_hub"], True],
+                    ["Noto Sans Bold"],
+                    float(label_style.hub_font_size),
+                )
+            )
+            min_z = int(band.min_zoom)
+            max_z = int(band.max_zoom)
+            for id_prefix, hub_filter, font_stack, tier_font_size in label_tiers:
+                full_font = round(tier_font_size, _SIZE_DECIMALS)
+                min_font = round(tier_font_size * _LABEL_MIN_ZOOM_FONT_SCALE, _SIZE_DECIMALS)
+                for anchor_class in _LABEL_ANCHOR_CLASSES:
+                    radial_offset = build_label_radial_offset_expression(
+                        band,
+                        tier_font_size,
+                        is_top=is_top,
+                        max_tile_zoom=max_tile_zoom,
+                    )
+                    text_size_expr: float | list[object] = (
+                        [
+                            "interpolate",
+                            ["linear"],
+                            ["zoom"],
+                            min_z,
+                            min_font,
+                            max_z,
+                            full_font,
+                        ]
+                        if min_z < max_z
+                        else full_font
+                    )
+                    label_layers.append(
+                        _apply_zoom_bounds(
+                            {
+                                "id": f"{id_prefix}-{anchor_class}",
+                                "type": "symbol",
+                                "source": SOURCE_ID,
+                                "source-layer": "labels",
+                                "filter": [
+                                    "all",
+                                    ["==", ["get", "band"], band.name],
+                                    list(hub_filter),
+                                    [
+                                        "==",
+                                        ["coalesce", ["get", "anchor_class"], "circle"],
+                                        anchor_class,
+                                    ],
+                                ],
+                                "layout": {
+                                    "symbol-placement": "point",
+                                    "symbol-sort-key": ["get", "sort_key"],
+                                    "text-field": ["get", "name"],
+                                    "text-font": list(font_stack),
+                                    "text-size": text_size_expr,
+                                    "text-max-width": float(label_style.max_width),
+                                    "text-justify": "auto",
+                                    "text-variable-anchor": list(_ANCHOR_ORDERS[anchor_class]),
+                                    "text-radial-offset": radial_offset,
+                                    "text-allow-overlap": False,
+                                    "text-ignore-placement": False,
+                                    "text-padding": _LABEL_PADDING_PX,
+                                },
+                                "paint": {
+                                    "text-color": label_style.text_color,
+                                    "text-halo-color": label_style.halo_color,
+                                    "text-halo-width": float(label_style.halo_width),
+                                    "text-halo-blur": _LABEL_HALO_BLUR_PX,
+                                },
+                                "metadata": {"jarrett:kind": "labels", "jarrett:band": band.name},
+                            },
+                            band.min_zoom,
+                            band.max_zoom,
+                            is_top,
+                        )
+                    )
 
     under_labels = [*route_layers, *station_layers]
     # Station labels render after shields so station names always win collision checks.
@@ -429,7 +459,10 @@ def build_overlay_spec(
 
     bands = [rb.band for rb in resolved_bands]
     band_entries = build_band_metadata(bands, cfg.output.max_tile_zoom)
-    under_labels, over_labels = _build_band_layers(resolved_bands)
+    under_labels, over_labels = _build_band_layers(
+        resolved_bands,
+        max_tile_zoom=cfg.output.max_tile_zoom,
+    )
 
     theme_overrides: dict[str, dict[str, dict[str, str]]] = {
         "light": {
