@@ -16,7 +16,7 @@ dependencies = [
     "pyproj>=2.6",
     "numpy",
     "scipy",
-    "pulp",
+    "pulp[cbc]>=3.3.2",
     "requests",
 ]
 
