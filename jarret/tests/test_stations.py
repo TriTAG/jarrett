@@ -811,6 +811,35 @@ def test_clip_station_overshoots_keeps_branch_joining_sibling_curve_midway():
     assert Point(loose_items[0].geometry.coords[0]).within(station.polygon)
 
 
+def test_clip_station_overshoots_keeps_round_cap_inside_far_side():
+    # Route 203 ends at Sportsworld Station a hair inside the pill's far side, so the round cap of
+    # its wide stroke stuck out past the marker. A route that has only just entered must stay put.
+    pixel_size = 2.0
+    pill = LineString([(0.0, -40.0), (0.0, 40.0)]).buffer(12.0)
+    far_tip, near_tip = (-11.9, 0.0), (11.0, 20.0)
+    line_items = [
+        RouteStroke("203", LineString([far_tip, (100.0, 0.0)]), "#8a5a00", 6.0),
+        RouteStroke("67", LineString([(100.0, 20.0), near_tip]), "#00843d", 3.0),
+    ]
+    station = StationMarker(
+        name="Sportsworld Station",
+        polygon=pill,
+        stop_ids=["6017"],
+        station_routes=["203"],
+        routes=["203", "67"],
+    )
+    config = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=pixel_size, route_widths={"203": 6.0}
+    )
+
+    _clip_station_dangling_overshoots(line_items, [station], config)
+
+    cap = Point(line_items[0].geometry.coords[0]).buffer(0.5 * 6.0 * pixel_size)
+    assert pill.contains(cap)
+    assert line_items[0].geometry.coords[-1] == (100.0, 0.0)
+    assert line_items[1].geometry.coords[-1] == near_tip
+
+
 def test_clip_station_overshoots_shifts_nearby_interline_into_pill():
     # Route 3 runs through Frederick Station pill and hands off to Route 4 just north of the pill.
     # _clip_station_dangling_overshoots must shift the 3<->4 handoff into the pill rather than
