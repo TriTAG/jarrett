@@ -1214,3 +1214,62 @@ def test_merge_couplet_stations_allows_folded_couplet_near_coarse_bend_vertex():
     assert [st.name for st in merged.stations] == ["North / South"]
 
 
+def test_merge_couplet_stations_ignores_closer_incidental_stub_with_tiny_overlap():
+    """A tiny closer cross-street stub must not evict the dominant folded coarse corridor."""
+    from shapely.geometry import Point
+
+    from ..stations import _eligible_coarse_targets
+
+    fine_g = _make_line_graph(
+        {1: (0.0, 45.0), 2: (300.0, 45.0), 3: (0.0, -45.0), 4: (300.0, -45.0)},
+        [(1, 2), (3, 4)],
+    )
+    # Folded coarse corridor (10, 20) runs along y=0 (45 m from each station);
+    # incidental stub (30, 40) passes only 2 m from North at x=150.
+    coarse_g = _make_line_graph(
+        {10: (0.0, 0.0), 20: (300.0, 0.0), 30: (150.0, 43.0), 40: (150.0, 60.0)},
+        [(10, 20), (30, 40)],
+    )
+    prov = ProvenanceMap(
+        {
+            (1, 2, 0): [
+                ProvenanceTarget((10, 20, 0), orientation=1, overlap_m=300.0),
+                ProvenanceTarget((30, 40, 0), orientation=1, overlap_m=5.0),
+            ],
+            (3, 4, 0): [
+                ProvenanceTarget((10, 20, 0), orientation=-1, overlap_m=300.0),
+            ],
+        }
+    )
+    catalog = StationCatalog(
+        stations=(
+            StationRecord(
+                name="North",
+                stop_ids=["s1"],
+                station_routes=["301"],
+                x=150.0,
+                y=45.0,
+                stop_sequence_by_route={"301": 1},
+            ),
+            StationRecord(
+                name="South",
+                stop_ids=["s2"],
+                station_routes=["301"],
+                x=150.0,
+                y=-45.0,
+                stop_sequence_by_route={"301": 2},
+            ),
+        ),
+        _stops_by_key={},
+    )
+    merged = merge_couplet_stations(catalog, fine_g, coarse_g, prov, marker_len_m=100.0)
+    assert len(merged.stations) == 1
+    assert merged.stations[0].name == "North / South"
+
+    # When coarse_geoms is non-empty and targets reference no edge in it, return empty dict.
+    coarse_geoms = {(10, 20, 0): LineString([(0.0, 0.0), (100.0, 0.0)])}
+    missing = [ProvenanceTarget((99, 100, 0), orientation=1, overlap_m=50.0)]
+    assert _eligible_coarse_targets(Point(0.0, 0.0), missing, coarse_geoms, marker_len_m=100.0) == {}
+
+
+

@@ -41,10 +41,15 @@ _UNKNOWN_STOP_SEQUENCE = sys.maxsize
 _STATION_ANCHOR_TIE_EPS = 1e-9
 # Decimal rounding precision to stabilize float interchange weights during ranking.
 _INTERCHANGE_WEIGHT_DECIMALS = 9
-# Max extra distance beyond a station's nearest mapped coarse edge (as a fraction
-# of marker_len_m) for a coarse edge to be eligible for Couplet Station Merge;
-# allows genuine folded couplets near a bend vertex while rejecting distant shared stubs.
+# Max extra distance beyond a station's nearest significant mapped coarse edge (as a fraction
+# of marker_len_m) for a coarse edge to be eligible for Couplet Station Merge. Calibrated during
+# GRT downtown ION couplet validation so stations near a coarse bend vertex still merge while
+# distant shared junction stubs are rejected.
 COUPLET_VERTEX_TOL_FACTOR = 0.25
+# Minimum share of a fine edge's maximum coarse overlap_m required for a coarse target
+# to set the min_dist anchor in _eligible_coarse_targets; prevents tiny incidental
+# intersection stubs from dragging down min_dist and evicting the primary folded corridor.
+COUPLET_SIGNIFICANT_OVERLAP_FRAC = 0.25
 
 
 def _compile_regex(
@@ -587,20 +592,28 @@ def _gtfs_order_key(
 
 
 def _eligible_coarse_targets(pt, targets, coarse_geoms, marker_len_m: float):
-    """Filter mapped coarse targets to edges near *pt*'s closest mapped coarse edge."""
+    """Filter mapped coarse targets to edges near *pt*'s closest significant mapped coarse edge."""
+    if not coarse_geoms:
+        return {t.coarse_edge: t for t in targets}
+    valid = [t for t in targets if t.coarse_edge in coarse_geoms]
+    if not valid:
+        return {}
     dist_by_ce = {
         t.coarse_edge: float(coarse_geoms[t.coarse_edge].distance(pt))
-        for t in targets
-        if t.coarse_edge in coarse_geoms
+        for t in valid
     }
-    if not dist_by_ce:
-        return {t.coarse_edge: t for t in targets}
-    min_dist = min(dist_by_ce.values())
+    max_overlap = max((float(t.overlap_m) for t in valid), default=0.0)
+    if max_overlap > 0.0:
+        min_anchor_overlap = COUPLET_SIGNIFICANT_OVERLAP_FRAC * max_overlap
+        anchor_targets = [t for t in valid if float(t.overlap_m) >= min_anchor_overlap]
+    else:
+        anchor_targets = valid
+    min_dist = min(dist_by_ce[t.coarse_edge] for t in anchor_targets)
     max_allowed = min_dist + COUPLET_VERTEX_TOL_FACTOR * float(marker_len_m)
     return {
         t.coarse_edge: t
-        for t in targets
-        if t.coarse_edge in dist_by_ce and dist_by_ce[t.coarse_edge] <= max_allowed
+        for t in valid
+        if dist_by_ce[t.coarse_edge] <= max_allowed
     }
 
 
