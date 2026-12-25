@@ -64,6 +64,10 @@ _Avoid_: Thick route, style override, route tier
 A planar polygon (pill or circular hub) in a **Map Scene** that marks a configured transit station and spans its served and connecting routes.
 _Avoid_: Station feature, station badge, stop polygon
 
+**Stop Dot**:
+A small dot on a **Limited Stop Express** route's **Route Stroke** marking a place where that route stops, lighter than a **Station Marker**.
+_Avoid_: Stop marker, express stop marker, minor station
+
 **Station Catalog**:
 The resolved set of configured transit stations and their nearby connecting-route stops in planar UTM, derived from a GTFS schedule.
 _Avoid_: Stop index, station list, stop cache
