@@ -15,7 +15,11 @@ from pathlib import Path
 import network_topology as nt
 from shapely.geometry import LineString, Point
 
-from .classify import classify_service_levels, format_service_level_report
+from .classify import (
+    classify_service_levels,
+    format_service_level_report,
+    resolve_classification_overrides,
+)
 from .config import (
     DEFAULT_CONFIG_FILENAME,
     ConfigError,
@@ -42,7 +46,11 @@ from .gtfs import (
     next_weekday,
     parse_service_date,
 )
-from .multiscale import TopologyCache, build_multiscale_topologies
+from .multiscale import (
+    TopologyCache,
+    build_coarse_band_topologies,
+    build_fine_topology,
+)
 from .overlay import (
     build_overlay_spec,
     build_route_catalog,
@@ -484,9 +492,12 @@ def main(
         linestrings = {k: v for k, v in linestrings.items() if k not in excluded}
 
     route_meta = get_route_metadata(schedule)
-    route_groups = ResolvedRouteGroups.from_metadata(cfg.route_groups, route_meta)
-    for nesting_warning in route_groups.check_nesting_warnings(cfg.bands):
-        warnings.warn(nesting_warning, UserWarning, stacklevel=2)
+    partial_groups = ResolvedRouteGroups.partial_from_metadata(
+        cfg.route_groups, route_meta
+    )
+    possible_union_routes: frozenset[str] = frozenset().union(
+        *(partial_groups.possible(b.routes) for b in cfg.bands)
+    )
 
     bb = get_stop_bounding_box(schedule)
     latitude = (bb[0] + bb[2]) / 2.0
@@ -507,22 +518,23 @@ def main(
         if cascade_direction == "coarse_to_fine"
         else tuple(rb.band.name for rb in layout_bands)
     )
-    fine_bt, band_bts = build_multiscale_topologies(
+    fine_bt, fine_hash, finest_band = build_fine_topology(
         cfg,
-        route_groups=route_groups,
+        union_routes=possible_union_routes,
         schedule=schedule,
         clean_linestrings=linestrings,
         raw_linestrings=raw_linestrings,
         roundabouts=roundabouts,
         latitude=latitude,
         cache_dir=cfg.cache.topology_dir,
-        target_bands=topo_target_bands,
         recompute_all=args.full_run,
-        recompute_bands=args.recompute_bands,
     )
     utm = utm_projector_for_lon((bounds[0] + bounds[2]) / 2.0, latitude)
     service_level_result = None
     if cfg.classification.enabled:
+        manual_route_levels, route_max_headways = resolve_classification_overrides(
+            cfg.classification_overrides, partial_groups
+        )
         service_level_result = classify_service_levels(
             schedule,
             fine_bt.graph,
@@ -530,8 +542,37 @@ def main(
             utm,
             cfg.classification,
             cfg.service_levels,
+            manual_route_levels=manual_route_levels,
+            route_max_headways=route_max_headways,
         )
         print(format_service_level_report(service_level_result, route_meta))
+    route_groups = ResolvedRouteGroups.from_metadata(
+        cfg.route_groups,
+        route_meta,
+        route_service_levels=(
+            service_level_result.route_levels
+            if service_level_result is not None
+            else None
+        ),
+    )
+    for nesting_warning in route_groups.check_nesting_warnings(cfg.bands):
+        warnings.warn(nesting_warning, UserWarning, stacklevel=2)
+
+    band_bts = build_coarse_band_topologies(
+        cfg,
+        fine_topology=fine_bt,
+        fine_hash=fine_hash,
+        finest_band=finest_band,
+        route_groups=route_groups,
+        schedule=schedule,
+        clean_linestrings=linestrings,
+        roundabouts=roundabouts,
+        latitude=latitude,
+        cache_dir=cfg.cache.topology_dir,
+        target_bands=topo_target_bands,
+        recompute_all=args.full_run,
+        recompute_bands=args.recompute_bands,
+    )
     if args.debug_dir:
         _write_debug_topology(
             args.debug_dir,
