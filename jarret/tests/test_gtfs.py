@@ -400,3 +400,121 @@ def test_load_feeds_default_date_skips_holidays_and_reduced_service(tmp_path, ca
     # An explicit date is used exactly as given.
     explicit = load_feeds([path], service_date="2026-12-24")
     assert set(explicit.trips["trip_id"]) == {"t_hol"}
+
+
+def test_get_route_metadata_includes_agency_fields_on_standalone_feed():
+    feed = _make_sample_feed(route_id="r1", trip_id="t1", stop_id="st1")
+    meta = get_route_metadata(feed)
+    assert meta["r1"]["agency_id"] == "grt"
+    assert meta["r1"]["agency_name"] == "GRT"
+    assert meta["r1"]["agency"] == "grt"
+
+    # Multi-agency standalone feed maps each route to its agency row.
+    multi = _make_sample_feed(route_id="r1", trip_id="t1", stop_id="st1")
+    multi.agency = pd.DataFrame([
+        {
+            "agency_id": "a1",
+            "agency_name": "Agency One",
+            "agency_url": "https://one.example",
+            "agency_timezone": "America/Toronto",
+        },
+        {
+            "agency_id": "a2",
+            "agency_name": "Agency Two",
+            "agency_url": "https://two.example",
+            "agency_timezone": "America/Toronto",
+        },
+    ])
+    multi.routes = pd.DataFrame([
+        {"route_id": "r1", "agency_id": "a1", "route_short_name": "1", "route_type": 3},
+        {"route_id": "r2", "agency_id": "a2", "route_short_name": "2", "route_type": 2},
+        {"route_id": "r3", "agency_id": "", "route_short_name": "3", "route_type": 3},
+    ])
+    multi_meta = get_route_metadata(multi)
+    assert multi_meta["r1"]["agency_id"] == "a1"
+    assert multi_meta["r1"]["agency_name"] == "Agency One"
+    assert multi_meta["r1"]["agency"] == "a1"
+    assert multi_meta["r2"]["agency_id"] == "a2"
+    assert multi_meta["r2"]["agency_name"] == "Agency Two"
+    assert multi_meta["r3"]["agency_id"] is None
+    assert multi_meta["r3"]["agency_name"] is None
+    assert multi_meta["r3"]["agency"] is None
+
+
+def test_load_feeds_resolves_blank_agencies_in_single_agency_feeds(tmp_path):
+    # Feed 1: blank agency_id on route, populated agency_id + agency_name in agency.txt.
+    f1 = _make_sample_feed(route_id="10", trip_id="t10", shape_id="s10", stop_id="st10", service_id="sv10")
+    f1.agency = pd.DataFrame([
+        {
+            "agency_id": "go",
+            "agency_name": "GO Transit",
+            "agency_url": "https://gotransit.example",
+            "agency_timezone": "America/Toronto",
+        }
+    ])
+    f1.routes = f1.routes.assign(agency_id="")
+
+    # Feed 2: blank agency_id in BOTH agency.txt and routes.txt; only agency_name is set.
+    f2 = _make_sample_feed(route_id="20", trip_id="t20", shape_id="s20", stop_id="st20", service_id="sv20")
+    f2.agency = pd.DataFrame([
+        {
+            "agency_id": "",
+            "agency_name": "UP Express",
+            "agency_url": "https://upexpress.example",
+            "agency_timezone": "America/Toronto",
+        }
+    ])
+    f2.routes = f2.routes.drop(columns=["agency_id"])
+
+    p1 = tmp_path / "f1.zip"
+    p2 = tmp_path / "f2.zip"
+    f1.to_file(p1)
+    f2.to_file(p2)
+
+    combined = load_feeds([p1, p2], cache_dir=tmp_path / "cache")
+    meta = get_route_metadata(combined)
+    assert meta["10"]["agency_id"] == "go"
+    assert meta["10"]["agency_name"] == "GO Transit"
+    assert meta["10"]["agency"] == "go"
+    assert meta["20"]["agency_id"] is None
+    assert meta["20"]["agency_name"] == "UP Express"
+    assert meta["20"]["agency"] == "UP Express"
+
+
+def test_load_feeds_preserves_unprefixed_agencies_on_combine_feeds(tmp_path):
+    # Both feeds collide on route_id="1", trip_id="t1", agency_id="shared", triggering combine_feeds().
+    f1 = _make_sample_feed(route_id="1", trip_id="t1", shape_id="s1", stop_id="st1", service_id="sv1")
+    f1.agency = pd.DataFrame([
+        {
+            "agency_id": "shared",
+            "agency_name": "North Transit",
+            "agency_url": "https://north.example",
+            "agency_timezone": "America/Toronto",
+        }
+    ])
+    f1.routes = f1.routes.assign(agency_id="shared")
+
+    f2 = _make_sample_feed(route_id="1", trip_id="t1", shape_id="s2", stop_id="st2", service_id="sv2")
+    f2.agency = pd.DataFrame([
+        {
+            "agency_id": "shared",
+            "agency_name": "South Transit",
+            "agency_url": "https://south.example",
+            "agency_timezone": "America/Toronto",
+        }
+    ])
+    f2.routes = f2.routes.assign(agency_id="shared")
+
+    p1 = tmp_path / "north.zip"
+    p2 = tmp_path / "south.zip"
+    f1.to_file(p1)
+    f2.to_file(p2)
+
+    combined = load_feeds([p1, p2], cache_dir=tmp_path / "cache")
+    assert len(combined.routes) == 2
+    # gtfs_kit prefixes route_id and agency_id during combine_feeds.
+    assert any(rid.startswith(("0_", "1_")) for rid in combined.routes["route_id"])
+    meta = get_route_metadata(combined)
+    assert {info["agency_id"] for info in meta.values()} == {"shared"}
+    assert {info["agency_name"] for info in meta.values()} == {"North Transit", "South Transit"}
+    assert {info["agency"] for info in meta.values()} == {"shared"}

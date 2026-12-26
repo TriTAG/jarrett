@@ -23,6 +23,10 @@ _GTFS_DATE_FMT = "%Y%m%d"
 # How far ahead to compare weekday trip counts when choosing a default date: long enough that a
 # two-week holiday period stays a minority of the weekdays considered.
 _TYPICAL_WINDOW_DAYS = 42
+# Internal columns attached to feed.routes before merging so original pre-merge agency
+# identifiers survive gtfs_kit.combine_feeds() ID prefixing without alteration.
+_ORIG_AGENCY_ID_COL = "_jarrett_agency_id"
+_ORIG_AGENCY_NAME_COL = "_jarrett_agency_name"
 
 
 class ServiceDateError(ValueError):
@@ -167,6 +171,69 @@ def download_feed(
     return target
 
 
+def _clean_str(value: object) -> str | None:
+    """Return stripped string, or None when *value* is missing, NaN, or blank."""
+    if value is None or pd.isna(value):
+        return None
+    text = str(value).strip()
+    return text if text else None
+
+
+def _resolve_route_agency_pairs(feed: gk.Feed) -> list[tuple[str | None, str | None]]:
+    """Return per-row ``(agency_id, agency_name)`` pairs for *feed.routes*.
+
+    In single-agency feeds, blank/missing ``routes.agency_id`` entries inherit the sole
+    row from ``feed.agency``.
+    """
+    routes_df = getattr(feed, "routes", None)
+    if routes_df is None or routes_df.empty:
+        return []
+
+    agency_df = getattr(feed, "agency", None)
+    agency_name_by_id: dict[str, str | None] = {}
+    single_agency: tuple[str | None, str | None] | None = None
+    if agency_df is not None and not agency_df.empty:
+        has_aid = "agency_id" in agency_df.columns
+        has_aname = "agency_name" in agency_df.columns
+        for _, arow in agency_df.iterrows():
+            aid = _clean_str(arow["agency_id"]) if has_aid else None
+            aname = _clean_str(arow["agency_name"]) if has_aname else None
+            if aid is not None:
+                agency_name_by_id[aid] = aname
+        if len(agency_df) == 1:
+            only = agency_df.iloc[0]
+            single_agency = (
+                _clean_str(only["agency_id"]) if has_aid else None,
+                _clean_str(only["agency_name"]) if has_aname else None,
+            )
+
+    has_route_aid = "agency_id" in routes_df.columns
+    pairs: list[tuple[str | None, str | None]] = []
+    for _, row in routes_df.iterrows():
+        raw_id = _clean_str(row["agency_id"]) if has_route_aid else None
+        if raw_id is not None:
+            pairs.append((raw_id, agency_name_by_id.get(raw_id)))
+        elif single_agency is not None:
+            pairs.append(single_agency)
+        else:
+            pairs.append((None, None))
+    return pairs
+
+
+def _resolve_feed_agencies(feed: gk.Feed) -> gk.Feed:
+    """Return a copy of *feed* with pre-merge agency columns attached to ``routes``."""
+    out = feed.copy()
+    routes_df = getattr(out, "routes", None)
+    if routes_df is None:
+        return out
+    routes_copy = routes_df.copy()
+    pairs = _resolve_route_agency_pairs(out)
+    routes_copy[_ORIG_AGENCY_ID_COL] = [aid for aid, _ in pairs]
+    routes_copy[_ORIG_AGENCY_NAME_COL] = [aname for _, aname in pairs]
+    out.routes = routes_copy
+    return out
+
+
 def _feeds_share_ids(feeds: Sequence[gk.Feed]) -> bool:
     """Return True if any core GTFS identifier collides across *feeds*."""
     id_tables = (
@@ -272,6 +339,7 @@ def load_feeds(
     else:
         feeds = [feed for _, feed in raw_feeds]
 
+    feeds = [_resolve_feed_agencies(feed) for feed in feeds]
     if len(feeds) == 1:
         return feeds[0]
     if _feeds_share_ids(feeds):
@@ -302,22 +370,30 @@ def get_stop_bounding_box(feed: gk.Feed) -> tuple[float, float, float, float]:
 
 
 def get_route_metadata(feed: gk.Feed) -> dict[str, dict[str, object]]:
-    """Return ``{route_id: {'route_id', 'route_short_name', 'route_type', 'route_color'}}``."""
+    """Return per-route metadata including pre-merge ``agency_id``, ``agency_name``, and ``agency``."""
     routes_df = getattr(feed, "routes", None)
     if routes_df is None or routes_df.empty:
         return {}
     has_short = "route_short_name" in routes_df.columns
     has_type = "route_type" in routes_df.columns
     has_color = "route_color" in routes_df.columns
+    has_orig_aid = _ORIG_AGENCY_ID_COL in routes_df.columns
+    has_orig_aname = _ORIG_AGENCY_NAME_COL in routes_df.columns
+    if has_orig_aid or has_orig_aname:
+        agency_pairs: list[tuple[str | None, str | None]] = [
+            (
+                _clean_str(row[_ORIG_AGENCY_ID_COL]) if has_orig_aid else None,
+                _clean_str(row[_ORIG_AGENCY_NAME_COL]) if has_orig_aname else None,
+            )
+            for _, row in routes_df.iterrows()
+        ]
+    else:
+        agency_pairs = _resolve_route_agency_pairs(feed)
+
     meta: dict[str, dict[str, object]] = {}
-    for _, row in routes_df.iterrows():
+    for (_, row), (agency_id, agency_name) in zip(routes_df.iterrows(), agency_pairs):
         route_id = str(row["route_id"])
-        raw_short = row["route_short_name"] if has_short else None
-        short_name = (
-            None
-            if raw_short is None or pd.isna(raw_short) or str(raw_short).strip() == ""
-            else str(raw_short).strip()
-        )
+        short_name = _clean_str(row["route_short_name"]) if has_short else None
         raw_type = row["route_type"] if has_type else None
         route_type: int | None = None
         if raw_type is not None and not pd.isna(raw_type):
@@ -325,17 +401,16 @@ def get_route_metadata(feed: gk.Feed) -> dict[str, dict[str, object]]:
                 route_type = int(raw_type)
             except (TypeError, ValueError):
                 route_type = None
-        raw_color = row["route_color"] if has_color else None
-        color = (
-            None
-            if raw_color is None or pd.isna(raw_color) or str(raw_color).strip() == ""
-            else str(raw_color).strip().lstrip("#")
-        )
+        raw_color = _clean_str(row["route_color"]) if has_color else None
+        color = raw_color.lstrip("#") if raw_color is not None else None
         meta[route_id] = {
             "route_id": route_id,
             "route_short_name": short_name,
             "route_type": route_type,
             "route_color": color,
+            "agency_id": agency_id,
+            "agency_name": agency_name,
+            "agency": agency_id or agency_name,
         }
     return meta
 
