@@ -258,6 +258,24 @@ Defines contiguous half-open **Zoom Bands** `[min_zoom, max_zoom)` in 512 px Map
 | `routes` | `list[str]` | `["all"]` | **Route Group** names drawn in this band. |
 | `labels` | `str` | `"all"` | Station label visibility: `"all"`, `"priority"` (hubs only), or `"none"`. |
 | `shields` | `"all" \| "none" \| list[str]` | `"all"` | **Route Shield** visibility (`"all"`, `"none"`, or a list of **Route Group** names). |
+| `topology_from` | `str` (optional) | omitted (`None`) | Name of another **Zoom Band** whose **Road Topology** (and provenance) this band reuses directly, filtering paths to its own `routes`. Must target a band that owns its own topology (no self-reference or chaining) and cannot be combined with `[bands.topology]` overrides. Referenced bands do not shift `G_fine`'s **Reference Zoom**, so a finer `street` band can share `urban`'s topology while laying out strokes at `reference_zoom = 16`. |
+
+```toml
+[[bands]]
+name = "urban"
+min_zoom = 13
+max_zoom = 15
+reference_zoom = 14
+routes = ["regular"]
+
+[[bands]]
+name = "street"
+min_zoom = 15
+max_zoom = 17
+reference_zoom = 16
+routes = ["regular"]
+topology_from = "urban"
+```
 
 ### Per-Band Override Subtables
 
@@ -265,7 +283,7 @@ Each `[[bands]]` entry accepts partial overrides inheriting unset keys from the 
 
 - `[bands.style]`: `thickness`, `spacing`, `min_radius`, `max_angle`, and `[bands.style.station_marker]` (`stroke_color`, `stroke_width`, `stroke_opacity`, `fill_color`, `fill_opacity`).
 - `[bands.stations]`: `routes`, `extra`, `circular`, `along_route`, `min_spacing`, `priority`, `route_weights`. Specifying `routes` or `extra` marks a manual station override bypassing outward nesting for that band.
-- `[bands.topology]`: `thickness`/`thickness_m`, `min_inner_perimeter`/`min_inner_perimeter_m`, `turn_threshold`, `scope`/`scope_m`, `merge_gap`/`merge_gap_m`, `increment`/`increment_m`.
+- `[bands.topology]`: `thickness`/`thickness_m`, `min_inner_perimeter`/`min_inner_perimeter_m`, `turn_threshold`, `scope`/`scope_m`, `merge_gap`/`merge_gap_m`, `increment`/`increment_m`. Mutually exclusive with `topology_from`.
 
 ---
 
