@@ -16,6 +16,7 @@ import network_topology as nt
 from shapely.geometry import LineString, Point
 
 from .classify import (
+    carry_service_levels_to_band,
     classify_service_levels,
     format_service_level_report,
     resolve_classification_overrides,
@@ -685,6 +686,10 @@ def main(
             rb_b = cfg.resolve_band(b)
             bt_b = band_bts.get(b.name, fine_bt)
             allowed_b = route_groups.members(b.routes)
+            if service_level_result is not None:
+                bt_b, _ = carry_service_levels_to_band(
+                    fine_bt.graph, service_level_result, bt_b, allowed_b
+                )
             manual_b = b.stations.routes is not None or b.stations.extra is not None
             band_cfg = LayoutConfig.from_style(
                 rb_b.style,
@@ -720,6 +725,11 @@ def main(
         band = resolved_band.band
         band_bt = band_bts.get(band.name, fine_bt)
         allowed_routes = route_groups.members(band.routes)
+        band_corridor_levels = None
+        if service_level_result is not None:
+            band_bt, band_corridor_levels = carry_service_levels_to_band(
+                fine_bt.graph, service_level_result, band_bt, allowed_routes
+            )
         manual_override = (
             band.stations.routes is not None or band.stations.extra is not None
         )
@@ -765,11 +775,7 @@ def main(
             manual_station_override=manual_override,
             route_weights=resolved_band.stations.route_weights,
             map_routes=map_routes,
-            corridor_service_levels=(
-                service_level_result.corridor_levels
-                if service_level_result is not None and band_bt.provenance is None
-                else None
-            ),
+            corridor_service_levels=band_corridor_levels,
             route_service_levels=(
                 service_level_result.route_levels
                 if service_level_result is not None
