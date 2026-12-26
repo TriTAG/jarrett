@@ -1784,10 +1784,8 @@ def test_main_service_level_groups_and_overrides_end_to_end(tmp_path, monkeypatc
     from .. import jarrett as cli_mod
     from ..classify import classify_service_levels as real_classify
     from ..jarrett import main
-    from ..multiscale import (
-        build_coarse_band_topologies as real_build_coarse,
-        build_fine_topology as real_build_fine,
-    )
+    from ..multiscale import build_coarse_band_topologies as real_build_coarse
+    from ..multiscale import build_fine_topology as real_build_fine
     from ..packager import FakePackager, serialize_scene_layers
     from ..util import utm_projector_for_schedule
 
