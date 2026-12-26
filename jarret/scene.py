@@ -36,9 +36,11 @@ from .util import (
 )
 from .util import tangent_at_dist as _tangent_at_dist
 
-# Station Marker geometric tolerances expressed as multiples of one Route Slot
-# (config.total_thickness = (thickness + spacing) * pixel_size).
+# Station Marker geometric tolerances expressed as multiples of the standard Route Slot
+# (config.standard_slot = (standard_line_thickness + spacing) * pixel_size).
 # Multipliers preserve legacy GRT z_ML=14 behaviour (S ≈ 13.87 m) across Zoom Bands.
+# Factor for computing half-width from full stroke thickness.
+_HALF_WIDTH_FACTOR = 0.5
 # Endpoint coincidence tolerance for matching touching strokes/junctions (~1 m at z14).
 STATION_ENDPOINT_TOL_SLOTS = 0.08
 # Minimum extension inside a station pill boundary when snapping dangling tips (~2 m at z14).
@@ -685,16 +687,15 @@ def _shift_interline_handoff_to_station(
     if split_info is None:
         return False
 
+    sp_idx, sp_end, _, sp_ls = split_info
     far_color = config.route_hex_color(r_far)
-    far_thick = config.route_line_thickness(r_far)
+    far_thick = line_items[sp_idx].stroke_width
 
     for idx in chain:
         item = line_items[idx]
         item.route = r_far
         item.stroke_color = far_color
         item.stroke_width = far_thick
-
-    sp_idx, sp_end, _, sp_ls = split_info
     if r_line is not None and sp_ls.intersects(r_line):
         inter = sp_ls.intersection(r_line)
         if inter.geom_type == "Point":
@@ -774,7 +775,7 @@ def _build_along_route_station(
     is_hub: bool = False,
 ):
     """Build a station pill running along the station's route across perpendicular buses."""
-    slot_w = config.total_thickness
+    slot_w = config.standard_slot
     endpoint_tol = STATION_ENDPOINT_TOL_SLOTS * slot_w
     match_tol = STATION_MATCH_TOL_SLOTS * slot_w
     orig_geoms = [item.geometry for item in line_items]
@@ -923,8 +924,8 @@ def _build_along_route_station(
 
         best_choice = None
         for s_cand in (
-            max(0.0, s_min_cur - config.total_thickness),
-            min(r_line.length, s_max_cur + config.total_thickness),
+            max(0.0, s_min_cur - config.standard_slot),
+            min(r_line.length, s_max_cur + config.standard_slot),
         ):
             p_cand = np.array(r_line.interpolate(s_cand).coords[0], dtype=float)
             t_r = _tangent_at_dist(r_line, s_cand)
@@ -1086,7 +1087,7 @@ def _shift_matching_interlines_for_poly(
     *allow_any_partner_dist* of *dist_ref* (and does not cross another station).
     Returns the set of newly added partner route ids.
     """
-    slot_w = config.total_thickness
+    slot_w = config.standard_slot
     endpoint_tol = STATION_ENDPOINT_TOL_SLOTS * slot_w
     match_tol = STATION_MATCH_TOL_SLOTS * slot_w
     added_routes: set[str] = set()
@@ -1452,7 +1453,7 @@ def _snap_station_dangling_tips(
     if not line_items or not stations:
         return
 
-    slot_w = config.total_thickness
+    slot_w = config.standard_slot
     endpoint_tol = STATION_ENDPOINT_TOL_SLOTS * slot_w
     penetration_floor = STATION_PENETRATION_FLOOR_SLOTS * slot_w
     ray_margin_floor = STATION_RAY_MARGIN_FLOOR_SLOTS * slot_w
@@ -1471,7 +1472,7 @@ def _snap_station_dangling_tips(
         wanted = gtfs_connecting_by_station.get(st.name, set()) | set(st.station_routes)
         if not wanted:
             continue
-        cap_radius = (config.thickness / 2.0 + config.spacing) * config.pixel_size
+        cap_radius = (config.standard_line_thickness / 2.0 + config.spacing) * config.pixel_size
         cen = np.array([poly.centroid.x, poly.centroid.y], dtype=float)
 
         for r in sorted(wanted):
@@ -1590,12 +1591,12 @@ def _snap_station_dangling_tips(
             n_cross = sum(1 for og in other_geoms if ext_vis.crosses(og))
             init_clear = min(
                 (ext_vis.distance(og) for og in other_geoms),
-                default=config.total_thickness,
+                default=config.standard_slot,
             )
-            if n_cross > 0 or init_clear < config.total_thickness * 0.85:
+            if n_cross > 0 or init_clear < config.standard_slot * 0.85:
                 best_cand = (
                     n_cross,
-                    max(0.0, config.total_thickness - init_clear),
+                    max(0.0, config.standard_slot - init_clear),
                     ext_ls.length,
                     ext_pts,
                 )
@@ -1625,11 +1626,11 @@ def _snap_station_dangling_tips(
                         cand_cross = sum(1 for og in other_geoms if cand_vis.crosses(og))
                         cand_clear = min(
                             (cand_vis.distance(og) for og in other_geoms),
-                            default=config.total_thickness,
+                            default=config.standard_slot,
                         )
                         cand_score = (
                             cand_cross,
-                            max(0.0, config.total_thickness - cand_clear),
+                            max(0.0, config.standard_slot - cand_clear),
                             cand_ls.length,
                         )
                         if cand_score < best_cand[:3]:
@@ -1656,7 +1657,7 @@ def _clip_station_dangling_overshoots(
     if not line_items or not stations:
         return
 
-    endpoint_tol = STATION_ENDPOINT_TOL_SLOTS * config.total_thickness
+    endpoint_tol = STATION_ENDPOINT_TOL_SLOTS * config.standard_slot
     by_route = {}
     for idx, item in enumerate(line_items):
         pts = _line_pts(item)
@@ -1670,13 +1671,13 @@ def _clip_station_dangling_overshoots(
         poly = st.polygon
         for r in list(st.routes):
             segs = by_route.get(r, [])
-            half_width = 0.5 * config.route_line_thickness(r) * config.pixel_size
             pts_by_idx = {idx: pts for idx, pts, _ in segs if idx not in removed_indices}
             pos_by_idx = {idx: pos_i for pos_i, (idx, _, _) in enumerate(segs)}
 
             for pos_i, (idx, pts, ls) in enumerate(list(segs)):
                 if idx in removed_indices:
                     continue
+                half_width = _HALF_WIDTH_FACTOR * line_items[idx].stroke_width * config.pixel_size
                 for end_i, p_tip in ((0, pts[0]), (-1, pts[-1])):
                     tip_inside = poly.contains(Point(p_tip))
                     if tip_inside and not _cap_pokes_out_far_side(
@@ -1710,6 +1711,14 @@ def _clip_station_dangling_overshoots(
                             if len(other_routes) != 1 or handoff_stub is None:
                                 continue
                             r_other = next(iter(other_routes))
+                            other_thick = next(
+                                (
+                                    line_items[other_idx].stroke_width
+                                    for r2, other_idx in other_hits
+                                    if r2 == r_other
+                                ),
+                                config.whole_route_line_thickness(r_other),
+                            )
                             stub_pts = [
                                 np.array(c, dtype=float) for c in handoff_stub.coords
                             ]
@@ -1719,7 +1728,7 @@ def _clip_station_dangling_overshoots(
                                     route=r_other,
                                     geometry=handoff_stub,
                                     stroke_color=config.route_hex_color(r_other),
-                                    stroke_width=config.route_line_thickness(r_other),
+                                    stroke_width=other_thick,
                                     stroke_opacity=1,
                                 )
                             )
@@ -1932,7 +1941,7 @@ def build_scene(
         node_points[A] = {}
         node_points[B] = {}
         centre_geom = round_corridor_corners(
-            current_edge["geom"].simplify(config.total_thickness / 2.0),
+            current_edge["geom"].simplify(config.standard_slot / 2.0),
             current_edge["offsets"].values(),
             config,
         )
@@ -1950,7 +1959,7 @@ def build_scene(
                     route=route,
                     geometry=geom,
                     stroke_color=config.route_hex_color(route),
-                    stroke_width=config.route_line_thickness(route),
+                    stroke_width=config.corridor_route_line_thickness(fullEdge(A), route),
                     stroke_opacity=1,
                 )
             )
@@ -1972,8 +1981,8 @@ def build_scene(
             split_curves[info["B"], info["A"], rA] = LineString(valid_pts[::-1])
         colorA = config.route_hex_color(rA)
         colorB = config.route_hex_color(rB)
-        thickA = config.route_line_thickness(rA)
-        thickB = config.route_line_thickness(rB)
+        thickA = config.corridor_route_line_thickness(fullEdge(info["A"]), rA)
+        thickB = config.corridor_route_line_thickness(fullEdge(info["B"]), rB)
         interline = (rA, rB) if info["is_interline"] else None
         joined_edges = {fullEdge(info["A"]), fullEdge(info["B"])}
         if not info["is_interline"] or rA == rB:
@@ -2017,7 +2026,7 @@ def build_scene(
     marker_style = config.station_marker
     pixel_size = config.pixel_size
     spacing = config.spacing
-    total_thickness = config.total_thickness
+    total_thickness = config.standard_slot
     line_items = list(strokes) + list(junctions)
     station_markers = []
 
@@ -2141,7 +2150,9 @@ def build_scene(
                     seq = ed["sequence"]
                     proj_s = centre_geom.project(cpt)
 
-            max_thick_anchor = max(config.route_line_thickness(r) for r in seq)
+            max_thick_anchor = max(
+                config.corridor_route_line_thickness(fe_anchor, r) for r in seq
+            )
             base_cap_radius = (max_thick_anchor / 2.0 + spacing) * pixel_size
 
             if _station_matches_name_set(station, along_route_stations):
@@ -2337,7 +2348,7 @@ def build_scene(
                 gtfs_connecting - sroutes,
                 split_curves,
                 cpt,
-                0.5 * config.thickness * pixel_size,
+                0.5 * config.standard_line_thickness * pixel_size,
             )
             if split_points:
                 p_a, p_b = max(
@@ -2346,7 +2357,12 @@ def build_scene(
                 spine = LineString([p_a, p_b])
                 if spine.length > 0.0 and spine.distance(cpt) <= junc_snap_dist:
                     cap_radius = (
-                        max(config.route_line_thickness(r) for r in split_points) / 2.0 + spacing
+                        max(
+                            config.corridor_route_line_thickness(fe_anchor, r)
+                            for r in split_points
+                        )
+                        / 2.0
+                        + spacing
                     ) * pixel_size
                     poly = spine.buffer(cap_radius, cap_style=1, quad_segs=32)
                     touching = {
@@ -2419,7 +2435,7 @@ def build_scene(
                             continue
                         pt = np.array(g.coords[0 if is_start else -1], dtype=float)
                         signed_d = float(np.dot(pt - p0, n))
-                        thick_px = config.route_line_thickness(r)
+                        thick_px = config.corridor_route_line_thickness(fe_cur, r)
                         hw = 0.5 * thick_px * pixel_size
                         connected.append((signed_d, hw, thick_px, r))
                 search_radius = max(
@@ -2476,7 +2492,7 @@ def build_scene(
                 transect = LineString([p0 - search_radius * n, p0 + search_radius * n])
 
                 for r in seq:
-                    thick_px = config.route_line_thickness(r)
+                    thick_px = config.corridor_route_line_thickness(fe_anchor, r)
                     hw = 0.5 * thick_px * pixel_size
                     expected_d = float(ed["offsets"][r])
                     g = seg_geoms.get((fe_anchor, r))
@@ -2505,7 +2521,7 @@ def build_scene(
                 t2 = _tangent_at_dist(g2, s2)
                 if abs(float(np.dot(t, t2))) < 0.7:
                     continue
-                thick2 = config.route_line_thickness(r2)
+                thick2 = config.corridor_route_line_thickness(fe2, r2)
                 hw2 = 0.5 * thick2 * pixel_size
                 candidates.append((signed_d, hw2, thick2, r2))
 
@@ -2590,7 +2606,7 @@ def build_scene(
                         n_sh = np.array([-t_sh[1], t_sh[0]], dtype=float)
                         offs_sh = [float(ed_sh["offsets"][r]) for r in seq_sh]
                         max_thick = max(
-                            config.route_line_thickness(r) for r in seq_sh
+                            config.corridor_route_line_thickness(fe_sh, r) for r in seq_sh
                         )
                         cap_radius = (max_thick / 2.0 + spacing) * pixel_size
                         p_start = p_sh + min(offs_sh) * n_sh
@@ -2629,7 +2645,7 @@ def build_scene(
                         t2 = _tangent_at_dist(g_b, s_b)
                         if abs(float(np.dot(t, t2))) < 0.75:
                             continue
-                        thick_b = config.route_line_thickness(r_b)
+                        thick_b = item.stroke_width
                         hw_b = 0.5 * thick_b * pixel_size
                         transect_added.append((signed_d, hw_b, thick_b, r_b, g_b))
 
