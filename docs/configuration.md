@@ -18,6 +18,10 @@ Legacy keys are rejected with descriptive `ConfigError` messages:
 - `style.zoom` → remove and configure `[[bands]]` using 512 px MapLibre numbering (`reference_zoom = legacy_zoom - 1`).
 - `cache.topology_file` → replace with `cache.topology_dir` (e.g., `topology_dir = ".topology_cache"`).
 - `style.route_rules.{routes,route_types}` → define a named `[route_groups.<name>]` and reference it with `groups = ["<name>"]`.
+- `route_groups.<name>.include` → replace with `any_of` (or `all_of`).
+- `route_groups.<name>.exclude` → replace with `none_of` (combined with `all_of`).
+- `route_groups.<name>.exclude_routes` → define a `routes` group and combine with `none_of` / `all_of`.
+- `route_groups.<name>.exclude_route_types` → define a `route_types` group and combine with `none_of` / `all_of`.
 
 ---
 
@@ -102,26 +106,34 @@ Controls the basemap-agnostic MapLibre overlay spec JSON written alongside `outp
 
 ## `[route_groups.<name>]`
 
-Named, composable **Route Groups** evaluated in topological order as the **union of positive selectors** (`routes`, `route_types`, `include`) **minus the union of negative selectors** (`exclude`, `exclude_routes`, `exclude_route_types`). The built-in group `all` contains every route in the GTFS schedule and cannot be redefined.
+Named, composable **Route Groups** evaluated in topological order. Each group must specify **exactly one** non-empty selector key (`routes`, `route_types`, `agencies`, `any_of`, `all_of`, or `none_of`). The built-in group `all` contains every route in the GTFS schedule and cannot be redefined.
 
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `routes` | `list[str]` | `[]` | Exact route identifiers (`route_short_name` or `route_id`) or inclusive numeric ranges (e.g., `"200-299"`). |
-| `route_types` | `list[int]` | `[]` | GTFS `route_type` integers (e.g., `0` tram/light rail, `1` subway, `2` rail, `3` bus). |
-| `include` | `list[str]` | `[]` | Other **Route Group** names (or `"all"`) to union in. |
-| `exclude` | `list[str]` | `[]` | Other **Route Group** names to subtract. |
-| `exclude_routes` | `list[str]` | `[]` | Route identifiers or inclusive numeric ranges to subtract. |
-| `exclude_route_types` | `list[int]` | `[]` | GTFS `route_type` integers to subtract. |
+| Key | Type | Description |
+| --- | --- | --- |
+| `routes` | `list[str]` | Exact route identifiers (`route_short_name` or `route_id`) or inclusive numeric ranges (e.g., `"200-299"`). |
+| `route_types` | `list[int]` | GTFS `route_type` integers (e.g., `0` tram/light rail, `1` subway, `2` rail, `3` bus). |
+| `agencies` | `list[str]` | Exact pre-merge GTFS `agency_id` or `agency_name` strings (blank `routes.agency_id` in single-agency feeds is resolved before merging; ID prefixing from `combine_feeds` does not alter matched values). |
+| `any_of` | `list[str]` | Union of the listed **Route Groups** (or `"all"`). |
+| `all_of` | `list[str]` | Intersection of the listed **Route Groups** (or `"all"`). |
+| `none_of` | `list[str]` | Complement of the union of the listed **Route Groups** (i.e., `all` minus those groups). |
 
-**Validation rules:** Every group must define at least one positive selector (`routes`, `route_types`, or `include`); unknown group references, inverted numeric ranges, and `include`/`exclude` cycles raise `ConfigError`. Non-nested **Zoom Band** route sets emit a `UserWarning`.
+**Validation rules:** Every group must define exactly one non-empty selector key; removed keys (`include`, `exclude`, `exclude_routes`, `exclude_route_types`), empty lists, unknown group references, inverted numeric ranges, and `any_of`/`all_of`/`none_of` cycles raise `ConfigError`. Non-nested **Zoom Band** route sets emit a `UserWarning`.
 
 ```toml
 [route_groups.ion]
 routes = ["301", "302"]
 
-[route_groups.rapid]
-include = ["ion"]
+[route_groups.shuttle]
+routes = ["3011"]
+
+[route_groups.regular]
+none_of = ["shuttle"]
+
+[route_groups.rapid_buses]
 routes = ["7", "200-299"]
+
+[route_groups.rapid]
+any_of = ["ion", "rapid_buses"]
 ```
 
 ---

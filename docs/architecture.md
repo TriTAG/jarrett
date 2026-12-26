@@ -40,8 +40,8 @@ flowchart TD
 ### 1. Configuration, Route Groups & Input Loading (`config.py`, `route_groups.py`, `gtfs.py`, `util.py`, `jarrett.py`)
 
 1. `resolve_runtime_config()` loads the TOML config (explicit `--config`, auto-discovered `./jarrett.toml`, or defaults) and applies CLI flag overrides, inferring `.pmtiles` vs. `.geojson` output mode from `--output`'s extension. Relative paths resolve against the config file's directory.
-2. `route_groups.ResolvedRouteGroups.from_metadata()` validates `[route_groups.<name>]` definitions in topological order (union of positive selectors minus negative selectors, with built-in `all`) and emits warnings for non-nested **Zoom Band** route sets.
-3. `gtfs.load_feeds()` loads local GTFS zips/directories or downloads remote feeds into `cache.gtfs_dir` (unless cached and `--refresh` is unset), restricts each feed individually to `inputs.service_date` (or, by default, the first weekday after today with at least the median weekday trip count over the next six weeks, falling back with a warning to the feed's nearest active weekday if out of range for a cached feed, while raising an error for explicit out-of-range dates), and merges multiple feeds via `gtfs_kit.combine_feeds` (when IDs collide) or `gtfs_kit.concatenate_feeds`.
+2. `route_groups.ResolvedRouteGroups.from_metadata()` validates `[route_groups.<name>]` definitions in topological order (single selector per group: `routes`, `route_types`, `agencies`, `any_of`, `all_of`, or `none_of`, with built-in `all`) and emits warnings for non-nested **Zoom Band** route sets.
+3. `gtfs.load_feeds()` loads local GTFS zips/directories or downloads remote feeds into `cache.gtfs_dir` (unless cached and `--refresh` is unset), restricts each feed individually to `inputs.service_date` (or, by default, the first weekday after today with at least the median weekday trip count over the next six weeks, falling back with a warning to the feed's nearest active weekday if out of range for a cached feed, while raising an error for explicit out-of-range dates), attaches pre-merge agency metadata columns (`_jarrett_agency_id`, `_jarrett_agency_name`, resolving blank `routes.agency_id` in single-agency feeds) to each feed's `routes` table, and merges multiple feeds via `gtfs_kit.combine_feeds` (when IDs collide) or `gtfs_kit.concatenate_feeds`.
 4. `util.utm_projector_for_schedule()` picks the WGS84 UTM zone from the stop bounding box; all geometric work runs in planar **metres**.
 5. `getScheduleAndShapes()` projects every GTFS shape into a UTM `LineString`, drops `inputs.exclude_shapes`, and extracts roundabout geometries from `inputs.roads` using `inputs.roundabouts`.
 
@@ -116,8 +116,8 @@ Bands are processed in **fine-to-coarse** cascade order by default (`--band <nam
 | --- | --- |
 | `jarret/jarrett.py` | CLI entrypoint (`jarrett`), runtime config resolution, multi-band cascade orchestration, PMTiles/overlay/GeoJSON output |
 | `jarret/config.py` | Frozen dataclasses for the multi-zoom TOML schema, `Dimension`, band resolution, strict validation (`ConfigError`), migration errors |
-| `jarret/route_groups.py` | Named **Route Group** validation, topological union-minus-exclusion evaluation, and band nesting warnings |
-| `jarret/gtfs.py` | Remote GTFS download/cache, `gtfs-kit` multi-feed loading, metadata, stop ordering, and parent-station helpers |
+| `jarret/route_groups.py` | Named **Route Group** validation, topological single-selector (`routes`, `route_types`, `agencies`, `any_of`, `all_of`, `none_of`) evaluation, and band nesting warnings |
+| `jarret/gtfs.py` | Remote GTFS download/cache, `gtfs-kit` multi-feed loading with pre-merge agency resolution, metadata, stop ordering, and parent-station helpers |
 | `jarret/multiscale.py` | Hybrid `G_fine -> G_b` builder, bidirectional signed `ProvenanceMap`, and content-addressed `TopologyCache` |
 | `jarret/topology.py` | `removeReplayedSections()`, `pruneShapeEndDefects()`, `normalize_topology()`, `EdgeLineage` tracking, and px-scaled vs. metre-fixed cleanup passes |
 | `jarret/graph.py` | Pattern-deduplicated half-edge `TransitGraph`, band `allowed_routes` filtering, block linking, bounded-Dijkstra **Interline** linking |
