@@ -158,7 +158,7 @@ def _nearest_split_trunk(graph, fe_branch, two_way_routes, edge_centres, cpt):
 
 
 def _split_point(graph, nodes, route, curves, overlap_tol):
-    """Return where *route*'s two directions visibly part at one of *nodes*, or None.
+    """Return ``(point, fe)`` where *route*'s two directions visibly part at one of *nodes*, or None.
 
     A split joins a corridor carrying both directions to one-way corridors. *curves* maps
     ``(node, node, route)`` to a drawn **Junction Curve**; curves within *overlap_tol* of each
@@ -181,13 +181,13 @@ def _split_point(graph, nodes, route, curves, overlap_tol):
         start = Point(first.coords[0])
         piece = min(pieces, key=start.distance, default=None)
         if piece is None:
-            return first.coords[0]
-        return max(piece.coords, key=lambda pt: first.project(Point(pt)))
+            return first.coords[0], fe
+        return max(piece.coords, key=lambda pt: first.project(Point(pt))), fe
     return None
 
 
 def _shared_split_points(graph, fe_anchor, two_way_routes, connecting, curves, cpt, overlap_tol):
-    """Return ``{route: point}`` where a station's and its connections' directions split together.
+    """Return ``{route: (point, fe)}`` where a station's and its connections' directions split together.
 
     Considers the junctions at either end of *fe_anchor* and returns the one nearest *cpt*, or an
     empty dict when no route in *connecting* splits at the same junction as the station's own.
@@ -197,11 +197,11 @@ def _shared_split_points(graph, fe_anchor, two_way_routes, connecting, curves, c
         around = graph.nodes[node].get("order", ())
         own = {r: _split_point(graph, (node,), r, curves, overlap_tol) for r in two_way_routes}
         others = {r: _split_point(graph, around, r, curves, overlap_tol) for r in connecting}
-        own = {r: pt for r, pt in own.items() if pt is not None}
-        others = {r: pt for r, pt in others.items() if pt is not None}
+        own = {r: val for r, val in own.items() if val is not None}
+        others = {r: val for r, val in others.items() if val is not None}
         if not own or not others:
             continue
-        dist = min(cpt.distance(Point(pt)) for pt in own.values())
+        dist = min(cpt.distance(Point(pt)) for pt, _ in own.values())
         if best is None or dist < best[0]:
             best = (dist, {**own, **others})
     return {} if best is None else best[1]
@@ -2378,14 +2378,15 @@ def build_scene(
             )
             if split_points:
                 p_a, p_b = max(
-                    combinations(sorted(split_points.values()), 2), key=lambda pq: math.dist(*pq)
+                    combinations(sorted(pt for pt, _ in split_points.values()), 2),
+                    key=lambda pq: math.dist(*pq),
                 )
                 spine = LineString([p_a, p_b])
                 if spine.length > 0.0 and spine.distance(cpt) <= junc_snap_dist:
                     cap_radius = (
                         max(
-                            config.corridor_route_line_thickness(fe_anchor, r)
-                            for r in split_points
+                            config.corridor_route_line_thickness(fe_sp, r)
+                            for r, (_, fe_sp) in split_points.items()
                         )
                         / 2.0
                         + spacing
