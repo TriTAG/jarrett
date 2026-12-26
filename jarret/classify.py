@@ -508,6 +508,35 @@ def _collect_corridor_observations(
     return group_times, group_trips, route_edges
 
 
+def _drop_stray_directions(
+    group_times: Mapping[tuple[str, CanonicalEdge], Mapping[DirectionGroupKey, list[float]]],
+    group_trips: Mapping[tuple[str, CanonicalEdge], Mapping[DirectionGroupKey, set[str]]],
+    stray_share: float,
+) -> tuple[
+    dict[tuple[str, CanonicalEdge], dict[DirectionGroupKey, list[float]]],
+    dict[tuple[str, CanonicalEdge], dict[DirectionGroupKey, set[str]]],
+]:
+    """Drop direction groups too small to count as service in that direction on a Corridor.
+
+    A few variant trips using the other direction's street would otherwise decide the
+    level and stop the Corridor being paired as one side of a split street.
+    """
+    kept_times: dict[tuple[str, CanonicalEdge], dict[DirectionGroupKey, list[float]]] = {}
+    kept_trips: dict[tuple[str, CanonicalEdge], dict[DirectionGroupKey, set[str]]] = {}
+    for rc_key, groups in group_trips.items():
+        largest = max(len(trip_ids) for trip_ids in groups.values())
+        limit = stray_share * largest
+        # The largest group always stays, even with a share of 1.
+        kept = [
+            key
+            for key, trip_ids in groups.items()
+            if len(trip_ids) == largest or len(trip_ids) > limit + _TIME_EPS_S
+        ]
+        kept_times[rc_key] = {key: group_times[rc_key][key] for key in kept}
+        kept_trips[rc_key] = {key: groups[key] for key in kept}
+    return kept_times, kept_trips
+
+
 def _unit_travel_vector(geom: LineString, ori: int) -> np.ndarray:
     coords = geom.coords
     if len(coords) >= _MIN_COORDS:
@@ -921,9 +950,13 @@ def classify_service_levels(
         trips, shape_infos, stop_points
     )
 
+    # Stretches still see every trip. Only the level test and pairing ignore strays.
+    level_times, level_trips = _drop_stray_directions(
+        group_times, group_trips, classification_cfg.level_change_share
+    )
     split_partners = {
         route_id: _find_split_street_partners(
-            route_id, edges, group_trips, canonical_geoms
+            route_id, edges, level_trips, canonical_geoms
         )
         for route_id, edges in route_edges.items()
     }
@@ -952,7 +985,7 @@ def classify_service_levels(
     if auto_idx is None:
         route_levels, corridor_levels, route_level_lengths_m = _run_classification_pass(
             route_edges,
-            group_times,
+            level_times,
             group_trips,
             split_partners,
             node_adjs,
@@ -995,7 +1028,7 @@ def classify_service_levels(
         )
         output = _run_classification_pass(
             route_edges,
-            group_times,
+            level_times,
             group_trips,
             split_partners,
             node_adjs,

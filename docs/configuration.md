@@ -153,7 +153,7 @@ Controls schedule-based **Service Level** classification (`jarret/classify.py`) 
 | `max_gap_factor` | `float` | `2.25` | Maximum allowed gap (including window start/end waits) as a multiple of `max_headway` (`> 0`). |
 | `discovery_headways` | `list[float]` | `[10, 15, 20, 30, 60]` | Strictly ascending positive candidate headways (minutes) tested for an `"auto"` headway level. |
 | `discovery_share` | `float` | `0.10` | Share of all-day-or-better routes that must meet the `"auto"` threshold (`0 < x <= 1`). |
-| `level_change_share` | `float` | `0.10` | Maximum per-direction symmetric trip-set difference across adjacent **Corridors** that stay in the same stretch (`0 <= x <= 1`). |
+| `level_change_share` | `float` | `0.10` | Maximum per-direction symmetric trip-set difference across adjacent **Corridors** that stay in the same stretch (`0 <= x <= 1`). A direction with no more than this share of the busiest direction's trips on a **Corridor** is also ignored there, so a few variant trips don't set its level. |
 | `min_stretch_m` | `float` | `300.0` | Minimum stretch piece length in ground metres before absorption by its longest neighbour (`>= 0`). |
 
 ### `[classification.windows]`

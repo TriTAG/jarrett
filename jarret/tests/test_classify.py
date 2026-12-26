@@ -856,3 +856,38 @@ def test_short_pieces_absorbed_shortest_first():
     assert res.corridor_levels[(canonical_edge(1, 2, 0), "ord")] == "peak-only"
     assert res.corridor_levels[(canonical_edge(2, 3, 0), "ord")] == "peak-only"
     assert res.corridor_levels[(canonical_edge(3, 4, 0), "ord")] == "peak-only"
+
+
+@pytest.mark.parametrize(("stray_count", "main_level"), [(1, "all-day"), (7, "peak-only")])
+def test_stray_trips_do_not_count_as_a_direction(stray_count, main_level):
+    # Direction 0 runs on e0, direction 1 on the parallel street e1, except for a few
+    # variant trips that use e0 the other way. e0 carries 64 direction-0 trips, so 1
+    # stray is under level_change_share (10%) and 7 are over it.
+    nodes = {0: (0.0, 0.0), 1: (1000.0, 0.0), 2: (0.0, 200.0), 3: (1000.0, 200.0)}
+    g = _edge_graph(nodes, [(0, 1, 0), (2, 3, 0)])
+    paths = {"east": [(0, 1, 0)], "west": [(3, 2, 0)], "stray": [(1, 0, 0)]}
+    stops = {f"n{nid}": xy for nid, xy in nodes.items()}
+    frequent = _even_times(7 * 3600, 18.5 * 3600, 650)
+    hourly = _even_times(9 * 3600, 15 * 3600, 3600)
+
+    def _leg(prefix, shape_id, stop_ids, times, direction_id):
+        return [
+            _TripSpec(f"{prefix}_{i}", "r", shape_id, stop_ids, [t - 30, t + 30], direction_id)
+            for i, t in enumerate(times)
+        ]
+
+    trips = (
+        _leg("e", "east", ["n0", "n1"], frequent, 0)
+        + _leg("w", "west", ["n3", "n2"], hourly, 1)
+        + _leg("s", "stray", ["n1", "n0"], [hourly[0]] + [16 * 3600 + 60 * i for i in range(stray_count - 1)], 1)
+    )
+    res = classify_service_levels(
+        _make_schedule(stops, trips),
+        g,
+        paths,
+        _IdentityUTM(),
+        ClassificationConfig(),
+        _fixed_frequent_levels(15.0),
+    )
+    # With the stray ignored, e0 is paired with e1 and takes its All-day level.
+    assert res.corridor_levels[(canonical_edge(0, 1, 0), "r")] == main_level
