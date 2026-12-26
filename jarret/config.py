@@ -16,6 +16,7 @@ from .route_groups import (
     ALL_ROUTES_GROUP,
     SELECTOR_KEYS,
     RouteGroupConfig,
+    group_classification_dependencies,
     validate_route_groups,
 )
 
@@ -542,6 +543,15 @@ class ClassificationConfig:
 
 
 @dataclass(frozen=True)
+class ClassificationOverrideConfig:
+    """Manual Service Level or per-group headway override for static Route Groups."""
+
+    groups: tuple[str, ...]
+    service_level: str | None = None
+    max_headway: Mapping[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class ServiceLevelConfig:
     """Definition and visual parameters for a single Service Level."""
 
@@ -714,6 +724,7 @@ class JarrettConfig:
     cache: CacheConfig = field(default_factory=CacheConfig)
     route_groups: Mapping[str, RouteGroupConfig] = field(default_factory=dict)
     classification: ClassificationConfig = field(default_factory=ClassificationConfig)
+    classification_overrides: tuple[ClassificationOverrideConfig, ...] = ()
     service_levels: tuple[ServiceLevelConfig, ...] = DEFAULT_SERVICE_LEVELS
     topology: TopologyConfig = field(default_factory=TopologyConfig)
     graph: GraphConfig = field(default_factory=GraphConfig)
@@ -1812,6 +1823,100 @@ def _validate_consumer_group_refs(
             _check_group_refs(band.stations.route_weights, known, f"bands[{band.name!r}].stations.route_weights")
 
 
+def _parse_classification_overrides(
+    raw: object,
+) -> tuple[ClassificationOverrideConfig, ...]:
+    if not isinstance(raw, list):
+        raise ConfigError("Expected a list of tables for [[classification_overrides]]")
+
+    allowed = {"groups", "service_level", "max_headway"}
+    overrides: list[ClassificationOverrideConfig] = []
+    for idx, entry in enumerate(raw):
+        sec = f"classification_overrides[{idx}]"
+        table = _expect_table(entry, sec)
+        _check_keys(table, allowed, sec)
+        if "groups" not in table:
+            raise ConfigError(f"{sec} must specify 'groups'")
+        groups = _expect_str_tuple(table["groups"], f"{sec}.groups")
+        if not groups:
+            raise ConfigError(f"{sec}.groups must be a non-empty list of Route Group names")
+
+        service_level: str | None = None
+        if "service_level" in table:
+            service_level = _expect_str(
+                table["service_level"], f"{sec}.service_level"
+            ).strip()
+            if not service_level:
+                raise ConfigError(f"{sec}.service_level must be non-empty")
+
+        max_headway: dict[str, float] = {}
+        if "max_headway" in table:
+            max_headway = _expect_positive_float_dict(
+                table["max_headway"], f"{sec}.max_headway"
+            )
+            if not max_headway:
+                raise ConfigError(f"{sec}.max_headway must be a non-empty table")
+
+        if service_level is None and not max_headway:
+            raise ConfigError(
+                f"{sec} must set at least one of 'service_level' or 'max_headway'"
+            )
+
+        overrides.append(
+            ClassificationOverrideConfig(
+                groups=groups,
+                service_level=service_level,
+                max_headway=max_headway,
+            )
+        )
+    return tuple(overrides)
+
+
+def _raw_overrides_have_level_settings(raw_overrides: object) -> bool:
+    if not isinstance(raw_overrides, list):
+        return False
+    return any(
+        isinstance(entry, Mapping)
+        and ("service_level" in entry or "max_headway" in entry)
+        for entry in raw_overrides
+    )
+
+
+def _validate_classification_overrides(
+    overrides: Sequence[ClassificationOverrideConfig],
+    route_groups: Mapping[str, RouteGroupConfig],
+    service_levels: Sequence[ServiceLevelConfig],
+) -> None:
+    known_groups = {ALL_ROUTES_GROUP, *route_groups.keys()}
+    known_levels = {lvl.name for lvl in service_levels}
+    headway_levels = {lvl.name for lvl in service_levels if lvl.kind == "headway"}
+
+    for idx, override in enumerate(overrides):
+        sec = f"classification_overrides[{idx}]"
+        _check_group_refs(override.groups, known_groups, f"{sec}.groups")
+        deps = group_classification_dependencies(route_groups, override.groups)
+        if deps:
+            dep_list = ", ".join(repr(d) for d in sorted(deps))
+            raise ConfigError(
+                f"{sec}.groups cannot depend on Service Level or Stopping Pattern "
+                f"(directly or through other Route Groups); found dependency on {dep_list}"
+            )
+        if override.service_level is not None and override.service_level not in known_levels:
+            raise ConfigError(
+                f"Unknown Service Level {override.service_level!r} in {sec}.service_level"
+            )
+        for lvl_name in override.max_headway:
+            if lvl_name not in known_levels:
+                raise ConfigError(
+                    f"Unknown Service Level {lvl_name!r} in {sec}.max_headway"
+                )
+            if lvl_name not in headway_levels:
+                raise ConfigError(
+                    f"{sec}.max_headway.{lvl_name} is not allowed because "
+                    f"{lvl_name!r} is not a headway Service Level"
+                )
+
+
 def _raw_bands_have_level_widths(raw_bands: object) -> bool:
     if not isinstance(raw_bands, list):
         return False
@@ -1836,6 +1941,7 @@ def parse_config(
             "cache",
             "route_groups",
             "classification",
+            "classification_overrides",
             "service_levels",
             "topology",
             "graph",
@@ -1856,15 +1962,25 @@ def parse_config(
     )
     has_service_levels = "service_levels" in data
     has_band_level_widths = "bands" in data and _raw_bands_have_level_widths(data["bands"])
+    has_override_level_settings = "classification_overrides" in data and _raw_overrides_have_level_settings(
+        data["classification_overrides"]
+    )
     if not classification.enabled:
-        if has_service_levels or has_band_level_widths:
+        for group_name, group in route_groups.items():
+            if group.service_levels:
+                raise ConfigError(
+                    f"Route Group {group_name!r} selects by 'service_levels', which is "
+                    "not allowed when classification.enabled = false"
+                )
+        if has_service_levels or has_band_level_widths or has_override_level_settings:
             warnings.warn(
-                "Service Level settings ([[service_levels]] / bands[].style.level_widths) "
-                "are ignored while classification.enabled = false.",
+                "Service Level settings ([[service_levels]] / bands[].style.level_widths / "
+                "[[classification_overrides]]) are ignored while classification.enabled = false.",
                 UserWarning,
                 stacklevel=2,
             )
         service_levels = DEFAULT_SERVICE_LEVELS
+        classification_overrides: tuple[ClassificationOverrideConfig, ...] = ()
         bands = (
             _parse_bands(data["bands"], ignore_level_widths=True)
             if "bands" in data
@@ -1876,8 +1992,23 @@ def parse_config(
             if has_service_levels
             else DEFAULT_SERVICE_LEVELS
         )
-        bands = _parse_bands(data["bands"]) if "bands" in data else DEFAULT_BANDS
         known_levels = {lvl.name for lvl in service_levels}
+        for group_name, group in route_groups.items():
+            for level_name in group.service_levels:
+                if level_name not in known_levels:
+                    raise ConfigError(
+                        f"Unknown Service Level {level_name!r} in "
+                        f"route_groups.{group_name}.service_levels"
+                    )
+        classification_overrides = (
+            _parse_classification_overrides(data["classification_overrides"])
+            if "classification_overrides" in data
+            else ()
+        )
+        _validate_classification_overrides(
+            classification_overrides, route_groups, service_levels
+        )
+        bands = _parse_bands(data["bands"]) if "bands" in data else DEFAULT_BANDS
         for band in bands:
             for level_name in band.style.level_widths:
                 if level_name not in known_levels:
@@ -1901,6 +2032,7 @@ def parse_config(
         cache=cache,
         route_groups=route_groups,
         classification=classification,
+        classification_overrides=classification_overrides,
         service_levels=service_levels,
         topology=topology,
         graph=graph,
