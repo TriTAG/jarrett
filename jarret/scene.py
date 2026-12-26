@@ -492,8 +492,34 @@ class MapScene:
         return collection
 
 
+# Minimum vertices required for a polyline to have distinct start and end endpoints.
+_MIN_POLYLINE_PTS = 2
+
+
 def _line_pts(item):
     return [np.array(c, dtype=float) for c in item.geometry.coords]
+
+
+def _handoff_route_stroke_width(
+    line_items, route, handoff_pt, match_tol: float, config: LayoutConfig
+) -> float:
+    """Return the stroke width of *route*'s segment touching closest to *handoff_pt*."""
+    best = None
+    for item in line_items:
+        if item.route != route:
+            continue
+        pts = _line_pts(item)
+        if len(pts) < _MIN_POLYLINE_PTS:
+            continue
+        dist = min(
+            float(np.linalg.norm(pts[0] - handoff_pt)),
+            float(np.linalg.norm(pts[-1] - handoff_pt)),
+        )
+        if dist <= match_tol and (best is None or dist < best[0]):
+            best = (dist, item.stroke_width)
+    if best is None:
+        return config.whole_route_line_thickness(route)
+    return best[1]
 
 
 def _walk_route_chain_to_poly(
@@ -689,7 +715,7 @@ def _shift_interline_handoff_to_station(
 
     sp_idx, sp_end, _, sp_ls = split_info
     far_color = config.route_hex_color(r_far)
-    far_thick = line_items[sp_idx].stroke_width
+    far_thick = _handoff_route_stroke_width(line_items, r_far, handoff_pt, match_tol, config)
 
     for idx in chain:
         item = line_items[idx]
