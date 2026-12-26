@@ -1583,3 +1583,137 @@ def test_normalize_topology_runs_full_pipeline_in_order():
     assert all((2, 7, 0) not in p and (7, 2, 0) not in p for p in npaths.values())
     assert npaths["r6"] == npaths["r22"] == npaths["r301"]
     assert npaths["r6"][0][0] == 1 and npaths["r6"][-1][1] == 4
+
+
+def test_main_attaches_service_level_and_agency_and_respects_disabled(tmp_path, monkeypatch, capsys):
+    import json
+
+    from ..jarrett import main
+    from ..packager import FakePackager, serialize_scene_layers
+
+    _stub_pipeline_io(monkeypatch, tmp_path)
+    cache_dir = tmp_path / "cache"
+    pmtiles_on = tmp_path / "on" / "map.pmtiles"
+    geojson_on = tmp_path / "on" / "map.geojson"
+    cfg_on = tmp_path / "on.toml"
+    cfg_on.write_text(
+        f"""
+[inputs]
+feeds = ["local.zip"]
+
+[output]
+pmtiles = "{pmtiles_on.as_posix()}"
+geojson = "{geojson_on.as_posix()}"
+max_tile_zoom = 14
+
+[cache]
+topology_dir = "{cache_dir.as_posix()}"
+
+[[bands]]
+name = "city"
+min_zoom = 11
+max_zoom = 13
+reference_zoom = 12
+routes = ["all"]
+
+[[bands]]
+name = "urban"
+min_zoom = 13
+max_zoom = 17
+reference_zoom = 14
+routes = ["all"]
+""",
+        encoding="utf-8",
+    )
+
+    pk_on = FakePackager()
+    main(["--config", str(cfg_on)], packager=pk_on)
+    stdout_on = capsys.readouterr().out
+    assert "Service Levels:" in stdout_on
+    assert "peak-only" in stdout_on
+
+    geo_on = json.loads(geojson_on.read_text(encoding="utf-8"))
+    line_feats_on = [
+        f for f in geo_on["features"] if f["properties"].get("kind") in ("stroke", "junction")
+    ]
+    assert line_feats_on
+    for feat in line_feats_on:
+        props = feat["properties"]
+        assert props["service_level"] == "peak-only"
+        assert props["route_service_level"] == "peak-only"
+        assert props["agency"] == "a1"
+
+    urban_artifact = pk_on.artifacts[1]
+    assert urban_artifact.band.name == "urban"
+    urban_routes = serialize_scene_layers(urban_artifact.scene, "urban")["routes"]
+    assert urban_routes
+    for feat in urban_routes:
+        assert feat["properties"]["service_level"] == "peak-only"
+        assert feat["properties"]["route_service_level"] == "peak-only"
+        assert feat["properties"]["agency"] == "a1"
+
+    # Coarser band has no fine-edge service_level, while agency and route_service_level are present.
+    city_artifact = pk_on.artifacts[0]
+    city_routes = serialize_scene_layers(city_artifact.scene, "city")["routes"]
+    assert city_routes
+    for feat in city_routes:
+        assert "service_level" not in feat["properties"]
+        assert feat["properties"]["route_service_level"] == "peak-only"
+        assert feat["properties"]["agency"] == "a1"
+
+    # Now disable classification: report skipped, service_level/route_service_level omitted,
+    # agency preserved, and drawing properties unchanged.
+    pmtiles_off = tmp_path / "off" / "map.pmtiles"
+    geojson_off = tmp_path / "off" / "map.geojson"
+    cfg_off = tmp_path / "off.toml"
+    cfg_off.write_text(
+        f"""
+[inputs]
+feeds = ["local.zip"]
+
+[classification]
+enabled = false
+
+[output]
+pmtiles = "{pmtiles_off.as_posix()}"
+geojson = "{geojson_off.as_posix()}"
+max_tile_zoom = 14
+
+[cache]
+topology_dir = "{cache_dir.as_posix()}"
+
+[[bands]]
+name = "city"
+min_zoom = 11
+max_zoom = 13
+reference_zoom = 12
+routes = ["all"]
+
+[[bands]]
+name = "urban"
+min_zoom = 13
+max_zoom = 17
+reference_zoom = 14
+routes = ["all"]
+""",
+        encoding="utf-8",
+    )
+
+    pk_off = FakePackager()
+    main(["--config", str(cfg_off)], packager=pk_off)
+    stdout_off = capsys.readouterr().out
+    assert "Service Levels:" not in stdout_off
+
+    geo_off = json.loads(geojson_off.read_text(encoding="utf-8"))
+    line_feats_off = [
+        f for f in geo_off["features"] if f["properties"].get("kind") in ("stroke", "junction")
+    ]
+    assert len(line_feats_off) == len(line_feats_on)
+    for feat_on, feat_off in zip(line_feats_on, line_feats_off):
+        p_on, p_off = feat_on["properties"], feat_off["properties"]
+        assert "service_level" not in p_off
+        assert "route_service_level" not in p_off
+        assert p_off["agency"] == "a1"
+        assert p_off["stroke"] == p_on["stroke"]
+        assert p_off["stroke-width"] == p_on["stroke-width"]
+        assert p_off["stroke-opacity"] == p_on["stroke-opacity"]
