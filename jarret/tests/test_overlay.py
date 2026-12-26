@@ -271,8 +271,30 @@ def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
     )
 
 
+def _eval_line_width(expr, zoom: float, stroke_width: float) -> float:
+    """Evaluate a MapLibre ``line-width`` expression emitted by ``build_line_width_expression``."""
+    if expr == ["get", "stroke-width"]:
+        return stroke_width
+    if expr[0] == "*":
+        assert expr[1] == ["get", "stroke-width"]
+        return stroke_width * expr[2]
+    assert expr[:3] == ["interpolate", ["exponential", 2], ["zoom"]]
+    z0, out0, z1, out1 = expr[3:]
+    assert z0 < z1
+    v0 = _eval_line_width(out0, z0, stroke_width)
+    v1 = _eval_line_width(out1, z1, stroke_width)
+    if zoom <= z0:
+        return v0
+    if zoom >= z1:
+        return v1
+    t = (2.0 ** (zoom - z0) - 1.0) / (2.0 ** (z1 - z0) - 1.0)
+    return v0 + t * (v1 - v0)
+
+
 def test_line_width_expression_avoids_degenerate_stops_at_reference_zoom():
-    assert build_line_width_expression(13, 14.0) == [
+    # Top band doubles up to reference_zoom and holds at stroke-width above it.
+    top_expr = build_line_width_expression(13, 14.0, 17, is_top=True)
+    assert top_expr == [
         "interpolate",
         ["exponential", 2],
         ["zoom"],
@@ -281,8 +303,76 @@ def test_line_width_expression_avoids_degenerate_stops_at_reference_zoom():
         14.0,
         ["get", "stroke-width"],
     ]
-    assert build_line_width_expression(13, 13.0) == ["get", "stroke-width"]
-    assert build_line_width_expression(15, 14.0) == ["get", "stroke-width"]
+    assert _eval_line_width(top_expr, 13.0, 4.0) == pytest.approx(2.0)
+    assert _eval_line_width(top_expr, 14.0, 4.0) == pytest.approx(4.0)
+    assert _eval_line_width(top_expr, 15.0, 4.0) == pytest.approx(4.0)
+    assert _eval_line_width(top_expr, 17.0, 4.0) == pytest.approx(4.0)
+
+    # Top band with min_zoom >= reference_zoom or max_zoom=None falls back cleanly.
+    assert build_line_width_expression(13, 13.0, 17, is_top=True) == ["get", "stroke-width"]
+    assert build_line_width_expression(15, 14.0, 17, is_top=True) == ["get", "stroke-width"]
+    assert build_line_width_expression(13, 14.0, None, is_top=False) == top_expr
+    assert build_line_width_expression(13, 17.0, 17, is_top=True) == [
+        "interpolate",
+        ["exponential", 2],
+        ["zoom"],
+        13,
+        ["*", ["get", "stroke-width"], 0.0625],
+        17.0,
+        ["get", "stroke-width"],
+    ]
+
+    # Non-top band doubles across [min_zoom, max_zoom], keeping real-world size above reference_zoom.
+    mid_expr = build_line_width_expression(9, 10.0, 11, is_top=False)
+    assert mid_expr == [
+        "interpolate",
+        ["exponential", 2],
+        ["zoom"],
+        9,
+        ["*", ["get", "stroke-width"], 0.5],
+        11,
+        ["*", ["get", "stroke-width"], 2.0],
+    ]
+    assert _eval_line_width(mid_expr, 9.0, 4.0) == pytest.approx(2.0)
+    assert _eval_line_width(mid_expr, 10.0, 4.0) == pytest.approx(4.0)
+    assert _eval_line_width(mid_expr, 11.0, 4.0) == pytest.approx(8.0)
+
+    # Non-top boundary cases: reference_zoom == min_zoom and reference_zoom == max_zoom.
+    at_min = build_line_width_expression(9, 9.0, 11, is_top=False)
+    assert at_min == [
+        "interpolate",
+        ["exponential", 2],
+        ["zoom"],
+        9,
+        ["get", "stroke-width"],
+        11,
+        ["*", ["get", "stroke-width"], 4.0],
+    ]
+    assert _eval_line_width(at_min, 9.0, 3.0) == pytest.approx(3.0)
+    assert _eval_line_width(at_min, 10.0, 3.0) == pytest.approx(6.0)
+    assert _eval_line_width(at_min, 11.0, 3.0) == pytest.approx(12.0)
+
+    at_max = build_line_width_expression(9, 11.0, 11, is_top=False)
+    assert at_max == [
+        "interpolate",
+        ["exponential", 2],
+        ["zoom"],
+        9,
+        ["*", ["get", "stroke-width"], 0.25],
+        11,
+        ["get", "stroke-width"],
+    ]
+    assert _eval_line_width(at_max, 9.0, 4.0) == pytest.approx(1.0)
+    assert _eval_line_width(at_max, 10.0, 4.0) == pytest.approx(2.0)
+    assert _eval_line_width(at_max, 11.0, 4.0) == pytest.approx(4.0)
+
+    # Non-top single-zoom bands omit the degenerate interpolate expression.
+    assert build_line_width_expression(10, 10.0, 10, is_top=False) == ["get", "stroke-width"]
+    assert build_line_width_expression(9, 10.0, 9, is_top=False) == [
+        "*",
+        ["get", "stroke-width"],
+        0.5,
+    ]
 
     cfg = JarrettConfig(
         output=OutputConfig(pmtiles="map.pmtiles", max_tile_zoom=15),
@@ -292,6 +382,40 @@ def test_line_width_expression_avoids_degenerate_stops_at_reference_zoom():
     for layer in spec["layers"]["under_labels"]:
         if "line-width" in layer["paint"]:
             assert layer["paint"]["line-width"] == ["get", "stroke-width"]
+
+
+def test_build_overlay_spec_scales_non_top_bands_and_holds_top_band():
+    cfg = JarrettConfig(
+        output=OutputConfig(pmtiles="map.pmtiles", max_tile_zoom=15),
+        bands=(
+            BandConfig(name="metro", min_zoom=9, max_zoom=11, reference_zoom=10.0),
+            BandConfig(name="city", min_zoom=11, max_zoom=13, reference_zoom=11.0),
+            BandConfig(name="urban", min_zoom=13, max_zoom=17, reference_zoom=14.0),
+        ),
+    )
+    spec = build_overlay_spec(cfg, [cfg.resolve_band(b) for b in cfg.bands], [], None)
+    by_id = {layer["id"]: layer for layer in spec["layers"]["under_labels"]}
+
+    metro_w = by_id["jarrett-routes-metro"]["paint"]["line-width"]
+    assert _eval_line_width(metro_w, 9.0, 4.0) == pytest.approx(2.0)
+    assert _eval_line_width(metro_w, 10.0, 4.0) == pytest.approx(4.0)
+    assert _eval_line_width(metro_w, 11.0, 4.0) == pytest.approx(8.0)
+
+    city_w = by_id["jarrett-routes-city"]["paint"]["line-width"]
+    assert _eval_line_width(city_w, 11.0, 4.0) == pytest.approx(4.0)
+    assert _eval_line_width(city_w, 12.0, 4.0) == pytest.approx(8.0)
+    assert _eval_line_width(city_w, 13.0, 4.0) == pytest.approx(16.0)
+
+    urban_w = by_id["jarrett-routes-urban"]["paint"]["line-width"]
+    assert _eval_line_width(urban_w, 13.0, 4.0) == pytest.approx(2.0)
+    assert _eval_line_width(urban_w, 14.0, 4.0) == pytest.approx(4.0)
+    assert _eval_line_width(urban_w, 16.0, 4.0) == pytest.approx(4.0)
+
+    for band_name in ("metro", "city", "urban"):
+        assert (
+            by_id[f"jarrett-stations-outline-{band_name}"]["paint"]["line-width"]
+            == by_id[f"jarrett-routes-{band_name}"]["paint"]["line-width"]
+        )
 
 
 def test_basemap_resolution_overlay_path_catalog_and_write(tmp_path):
