@@ -23,7 +23,7 @@ exclude = [
 [output]
 pmtiles = "grt.pmtiles"
 geojson = "test.geojson"
-max_tile_zoom = 15
+max_tile_zoom = 16
 
 [cache]
 topology_dir = ".topology_cache"
@@ -122,6 +122,14 @@ min_spacing = 36.0
 [[bands]]
 name = "urban"
 min_zoom = 13
-max_zoom = 17
+max_zoom = 15
 reference_zoom = 14
 routes = ["regular"]
+
+[[bands]]
+name = "street"
+min_zoom = 15
+max_zoom = 17
+reference_zoom = 16
+routes = ["regular"]
+topology_from = "urban"

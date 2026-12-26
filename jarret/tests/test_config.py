@@ -363,6 +363,11 @@ def test_topology_dimensions_mutual_exclusion_and_px_defaults():
     assert grt_resolved.members(("ion",)) == frozenset({"301", "302"})
     assert grt_resolved.members(("regular",)) == frozenset({"301", "302", "7", "201", "299", "6"})
     assert grt_resolved.members(("rapid",)) == frozenset({"301", "302", "7", "201", "299"})
+    assert grt.output.max_tile_zoom == 16
+    grt_bands = {b.name: b for b in grt.bands}
+    assert (grt_bands["urban"].min_zoom, grt_bands["urban"].max_zoom, grt_bands["urban"].reference_zoom) == (13, 15, 14)
+    assert (grt_bands["street"].min_zoom, grt_bands["street"].max_zoom, grt_bands["street"].reference_zoom) == (15, 17, 16)
+    assert grt_bands["street"].topology_from == "urban"
 
     ml = load_config(repo_root / "examples" / "metrolinx.toml")
     assert ml.topology.thickness == Dimension(3.6, "px")
@@ -373,6 +378,11 @@ def test_topology_dimensions_mutual_exclusion_and_px_defaults():
     }
     ml_resolved = ResolvedRouteGroups.from_metadata(ml.route_groups, ml_meta)
     assert ml_resolved.members(("rail",)) == frozenset({"LW", "UP"})
+    assert ml.output.max_tile_zoom == 16
+    ml_bands = {b.name: b for b in ml.bands}
+    assert (ml_bands["urban"].min_zoom, ml_bands["urban"].max_zoom, ml_bands["urban"].reference_zoom) == (13, 15, 14)
+    assert (ml_bands["street"].min_zoom, ml_bands["street"].max_zoom, ml_bands["street"].reference_zoom) == (15, 17, 16)
+    assert ml_bands["street"].topology_from == "urban"
 
 
 def test_route_groups_station_label_shield_and_route_rule_groups():
