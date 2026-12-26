@@ -2008,6 +2008,20 @@ def _route_agency(
     return text if text else None
 
 
+def _lookup_corridor_service_level(
+    corridor_service_levels: Mapping[tuple[CanonicalEdge, str], str] | None,
+    route_service_levels: Mapping[str, str] | None,
+    ce: CanonicalEdge,
+    route: str,
+) -> str | None:
+    if corridor_service_levels is None:
+        return None
+    level = corridor_service_levels.get((ce, route))
+    if level is not None:
+        return level
+    return route_service_levels.get(route) if route_service_levels is not None else None
+
+
 def _worse_service_level(
     lvl_a: str | None,
     lvl_b: str | None,
@@ -2081,10 +2095,8 @@ def build_scene(
                     stroke_color=config.route_hex_color(route),
                     stroke_width=config.corridor_route_line_thickness(fullEdge(A), route),
                     stroke_opacity=1,
-                    service_level=(
-                        corridor_service_levels.get((ce, route))
-                        if corridor_service_levels is not None
-                        else None
+                    service_level=_lookup_corridor_service_level(
+                        corridor_service_levels, route_service_levels, ce, route
                     ),
                     route_service_level=(
                         route_service_levels.get(route)
@@ -2121,15 +2133,11 @@ def build_scene(
         ce_a = canonical_edge(ek_a[0], ek_a[1], ek_a[2])
         ce_b = canonical_edge(ek_b[0], ek_b[1], ek_b[2])
         if not info["is_interline"] or rA == rB:
-            lvl_a = (
-                corridor_service_levels.get((ce_a, rA))
-                if corridor_service_levels is not None
-                else None
+            lvl_a = _lookup_corridor_service_level(
+                corridor_service_levels, route_service_levels, ce_a, rA
             )
-            lvl_b = (
-                corridor_service_levels.get((ce_b, rA))
-                if corridor_service_levels is not None
-                else None
+            lvl_b = _lookup_corridor_service_level(
+                corridor_service_levels, route_service_levels, ce_b, rA
             )
             junctions.append(
                 JunctionCurve(
@@ -2167,10 +2175,8 @@ def build_scene(
                         stroke_opacity=1,
                         angles=filler,
                         interline=interline,
-                        service_level=(
-                            corridor_service_levels.get((ce_half, route))
-                            if corridor_service_levels is not None
-                            else None
+                        service_level=_lookup_corridor_service_level(
+                            corridor_service_levels, route_service_levels, ce_half, route
                         ),
                         route_service_level=(
                             route_service_levels.get(route)

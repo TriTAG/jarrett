@@ -1717,3 +1717,64 @@ routes = ["all"]
         assert p_off["stroke"] == p_on["stroke"]
         assert p_off["stroke-width"] == p_on["stroke-width"]
         assert p_off["stroke-opacity"] == p_on["stroke-opacity"]
+
+
+def test_build_scene_corridor_service_level_falls_back_to_route_level():
+    from ..config import StyleConfig
+    from ..corridors import LayoutConfig
+    from ..scene import build_scene
+    from ..topology import canonical_edge
+    from ..util import utm_projector_for_lon
+
+    ek = (0, 1, 0)
+    a = (0, ek)
+    b = (1, ek)
+    g = nx.Graph()
+    g.add_edge(
+        a,
+        b,
+        junction=False,
+        geom=LineString([(0.0, 0.0), (100.0, 0.0)]),
+        sequence=["r9"],
+        offsets={"r9": 0.0},
+    )
+    cfg = LayoutConfig.from_style(StyleConfig(), {"r9": {}}, latitude=43.45, reference_zoom=14.0)
+    utm = utm_projector_for_lon(-80.5, 43.45)
+
+    # Stub edge missing from corridor_service_levels falls back to route_service_levels[route]
+    # when corridor_service_levels is provided (finest band).
+    scene_stub = build_scene(
+        g,
+        cfg,
+        utm,
+        corridor_service_levels={},
+        route_service_levels={"r9": "frequent"},
+        service_level_rank={"frequent": 0, "all-day": 1},
+    )
+    assert len(scene_stub.strokes) == 1
+    assert scene_stub.strokes[0].service_level == "frequent"
+    assert scene_stub.strokes[0].route_service_level == "frequent"
+
+    # Explicit corridor entry still takes precedence over route-level fallback.
+    scene_explicit = build_scene(
+        g,
+        cfg,
+        utm,
+        corridor_service_levels={(canonical_edge(0, 1, 0), "r9"): "all-day"},
+        route_service_levels={"r9": "frequent"},
+        service_level_rank={"frequent": 0, "all-day": 1},
+    )
+    assert scene_explicit.strokes[0].service_level == "all-day"
+    assert scene_explicit.strokes[0].route_service_level == "frequent"
+
+    # Coarser band (corridor_service_levels=None) still omits service_level.
+    scene_coarse = build_scene(
+        g,
+        cfg,
+        utm,
+        corridor_service_levels=None,
+        route_service_levels={"r9": "frequent"},
+        service_level_rank={"frequent": 0, "all-day": 1},
+    )
+    assert scene_coarse.strokes[0].service_level is None
+    assert scene_coarse.strokes[0].route_service_level == "frequent"
