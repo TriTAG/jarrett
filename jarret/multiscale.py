@@ -599,6 +599,10 @@ def build_multiscale_topologies(
 ) -> tuple[BandTopology, dict[str, BandTopology]]:
     """Build or load ``G_fine`` (over all bands' route union) and derived coarser band topologies.
 
+    Bands with ``topology_from`` reuse the referenced owning band's graph and
+    provenance (filtering ``paths`` to their own route set) rather than building
+    a separate Road Topology or shifting ``G_fine``'s Reference Zoom.
+
     Returns ``(fine_topology, band_topologies)`` where ``fine_topology`` holds the
     normalized union base graph/paths (``provenance=None``) and ``band_topologies``
     maps each requested band name to its :class:`BandTopology`.
@@ -606,9 +610,18 @@ def build_multiscale_topologies(
     raw_map = clean_linestrings if raw_linestrings is None else raw_linestrings
     shape_to_routes = _build_shape_to_routes(schedule)
 
-    finest_band = max(cfg.bands, key=lambda b: (b.reference_zoom, b.min_zoom, b.max_zoom))
+    owning_bands = [b for b in cfg.bands if b.topology_from is None]
+    finest_band = max(owning_bands, key=lambda b: (b.reference_zoom, b.min_zoom, b.max_zoom))
     band_route_sets = {b.name: route_groups.members(b.routes) for b in cfg.bands}
     union_routes: frozenset[str] = frozenset().union(*band_route_sets.values())
+
+    owner_effective_routes: dict[str, frozenset[str]] = {}
+    for owner in owning_bands:
+        eff = set(band_route_sets[owner.name])
+        for child in cfg.bands:
+            if child.topology_from == owner.name:
+                eff.update(band_route_sets[child.name])
+        owner_effective_routes[owner.name] = frozenset(eff)
 
     union_clean = _filter_shapes_for_routes(clean_linestrings, shape_to_routes, union_routes)
     union_raw = _filter_shapes_for_routes(raw_map, shape_to_routes, union_routes)
@@ -676,45 +689,61 @@ def build_multiscale_topologies(
         if target_bands is not None
         else list(cfg.bands)
     )
-    band_topologies: dict[str, BandTopology] = {}
-    for band in selected:
-        b_routes = band_route_sets[band.name]
-        b_shape_ids = [
-            sid for sid in sorted(union_clean) if shape_to_routes.get(sid, set()) & b_routes
-        ]
-        if band.name == finest_band.name:
-            band_topologies[band.name] = BandTopology(
-                band_name=band.name,
-                graph=G_fine,
-                paths={sid: paths_fine[sid] for sid in b_shape_ids if sid in paths_fine},
-                provenance=None,
-            )
+    needed_owners = {
+        b.topology_from if b.topology_from is not None else b.name for b in selected
+    }
+    owner_topologies: dict[
+        str,
+        tuple[nx.MultiDiGraph, dict[str, list[tuple[int, int, int]]], ProvenanceMap | None],
+    ] = {}
+    for owner in owning_bands:
+        if owner.name not in needed_owners:
+            continue
+        if owner.name == finest_band.name:
+            owner_topologies[owner.name] = (G_fine, paths_fine, None)
             continue
 
-        b_resolved = cfg.resolve_band(band)
-        b_px = pixel_size_for_zoom(latitude, band.reference_zoom)
-        b_topo_m = b_resolved.topology.resolve_metres(b_px)
-        b_hash = compute_band_hash(fine_hash, b_topo_m, b_routes, band_pixel_size=b_px)
-        cached_band = None if (recompute_all or recompute_bands) else cache.load_band(band.name, b_hash)
+        o_routes = owner_effective_routes[owner.name]
+        o_shape_ids = [
+            sid for sid in sorted(union_clean) if shape_to_routes.get(sid, set()) & o_routes
+        ]
+        o_resolved = cfg.resolve_band(owner)
+        o_px = pixel_size_for_zoom(latitude, owner.reference_zoom)
+        o_topo_m = o_resolved.topology.resolve_metres(o_px)
+        o_hash = compute_band_hash(fine_hash, o_topo_m, o_routes, band_pixel_size=o_px)
+        cached_band = (
+            None if (recompute_all or recompute_bands) else cache.load_band(owner.name, o_hash)
+        )
         if cached_band is not None:
             G_b, paths_b, prov_b = cached_band
         else:
             G_b, paths_b, prov_b = _derive_coarse_band(
-                band.name,
+                owner.name,
                 G_fine,
                 paths_fine,
-                b_shape_ids,
+                o_shape_ids,
                 roundabouts,
-                b_topo_m,
-                b_px,
+                o_topo_m,
+                o_px,
                 schedule,
             )
-            cache.save_band(band.name, b_hash, G_b, paths_b, prov_b)
+            cache.save_band(owner.name, o_hash, G_b, paths_b, prov_b)
+        owner_topologies[owner.name] = (G_b, paths_b, prov_b)
+
+    band_topologies: dict[str, BandTopology] = {}
+    for band in selected:
+        source_name = band.topology_from if band.topology_from is not None else band.name
+        src_graph, src_paths, src_prov = owner_topologies[source_name]
+        b_routes = band_route_sets[band.name]
+        b_shape_ids = [
+            sid for sid in sorted(union_clean) if shape_to_routes.get(sid, set()) & b_routes
+        ]
+        filtered_paths = {sid: src_paths[sid] for sid in b_shape_ids if sid in src_paths}
         band_topologies[band.name] = BandTopology(
             band_name=band.name,
-            graph=G_b,
-            paths=paths_b,
-            provenance=prov_b,
+            graph=src_graph,
+            paths=filtered_paths,
+            provenance=src_prov,
         )
 
     return fine_topology, band_topologies

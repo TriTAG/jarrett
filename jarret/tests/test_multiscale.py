@@ -546,3 +546,272 @@ def test_divided_highway_collapses_into_one_corridor(tmp_path, carriageway_gap_m
     # Each end of the joined stretch tapers back into two carriageways.
     shared_length = sum(fine_bt.graph.edges[edge]["length"] for edge in east & west)
     assert shared_length == pytest.approx(5000.0 if collapsed else 0.0, abs=250.0)
+
+
+def test_shared_topology_street_band_keeps_urban_fine_reference_zoom(tmp_path, monkeypatch):
+    from ..corridors import pixel_size_for_zoom
+
+    route_meta = {
+        "r1": {"route_id": "r1", "route_short_name": "1", "route_type": 3},
+        "r2": {"route_id": "r2", "route_short_name": "2", "route_type": 3},
+    }
+    route_groups_cfg = {
+        "urban_grp": RouteGroupConfig(routes=("r1",)),
+        "street_grp": RouteGroupConfig(routes=("r1", "r2")),
+    }
+    route_groups = ResolvedRouteGroups.from_metadata(route_groups_cfg, route_meta)
+    bands = (
+        BandConfig(
+            name="urban",
+            min_zoom=13,
+            max_zoom=15,
+            reference_zoom=14.0,
+            routes=("urban_grp",),
+        ),
+        BandConfig(
+            name="street",
+            min_zoom=15,
+            max_zoom=17,
+            reference_zoom=16.0,
+            routes=("street_grp",),
+            topology_from="urban",
+        ),
+    )
+    cfg = JarrettConfig(route_groups=route_groups_cfg, bands=bands)
+    schedule = _make_schedule([("s1", "r1"), ("s2", "r2")])
+    clean = {
+        "s1": LineString([(0.0, 0.0), (1500.0, 0.0)]),
+        "s2": LineString([(0.0, 400.0), (1500.0, 400.0)]),
+    }
+    cache_dir = tmp_path / "topo_cache"
+
+    calls = []
+    real_get_topo = nt.getNetworkTopology
+
+    def spy_get_topo(*args, **kwargs):
+        calls.append(kwargs.get("thickness"))
+        return real_get_topo(*args, **kwargs)
+
+    monkeypatch.setattr(nt, "getNetworkTopology", spy_get_topo)
+
+    expected_urban_thickness = cfg.topology.thickness.to_metres(
+        pixel_size_for_zoom(43.5, 14.0)
+    )
+    fine_bt, all_bts = build_multiscale_topologies(
+        cfg,
+        route_groups=route_groups,
+        schedule=schedule,
+        clean_linestrings=clean,
+        raw_linestrings=clean,
+        roundabouts=[],
+        latitude=43.5,
+        cache_dir=cache_dir,
+    )
+
+    # G_fine is built once at urban's reference_zoom=14 (not street's 16).
+    assert len(calls) == 1
+    assert calls[0] == pytest.approx(expected_urban_thickness)
+    assert fine_bt.band_name == "urban"
+    assert set(fine_bt.paths.keys()) == {"s1", "s2"}
+    assert all_bts["urban"].graph is fine_bt.graph
+    assert all_bts["street"].graph is fine_bt.graph
+    assert all_bts["urban"].provenance is None
+    assert all_bts["street"].provenance is None
+    assert set(all_bts["urban"].paths.keys()) == {"s1"}
+    assert set(all_bts["street"].paths.keys()) == {"s1", "s2"}
+    assert len(list(cache_dir.glob("fine_*.pickle"))) == 1
+    assert list(cache_dir.glob("band_*.pickle")) == []
+
+    # Requesting only the child band reuses cached G_fine without building a coarse topology.
+    calls.clear()
+    fine_bt2, street_only = build_multiscale_topologies(
+        cfg,
+        route_groups=route_groups,
+        schedule=schedule,
+        clean_linestrings=clean,
+        raw_linestrings=clean,
+        roundabouts=[],
+        latitude=43.5,
+        cache_dir=cache_dir,
+        target_bands=("street",),
+    )
+    assert calls == []
+    assert set(street_only.keys()) == {"street"}
+    assert street_only["street"].graph is fine_bt2.graph
+    assert street_only["street"].provenance is None
+    assert set(street_only["street"].paths.keys()) == {"s1", "s2"}
+
+
+def test_shared_topology_reuses_coarse_owner_and_filters_paths(tmp_path, monkeypatch):
+    from .. import multiscale as multiscale_mod
+
+    route_meta = {
+        "r1": {"route_id": "r1", "route_short_name": "1", "route_type": 3},
+        "r2": {"route_id": "r2", "route_short_name": "2", "route_type": 3},
+        "r3": {"route_id": "r3", "route_short_name": "3", "route_type": 3},
+    }
+    route_groups_cfg = {
+        "city_grp": RouteGroupConfig(routes=("r1",)),
+        "city_detail_grp": RouteGroupConfig(routes=("r2",)),
+        "urban_grp": RouteGroupConfig(routes=("r1", "r2", "r3")),
+    }
+    route_groups = ResolvedRouteGroups.from_metadata(route_groups_cfg, route_meta)
+    bands = (
+        BandConfig(
+            name="city",
+            min_zoom=9,
+            max_zoom=11,
+            reference_zoom=10.0,
+            routes=("city_grp",),
+        ),
+        BandConfig(
+            name="city_detail",
+            min_zoom=11,
+            max_zoom=13,
+            reference_zoom=12.0,
+            routes=("city_detail_grp",),
+            topology_from="city",
+        ),
+        BandConfig(
+            name="urban",
+            min_zoom=13,
+            max_zoom=17,
+            reference_zoom=14.0,
+            routes=("urban_grp",),
+        ),
+    )
+    cfg = JarrettConfig(route_groups=route_groups_cfg, bands=bands)
+    schedule = _make_schedule([("s1", "r1"), ("s2", "r2"), ("s3", "r3")])
+    clean = {
+        "s1": LineString([(0.0, 0.0), (2000.0, 0.0)]),
+        "s2": LineString([(0.0, 600.0), (2000.0, 600.0)]),
+        "s3": LineString([(0.0, 1200.0), (2000.0, 1200.0)]),
+    }
+
+    derive_calls: list[tuple[str, list[str]]] = []
+    real_derive = multiscale_mod._derive_coarse_band
+
+    def spy_derive(band_name, G_fine, paths_fine, band_shape_ids, *args, **kwargs):
+        derive_calls.append((band_name, list(band_shape_ids)))
+        return real_derive(band_name, G_fine, paths_fine, band_shape_ids, *args, **kwargs)
+
+    monkeypatch.setattr(multiscale_mod, "_derive_coarse_band", spy_derive)
+
+    _, band_bts = build_multiscale_topologies(
+        cfg,
+        route_groups=route_groups,
+        schedule=schedule,
+        clean_linestrings=clean,
+        raw_linestrings=clean,
+        roundabouts=[],
+        latitude=43.5,
+        cache_dir=tmp_path / "topo_cache",
+    )
+
+    assert derive_calls == [("city", ["s1", "s2"])]
+    assert band_bts["city_detail"].graph is band_bts["city"].graph
+    assert band_bts["city_detail"].provenance is band_bts["city"].provenance
+    assert band_bts["city_detail"].provenance is not None
+    assert set(band_bts["city"].paths.keys()) == {"s1"}
+    assert set(band_bts["city_detail"].paths.keys()) == {"s2"}
+
+
+@pytest.mark.parametrize("pinned_order", [0, 1])
+def test_ordering_cascade_preserves_order_across_street_and_urban(tmp_path, pinned_order):
+    from ..corridors import OrderingPriors, build_fine_edge_routes
+    from ..graph import TransitGraph
+    from ..transitmap import SimpleMap
+
+    route_meta = {
+        "A": {"route_id": "A", "route_short_name": "A", "route_type": 3},
+        "B": {"route_id": "B", "route_short_name": "B", "route_type": 3},
+    }
+    route_groups = ResolvedRouteGroups.from_metadata({}, route_meta)
+    bands = (
+        BandConfig(name="urban", min_zoom=13, max_zoom=15, reference_zoom=14.0),
+        BandConfig(
+            name="street",
+            min_zoom=15,
+            max_zoom=17,
+            reference_zoom=16.0,
+            topology_from="urban",
+        ),
+    )
+    cfg = JarrettConfig(bands=bands, style=StyleConfig(thickness=3.0))
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame(
+            [{"route_id": r, "route_short_name": r, "route_type": 3, "route_color": "336699"} for r in ("A", "B")]
+        ),
+        trips=pd.DataFrame(
+            [
+                {"route_id": "A", "trip_id": "tA", "shape_id": "sA"},
+                {"route_id": "B", "trip_id": "tB", "shape_id": "sB"},
+            ]
+        ),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    clean = {
+        "sA": LineString([(0.0, 0.0), (1500.0, 0.0)]),
+        "sB": LineString([(0.0, 0.0), (1500.0, 0.0)]),
+    }
+
+    fine_bt, band_bts = build_multiscale_topologies(
+        cfg,
+        route_groups=route_groups,
+        schedule=schedule,
+        clean_linestrings=clean,
+        raw_linestrings=clean,
+        roundabouts=[],
+        latitude=43.5,
+        cache_dir=tmp_path / "topo_cache",
+    )
+    assert band_bts["street"].graph is fine_bt.graph
+    assert band_bts["urban"].graph is fine_bt.graph
+    assert band_bts["street"].provenance is None
+    assert band_bts["urban"].provenance is None
+
+    fine_edge_routes = build_fine_edge_routes(fine_bt.paths, schedule)
+    prior_fine_orders: dict = {}
+
+    street_tg = TransitGraph(band_bts["street"].graph, band_bts["street"].paths, schedule)
+    street_map = SimpleMap(
+        street_tg,
+        style=cfg.style,
+        reference_zoom=16.0,
+        route_groups=route_groups,
+        band_name="street",
+        order_priors=OrderingPriors(
+            fine_orders=prior_fine_orders,
+            fine_graph=fine_bt.graph,
+            provenance=band_bts["street"].provenance,
+            fine_edge_routes=fine_edge_routes,
+            chain_priors={0: {("A", "B"): (pinned_order, 1.25)}},
+        ),
+        provenance=band_bts["street"].provenance,
+        fine_graph=fine_bt.graph,
+        coarse_graph=band_bts["street"].graph,
+        fine_paths=fine_bt.paths,
+    )
+    street_map.record_fine_orders(prior_fine_orders)
+    assert prior_fine_orders
+
+    urban_tg = TransitGraph(band_bts["urban"].graph, band_bts["urban"].paths, schedule)
+    urban_map = SimpleMap(
+        urban_tg,
+        style=cfg.style,
+        reference_zoom=14.0,
+        route_groups=route_groups,
+        band_name="urban",
+        order_priors=OrderingPriors(
+            fine_orders=prior_fine_orders,
+            fine_graph=fine_bt.graph,
+            provenance=band_bts["urban"].provenance,
+            fine_edge_routes=fine_edge_routes,
+        ),
+        provenance=band_bts["urban"].provenance,
+        fine_graph=fine_bt.graph,
+        coarse_graph=band_bts["urban"].graph,
+        fine_paths=fine_bt.paths,
+    )
+    assert urban_map.corridor_orders == street_map.corridor_orders

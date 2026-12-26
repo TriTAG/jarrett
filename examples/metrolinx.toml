@@ -15,7 +15,7 @@ service_date = "2027-01-11"
 [output]
 pmtiles = "metrolinx.pmtiles"
 geojson = "metrolinx.geojson"
-max_tile_zoom = 15
+max_tile_zoom = 16
 
 [cache]
 topology_dir = ".topology_cache/metrolinx"
@@ -100,6 +100,14 @@ shields = ["rail"]
 [[bands]]
 name = "urban"
 min_zoom = 13
-max_zoom = 17
+max_zoom = 15
 reference_zoom = 14
 routes = ["all"]
+
+[[bands]]
+name = "street"
+min_zoom = 15
+max_zoom = 18
+reference_zoom = 15
+routes = ["all"]
+topology_from = "urban"
