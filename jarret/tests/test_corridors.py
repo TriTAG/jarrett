@@ -7,9 +7,10 @@ import math
 from types import SimpleNamespace
 
 import networkx as nx
+import numpy as np
 import pandas as pd
 import pytest
-from shapely.geometry import LineString
+from shapely.geometry import LineString, Point, box
 
 from ..corridors import (
     LayoutConfig,
@@ -26,7 +27,12 @@ from ..corridors import (
 )
 from ..graph import TransitGraph, junction_route_pairs
 from ..multiscale import ProvenanceMap, ProvenanceTarget
-from ..scene import RouteStroke, build_scene
+from ..scene import (
+    RouteStroke,
+    _shared_split_points,
+    _shift_interline_handoff_to_station,
+    build_scene,
+)
 from ..util import edgeKey, firstNode, fullEdge
 
 
@@ -1135,5 +1141,114 @@ def test_per_corridor_route_widths_layout_and_scene():
         if isinstance(item, RouteStroke) and item.route == "A"
     }
     assert a_widths_by_x == {100: 10.0, 400: 2.0}
+
+
+def test_shift_interline_handoff_uses_r_far_touching_stroke_width():
+    """Shifted and split r_far pieces take r_far's touching per-Corridor stroke width, not r_near's."""
+    cfg = LayoutConfig(
+        thickness=4.0,
+        spacing=1.0,
+        pixel_size=1.0,
+        route_colors={"near": "111111", "far": "999999"},
+        route_widths={"near": 3.0, "far": 5.0},
+    )
+    poly = box(90.0, -10.0, 110.0, 10.0)
+    r_line = LineString([(100.0, -20.0), (100.0, 20.0)])
+    handoff_pt = np.array([0.0, 0.0])
+
+    # r_near starts at 3 px; r_far's touching segment carries a per-Corridor width of 9 px
+    # (distinct from its whole-route width of 5 px).
+    near_chain = RouteStroke("near", LineString([(0.0, 0.0), (50.0, 0.0)]), "#111111", 3.0)
+    near_split = RouteStroke("near", LineString([(50.0, 0.0), (150.0, 0.0)]), "#111111", 3.0)
+    far_touch = RouteStroke("far", LineString([(-50.0, 0.0), (0.0, 0.0)]), "#999999", 9.0)
+    far_distant = RouteStroke("far", LineString([(200.0, 0.0), (250.0, 0.0)]), "#999999", 5.0)
+    items = [near_chain, near_split, far_touch, far_distant]
+
+    assert _shift_interline_handoff_to_station(
+        items, "near", "far", handoff_pt, poly, r_line, cfg
+    )
+    moved_or_split_far = [it for it in items if it.route == "far" and it is not far_distant]
+    assert len(moved_or_split_far) == 3
+    assert all(it.stroke_width == 9.0 for it in moved_or_split_far)
+    remaining_near = [it for it in items if it.route == "near"]
+    assert len(remaining_near) == 1
+    assert remaining_near[0].stroke_width == 3.0
+
+    # Without a touching r_far segment within match_tol, fall back to whole-route width (5 px).
+    fallback_chain = RouteStroke("near", LineString([(0.0, 0.0), (50.0, 0.0)]), "#111111", 3.0)
+    fallback_split = RouteStroke("near", LineString([(50.0, 0.0), (150.0, 0.0)]), "#111111", 3.0)
+    fallback_items = [fallback_chain, fallback_split]
+
+    assert _shift_interline_handoff_to_station(
+        fallback_items, "near", "far", handoff_pt, poly, r_line, cfg
+    )
+    fallback_far = [it for it in fallback_items if it.route == "far"]
+    assert len(fallback_far) == 2
+    assert all(it.stroke_width == 5.0 for it in fallback_far)
+
+
+def test_shared_split_points_returns_per_route_corridor_fe():
+    """Each route returned by _shared_split_points carries its own Corridor edge fe."""
+    e_anchor = (1, 2, 0)
+    e_own_a = (1, 3, 0)
+    e_own_b = (1, 4, 0)
+    e_conn = (1, 5, 0)
+    e_conn_a = (1, 6, 0)
+    e_conn_b = (1, 7, 0)
+
+    n_anchor = (1, e_anchor)
+    n_own_a = (1, e_own_a)
+    n_own_b = (1, e_own_b)
+    n_conn = (1, e_conn)
+    n_conn_a = (1, e_conn_a)
+    n_conn_b = (1, e_conn_b)
+
+    fe_anchor = fullEdge(n_anchor)
+    fe_own_a = fullEdge(n_own_a)
+    fe_own_b = fullEdge(n_own_b)
+    fe_conn = fullEdge(n_conn)
+    fe_conn_a = fullEdge(n_conn_a)
+    fe_conn_b = fullEdge(n_conn_b)
+
+    g = nx.Graph()
+    g.add_edge(*fe_anchor, sequence=["own"], routes={"own": {("t1", 1), ("t2", -1)}})
+    g.add_edge(*fe_own_a, sequence=["own"], routes={"own": {("t1", 1)}})
+    g.add_edge(*fe_own_b, sequence=["own"], routes={"own": {("t2", -1)}})
+    g.add_edge(*fe_conn, sequence=["conn"], routes={"conn": {("c1", 1), ("c2", -1)}})
+    g.add_edge(*fe_conn_a, sequence=["conn"], routes={"conn": {("c1", 1)}})
+    g.add_edge(*fe_conn_b, sequence=["conn"], routes={"conn": {("c2", -1)}})
+
+    g.nodes[n_anchor]["order"] = [n_own_a, n_own_b, n_conn]
+    g.nodes[n_conn]["order"] = [n_conn_a, n_conn_b]
+
+    curves = {
+        (n_anchor, n_own_a, "own"): LineString([(0.0, 0.0), (10.0, 0.0), (20.0, 5.0)]),
+        (n_anchor, n_own_b, "own"): LineString([(0.0, 0.0), (10.0, 0.0), (20.0, -5.0)]),
+        (n_conn, n_conn_a, "conn"): LineString([(0.0, 10.0), (10.0, 10.0), (20.0, 15.0)]),
+        (n_conn, n_conn_b, "conn"): LineString([(0.0, 10.0), (10.0, 10.0), (20.0, 5.0)]),
+    }
+
+    split_points = _shared_split_points(
+        g, fe_anchor, ["own"], ["conn"], curves, Point(0.0, 0.0), overlap_tol=0.5
+    )
+    assert set(split_points.keys()) == {"own", "conn"}
+    own_pt, own_fe = split_points["own"]
+    conn_pt, conn_fe = split_points["conn"]
+    assert own_fe == fe_anchor
+    assert conn_fe == fe_conn
+    assert conn_fe != fe_anchor
+    assert own_pt[0] > 0.0
+    assert conn_pt[0] > 0.0
+
+    # Lookup with conn_fe hits conn's per-Corridor width instead of falling back to whole-route width.
+    cfg = LayoutConfig(
+        thickness=3.0,
+        spacing=1.0,
+        pixel_size=1.0,
+        route_widths={"conn": 3.0},
+        corridor_route_widths={(fe_conn, "conn"): 9.0},
+    )
+    assert cfg.corridor_route_line_thickness(conn_fe, "conn") == 9.0
+    assert cfg.corridor_route_line_thickness(fe_anchor, "conn") == 3.0
 
 
