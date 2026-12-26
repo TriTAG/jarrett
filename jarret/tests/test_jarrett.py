@@ -1652,12 +1652,12 @@ routes = ["all"]
         assert feat["properties"]["route_service_level"] == "peak-only"
         assert feat["properties"]["agency"] == "a1"
 
-    # Coarser band has no fine-edge service_level, while agency and route_service_level are present.
+    # Coarser band also receives carried-over service_level, identical route_service_level, and agency.
     city_artifact = pk_on.artifacts[0]
     city_routes = serialize_scene_layers(city_artifact.scene, "city")["routes"]
     assert city_routes
     for feat in city_routes:
-        assert "service_level" not in feat["properties"]
+        assert feat["properties"]["service_level"] == "peak-only"
         assert feat["properties"]["route_service_level"] == "peak-only"
         assert feat["properties"]["agency"] == "a1"
 
