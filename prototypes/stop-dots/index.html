@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<!-- PROTOTYPE, throwaway. Three Stop Dot designs, switchable with ?variant= (or #a, #b, #c) on a real GRT
+     layout, for TriTAG/jarrett issue 97. Layout from build.py, dots from dots.py. -->
+<html lang="en"><head><meta charset="utf-8">
+<title>Stop Dot prototype</title>
+<meta name="claude:search" content="A prototype transit map that flips between three ways of drawing the small dots where an express bus stops. Pan and zoom the Grand River Transit map, change the dot size and line type, and jump to crowded spots. Also called a limited stop marker comparison.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="maplibre-gl.css">
+<style>
+:root{color-scheme:light;--bg:#fff;--ink:#14181f;--mute:#59616e;--line:#d5d9e0}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.4 "Helvetica Neue",Helvetica,Arial,sans-serif;display:grid;grid-template-columns:320px minmax(0,1fr);overflow:hidden}
+aside{padding:18px 18px 90px;overflow-y:auto;border-right:1px solid var(--line)}
+h1{font-size:22px;line-height:1.1;margin:0 0 6px}p{margin:0 0 14px;color:var(--mute)}
+fieldset{border:0;padding:0;margin:0 0 14px}legend{font-weight:600;padding:0;margin-bottom:5px}
+.seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{flex:1;min-height:40px;border:0;border-left:1px solid var(--line);background:none;color:inherit;font:inherit;font-size:13.5px;cursor:pointer;padding:4px 5px}
+.seg button:first-child{border-left:0}.seg button[aria-pressed=true]{background:var(--ink);color:#fff}
+button:focus-visible{outline:3px solid #2f7bff;outline-offset:-3px}
+#sheet{width:100%;display:block;background:#f4f4f1;border-radius:8px;margin-bottom:14px}
+#main{position:relative}#map{position:absolute;inset:0}
+#bar{position:absolute;left:50%;bottom:22px;transform:translateX(-50%);display:flex;align-items:center;background:#d3164f;color:#fff;border-radius:99px;box-shadow:0 4px 16px #0006;z-index:5;max-width:calc(100% - 20px)}
+#bar button{width:48px;height:48px;border:0;background:none;color:inherit;font-size:22px;cursor:pointer;flex:none}
+#name{min-width:190px;text-align:center;font-weight:600}
+#msg{position:absolute;inset:0;display:grid;place-items:center;pointer-events:none;color:var(--mute)}#msg:empty{display:none}
+@media(max-width:720px){body{grid-template-columns:minmax(0,1fr);grid-template-rows:58vh minmax(0,1fr)}#main{order:-1}aside{border:0;border-top:1px solid var(--line);padding-bottom:20px}#name{min-width:150px}}
+</style></head><body>
+<aside>
+<h1>What should a Stop Dot look like?</h1>
+<p id="blurb"></p>
+<svg id="sheet" viewBox="0 0 284 262" role="img" aria-label="The dot on each kind of line, beside a station marker"></svg>
+<div id="opts"></div>
+<p>Dots are at the real stops of routes 201 to 206. Click a dot for its stop name. Arrow keys switch designs.</p>
+</aside>
+<div id="main"><div id="map"></div><div id="msg">Loading the map…</div>
+<div id="bar"><button id="prev" aria-label="Previous design">←</button><span id="name"></span><button id="next" aria-label="Next design">→</button></div></div>
+<script>addEventListener('error',e=>{document.getElementById('msg').textContent='The map could not start: '+(e.message||'a file did not load')},true)</script>
+<script src="maplibre-gl.js"></script>
+<script>{
+const LV=['frequent','all_day','peak_only','infrequent'],LABEL={frequent:'Frequent',all_day:'All-day',peak_only:'Peak-only',infrequent:'Infrequent'};
+const WIDTH={frequent:6,all_day:3.5,peak_only:2.5,infrequent:1.5},GROUND='#f4f4f1',INK='#1e293b';
+// A dot is a list of discs, largest first: [radius in px at the Reference Zoom, colour].
+// w is the line's width there; c its colour (already faded if Infrequent).
+const V={
+ a:{name:'A · Pinhole',blurb:'A white spot inside the line. The line keeps its outline, so it stays quiet, but it gets tiny on thin lines.',
+    scaled:(w,c)=>[[Math.max(w*.33,1.1),'#fff']],fixed:c=>[[1.7,'#fff']]},
+ b:{name:'B · Ring',blurb:'A white dot with a ring in the route’s colour, a little wider than the line. Like a small station on a rail map.',
+    scaled:(w,c)=>[[w/2+2,c],[w/2+.6,'#fff']],fixed:c=>[[4.2,c],[2.7,'#fff']]},
+ c:{name:'C · Bead',blurb:'A solid bump in the route’s colour with a thin white edge, so the line seems to swell where the bus stops.',
+    scaled:(w,c)=>[[w/2+2.6,'#fff'],[w/2+1.5,c]],fixed:c=>[[4.8,'#fff'],[3.7,c]]}};
+const ORDER=['a','b','c'];
+const asked=(new URLSearchParams(location.search).get('variant')||location.hash.slice(1)).toLowerCase();
+const S={v:ORDER.includes(asked)?asked:'a',size:'scaled',as:'real'};
+const OPTS=[['size','Dot size',[['scaled','Follows the line'],['fixed','Same on every line']]],
+ ['as','Show express routes as',[['real','Today'],['peak_only','Peak-only'],['infrequent','Infrequent']]]];
+const $=i=>document.getElementById(i);
+const rgb=h=>[1,3,5].map(i=>parseInt(h.slice(i,i+2),16));
+const mix=(h,g,t)=>'#'+rgb(h).map((x,i)=>Math.round(x+(rgb(g)[i]-x)*t).toString(16).padStart(2,'0')).join('');
+const colour=(c,lv)=>lv==='infrequent'?mix(c,GROUND,.4):c;
+const discs=(w,c)=>S.size==='scaled'?V[S.v].scaled(w,c):V[S.v].fixed(c);
+
+function sheet(){
+  const C=BYLEVEL.frequent,dot=(x,y,w,c)=>discs(w,c).map(([r,f])=>`<circle cx="${x}" cy="${y}" r="${r}" fill="${f}"/>`).join('');
+  const path=(d,w,c,lv)=>`<path d="${d}" fill="none" stroke="${c}" stroke-width="${w}" stroke-linejoin="round" ${lv==='peak_only'?`stroke-dasharray="${2.6*w} ${1.4*w}"`:'stroke-linecap="round"'}/>`;
+  let g='';
+  LV.forEach((lv,i)=>{const y=20+i*30,w=WIDTH[lv],c=colour(C,lv);
+    g+=`<text x="10" y="${y+4}" font-size="12" fill="#14181f">${LABEL[lv]}</text>`+path(`M92 ${y}H270`,w,c,lv)+dot(130,y,w,c)+dot(196,y,w,c)});
+  g+=`<text x="10" y="142" font-size="12" fill="#14181f">Station Marker beside a dot</text><path d="M10 168H180" stroke="${C}" stroke-width="6" stroke-linecap="round"/><rect x="36" y="159" width="34" height="18" rx="9" fill="#fff" stroke="${INK}" stroke-width="2"/>`+dot(104,168,6,C);
+  g+=`<text x="10" y="196" font-size="12" fill="#14181f">Three express routes through a turn</text>`;
+  const cols=[BYLEVEL.frequent,BYLEVEL.all_day,'#0a7d46'];
+  cols.forEach((c,i)=>{const o=i*7,r=30-o;g+=path(`M10 ${212+o}H${170-r}Q${170} ${212+o} ${170} ${212+o+r}V262`,6,c,'frequent')});
+  cols.forEach((c,i)=>{g+=dot(84,212+i*7,6,c)});
+  $('sheet').innerHTML=g;
+}
+
+const map=new maplibregl.Map({container:'map',style:{version:8,sources:{},layers:[{id:'bg',type:'background',paint:{'background-color':GROUND}}]},center:[-80.505,43.452],zoom:13.6,attributionControl:false,fadeDuration:0,maxPitch:0,dragRotate:false});
+map.addControl(new maplibregl.NavigationControl({showCompass:false}),'top-right');
+window.protoMap=map;
+map.on('error',e=>{$('msg').textContent='Map error: '+(e.error?.message||'unknown')});
+// Issues 10 and 11: a route with no GTFS colour takes the colour of its overall Service Level.
+const BYLEVEL={frequent:'#c8102e',all_day:'#00796b',peak_only:'#7a5195',infrequent:'#6b7280'};
+let data,roads;
+const level=p=>S.as!=='real'&&/^20[1-6]$/.test(p.n)?S.as:p.lv;
+const widthOf=p=>S.as!=='real'&&/^20[1-6]$/.test(p.n)?WIDTH[S.as]:p.w;
+
+function draw(){
+  $('name').textContent=V[S.v].name;$('blurb').textContent=V[S.v].blurb;controls();sheet();
+  if(!data||!map.isStyleLoaded()&&!map.getSource('t'))return;
+  const ref=data.ref;
+  const fs=[];
+  for(const f of data.features){const p=f.properties;
+    if(p.k==='line')fs.push({...f,properties:{...p,lv:level(p),w:widthOf(p),col:colour(p.c,level(p))}});
+    else if(p.k==='dot'){const w=widthOf(p),c=colour(p.c,level(p));
+      // one feature per disc; the sort key keeps each dot's discs together above the lines
+      discs(w,c).forEach(([r,fill],i)=>fs.push({...f,properties:{...p,k:'disc',r,fill,o:i}}))}
+    else fs.push(f)}
+  const src={type:'FeatureCollection',features:fs};
+  if(map.getSource('t')){map.getSource('t').setData(src);return}
+  // Line widths keep their real-world size up to the Reference Zoom and hold past it (top band).
+  const W=e=>['interpolate',['exponential',2],['zoom'],ref-4,['*',e,1/16],ref,e];
+  map.addSource('roads',{type:'geojson',data:roads});
+  for(const [k,z,w] of [['Minor',13,.8],['Major',10,1.6],['Highway',7,3]])map.addLayer({id:'road'+k,type:'line',source:'roads',minzoom:z,filter:['==',['get','k'],k],paint:{'line-color':'#dcdcd6','line-width':['interpolate',['linear'],['zoom'],10,w*.5,15,w*2]}});
+  map.addSource('t',{type:'geojson',data:src,tolerance:.1});
+  for(const lv of [...LV].reverse()){
+    const dash=lv==='peak_only';
+    map.addLayer({id:'l-'+lv,type:'line',source:'t',filter:['all',['==',['get','k'],'line'],['==',['get','lv'],lv]],layout:{'line-cap':dash?'butt':'round','line-join':'round'},paint:{'line-color':['get','col'],'line-width':W(['get','w']),...(dash?{'line-dasharray':[2.6,1.4]}:{})}});
+  }
+  map.addLayer({id:'st',type:'fill',source:'t',filter:['==',['get','k'],'station'],paint:{'fill-color':'#fff'}});
+  map.addLayer({id:'sto',type:'line',source:'t',filter:['==',['get','k'],'station'],paint:{'line-color':INK,'line-width':W(2)}});
+  map.addLayer({id:'sh',type:'symbol',source:'t',filter:['==',['get','k'],'line'],layout:{'symbol-placement':'line','symbol-spacing':260,'icon-image':['get','icon'],'icon-rotation-alignment':'viewport','icon-padding':6}});
+  for(let i=0;i<2;i++)map.addLayer({id:'disc'+i,type:'circle',source:'t',filter:['all',['==',['get','k'],'disc'],['==',['get','o'],i]],paint:{'circle-color':['get','fill'],'circle-radius':W(['get','r']),'circle-pitch-alignment':'map'}});
+}
+function pill(p){
+  const id='s'+p.n+p.c;
+  if(!map.hasImage(id)){
+    const k=2,cv=document.createElement('canvas'),x=cv.getContext('2d'),f=`700 ${11*k}px Helvetica,Arial,sans-serif`;
+    x.font=f;const w=x.measureText(p.n).width+10*k,h=16*k;cv.width=w+2*k;cv.height=h+2*k;
+    x.fillStyle='#fff';x.beginPath();x.roundRect(0,0,w+2*k,h+2*k,5*k);x.fill();
+    x.fillStyle=p.c;x.beginPath();x.roundRect(k,k,w,h,4*k);x.fill();
+    const [r,g,b]=rgb(p.c);x.font=f;x.fillStyle=r*.3+g*.59+b*.11>150?'#000':'#fff';x.textAlign='center';x.textBaseline='middle';x.fillText(p.n,cv.width/2,cv.height/2+k*.5);
+    map.addImage(id,x.getImageData(0,0,cv.width,cv.height),{pixelRatio:k});
+  }
+  return id;
+}
+function controls(){
+  let h=OPTS.map(([k,t,o])=>`<fieldset><legend>${t}</legend><div class="seg">${o.map(([v,n])=>`<button data-k="${k}" data-v="${v}" id="o-${k}-${v}" aria-pressed="${S[k]===v}">${n}</button>`).join('')}</div></fieldset>`).join('');
+  if(data)h+=`<fieldset><legend>Jump to</legend><div class="seg">${Object.keys(data.places).map(n=>`<button data-place="${n}" id="p-${n[0]}">${n}</button>`).join('')}</div></fieldset>`;
+  $('opts').innerHTML=h;
+}
+$('opts').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
+  if(b.dataset.place){map.jumpTo({center:data.places[b.dataset.place],zoom:data.ref+.5});return}
+  S[b.dataset.k]=b.dataset.v;const id=b.id;draw();$(id)?.focus()});
+const go=n=>{S.v=ORDER[(ORDER.indexOf(S.v)+n+ORDER.length)%ORDER.length];history.replaceState(null,'','#'+S.v);draw()};
+$('prev').onclick=()=>go(-1);$('next').onclick=()=>go(1);
+addEventListener('keydown',e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();e.stopPropagation();go(e.key==='ArrowLeft'?-1:1)}},true);
+addEventListener('hashchange',()=>{const h=location.hash.slice(1);if(ORDER.includes(h)&&h!==S.v){S.v=h;draw()}});
+draw();
+const loaded=new Promise(r=>map.on('load',r));
+const get=f=>fetch(f).then(r=>{if(!r.ok)throw Error(f+' '+r.status);return r.json()});
+Promise.all([get('grt.json'),get('roads.json'),loaded]).then(([d,r])=>{
+  data=d;roads=r;
+  const own={};
+  for(const f of d.features){const p=f.properties;if(p.k==='line'){if(p.c==='#666666')p.c=BYLEVEL[p.whole];own[p.n]=p.c;p.icon=pill(p)}}
+  for(const f of d.features)if(f.properties.k==='dot')f.properties.c=own[f.properties.n];
+  $('msg').textContent='';map.setMinZoom(13);draw();
+  for(const i of [0,1]){map.on('click','disc'+i,e=>new maplibregl.Popup({closeButton:false}).setLngLat(e.lngLat).setText(e.features[0].properties.n+' · '+e.features[0].properties.name).addTo(map));
+    map.on('mouseenter','disc'+i,()=>map.getCanvas().style.cursor='pointer');map.on('mouseleave','disc'+i,()=>map.getCanvas().style.cursor='')}
+}).catch(e=>{$('msg').textContent='The map data did not load ('+e.message+').'});
+}</script></body></html>
