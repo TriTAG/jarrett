@@ -10,8 +10,8 @@ from .corridors import LayoutConfig
 from .graph import junction_route_pairs
 from .util import cubic_bezier_points, firstNode, fullEdge, intersection
 
-# Junction curve tolerances expressed as multiples of one Route Slot
-# (config.total_thickness = (thickness + spacing) * pixel_size).
+# Junction curve tolerances expressed as multiples of the standard Route Slot
+# (config.standard_slot = (standard_line_thickness + spacing) * pixel_size).
 # Multipliers preserve legacy GRT z_ML=14 behaviour (S ≈ 13.87 m) across Zoom Bands.
 # Minimum chord, fillet setback, or excess length to synthesize/expand a curve (~1 m at z14).
 JUNCTION_MIN_CHORD_SLOTS = 0.08
@@ -247,7 +247,7 @@ def round_corridor_corners(centre_geom, offsets, config: LayoutConfig):
 
     Any interior vertex whose turn exceeds ``config.max_angle`` is replaced with a circular arc
     whose radius clears the innermost offset route by at least
-    ``max(config.min_radius, 1.5 * config.total_thickness)``, capped so adjacent fillets never
+    ``max(config.min_radius, 1.5 * config.standard_slot)``, capped so adjacent fillets never
     overlap and corridor endpoint positions and tangents remain unchanged.
     """
     raw_coords = list(centre_geom.coords)
@@ -258,7 +258,7 @@ def round_corridor_corners(centre_geom, offsets, config: LayoutConfig):
     off_vals = list(offsets) if offsets else [0.0]
     min_off = min(off_vals)
     max_off = max(off_vals)
-    base_r = max(config.min_radius, 1.5 * config.total_thickness)
+    base_r = max(config.min_radius, 1.5 * config.standard_slot)
     min_turn = config.max_angle
 
     out_pts = [pts[0]]
@@ -287,8 +287,8 @@ def round_corridor_corners(centre_geom, offsets, config: LayoutConfig):
 
         target_r = base_r + inner_off
         tan_half = math.tan(theta / 2.0)
-        endpoint_margin = JUNCTION_MIN_CHORD_SLOTS * config.total_thickness
-        min_setback = JUNCTION_ENDPOINT_TOL_SLOTS * config.total_thickness
+        endpoint_margin = JUNCTION_MIN_CHORD_SLOTS * config.standard_slot
+        min_setback = JUNCTION_ENDPOINT_TOL_SLOTS * config.standard_slot
         max_prev = 0.45 * l1
         if i == 1:
             max_prev = min(max_prev, max(0.0, l1 - endpoint_margin))
@@ -518,7 +518,8 @@ def target_curve_spacing(graph, node, r1, r2, config: LayoutConfig):
     edge_data = graph.edges[fe]
     sep = abs(edge_data["offsets"][r1] - edge_data["offsets"][r2])
     min_pair = 0.5 * (
-        config.route_total_thickness(r1) + config.route_total_thickness(r2)
+        config.corridor_route_total_thickness(fe, r1)
+        + config.corridor_route_total_thickness(fe, r2)
     )
     return min(sep, min_pair)
 
@@ -688,13 +689,13 @@ def build_junction_curves(graph, node_points, node_dirs, config: LayoutConfig):
             ptB = np.array(node_points[B][rB])
             pts, used_fallback = build_junction_points(
                 ptA, dA, ptB, dB, radius, right, angle, config.max_angle,
-                slot_width=config.total_thickness,
+                slot_width=config.standard_slot,
             )
             if pts is None:
                 continue
             built.append((rA, rB, is_il, radius, ptA, ptB, pts, used_fallback))
         built = _expand_tortuous_bundle(
-            built, dA, dB, angle, right, config.max_angle, slot_width=config.total_thickness
+            built, dA, dB, angle, right, config.max_angle, slot_width=config.standard_slot
         )
         for rA, rB, is_il, radius, ptA, ptB, pts, used_fallback in built:
             curve_key = (edge, (rA, rB) if is_il else rA)
@@ -804,9 +805,9 @@ def _fillet_preserves_bundle(
         return False
 
     endpoint_tol = max(
-        JUNCTION_ENDPOINT_TOL_MIN_M, JUNCTION_ENDPOINT_TOL_SLOTS * config.total_thickness
+        JUNCTION_ENDPOINT_TOL_MIN_M, JUNCTION_ENDPOINT_TOL_SLOTS * config.standard_slot
     )
-    line_tol = max(JUNCTION_LINE_TOL_MIN_M, JUNCTION_LINE_TOL_SLOTS * config.total_thickness)
+    line_tol = max(JUNCTION_LINE_TOL_MIN_M, JUNCTION_LINE_TOL_SLOTS * config.standard_slot)
     for k_other in by_junc.get(edge_adj, ()):
         if k_other == k_adj:
             continue
@@ -848,7 +849,7 @@ def _fillet_preserves_bundle(
 
 def resolve_branch_crossings(graph, junc_curves, seg_geoms, config: LayoutConfig):
     """Adjust colliding sibling branch junctions so same-route branches diverge smoothly."""
-    slot_width = config.total_thickness
+    slot_width = config.standard_slot
     endpoint_tol = max(JUNCTION_ENDPOINT_TOL_MIN_M, JUNCTION_ENDPOINT_TOL_SLOTS * slot_width)
     min_chord = JUNCTION_MIN_CHORD_SLOTS * slot_width
     by_node_route, by_node, by_junc = index_junction_curves(junc_curves)
