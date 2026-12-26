@@ -58,8 +58,15 @@ TRIM_MAX_EXTRA_RADIUS_SLOTS = 8.5
 # Longest branch stub that may be absorbed into its fork when it runs too close to a sibling branch
 # (~60 m at z14). Matches PARALLEL_CORRIDOR_MIN_LENGTH_SLOTS, above which a branch counts as a corridor.
 TRIM_CROWDED_STUB_MAX_SLOTS = 4.3
+# Fraction of a split piece's length preserved when clamping trim at its non-split endpoint.
+_MIN_KEEP_LENGTH_SHARE = 0.1
 # Fraction of the full bundle spacing below which a stub counts as crowding its sibling branch.
 TRIM_CROWDED_STUB_CLEARANCE_FRACTION = 0.9
+
+
+def _is_level_split_node(graph, node) -> bool:
+    """Return True if half-edge node *node* lies on a Service Level split joint."""
+    return bool(graph.nodes[node].get("level_split", False))
 
 
 def slice_edge_geom(geom, trim_start, trim_end, *, simplify_tol: float = 1.0):
@@ -296,6 +303,8 @@ def calc_edge_trim(graph, A, current_edge, config: LayoutConfig):
     trimA = 0
     endA, dA = getDirection(current_edge["geom"], firstNode(A))
     graph.nodes[A]["dir"] = dA
+    if _is_level_split_node(graph, A):
+        return 0.0
     for other in graph.nodes[A]["order"]:
         if (A, other) in graph.edges:
             junc_edge = graph.edges[A, other]
@@ -452,13 +461,23 @@ def run_trim_collapses(graph, config: LayoutConfig):
                 graph.nodes[A]["trim"] = trimA
                 graph.nodes[B]["trim"] = trimB
                 length = current_edge["geom"].length
+                splitA = _is_level_split_node(graph, A)
+                splitB = _is_level_split_node(graph, B)
+                if splitA or splitB:
+                    if trimA + trimB > length:
+                        min_keep = min(min_keep_cap, _MIN_KEEP_LENGTH_SHARE * length)
+                        if not splitA:
+                            graph.nodes[A]["trim"] = max(0.0, length - min_keep)
+                        elif not splitB:
+                            graph.nodes[B]["trim"] = max(0.0, length - min_keep)
+                    continue
                 if trimA + trimB > length:
                     ab_routes = set(current_edge["routes"])
                     contA = continuing_routes_at_node(graph, A, ab_routes)
                     contB = continuing_routes_at_node(graph, B, ab_routes)
                     termA = ab_routes - contA
                     termB = ab_routes - contB
-                    min_keep = min(min_keep_cap, 0.1 * length)
+                    min_keep = min(min_keep_cap, _MIN_KEEP_LENGTH_SHARE * length)
                     if termB and (termB & contA) and not termA and trimA + min_keep < length:
                         graph.nodes[B]["trim"] = max(0.0, length - trimA - min_keep)
                         continue
@@ -539,7 +558,10 @@ def collapse_crowded_branch_stubs(graph, config: LayoutConfig):
         to_kill = [
             edge
             for edge in graph.edges
-            if not graph.edges[edge]["junction"] and _is_crowded_branch_stub(graph, edge, config)
+            if not graph.edges[edge]["junction"]
+            and not _is_level_split_node(graph, edge[0])
+            and not _is_level_split_node(graph, edge[1])
+            and _is_crowded_branch_stub(graph, edge, config)
         ]
         if not to_kill:
             break

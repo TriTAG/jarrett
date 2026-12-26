@@ -149,11 +149,17 @@ class TransitGraph():
                     if (A, B) not in self.graph.edges:
                         self.graph.add_edge(A, B, geom=geom,
                                             junction=False, routes={})
+                        if graph.nodes[a].get("level_split"):
+                            self.graph.nodes[A]["level_split"] = True
+                        if graph.nodes[b].get("level_split"):
+                            self.graph.nodes[B]["level_split"] = True
                     connections.append((a, b, i))
                     __, d = getDirection(geom, firstNode((u, (a, b, i))))
                     #print A, B, d
                     directions.append(math.atan2(d[1], d[0]))
                     self.graph.nodes[(u, (a, b, i))]['order'] = []
+                    if graph.nodes[u].get("level_split"):
+                        self.graph.nodes[(u, (a, b, i))]["level_split"] = True
             for A, B in combinations(connections, 2):
                 self.graph.add_edge((u, A), (u, B), junction=True, routes={}, interlines={})
 
