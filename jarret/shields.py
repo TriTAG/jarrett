@@ -237,7 +237,7 @@ def build_route_shields(
     if not segments_by_route:
         return []
 
-    endpoint_tol = max(0.5, 0.04 * config.total_thickness)
+    endpoint_tol = max(0.5, 0.04 * config.standard_slot)
     clearance_m = max(0.0, float(shield_style.station_clearance_px)) * float(config.pixel_size)
     station_mask = None
     if stations:
@@ -254,7 +254,7 @@ def build_route_shields(
         )
         color = config.route_hex_color(route_id)
         text_color = wcag_text_color(color)
-        stroke_width = float(config.route_line_thickness(route_id))
+        stroke_width = float(config.whole_route_line_thickness(route_id))
         route_info[route_id] = (label, tie_break, color, text_color, stroke_width)
 
     ranked_routes = sorted(

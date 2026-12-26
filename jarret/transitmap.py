@@ -60,8 +60,8 @@ def prepare_band_station_catalog(
         catalog = catalog.filter_for_band(drawn_routes)
     if provenance is not None and catalog.stations:
         max_thick = max(
-            (config.route_line_thickness(r) for r in drawn_routes),
-            default=config.thickness,
+            (config.whole_route_line_thickness(r) for r in drawn_routes),
+            default=config.standard_line_thickness,
         )
         marker_len_m = (max_thick + 2.0 * config.spacing) * config.pixel_size
         catalog = merge_couplet_stations(
@@ -241,7 +241,7 @@ class SimpleMap():
         self.pixelSize = self.config.pixel_size
         self.thickness = self.config.thickness
         self.spacing = self.config.spacing
-        self.totalThickness = self.config.total_thickness
+        self.totalThickness = self.config.standard_slot
         self.minRadius = self.config.min_radius
         self.maxAngle = self.config.max_angle
 
@@ -249,7 +249,7 @@ class SimpleMap():
             if not self.graph.edges[edge]['junction']:
                 self.graph.edges[edge]['sequence'] = []
                 self.graph.edges[edge]['width'] = 0
-                self.graph.edges[edge]['geom'] = self.graph.edges[edge]['geom'].simplify(self.config.total_thickness / 2.)
+                self.graph.edges[edge]['geom'] = self.graph.edges[edge]['geom'].simplify(self.config.standard_slot / 2.)
         if self.station_catalog.stations and self.alongRouteStations:
             effective_along = set(self.alongRouteStations)
             for st in self.station_catalog.stations:
