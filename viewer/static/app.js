@@ -95,6 +95,8 @@
     highlight: "jarrett-highlight",
   };
 
+  // Web Mercator tile scale doubles per zoom level (2^(z - reference_zoom)).
+  const ZOOM_SCALE_BASE = 2;
   const DEFAULT_GLYPHS = "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf";
   const CLICK_TOLERANCE_PX = 6;
   const DEFAULT_SHIELD_SPACING_PX = 800;
@@ -485,20 +487,46 @@
     }
   }
 
-  function buildLineWidthExpression(minZoom, referenceZoom) {
-    if (minZoom < referenceZoom) {
-      const scale = Math.pow(2, Number(minZoom) - Number(referenceZoom));
+  function scaledStrokeWidth(zoomLevel, referenceZoom, baseWidth) {
+    const z = Number(zoomLevel);
+    const refZ = Number(referenceZoom);
+    if (z === refZ) {
+      return baseWidth;
+    }
+    return ["*", baseWidth, Math.pow(ZOOM_SCALE_BASE, z - refZ)];
+  }
+
+  function buildLineWidthExpression(minZoom, referenceZoom, maxZoom = null, isTop = true) {
+    const baseWidth = ["coalesce", ["get", "stroke-width"], 3];
+    const minZ = Number(minZoom);
+    const refZ = Number(referenceZoom);
+    if (isTop || maxZoom === null) {
+      if (minZ < refZ) {
+        return [
+          "interpolate",
+          ["exponential", ZOOM_SCALE_BASE],
+          ["zoom"],
+          minZ,
+          scaledStrokeWidth(minZ, refZ, baseWidth),
+          refZ,
+          baseWidth,
+        ];
+      }
+      return baseWidth;
+    }
+    const maxZ = Number(maxZoom);
+    if (minZ < maxZ) {
       return [
         "interpolate",
-        ["exponential", 2],
+        ["exponential", ZOOM_SCALE_BASE],
         ["zoom"],
-        Number(minZoom),
-        ["*", ["coalesce", ["get", "stroke-width"], 3], scale],
-        Number(referenceZoom),
-        ["coalesce", ["get", "stroke-width"], 3],
+        minZ,
+        scaledStrokeWidth(minZ, refZ, baseWidth),
+        maxZ,
+        scaledStrokeWidth(maxZ, refZ, baseWidth),
       ];
     }
-    return ["coalesce", ["get", "stroke-width"], 3];
+    return scaledStrokeWidth(minZ, refZ, baseWidth);
   }
 
   function scaleWidthExpression(baseExpr, factor) {
@@ -644,7 +672,12 @@
         const hasMaxZ = band.max_zoom != null;
         const maxZ = hasMaxZ ? Number(band.max_zoom) : minZ;
         const filter = ["==", ["get", "band"], band.name];
-        const lineWidth = buildLineWidthExpression(band.min_zoom, band.reference_zoom);
+        const lineWidth = buildLineWidthExpression(
+          minZ,
+          band.reference_zoom,
+          hasMaxZ ? maxZ : null,
+          isTop || !hasMaxZ
+        );
         const zoomBounds = isTop || !hasMaxZ ? { minzoom: minZ } : { minzoom: minZ, maxzoom: maxZ };
         const shieldTextSize =
           hasMaxZ && maxZ > minZ ? ["interpolate", ["linear"], ["zoom"], minZ, 8.5, maxZ, 10] : 10;
