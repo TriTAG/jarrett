@@ -51,7 +51,7 @@ const V={
     scaled:(w,c)=>[[w/2+2.6,'#fff'],[w/2+1.5,c]],fixed:c=>[[4.8,'#fff'],[3.7,c]]}};
 const ORDER=['a','b','c'];
 const asked=(new URLSearchParams(location.search).get('variant')||location.hash.slice(1)).toLowerCase();
-const S={v:ORDER.includes(asked)?asked:'a',size:'scaled',as:'real'};
+const S={v:ORDER.includes(asked)?asked:'b',size:'scaled',as:'real'};
 const OPTS=[['size','Dot size',[['scaled','Follows the line'],['fixed','Same on every line']]],
  ['as','Show express routes as',[['real','Today'],['peak_only','Peak-only'],['infrequent','Infrequent']]]];
 const $=i=>document.getElementById(i);
@@ -66,7 +66,7 @@ function sheet(){
   let g='';
   LV.forEach((lv,i)=>{const y=20+i*30,w=WIDTH[lv],c=colour(C,lv);
     g+=`<text x="10" y="${y+4}" font-size="12" fill="#14181f">${LABEL[lv]}</text>`+path(`M92 ${y}H270`,w,c,lv)+dot(130,y,w,c)+dot(196,y,w,c)});
-  g+=`<text x="10" y="142" font-size="12" fill="#14181f">Station Marker beside a dot</text><path d="M10 168H180" stroke="${C}" stroke-width="6" stroke-linecap="round"/><rect x="36" y="159" width="34" height="18" rx="9" fill="#fff" stroke="${INK}" stroke-width="2"/>`+dot(104,168,6,C);
+  g+=`<text x="10" y="142" font-size="12" fill="#14181f">Station Marker, and another stop’s dot</text><path d="M10 168H180" stroke="${C}" stroke-width="6" stroke-linecap="round"/><rect x="36" y="159" width="34" height="18" rx="9" fill="#fff" stroke="${INK}" stroke-width="2"/>`+dot(104,168,6,C);
   g+=`<text x="10" y="196" font-size="12" fill="#14181f">Three express routes through a turn</text>`;
   const cols=[BYLEVEL.frequent,BYLEVEL.all_day,'#0a7d46'];
   cols.forEach((c,i)=>{const o=i*7,r=30-o;g+=path(`M10 ${212+o}H${170-r}Q${170} ${212+o} ${170} ${212+o+r}V262`,6,c,'frequent')});

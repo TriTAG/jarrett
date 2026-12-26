@@ -1,8 +1,9 @@
 """PROTOTYPE, throwaway. Add Stop Dots for Limited Stop Express routes to a map built by build.py.
 
-usage: dots.py <captured.pickle> <map.json>
+usage: dots.py <captured.pickle> <map.json> [config.toml]
 A dot is each express stop snapped onto its route's drawn line. Stops within 100 m of each other on one
-route (the two directions) share a dot, and a stop inside a Station Marker gets none (issue #74).
+route (the two directions) share a dot. A stop counted as part of a drawn station gets none, even where
+the Station Marker doesn't reach it, and neither does a stop inside a marker (issues #74 and #97).
 """
 import json, pickle, sys
 
@@ -10,6 +11,8 @@ from shapely.geometry import LineString, Point, shape
 from shapely.ops import transform, unary_union
 
 from jarret import jarrett as J
+from jarret import stations as ST
+from jarret.config import load_config
 
 EXPRESS = ["201", "202", "203", "204", "205", "206"]
 d = pickle.load(open(sys.argv[1], "rb"))
@@ -27,7 +30,27 @@ for t in s.stop_times[["trip_id", "stop_id"]].itertuples():
     n = trip_route.get(str(t.trip_id))
     if n in EXPRESS:
         served.setdefault(n, set()).add(str(t.stop_id))
-dots, skipped, far = [], 0, []
+# Stations drawn on this map, with the stops each one counts as its own (the same matching that decides
+# which routes connect at a station).
+cfg = load_config(sys.argv[3] if len(sys.argv) > 3 else "jarrett.toml")
+groups = ST.ResolvedRouteGroups.from_metadata(cfg.route_groups, ST.get_route_metadata(s))
+catalog = ST.StationCatalog.from_config(s, utm, cfg.stations, route_groups=groups)
+drawn = {part for f in fc["features"] if f["properties"]["k"] == "station"
+         for part in [f["properties"]["name"], *f["properties"]["name"].split(" / ")]}
+records = [r for r in catalog.stations if r.name in drawn]
+
+
+def station_of(sid):
+    name, p = stops[sid]
+    keys = {k for k, _ in ST._connecting_keys_for_stop(name, catalog._dir_re, catalog._bus_re)}
+    for r in records:
+        key, _ = ST._strip_connecting_qualifiers(r.name, catalog._dir_re, catalog._bus_re)
+        if sid in r.stop_ids or (key in keys and p.distance(Point(r.x, r.y)) <= ST.CONNECTING_ROUTE_RADIUS_M):
+            return r.name
+
+
+print("drawn stations", len(drawn), "matched records", len(records))
+dots, skipped, far = [], {}, []
 for n in EXPRESS:
     lines = [(transform(fwd, shape(f["geometry"])), f["properties"]) for f in fc["features"]
              if f["properties"]["k"] == "line" and f["properties"]["n"] == n]
@@ -39,8 +62,8 @@ for n in EXPRESS:
             far.append((n, name, round(dist)))
             continue
         q = line.interpolate(line.project(p))
-        if stations.contains(q) or stations.contains(p):
-            skipped += 1
+        if station_of(sid) or stations.contains(q) or stations.contains(p):
+            skipped[(n, name)] = station_of(sid)
         elif all(q.distance(o) > 100 for o in kept):
             kept.append(q)
             lon, lat = utm(q.x, q.y, inverse=True)
@@ -79,4 +102,5 @@ beside = min(pts, key=lambda a: stations.distance(a[0]))
 turn = max(pts, key=lambda a: bend(a[0], a[1]["n"]))
 fc["places"] = {"Side by side": lonlat(crowd[0]), "By a station": lonlat(beside[0]), "On a turn": lonlat(turn[0])}
 json.dump(fc, open(sys.argv[2], "w"), separators=(",", ":"))
-print("dots", len(dots), "in stations", skipped, "far", len(far), far[:8], fc["places"])
+print("skipped", sorted(skipped.items(), key=str))
+print("dots", len(dots), "stops at stations", len(skipped), "far", len(far), far[:8], fc["places"])
