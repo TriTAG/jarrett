@@ -7,6 +7,7 @@ import math
 import os
 import re
 import tomllib
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -44,6 +45,42 @@ _NONNEG_DIM_FIELDS = frozenset({"merge_gap", "carriageway_gap"})
 # Ground distance between the carriageways of a divided highway: wide enough for
 # most Ontario freeway medians, narrower than a block between one-way streets.
 DEFAULT_CARRIAGEWAY_GAP_M = 50.0
+
+# Time-parsing constants (seconds per hour/minute and clock bounds).
+_SECONDS_PER_HOUR = 3600
+_SECONDS_PER_MINUTE = 60
+_MAX_CLOCK_MINUTES_OR_SECONDS = 59
+_TIME_STR_RE = re.compile(r"^(\d+):(\d{2})(?::(\d{2}))?$")
+_VALID_WINDOW_KEYS = frozenset({"am_peak", "midday", "pm_peak"})
+_DEFAULT_AM_PEAK_WINDOW = "07:00-09:00"
+_DEFAULT_MIDDAY_WINDOW = "09:00-15:00"
+_DEFAULT_PM_PEAK_WINDOW = "15:00-18:30"
+
+# Default Service Level classification parameters (from issue #100/#104 spec).
+_DEFAULT_HEADWAY_ALLOWANCE = 0.10
+_DEFAULT_MAX_GAP_FACTOR = 2.25
+_DEFAULT_DISCOVERY_HEADWAYS: tuple[float, ...] = (10.0, 15.0, 20.0, 30.0, 60.0)
+_DEFAULT_DISCOVERY_SHARE = 0.10
+_DEFAULT_LEVEL_CHANGE_SHARE = 0.10
+_DEFAULT_MIN_STRETCH_M = 300.0
+_MIN_DASH_ELEMENTS = 2
+
+# Default Service Level definitions and visual styling (widths in px, fade in [0, 1]).
+AUTO_HEADWAY = "auto"
+BUILTIN_TIME_LEVELS: tuple[str, ...] = ("all-day", "peak-only", "infrequent")
+_BUILTIN_TIME_LEVEL_SET = frozenset(BUILTIN_TIME_LEVELS)
+_DEFAULT_FREQUENT_NAME = "frequent"
+_DEFAULT_FREQUENT_WIDTH = 6.0
+_DEFAULT_FREQUENT_COLOR = "c8102e"
+_DEFAULT_ALL_DAY_MAX_GAP_MIN = 180.0
+_DEFAULT_ALL_DAY_WIDTH = 3.5
+_DEFAULT_ALL_DAY_COLOR = "00857c"
+_DEFAULT_PEAK_ONLY_WIDTH = 2.5
+_DEFAULT_PEAK_ONLY_COLOR = "7a5195"
+_DEFAULT_PEAK_ONLY_DASH: tuple[float, ...] = (2.6, 1.4)
+_DEFAULT_INFREQUENT_WIDTH = 1.5
+_DEFAULT_INFREQUENT_COLOR = "6b7280"
+_DEFAULT_INFREQUENT_FADE = 0.4
 
 
 class ConfigError(ValueError):
@@ -165,6 +202,47 @@ def _expect_float_dict(value: object, name: str) -> dict[str, float]:
     if not all(isinstance(k, str) for k in table):
         raise ConfigError(f"Expected string keys in {name}")
     return {k: _expect_nonneg_float(v, f"{name}.{k}") for k, v in table.items()}
+
+
+def _expect_positive_float_dict(value: object, name: str) -> dict[str, float]:
+    table = _expect_table(value, name)
+    if not all(isinstance(k, str) for k in table):
+        raise ConfigError(f"Expected string keys in {name}")
+    return {k: _expect_positive_float(v, f"{name}.{k}") for k, v in table.items()}
+
+
+def _parse_clock_seconds(value: str, name: str) -> float:
+    """Parse ``HH:MM`` or ``HH:MM:SS`` (hours >= 0, minutes/seconds 0..59) to seconds."""
+    match = _TIME_STR_RE.fullmatch(value.strip())
+    if not match:
+        raise ConfigError(
+            f"Invalid time {value!r} in {name}; expected 'HH:MM' or 'HH:MM:SS'"
+        )
+    hours = int(match.group(1))
+    minutes = int(match.group(2))
+    seconds = int(match.group(3)) if match.group(3) is not None else 0
+    if minutes > _MAX_CLOCK_MINUTES_OR_SECONDS or seconds > _MAX_CLOCK_MINUTES_OR_SECONDS:
+        raise ConfigError(
+            f"Invalid time {value!r} in {name}; minutes and seconds must be in 0..{_MAX_CLOCK_MINUTES_OR_SECONDS}"
+        )
+    return float(hours * _SECONDS_PER_HOUR + minutes * _SECONDS_PER_MINUTE + seconds)
+
+
+def _parse_time_window(value: object, name: str) -> TimeWindow:
+    """Parse a ``'HH:MM-HH:MM'`` (optional ``:SS``) string into a :class:`TimeWindow`."""
+    raw = _expect_str(value, name).strip()
+    parts = raw.split("-")
+    if len(parts) != 2:
+        raise ConfigError(
+            f"Invalid time window {value!r} in {name}; expected 'HH:MM-HH:MM'"
+        )
+    start_s = _parse_clock_seconds(parts[0], name)
+    end_s = _parse_clock_seconds(parts[1], name)
+    if start_s >= end_s:
+        raise ConfigError(
+            f"Time window {name} ({raw!r}) must have start < end"
+        )
+    return TimeWindow(start_s=start_s, end_s=end_s)
 
 
 def _validate_regex(pattern: str, name: str) -> str:
@@ -399,6 +477,127 @@ class RouteStyleRule:
 
 
 @dataclass(frozen=True)
+class TimeWindow:
+    """A half-open weekday time-of-day window ``[start_s, end_s)`` in seconds since midnight."""
+
+    start_s: float
+    end_s: float
+
+    def __post_init__(self) -> None:
+        if self.start_s >= self.end_s:
+            raise ConfigError(
+                f"TimeWindow start_s ({self.start_s}) must be < end_s ({self.end_s})"
+            )
+
+
+@dataclass(frozen=True)
+class ClassificationWindowsConfig:
+    """Ordered non-overlapping weekday windows used for Service Level classification."""
+
+    am_peak: TimeWindow = field(
+        default_factory=lambda: _parse_time_window(
+            _DEFAULT_AM_PEAK_WINDOW, "classification.windows.am_peak"
+        )
+    )
+    midday: TimeWindow = field(
+        default_factory=lambda: _parse_time_window(
+            _DEFAULT_MIDDAY_WINDOW, "classification.windows.midday"
+        )
+    )
+    pm_peak: TimeWindow = field(
+        default_factory=lambda: _parse_time_window(
+            _DEFAULT_PM_PEAK_WINDOW, "classification.windows.pm_peak"
+        )
+    )
+
+    def __post_init__(self) -> None:
+        if self.am_peak.end_s > self.midday.start_s:
+            raise ConfigError(
+                "classification.windows must be non-overlapping in order: "
+                "am_peak must end at or before midday starts"
+            )
+        if self.midday.end_s > self.pm_peak.start_s:
+            raise ConfigError(
+                "classification.windows must be non-overlapping in order: "
+                "midday must end at or before pm_peak starts"
+            )
+
+
+@dataclass(frozen=True)
+class ClassificationConfig:
+    """Settings controlling schedule-based Service Level classification."""
+
+    enabled: bool = True
+    show_late_night: bool = False
+    show_weekend_only: bool = False
+    headway_allowance: float = _DEFAULT_HEADWAY_ALLOWANCE
+    max_gap_factor: float = _DEFAULT_MAX_GAP_FACTOR
+    discovery_headways: tuple[float, ...] = _DEFAULT_DISCOVERY_HEADWAYS
+    discovery_share: float = _DEFAULT_DISCOVERY_SHARE
+    level_change_share: float = _DEFAULT_LEVEL_CHANGE_SHARE
+    min_stretch_m: float = _DEFAULT_MIN_STRETCH_M
+    windows: ClassificationWindowsConfig = field(
+        default_factory=ClassificationWindowsConfig
+    )
+
+
+@dataclass(frozen=True)
+class ServiceLevelConfig:
+    """Definition and visual parameters for a single Service Level."""
+
+    name: str
+    kind: str
+    width: float
+    color: str
+    max_headway: float | str | None = None
+    max_gap: float | None = None
+    dash: tuple[float, ...] | None = None
+    fade: float = 0.0
+
+
+DEFAULT_SERVICE_LEVELS: tuple[ServiceLevelConfig, ...] = (
+    ServiceLevelConfig(
+        name=_DEFAULT_FREQUENT_NAME,
+        kind="headway",
+        max_headway=AUTO_HEADWAY,
+        width=_DEFAULT_FREQUENT_WIDTH,
+        color=_DEFAULT_FREQUENT_COLOR,
+        dash=None,
+        fade=0.0,
+    ),
+    ServiceLevelConfig(
+        name="all-day",
+        kind="all-day",
+        max_gap=_DEFAULT_ALL_DAY_MAX_GAP_MIN,
+        width=_DEFAULT_ALL_DAY_WIDTH,
+        color=_DEFAULT_ALL_DAY_COLOR,
+        dash=None,
+        fade=0.0,
+    ),
+    ServiceLevelConfig(
+        name="peak-only",
+        kind="peak-only",
+        width=_DEFAULT_PEAK_ONLY_WIDTH,
+        color=_DEFAULT_PEAK_ONLY_COLOR,
+        dash=_DEFAULT_PEAK_ONLY_DASH,
+        fade=0.0,
+    ),
+    ServiceLevelConfig(
+        name="infrequent",
+        kind="infrequent",
+        width=_DEFAULT_INFREQUENT_WIDTH,
+        color=_DEFAULT_INFREQUENT_COLOR,
+        dash=None,
+        fade=_DEFAULT_INFREQUENT_FADE,
+    ),
+)
+
+_DEFAULT_SERVICE_LEVELS_BY_NAME: Mapping[str, ServiceLevelConfig] = {
+    lvl.name: lvl for lvl in DEFAULT_SERVICE_LEVELS
+}
+
+
+@dataclass(frozen=True)
 class StyleConfig:
     """Visual layout, stroke styling, Station Marker/Label/Shield styling, and Route Style Rules."""
 
@@ -411,6 +610,7 @@ class StyleConfig:
     station_label: StationLabelStyle = field(default_factory=StationLabelStyle)
     route_shield: RouteShieldStyle = field(default_factory=RouteShieldStyle)
     route_rules: tuple[RouteStyleRule, ...] = ()
+    level_widths: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -426,13 +626,14 @@ class BandStationMarkerOverride:
 
 @dataclass(frozen=True)
 class BandStyleOverride:
-    """Partial per-band override for ``[style]`` scalar layout keys and ``station_marker``."""
+    """Partial per-band override for ``[style]`` scalar layout keys, ``station_marker``, and ``level_widths``."""
 
     thickness: float | None = None
     spacing: float | None = None
     min_radius: float | None = None
     max_angle: float | None = None
     station_marker: BandStationMarkerOverride | None = None
+    level_widths: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -511,6 +712,8 @@ class JarrettConfig:
     output: OutputConfig = field(default_factory=OutputConfig)
     cache: CacheConfig = field(default_factory=CacheConfig)
     route_groups: Mapping[str, RouteGroupConfig] = field(default_factory=dict)
+    classification: ClassificationConfig = field(default_factory=ClassificationConfig)
+    service_levels: tuple[ServiceLevelConfig, ...] = DEFAULT_SERVICE_LEVELS
     topology: TopologyConfig = field(default_factory=TopologyConfig)
     graph: GraphConfig = field(default_factory=GraphConfig)
     stations: StationsConfig = field(default_factory=StationsConfig)
@@ -534,9 +737,13 @@ class JarrettConfig:
                 target.style.station_marker,
                 ("stroke_color", "stroke_width", "stroke_opacity", "fill_color", "fill_opacity"),
             )
+        merged_level_widths = dict(self.style.level_widths)
+        if target.style.level_widths:
+            merged_level_widths.update(target.style.level_widths)
         resolved_style = replace(
             _apply_overrides(self.style, target.style, ("thickness", "spacing", "min_radius", "max_angle")),
             station_marker=marker,
+            level_widths=merged_level_widths,
         )
         resolved_stations = _apply_overrides(
             self.stations,
@@ -1116,7 +1323,330 @@ def _parse_band_stations(raw: Mapping[str, object], section: str) -> BandStation
     )
 
 
-def _parse_band_style(raw: Mapping[str, object], section: str) -> BandStyleOverride:
+def _parse_classification(raw: Mapping[str, object]) -> ClassificationConfig:
+    _check_keys(
+        raw,
+        {
+            "enabled",
+            "show_late_night",
+            "show_weekend_only",
+            "headway_allowance",
+            "max_gap_factor",
+            "discovery_headways",
+            "discovery_share",
+            "level_change_share",
+            "min_stretch_m",
+            "windows",
+        },
+        "[classification]",
+    )
+    headway_allowance = _expect_nonneg_float(
+        raw.get("headway_allowance", _DEFAULT_HEADWAY_ALLOWANCE),
+        "classification.headway_allowance",
+    )
+    max_gap_factor = _expect_positive_float(
+        raw.get("max_gap_factor", _DEFAULT_MAX_GAP_FACTOR),
+        "classification.max_gap_factor",
+    )
+    if "discovery_headways" in raw:
+        dh_raw = raw["discovery_headways"]
+        if not isinstance(dh_raw, list) or not dh_raw:
+            raise ConfigError(
+                "classification.discovery_headways must be a non-empty list of positive numbers"
+            )
+        discovery_headways = tuple(
+            _expect_positive_float(v, f"classification.discovery_headways[{i}]")
+            for i, v in enumerate(dh_raw)
+        )
+        for prev, curr in zip(discovery_headways[:-1], discovery_headways[1:]):
+            if prev >= curr:
+                raise ConfigError(
+                    "classification.discovery_headways must be strictly ascending, "
+                    f"got {prev} before {curr}"
+                )
+    else:
+        discovery_headways = _DEFAULT_DISCOVERY_HEADWAYS
+
+    discovery_share = _expect_positive_float(
+        raw.get("discovery_share", _DEFAULT_DISCOVERY_SHARE),
+        "classification.discovery_share",
+    )
+    if discovery_share > 1:
+        raise ConfigError(
+            f"classification.discovery_share must be in (0, 1], got {discovery_share!r}"
+        )
+    level_change_share = _expect_nonneg_float(
+        raw.get("level_change_share", _DEFAULT_LEVEL_CHANGE_SHARE),
+        "classification.level_change_share",
+    )
+    if level_change_share > 1:
+        raise ConfigError(
+            f"classification.level_change_share must be in [0, 1], got {level_change_share!r}"
+        )
+    min_stretch_m = _expect_nonneg_float(
+        raw.get("min_stretch_m", _DEFAULT_MIN_STRETCH_M),
+        "classification.min_stretch_m",
+    )
+
+    windows = ClassificationWindowsConfig()
+    if "windows" in raw:
+        w_raw = _expect_table(raw["windows"], "[classification.windows]")
+        _check_keys(w_raw, set(_VALID_WINDOW_KEYS), "[classification.windows]")
+        am_peak = (
+            _parse_time_window(w_raw["am_peak"], "classification.windows.am_peak")
+            if "am_peak" in w_raw
+            else _parse_time_window(_DEFAULT_AM_PEAK_WINDOW, "classification.windows.am_peak")
+        )
+        midday = (
+            _parse_time_window(w_raw["midday"], "classification.windows.midday")
+            if "midday" in w_raw
+            else _parse_time_window(_DEFAULT_MIDDAY_WINDOW, "classification.windows.midday")
+        )
+        pm_peak = (
+            _parse_time_window(w_raw["pm_peak"], "classification.windows.pm_peak")
+            if "pm_peak" in w_raw
+            else _parse_time_window(_DEFAULT_PM_PEAK_WINDOW, "classification.windows.pm_peak")
+        )
+        windows = ClassificationWindowsConfig(
+            am_peak=am_peak,
+            midday=midday,
+            pm_peak=pm_peak,
+        )
+
+    return ClassificationConfig(
+        enabled=_expect_bool(raw.get("enabled", True), "classification.enabled"),
+        show_late_night=_expect_bool(
+            raw.get("show_late_night", False), "classification.show_late_night"
+        ),
+        show_weekend_only=_expect_bool(
+            raw.get("show_weekend_only", False), "classification.show_weekend_only"
+        ),
+        headway_allowance=headway_allowance,
+        max_gap_factor=max_gap_factor,
+        discovery_headways=discovery_headways,
+        discovery_share=discovery_share,
+        level_change_share=level_change_share,
+        min_stretch_m=min_stretch_m,
+        windows=windows,
+    )
+
+
+def _parse_dash(value: object, name: str) -> tuple[float, ...] | None:
+    if not isinstance(value, list):
+        raise ConfigError(f"Expected a list of numbers for {name}")
+    if not value:
+        return None
+    if len(value) < _MIN_DASH_ELEMENTS:
+        raise ConfigError(
+            f"{name} must be empty or contain at least {_MIN_DASH_ELEMENTS} positive numbers"
+        )
+    return tuple(_expect_positive_float(v, f"{name}[{i}]") for i, v in enumerate(value))
+
+
+def _parse_max_headway(value: object, name: str) -> float | str:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if cleaned == AUTO_HEADWAY:
+            return AUTO_HEADWAY
+        raise ConfigError(
+            f"Expected a positive number or {AUTO_HEADWAY!r} for {name}, got {value!r}"
+        )
+    return _expect_positive_float(value, name)
+
+
+def _parse_fade(value: object, name: str) -> float:
+    fade = _expect_nonneg_float(value, name)
+    if fade > 1:
+        raise ConfigError(f"{name} must be in [0, 1], got {fade!r}")
+    return fade
+
+
+def _parse_service_levels(
+    raw: object,
+    classification: ClassificationConfig,
+) -> tuple[ServiceLevelConfig, ...]:
+    if not isinstance(raw, list):
+        raise ConfigError("Expected a list of tables for [[service_levels]]")
+
+    allowed = {"name", "max_headway", "max_gap", "width", "color", "dash", "fade"}
+    seen: set[str] = set()
+    headway_levels: list[ServiceLevelConfig] = []
+    builtin_overrides: dict[str, ServiceLevelConfig] = {}
+
+    for idx, entry in enumerate(raw):
+        sec = f"service_levels[{idx}]"
+        table = _expect_table(entry, sec)
+        _check_keys(table, allowed, sec)
+        if "name" not in table:
+            raise ConfigError(f"{sec} is missing required key 'name'")
+        name = _expect_str(table["name"], f"{sec}.name").strip()
+        if not name:
+            raise ConfigError(f"{sec}.name must be non-empty")
+        if name in seen:
+            raise ConfigError(f"Duplicate Service Level name {name!r} in [[service_levels]]")
+        seen.add(name)
+
+        if name in _BUILTIN_TIME_LEVEL_SET:
+            base = _DEFAULT_SERVICE_LEVELS_BY_NAME[name]
+            if "max_headway" in table:
+                raise ConfigError(
+                    f"{sec}.max_headway is not allowed on built-in Service Level {name!r}"
+                )
+            if "max_gap" in table and name != "all-day":
+                raise ConfigError(
+                    f"{sec}.max_gap is only allowed on 'all-day', not {name!r}"
+                )
+            max_gap = (
+                _expect_positive_float(table["max_gap"], f"{sec}.max_gap")
+                if "max_gap" in table
+                else base.max_gap
+            )
+            width = (
+                _expect_positive_float(table["width"], f"{sec}.width")
+                if "width" in table
+                else base.width
+            )
+            color = (
+                _normalize_hex_bare(table["color"], f"{sec}.color")
+                if "color" in table
+                else base.color
+            )
+            dash = _parse_dash(table["dash"], f"{sec}.dash") if "dash" in table else base.dash
+            fade = _parse_fade(table["fade"], f"{sec}.fade") if "fade" in table else base.fade
+            builtin_overrides[name] = ServiceLevelConfig(
+                name=name,
+                kind=base.kind,
+                max_headway=None,
+                max_gap=max_gap,
+                width=width,
+                color=color,
+                dash=dash,
+                fade=fade,
+            )
+        else:
+            if "max_gap" in table:
+                raise ConfigError(
+                    f"{sec}.max_gap is not allowed on headway Service Level {name!r}"
+                )
+            is_default_freq = name == _DEFAULT_FREQUENT_NAME
+            if "max_headway" in table:
+                max_headway: float | str = _parse_max_headway(
+                    table["max_headway"], f"{sec}.max_headway"
+                )
+            elif is_default_freq:
+                max_headway = AUTO_HEADWAY
+            else:
+                raise ConfigError(
+                    f"{sec} (headway Service Level {name!r}) is missing required key 'max_headway'"
+                )
+            if "width" in table:
+                width = _expect_positive_float(table["width"], f"{sec}.width")
+            elif is_default_freq:
+                width = _DEFAULT_FREQUENT_WIDTH
+            else:
+                raise ConfigError(
+                    f"{sec} (headway Service Level {name!r}) is missing required key 'width'"
+                )
+            color = (
+                _normalize_hex_bare(table["color"], f"{sec}.color")
+                if "color" in table
+                else _DEFAULT_FREQUENT_COLOR
+            )
+            dash = _parse_dash(table["dash"], f"{sec}.dash") if "dash" in table else None
+            fade = _parse_fade(table["fade"], f"{sec}.fade") if "fade" in table else 0.0
+            headway_levels.append(
+                ServiceLevelConfig(
+                    name=name,
+                    kind="headway",
+                    max_headway=max_headway,
+                    max_gap=None,
+                    width=width,
+                    color=color,
+                    dash=dash,
+                    fade=fade,
+                )
+            )
+
+    if not headway_levels:
+        headway_levels = [_DEFAULT_SERVICE_LEVELS_BY_NAME[_DEFAULT_FREQUENT_NAME]]
+
+    _validate_headway_levels(headway_levels, classification.discovery_headways)
+
+    builtins_resolved = [
+        builtin_overrides.get(name, _DEFAULT_SERVICE_LEVELS_BY_NAME[name])
+        for name in BUILTIN_TIME_LEVELS
+    ]
+    return tuple([*headway_levels, *builtins_resolved])
+
+
+def _validate_headway_levels(
+    headway_levels: Sequence[ServiceLevelConfig],
+    discovery_headways: tuple[float, ...],
+) -> None:
+    auto_indices = [
+        i for i, lvl in enumerate(headway_levels) if lvl.max_headway == AUTO_HEADWAY
+    ]
+    if len(auto_indices) > 1:
+        names = ", ".join(repr(headway_levels[i].name) for i in auto_indices)
+        raise ConfigError(
+            f"At most one headway Service Level may use max_headway = {AUTO_HEADWAY!r}, got {names}"
+        )
+
+    prev_numeric: tuple[str, float] | None = None
+    for lvl in headway_levels:
+        if isinstance(lvl.max_headway, (int, float)):
+            cur = float(lvl.max_headway)
+            if prev_numeric is not None and prev_numeric[1] >= cur:
+                raise ConfigError(
+                    "Headway Service Levels must have strictly ascending max_headway "
+                    f"(tightest headway first): {prev_numeric[0]!r} ({prev_numeric[1]}) "
+                    f"before {lvl.name!r} ({cur})"
+                )
+            prev_numeric = (lvl.name, cur)
+
+    if auto_indices:
+        auto_idx = auto_indices[0]
+        auto_name = headway_levels[auto_idx].name
+        prev_h = next(
+            (
+                float(headway_levels[i].max_headway)
+                for i in range(auto_idx - 1, -1, -1)
+                if isinstance(headway_levels[i].max_headway, (int, float))
+            ),
+            None,
+        )
+        next_h = next(
+            (
+                float(headway_levels[i].max_headway)
+                for i in range(auto_idx + 1, len(headway_levels))
+                if isinstance(headway_levels[i].max_headway, (int, float))
+            ),
+            None,
+        )
+        if prev_h is not None and next_h is not None and prev_h >= next_h:
+            raise ConfigError(
+                f"Auto headway Service Level {auto_name!r} sits between out-of-order "
+                f"headways ({prev_h} and {next_h})"
+            )
+        candidates = [
+            h
+            for h in discovery_headways
+            if (prev_h is None or h > prev_h) and (next_h is None or h < next_h)
+        ]
+        if not candidates:
+            raise ConfigError(
+                f"No candidate in classification.discovery_headways {list(discovery_headways)} "
+                f"fits for auto Service Level {auto_name!r} between bounds "
+                f"({prev_h}, {next_h})"
+            )
+
+
+def _parse_band_style(
+    raw: Mapping[str, object],
+    section: str,
+    *,
+    ignore_level_widths: bool = False,
+) -> BandStyleOverride:
     marker_parsers = {
         "stroke_color": _normalize_hex_hash,
         "stroke_width": _expect_nonneg_float,
@@ -1124,23 +1654,29 @@ def _parse_band_style(raw: Mapping[str, object], section: str) -> BandStyleOverr
         "fill_color": _normalize_hex_hash,
         "fill_opacity": _expect_nonneg_float,
     }
-    parsed = _parse_optional_fields(
-        raw,
-        section,
-        {
-            "thickness": _expect_positive_float,
-            "spacing": _expect_nonneg_float,
-            "min_radius": _expect_nonneg_float,
-            "max_angle": _expect_positive_float,
-            "station_marker": lambda v, n: BandStationMarkerOverride(
-                **_parse_optional_fields(_expect_table(v, n), n, marker_parsers)
-            ),
-        },
-    )
+    parsers: dict[str, object] = {
+        "thickness": _expect_positive_float,
+        "spacing": _expect_nonneg_float,
+        "min_radius": _expect_nonneg_float,
+        "max_angle": _expect_positive_float,
+        "station_marker": lambda v, n: BandStationMarkerOverride(
+            **_parse_optional_fields(_expect_table(v, n), n, marker_parsers)
+        ),
+        "level_widths": (
+            (lambda _v, _n: {})
+            if ignore_level_widths
+            else _expect_positive_float_dict
+        ),
+    }
+    parsed = _parse_optional_fields(raw, section, parsers)
     return BandStyleOverride(**parsed)
 
 
-def _parse_bands(raw: object) -> tuple[BandConfig, ...]:
+def _parse_bands(
+    raw: object,
+    *,
+    ignore_level_widths: bool = False,
+) -> tuple[BandConfig, ...]:
     if not isinstance(raw, list):
         raise ConfigError("Expected a list of tables for [[bands]]")
     if not raw:
@@ -1183,7 +1719,11 @@ def _parse_bands(raw: object) -> tuple[BandConfig, ...]:
                 routes=_expect_str_tuple(table.get("routes", [ALL_ROUTES_GROUP]), f"{sec}.routes"),
                 labels=labels,
                 shields=_parse_shields_selector(table.get("shields", "all"), f"{sec}.shields"),
-                style=_parse_band_style(_expect_table(table["style"], f"{sec}.style"), f"{sec}.style")
+                style=_parse_band_style(
+                    _expect_table(table["style"], f"{sec}.style"),
+                    f"{sec}.style",
+                    ignore_level_widths=ignore_level_widths,
+                )
                 if "style" in table else BandStyleOverride(),
                 stations=_parse_band_stations(_expect_table(table["stations"], f"{sec}.stations"), f"{sec}.stations")
                 if "stations" in table else BandStationsOverride(),
@@ -1239,6 +1779,17 @@ def _validate_consumer_group_refs(
             _check_group_refs(band.stations.route_weights, known, f"bands[{band.name!r}].stations.route_weights")
 
 
+def _raw_bands_have_level_widths(raw_bands: object) -> bool:
+    if not isinstance(raw_bands, list):
+        return False
+    return any(
+        isinstance(entry, Mapping)
+        and isinstance(entry.get("style"), Mapping)
+        and "level_widths" in entry["style"]
+        for entry in raw_bands
+    )
+
+
 def parse_config(
     data: Mapping[str, object],
     base_dir: Path | None = None,
@@ -1246,7 +1797,19 @@ def parse_config(
     """Validate a parsed TOML mapping and return a :class:`JarrettConfig`."""
     _check_keys(
         data,
-        {"inputs", "output", "cache", "route_groups", "topology", "graph", "stations", "style", "bands"},
+        {
+            "inputs",
+            "output",
+            "cache",
+            "route_groups",
+            "classification",
+            "service_levels",
+            "topology",
+            "graph",
+            "stations",
+            "style",
+            "bands",
+        },
         "top-level config",
     )
     inputs = _parse_inputs(_expect_table(data.get("inputs", {}), "[inputs]"), base_dir)
@@ -1255,11 +1818,44 @@ def parse_config(
     route_groups = _parse_route_groups(
         _expect_table(data.get("route_groups", {}), "[route_groups]")
     )
+    classification = _parse_classification(
+        _expect_table(data.get("classification", {}), "[classification]")
+    )
+    has_service_levels = "service_levels" in data
+    has_band_level_widths = "bands" in data and _raw_bands_have_level_widths(data["bands"])
+    if not classification.enabled:
+        if has_service_levels or has_band_level_widths:
+            warnings.warn(
+                "Service Level settings ([[service_levels]] / bands[].style.level_widths) "
+                "are ignored while classification.enabled = false.",
+                UserWarning,
+                stacklevel=2,
+            )
+        service_levels = DEFAULT_SERVICE_LEVELS
+        bands = (
+            _parse_bands(data["bands"], ignore_level_widths=True)
+            if "bands" in data
+            else DEFAULT_BANDS
+        )
+    else:
+        service_levels = (
+            _parse_service_levels(data["service_levels"], classification)
+            if has_service_levels
+            else DEFAULT_SERVICE_LEVELS
+        )
+        bands = _parse_bands(data["bands"]) if "bands" in data else DEFAULT_BANDS
+        known_levels = {lvl.name for lvl in service_levels}
+        for band in bands:
+            for level_name in band.style.level_widths:
+                if level_name not in known_levels:
+                    raise ConfigError(
+                        f"Unknown Service Level {level_name!r} in "
+                        f"bands[{band.name!r}].style.level_widths"
+                    )
     topology = _parse_topology(_expect_table(data.get("topology", {}), "[topology]"))
     graph = _parse_graph(_expect_table(data.get("graph", {}), "[graph]"))
     stations = _parse_stations(_expect_table(data.get("stations", {}), "[stations]"))
     style = _parse_style(_expect_table(data.get("style", {}), "[style]"))
-    bands = _parse_bands(data["bands"]) if "bands" in data else DEFAULT_BANDS
     if output.max_tile_zoom < bands[-1].min_zoom:
         raise ConfigError(
             f"output.max_tile_zoom ({output.max_tile_zoom}) must be >= highest band "
@@ -1271,6 +1867,8 @@ def parse_config(
         output=output,
         cache=cache,
         route_groups=route_groups,
+        classification=classification,
+        service_levels=service_levels,
         topology=topology,
         graph=graph,
         stations=stations,
