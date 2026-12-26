@@ -17,6 +17,7 @@ from shapely.geometry import LineString, Point
 from .config import (
     AUTO_HEADWAY,
     ClassificationConfig,
+    ClassificationOverrideConfig,
     ServiceLevelConfig,
     TimeWindow,
 )
@@ -64,6 +65,31 @@ class ServiceLevelResult:
     route_levels: dict[str, str]
     corridor_levels: dict[tuple[CanonicalEdge, str], str]
     route_level_lengths_m: dict[str, dict[str, float]]
+    manual_routes: frozenset[str] = frozenset()
+
+
+def resolve_classification_overrides(
+    overrides: Sequence[ClassificationOverrideConfig],
+    static_groups,
+) -> tuple[dict[str, str], dict[str, dict[str, float]]]:
+    """Resolve ordered ``[[classification_overrides]]`` against static Route Groups.
+
+    Later entries win per route for ``service_level`` and per ``(route_id, level_name)``
+    for ``max_headway``.
+    """
+    manual_route_levels: dict[str, str] = {}
+    route_max_headways: dict[str, dict[str, float]] = {}
+    for override in overrides:
+        matched = static_groups.resolve_static(override.groups)
+        if override.service_level is not None:
+            for route_id in matched:
+                manual_route_levels[route_id] = override.service_level
+        if override.max_headway:
+            for route_id in matched:
+                hw_map = route_max_headways.setdefault(route_id, {})
+                for level_name, minutes in override.max_headway.items():
+                    hw_map[level_name] = float(minutes)
+    return manual_route_levels, route_max_headways
 
 
 @dataclass(frozen=True)
@@ -848,15 +874,50 @@ def _run_classification_pass(
     levels: Sequence[ServiceLevelConfig],
     level_rank: Mapping[str, int],
     classification_cfg: ClassificationConfig,
-) -> tuple[dict[str, str], dict[tuple[CanonicalEdge, str], str], dict[str, dict[str, float]]]:
+    manual_route_levels: Mapping[str, str] | None = None,
+    route_max_headways: Mapping[str, Mapping[str, float]] | None = None,
+) -> tuple[
+    dict[str, str],
+    dict[tuple[CanonicalEdge, str], str],
+    dict[str, dict[str, float]],
+    frozenset[str],
+]:
     route_levels: dict[str, str] = {}
     corridor_levels: dict[tuple[CanonicalEdge, str], str] = {}
     route_level_lengths_m: dict[str, dict[str, float]] = {}
+    manual_routes: set[str] = set()
+    manual_map = manual_route_levels if manual_route_levels is not None else {}
+    headway_map = route_max_headways if route_max_headways is not None else {}
 
     for route_id in sorted(route_edges):
         edges = route_edges[route_id]
         if not edges:
             continue
+        if route_id in manual_map:
+            forced = manual_map[route_id]
+            if forced not in level_rank:
+                raise ValueError(
+                    f"Unknown manual Service Level {forced!r} for route {route_id!r}"
+                )
+            for ce in edges:
+                corridor_levels[(ce, route_id)] = forced
+            route_levels[route_id] = forced
+            route_level_lengths_m[route_id] = {
+                forced: sum(edge_lengths[ce] for ce in edges)
+            }
+            manual_routes.add(route_id)
+            continue
+
+        route_levels_cfg = levels
+        if route_id in headway_map:
+            hw_overrides = headway_map[route_id]
+            route_levels_cfg = tuple(
+                replace(lvl, max_headway=float(hw_overrides[lvl.name]))
+                if lvl.kind == "headway" and lvl.name in hw_overrides
+                else lvl
+                for lvl in levels
+            )
+
         partners = split_partners[route_id]
         raw_levels: dict[CanonicalEdge, str] = {}
         for ce in sorted(edges):
@@ -864,12 +925,14 @@ def _run_classification_pass(
             partner = partners.get(ce)
             if partner is not None:
                 groups.extend(group_times.get((route_id, partner), {}).values())
-            raw_levels[ce] = _evaluate_corridor(groups, levels, classification_cfg)
+            raw_levels[ce] = _evaluate_corridor(
+                groups, route_levels_cfg, classification_cfg
+            )
 
         edge_level: dict[CanonicalEdge, str] = {}
         for stretch in stretches_by_route[route_id]:
             stretch_lvl = _apply_drift(
-                stretch, raw_levels, edge_lengths, levels, level_rank
+                stretch, raw_levels, edge_lengths, route_levels_cfg, level_rank
             )
             for ce in stretch:
                 edge_level[ce] = stretch_lvl
@@ -892,7 +955,7 @@ def _run_classification_pass(
         )
         route_level_lengths_m[route_id] = lengths_by_level
 
-    return route_levels, corridor_levels, route_level_lengths_m
+    return route_levels, corridor_levels, route_level_lengths_m, frozenset(manual_routes)
 
 
 def _discovery_candidates(
@@ -936,6 +999,9 @@ def classify_service_levels(
     utm,
     classification_cfg: ClassificationConfig,
     service_levels: Sequence[ServiceLevelConfig],
+    *,
+    manual_route_levels: Mapping[str, str] | None = None,
+    route_max_headways: Mapping[str, Mapping[str, float]] | None = None,
 ) -> ServiceLevelResult:
     """Classify every route and finest Corridor according to *schedule* and *service_levels*."""
     levels_tuple = tuple(service_levels)
@@ -983,7 +1049,12 @@ def classify_service_levels(
         None,
     )
     if auto_idx is None:
-        route_levels, corridor_levels, route_level_lengths_m = _run_classification_pass(
+        (
+            route_levels,
+            corridor_levels,
+            route_level_lengths_m,
+            manual_routes,
+        ) = _run_classification_pass(
             route_edges,
             level_times,
             group_trips,
@@ -994,6 +1065,8 @@ def classify_service_levels(
             levels_tuple,
             level_rank,
             classification_cfg,
+            manual_route_levels=manual_route_levels,
+            route_max_headways=route_max_headways,
         )
         return ServiceLevelResult(
             resolved_levels=levels_tuple,
@@ -1003,6 +1076,7 @@ def classify_service_levels(
             route_levels=route_levels,
             corridor_levels=corridor_levels,
             route_level_lengths_m=route_level_lengths_m,
+            manual_routes=manual_routes,
         )
 
     auto_name = levels_tuple[auto_idx].name
@@ -1018,6 +1092,7 @@ def classify_service_levels(
         dict[str, str],
         dict[tuple[CanonicalEdge, str], str],
         dict[str, dict[str, float]],
+        frozenset[str],
     ] | None = None
     matched = False
 
@@ -1037,6 +1112,8 @@ def classify_service_levels(
             trial_levels,
             level_rank,
             classification_cfg,
+            manual_route_levels=manual_route_levels,
+            route_max_headways=route_max_headways,
         )
         r_levels = output[0]
         n_meeting = sum(1 for name in r_levels.values() if level_rank[name] <= auto_rank)
@@ -1061,7 +1138,7 @@ def classify_service_levels(
         )
 
     assert chosen_output is not None
-    route_levels, corridor_levels, route_level_lengths_m = chosen_output
+    route_levels, corridor_levels, route_level_lengths_m, manual_routes = chosen_output
     return ServiceLevelResult(
         resolved_levels=chosen_levels,
         level_rank=level_rank,
@@ -1070,6 +1147,7 @@ def classify_service_levels(
         route_levels=route_levels,
         corridor_levels=corridor_levels,
         route_level_lengths_m=route_level_lengths_m,
+        manual_routes=manual_routes,
     )
 
 
@@ -1108,16 +1186,22 @@ def format_service_level_report(
             gap = float(lvl.max_gap)
             lines.append(f"  {lvl.name}: max midday gap <= {gap:g} min")
 
-    by_level: dict[str, list[str]] = {lvl.name: [] for lvl in result.resolved_levels}
+    by_level: dict[str, list[tuple[tuple[int, int, str], str]]] = {
+        lvl.name: [] for lvl in result.resolved_levels
+    }
     for route_id, lvl_name in result.route_levels.items():
-        by_level.setdefault(lvl_name, []).append(_route_display_name(route_id, meta))
+        base_label = _route_display_name(route_id, meta)
+        display = (
+            f"{base_label} (manual)" if route_id in result.manual_routes else base_label
+        )
+        by_level.setdefault(lvl_name, []).append((_route_sort_key(base_label), display))
 
     lines.append("")
     lines.append("Routes by overall Service Level:")
     for lvl in result.resolved_levels:
-        names = sorted(by_level.get(lvl.name, ()), key=_route_sort_key)
-        joined = ", ".join(names) if names else "(none)"
-        lines.append(f"  {lvl.name} ({len(names)}): {joined}")
+        entries = sorted(by_level.get(lvl.name, ()), key=lambda item: item[0])
+        joined = ", ".join(display for _, display in entries) if entries else "(none)"
+        lines.append(f"  {lvl.name} ({len(entries)}): {joined}")
 
     multi_level_rows: list[tuple[tuple[int, int, str], str]] = []
     for route_id, lengths in result.route_level_lengths_m.items():
