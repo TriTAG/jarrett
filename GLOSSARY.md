@@ -41,7 +41,7 @@ A named, declarative set of transit routes matched by identifier or characterist
 _Avoid_: Route filter, route selector, route tier, route class
 
 **Service Level**:
-How often and for how much of the weekday a transit route runs, judged for the whole route and on each **Corridor**. From highest to lowest: Frequent (at or above the map's frequent threshold all day), All-day (less often, but all day), Peak-only (daytime service that does not last all day) and Infrequent (only early or late trips).
+How often and for how much of the weekday a transit route runs, judged for the whole route and on each **Corridor**. A map ranks its levels from highest to lowest: headway levels, which it can define and which require that headway all day (by default only Frequent), then All-day (less often, but all day), Peak-only (daytime service that does not last all day) and Infrequent (only early or late trips).
 _Avoid_: Route tier, frequency class, infrequent all-day, limited
 
 **Stopping Pattern**:
