@@ -471,6 +471,7 @@ class BandConfig:
     routes: tuple[str, ...] = (ALL_ROUTES_GROUP,)
     labels: str = "all"
     shields: str | tuple[str, ...] = "all"
+    topology_from: str | None = None
     style: BandStyleOverride = field(default_factory=BandStyleOverride)
     stations: BandStationsOverride = field(default_factory=BandStationsOverride)
     topology: BandTopologyOverride = field(default_factory=BandTopologyOverride)
@@ -1148,7 +1149,7 @@ def _parse_bands(raw: object) -> tuple[BandConfig, ...]:
 
     allowed = {
         "name", "min_zoom", "max_zoom", "reference_zoom",
-        "routes", "labels", "shields", "style", "stations", "topology",
+        "routes", "labels", "shields", "topology_from", "style", "stations", "topology",
     }
     bands: list[BandConfig] = []
     for idx, entry in enumerate(raw):
@@ -1174,6 +1175,16 @@ def _parse_bands(raw: object) -> tuple[BandConfig, ...]:
         labels = _expect_str(table.get("labels", "all"), f"{sec}.labels")
         if labels not in _VALID_LABEL_MODES:
             raise ConfigError(f"{sec}.labels must be one of 'all', 'priority', or 'none', got {labels!r}")
+        topology_from: str | None = None
+        if "topology_from" in table:
+            topology_from = _expect_str(table["topology_from"], f"{sec}.topology_from").strip()
+            if not topology_from:
+                raise ConfigError(f"{sec}.topology_from must be non-empty")
+            if "topology" in table:
+                raise ConfigError(
+                    f"{sec} cannot specify both 'topology_from' and [bands.topology] overrides; "
+                    "shared-topology bands reuse the target band's Road Topology as-is"
+                )
         bands.append(
             BandConfig(
                 min_zoom=min_z,
@@ -1183,6 +1194,7 @@ def _parse_bands(raw: object) -> tuple[BandConfig, ...]:
                 routes=_expect_str_tuple(table.get("routes", [ALL_ROUTES_GROUP]), f"{sec}.routes"),
                 labels=labels,
                 shields=_parse_shields_selector(table.get("shields", "all"), f"{sec}.shields"),
+                topology_from=topology_from,
                 style=_parse_band_style(_expect_table(table["style"], f"{sec}.style"), f"{sec}.style")
                 if "style" in table else BandStyleOverride(),
                 stations=_parse_band_stations(_expect_table(table["stations"], f"{sec}.stations"), f"{sec}.stations")
@@ -1204,6 +1216,27 @@ def _parse_bands(raw: object) -> tuple[BandConfig, ...]:
                 "[[bands]] must be contiguous with no gaps or overlaps: "
                 f"band {prev.name!r} ends at max_zoom={prev.max_zoom}, "
                 f"but band {curr.name!r} starts at min_zoom={curr.min_zoom}"
+            )
+    by_name = {band.name: band for band in bands}
+    configured_names = ", ".join(b.name for b in bands)
+    for band in bands:
+        if band.topology_from is None:
+            continue
+        if band.topology_from == band.name:
+            raise ConfigError(
+                f"Band {band.name!r} cannot reference itself in topology_from"
+            )
+        target = by_name.get(band.topology_from)
+        if target is None:
+            raise ConfigError(
+                f"Band {band.name!r} references unknown band {band.topology_from!r} "
+                f"in topology_from. Configured bands: {configured_names}"
+            )
+        if target.topology_from is not None:
+            raise ConfigError(
+                f"Band {band.name!r} cannot chain topology_from={band.topology_from!r}: "
+                f"target band {target.name!r} also uses topology_from={target.topology_from!r}. "
+                "topology_from must reference a band that owns its own Road Topology."
             )
     return tuple(bands)
 

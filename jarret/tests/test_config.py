@@ -611,3 +611,119 @@ def test_per_band_overrides_resolve_band_and_group_validation():
     ):
         with pytest.raises(ConfigError, match="Unknown Route Group"):
             parse_config({"bands": [{"min_zoom": 13, "max_zoom": 17, "reference_zoom": 14, **band_patch}]})
+
+
+def test_band_topology_from_parsing_and_validation():
+    cfg = parse_config(
+        {
+            "output": {"max_tile_zoom": 16},
+            "bands": [
+                {
+                    "name": "urban",
+                    "min_zoom": 13,
+                    "max_zoom": 15,
+                    "reference_zoom": 14,
+                },
+                {
+                    "name": "street",
+                    "min_zoom": 15,
+                    "max_zoom": 17,
+                    "reference_zoom": 16,
+                    "topology_from": "urban",
+                },
+            ],
+        }
+    )
+    by_name = {b.name: b for b in cfg.bands}
+    assert by_name["urban"].topology_from is None
+    assert by_name["street"].topology_from == "urban"
+
+    bad_cases = [
+        (
+            {
+                "bands": [
+                    {
+                        "name": "urban",
+                        "min_zoom": 13,
+                        "max_zoom": 17,
+                        "reference_zoom": 14,
+                        "topology_from": "   ",
+                    }
+                ]
+            },
+            "must be non-empty",
+        ),
+        (
+            {
+                "output": {"max_tile_zoom": 16},
+                "bands": [
+                    {"name": "urban", "min_zoom": 13, "max_zoom": 15, "reference_zoom": 14},
+                    {
+                        "name": "street",
+                        "min_zoom": 15,
+                        "max_zoom": 17,
+                        "reference_zoom": 16,
+                        "topology_from": "missing",
+                    },
+                ],
+            },
+            r"unknown band 'missing'.*urban, street",
+        ),
+        (
+            {
+                "bands": [
+                    {
+                        "name": "urban",
+                        "min_zoom": 13,
+                        "max_zoom": 17,
+                        "reference_zoom": 14,
+                        "topology_from": "urban",
+                    }
+                ]
+            },
+            "cannot reference itself",
+        ),
+        (
+            {
+                "output": {"max_tile_zoom": 16},
+                "bands": [
+                    {"name": "a", "min_zoom": 11, "max_zoom": 13, "reference_zoom": 12},
+                    {
+                        "name": "b",
+                        "min_zoom": 13,
+                        "max_zoom": 15,
+                        "reference_zoom": 14,
+                        "topology_from": "a",
+                    },
+                    {
+                        "name": "c",
+                        "min_zoom": 15,
+                        "max_zoom": 17,
+                        "reference_zoom": 16,
+                        "topology_from": "b",
+                    },
+                ],
+            },
+            r"cannot chain topology_from='b'",
+        ),
+        (
+            {
+                "output": {"max_tile_zoom": 16},
+                "bands": [
+                    {"name": "urban", "min_zoom": 13, "max_zoom": 15, "reference_zoom": 14},
+                    {
+                        "name": "street",
+                        "min_zoom": 15,
+                        "max_zoom": 17,
+                        "reference_zoom": 16,
+                        "topology_from": "urban",
+                        "topology": {"scope": 12.0},
+                    },
+                ],
+            },
+            r"cannot specify both 'topology_from' and \[bands\.topology\]",
+        ),
+    ]
+    for data, pattern in bad_cases:
+        with pytest.raises(ConfigError, match=pattern):
+            parse_config(data)
