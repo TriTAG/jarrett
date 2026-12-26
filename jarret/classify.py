@@ -1,0 +1,1145 @@
+"""Schedule-based Service Level classification for routes and Corridors."""
+
+from __future__ import annotations
+
+import bisect
+import math
+import statistics
+import warnings
+from collections import deque
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+
+import numpy as np
+import pandas as pd
+from shapely.geometry import LineString, Point
+
+from .config import (
+    AUTO_HEADWAY,
+    ClassificationConfig,
+    ServiceLevelConfig,
+    TimeWindow,
+)
+from .topology import CanonicalEdge, canonical_edge, directed_orientation
+from .util import tangent_at_dist
+
+# Unit conversions and timing tolerances.
+_SECONDS_PER_HOUR = 3600.0
+_SECONDS_PER_MINUTE = 60.0
+_KM_PER_METRE = 1e-3
+_TIME_EPS_S = 1e-6
+_DIST_EPS_M = 1e-9
+_CHORD_MIN_LEN_M = 1e-6
+_MIDPOINT_FACTOR = 0.5
+_MIN_COORDS = 2
+
+# Minimum trip counts required inside a window before internal gaps are defined.
+_MIN_TRIPS_PER_WINDOW = 2
+_MIN_MIDDAY_TRIPS = 2
+
+# Couplet / split-street pairing thresholds (issue #100/#104 spec).
+_SPLIT_STREET_MAX_DIST_M = 1000.0
+_SPLIT_STREET_OPPOSITE_DOT = -0.5
+
+# Minimum share of a stretch's length that must meet a higher level to upgrade it.
+_DRIFT_MIN_LENGTH_SHARE = 0.10
+
+# Percentage scale factor for human-readable report formatting.
+_PERCENT_SCALE = 100.0
+
+_INFINITE_DIST = float("inf")
+_EMPTY_TRIP_SET: frozenset[str] = frozenset()
+
+DirectionGroupKey = tuple[int | str | None, int]
+
+
+@dataclass(frozen=True)
+class ServiceLevelResult:
+    """Resolved Service Levels and classifications across routes and finest Corridors."""
+
+    resolved_levels: tuple[ServiceLevelConfig, ...]
+    level_rank: dict[str, int]
+    auto_level_name: str | None
+    discovered_headway: float | None
+    route_levels: dict[str, str]
+    corridor_levels: dict[tuple[CanonicalEdge, str], str]
+    route_level_lengths_m: dict[str, dict[str, float]]
+
+
+@dataclass(frozen=True)
+class _ConcreteTrip:
+    trip_id: str
+    route_id: str
+    shape_id: str
+    direction_id: int | str | None
+    stop_ids: tuple[str, ...]
+    stop_times_s: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class _ShapePathInfo:
+    shape_id: str
+    edges: tuple[tuple[CanonicalEdge, int, float], ...]
+    edge_geoms: tuple[LineString, ...]
+    cum_s: tuple[float, ...]
+    mid_s: tuple[float, ...]
+
+
+def _clean_id(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, float) and math.isnan(value):
+        return None
+    if pd.isna(value):
+        return None
+    text = str(value).strip()
+    return text if text else None
+
+
+def _normalize_direction_id(value: object) -> int | str | None:
+    text = _clean_id(value)
+    if text is None:
+        return None
+    try:
+        numeric = float(text)
+    except ValueError:
+        return text
+    if math.isfinite(numeric) and numeric.is_integer():
+        return int(numeric)
+    return text
+
+
+def _parse_gtfs_time_s(value: object, cache: dict[str, float | None]) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if math.isnan(float(value)):
+            return None
+        return float(value)
+    if pd.isna(value):
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text in cache:
+        return cache[text]
+    parts = text.split(":")
+    if len(parts) != 3:
+        cache[text] = None
+        return None
+    try:
+        hours = int(parts[0])
+        minutes = int(parts[1])
+        seconds = float(parts[2])
+    except ValueError:
+        cache[text] = None
+        return None
+    result = hours * _SECONDS_PER_HOUR + minutes * _SECONDS_PER_MINUTE + seconds
+    cache[text] = result
+    return result
+
+
+def _expand_trips(
+    schedule,
+    valid_shape_ids: set[str],
+) -> list[_ConcreteTrip]:
+    """Load scheduled trips for *valid_shape_ids* and expand ``frequencies.txt`` templates."""
+    trips_df = getattr(schedule, "trips", None)
+    stop_times_df = getattr(schedule, "stop_times", None)
+    if (
+        trips_df is None
+        or trips_df.empty
+        or stop_times_df is None
+        or stop_times_df.empty
+        or "shape_id" not in trips_df.columns
+    ):
+        return []
+
+    has_dir = "direction_id" in trips_df.columns
+    trip_meta: dict[str, tuple[str, str, int | str | None]] = {}
+    trip_cols = ["trip_id", "route_id", "shape_id"] + (["direction_id"] if has_dir else [])
+    for row in trips_df[trip_cols].itertuples(index=False, name=None):
+        shape_id = _clean_id(row[2])
+        if shape_id is None or shape_id not in valid_shape_ids:
+            continue
+        trip_id = _clean_id(row[0])
+        route_id = _clean_id(row[1])
+        if trip_id is None or route_id is None:
+            continue
+        direction_id = _normalize_direction_id(row[3]) if has_dir else None
+        trip_meta[trip_id] = (route_id, shape_id, direction_id)
+
+    if not trip_meta:
+        return []
+
+    st_cols = ["trip_id", "stop_id", "stop_sequence"]
+    has_dep = "departure_time" in stop_times_df.columns
+    has_arr = "arrival_time" in stop_times_df.columns
+    if has_dep:
+        st_cols.append("departure_time")
+    if has_arr:
+        st_cols.append("arrival_time")
+    if not has_dep and not has_arr:
+        return []
+
+    relevant_st = stop_times_df[stop_times_df["trip_id"].astype(str).isin(trip_meta)]
+    if relevant_st.empty:
+        return []
+
+    time_cache: dict[str, float | None] = {}
+    raw_stops_by_trip: dict[str, list[tuple[float, str, float]]] = {}
+    dep_idx = st_cols.index("departure_time") if has_dep else -1
+    arr_idx = st_cols.index("arrival_time") if has_arr else -1
+
+    for row in relevant_st[st_cols].itertuples(index=False, name=None):
+        trip_id = _clean_id(row[0])
+        stop_id = _clean_id(row[1])
+        if trip_id is None or stop_id is None or trip_id not in trip_meta:
+            continue
+        raw_time = row[dep_idx] if has_dep else None
+        t_sec = _parse_gtfs_time_s(raw_time, time_cache)
+        if t_sec is None and has_arr:
+            t_sec = _parse_gtfs_time_s(row[arr_idx], time_cache)
+        if t_sec is None:
+            continue
+        seq_val = row[2]
+        seq = float(seq_val) if seq_val is not None and not pd.isna(seq_val) else 0.0
+        raw_stops_by_trip.setdefault(trip_id, []).append((seq, stop_id, t_sec))
+
+    freq_rows_by_trip: dict[str, list[tuple[float, float, float]]] = {}
+    freq_df = getattr(schedule, "frequencies", None)
+    if freq_df is not None and not freq_df.empty:
+        freq_cols = ["trip_id", "start_time", "end_time", "headway_secs"]
+        if all(c in freq_df.columns for c in freq_cols):
+            for row in freq_df[freq_cols].itertuples(index=False, name=None):
+                trip_id = _clean_id(row[0])
+                if trip_id is None or trip_id not in trip_meta:
+                    continue
+                start_s = _parse_gtfs_time_s(row[1], time_cache)
+                end_s = _parse_gtfs_time_s(row[2], time_cache)
+                hw_val = row[3]
+                if start_s is None or end_s is None or hw_val is None or pd.isna(hw_val):
+                    continue
+                headway_s = float(hw_val)
+                if headway_s <= 0 or start_s >= end_s:
+                    continue
+                freq_rows_by_trip.setdefault(trip_id, []).append(
+                    (start_s, end_s, headway_s)
+                )
+
+    concrete: list[_ConcreteTrip] = []
+    for trip_id, (route_id, shape_id, direction_id) in trip_meta.items():
+        stops = raw_stops_by_trip.get(trip_id)
+        if not stops:
+            continue
+        stops.sort(key=lambda item: item[0])
+        stop_ids = tuple(item[1] for item in stops)
+        times_s = tuple(item[2] for item in stops)
+        freq_rows = freq_rows_by_trip.get(trip_id)
+        if freq_rows is None:
+            concrete.append(
+                _ConcreteTrip(
+                    trip_id=trip_id,
+                    route_id=route_id,
+                    shape_id=shape_id,
+                    direction_id=direction_id,
+                    stop_ids=stop_ids,
+                    stop_times_s=times_s,
+                )
+            )
+            continue
+        base_t = times_s[0]
+        rel_offsets = tuple(t - base_t for t in times_s)
+        instance_idx = 0
+        for start_s, end_s, headway_s in freq_rows:
+            cur_t = start_s
+            while cur_t < end_s - _TIME_EPS_S:
+                concrete.append(
+                    _ConcreteTrip(
+                        trip_id=f"{trip_id}__freq_{instance_idx}",
+                        route_id=route_id,
+                        shape_id=shape_id,
+                        direction_id=direction_id,
+                        stop_ids=stop_ids,
+                        stop_times_s=tuple(cur_t + off for off in rel_offsets),
+                    )
+                )
+                instance_idx += 1
+                cur_t += headway_s
+    return concrete
+
+
+def _build_stop_coords(schedule, utm) -> dict[str, Point]:
+    stops_df = getattr(schedule, "stops", None)
+    if stops_df is None or stops_df.empty:
+        return {}
+    coords: dict[str, Point] = {}
+    for row in stops_df[["stop_id", "stop_lat", "stop_lon"]].itertuples(
+        index=False, name=None
+    ):
+        stop_id = _clean_id(row[0])
+        if stop_id is None or pd.isna(row[1]) or pd.isna(row[2]):
+            continue
+        x, y = utm(float(row[2]), float(row[1]))
+        coords[stop_id] = Point(float(x), float(y))
+    return coords
+
+
+def _build_shape_infos(
+    fine_graph,
+    fine_paths: Mapping[str, Sequence[tuple[int, int, int]]],
+) -> tuple[
+    dict[str, _ShapePathInfo],
+    dict[CanonicalEdge, LineString],
+    dict[CanonicalEdge, float],
+]:
+    shape_infos: dict[str, _ShapePathInfo] = {}
+    canonical_geoms: dict[CanonicalEdge, LineString] = {}
+    edge_lengths: dict[CanonicalEdge, float] = {}
+
+    for shape_id, raw_path in fine_paths.items():
+        if not raw_path:
+            continue
+        edges: list[tuple[CanonicalEdge, int, float]] = []
+        geoms: list[LineString] = []
+        cum_s: list[float] = [0.0]
+        mid_s: list[float] = []
+        running_s = 0.0
+        for u, v, k in raw_path:
+            data = fine_graph[u][v][k]
+            geom: LineString = data["geom"]
+            length = float(data.get("length", geom.length))
+            ce = canonical_edge(u, v, k)
+            ori = directed_orientation(u, v)
+            if ce not in canonical_geoms:
+                if ori == -1:
+                    canonical_geoms[ce] = LineString(list(reversed(geom.coords)))
+                else:
+                    canonical_geoms[ce] = geom
+                edge_lengths[ce] = length
+            edges.append((ce, ori, length))
+            geoms.append(geom)
+            mid_s.append(running_s + _MIDPOINT_FACTOR * length)
+            running_s += length
+            cum_s.append(running_s)
+        shape_infos[str(shape_id)] = _ShapePathInfo(
+            shape_id=str(shape_id),
+            edges=tuple(edges),
+            edge_geoms=tuple(geoms),
+            cum_s=tuple(cum_s),
+            mid_s=tuple(mid_s),
+        )
+    return shape_infos, canonical_geoms, edge_lengths
+
+
+def _project_stop_sequence(
+    info: _ShapePathInfo,
+    stop_ids: tuple[str, ...],
+    stop_points: Mapping[str, Point],
+    stop_edge_cache: dict[tuple[str, str], tuple[list[float], list[float]]],
+    seq_cache: dict[tuple[str, tuple[str, ...]], tuple[float | None, ...]],
+) -> tuple[float | None, ...]:
+    """Monotonically project *stop_ids* onto *info*'s edge sequence via DP."""
+    key = (info.shape_id, stop_ids)
+    cached = seq_cache.get(key)
+    if cached is not None:
+        return cached
+
+    n_edges = len(info.edge_geoms)
+    valid_indices = [i for i, sid in enumerate(stop_ids) if sid in stop_points]
+    result: list[float | None] = [None] * len(stop_ids)
+    if not valid_indices or n_edges == 0:
+        out = tuple(result)
+        seq_cache[key] = out
+        return out
+
+    dists_rows: list[list[float]] = []
+    local_s_rows: list[list[float]] = []
+    for idx in valid_indices:
+        sid = stop_ids[idx]
+        pair_key = (info.shape_id, sid)
+        entry = stop_edge_cache.get(pair_key)
+        if entry is None:
+            pt = stop_points[sid]
+            d_row: list[float] = []
+            s_row: list[float] = []
+            for geom in info.edge_geoms:
+                loc_s = float(geom.project(pt))
+                d_row.append(float(pt.distance(geom.interpolate(loc_s))))
+                s_row.append(loc_s)
+            entry = (d_row, s_row)
+            stop_edge_cache[pair_key] = entry
+        dists_rows.append(entry[0])
+        local_s_rows.append(entry[1])
+
+    n_valid = len(valid_indices)
+    dp_prev = list(dists_rows[0])
+    parents: list[list[int]] = [[-1] * n_edges]
+
+    for row_idx in range(1, n_valid):
+        cur_dists = dists_rows[row_idx]
+        cur_local = local_s_rows[row_idx]
+        prev_local = local_s_rows[row_idx - 1]
+        dp_cur = [_INFINITE_DIST] * n_edges
+        par_cur = [-1] * n_edges
+
+        best_earlier_cost = _INFINITE_DIST
+        best_earlier_edge = -1
+        for edge_idx in range(n_edges):
+            best_cost = best_earlier_cost
+            best_prev = best_earlier_edge
+            same_cost = dp_prev[edge_idx]
+            if (
+                math.isfinite(same_cost)
+                and prev_local[edge_idx] <= cur_local[edge_idx] + _DIST_EPS_M
+                and same_cost < best_cost
+            ):
+                best_cost = same_cost
+                best_prev = edge_idx
+            if math.isfinite(best_cost):
+                dp_cur[edge_idx] = best_cost + cur_dists[edge_idx]
+                par_cur[edge_idx] = best_prev
+            if dp_prev[edge_idx] < best_earlier_cost:
+                best_earlier_cost = dp_prev[edge_idx]
+                best_earlier_edge = edge_idx
+
+        # If GPS jitter prevented any strictly monotonic assignment, fall back to
+        # nearest projection from the best reachable predecessor edge.
+        if not any(math.isfinite(c) for c in dp_cur):
+            best_prev_edge = min(range(n_edges), key=lambda e: dp_prev[e])
+            best_prev_cost = dp_prev[best_prev_edge]
+            for edge_idx in range(n_edges):
+                dp_cur[edge_idx] = best_prev_cost + cur_dists[edge_idx]
+                par_cur[edge_idx] = best_prev_edge
+
+        dp_prev = dp_cur
+        parents.append(par_cur)
+
+    end_edge = min(range(n_edges), key=lambda e: dp_prev[e])
+    chosen_edges = [0] * n_valid
+    cur_edge = end_edge
+    for row_idx in range(n_valid - 1, -1, -1):
+        chosen_edges[row_idx] = cur_edge
+        cur_edge = parents[row_idx][cur_edge]
+
+    for row_idx, stop_pos in enumerate(valid_indices):
+        edge_idx = chosen_edges[row_idx]
+        result[stop_pos] = info.cum_s[edge_idx] + local_s_rows[row_idx][edge_idx]
+
+    out = tuple(result)
+    seq_cache[key] = out
+    return out
+
+
+def _interpolate_passing_time(
+    mid_s: float,
+    stop_dists: Sequence[float],
+    stop_times_s: Sequence[float],
+) -> float:
+    if mid_s <= stop_dists[0]:
+        return stop_times_s[0]
+    if mid_s >= stop_dists[-1]:
+        return stop_times_s[-1]
+    pos = bisect.bisect_right(stop_dists, mid_s)
+    hi = min(pos, len(stop_dists) - 1)
+    lo = hi - 1
+    d_lo = stop_dists[lo]
+    d_hi = stop_dists[hi]
+    span = d_hi - d_lo
+    if span <= _DIST_EPS_M:
+        return stop_times_s[lo]
+    frac = (mid_s - d_lo) / span
+    return stop_times_s[lo] + frac * (stop_times_s[hi] - stop_times_s[lo])
+
+
+def _collect_corridor_observations(
+    trips: Sequence[_ConcreteTrip],
+    shape_infos: Mapping[str, _ShapePathInfo],
+    stop_points: Mapping[str, Point],
+) -> tuple[
+    dict[tuple[str, CanonicalEdge], dict[DirectionGroupKey, list[float]]],
+    dict[tuple[str, CanonicalEdge], dict[DirectionGroupKey, set[str]]],
+    dict[str, set[CanonicalEdge]],
+]:
+    stop_edge_cache: dict[tuple[str, str], tuple[list[float], list[float]]] = {}
+    seq_cache: dict[tuple[str, tuple[str, ...]], tuple[float | None, ...]] = {}
+
+    group_times: dict[tuple[str, CanonicalEdge], dict[DirectionGroupKey, list[float]]] = {}
+    group_trips: dict[tuple[str, CanonicalEdge], dict[DirectionGroupKey, set[str]]] = {}
+    route_edges: dict[str, set[CanonicalEdge]] = {}
+
+    for trip in trips:
+        info = shape_infos.get(trip.shape_id)
+        if info is None:
+            continue
+        proj_s = _project_stop_sequence(
+            info, trip.stop_ids, stop_points, stop_edge_cache, seq_cache
+        )
+        timed_dists: list[float] = []
+        timed_vals: list[float] = []
+        for dist_val, time_val in zip(proj_s, trip.stop_times_s):
+            if dist_val is not None:
+                timed_dists.append(dist_val)
+                timed_vals.append(time_val)
+        if not timed_dists:
+            continue
+
+        # A trip counts once per (corridor, direction_group), at its first pass.
+        seen_passes: set[tuple[CanonicalEdge, DirectionGroupKey]] = set()
+        r_edges = route_edges.setdefault(trip.route_id, set())
+        for edge_idx, (ce, ori, _length) in enumerate(info.edges):
+            r_edges.add(ce)
+            g_key: DirectionGroupKey = (trip.direction_id, ori)
+            pass_key = (ce, g_key)
+            if pass_key in seen_passes:
+                continue
+            seen_passes.add(pass_key)
+            passing_t = _interpolate_passing_time(
+                info.mid_s[edge_idx], timed_dists, timed_vals
+            )
+            rc_key = (trip.route_id, ce)
+            group_times.setdefault(rc_key, {}).setdefault(g_key, []).append(passing_t)
+            group_trips.setdefault(rc_key, {}).setdefault(g_key, set()).add(trip.trip_id)
+
+    for groups in group_times.values():
+        for times in groups.values():
+            times.sort()
+
+    return group_times, group_trips, route_edges
+
+
+def _drop_stray_directions(
+    group_times: Mapping[tuple[str, CanonicalEdge], Mapping[DirectionGroupKey, list[float]]],
+    group_trips: Mapping[tuple[str, CanonicalEdge], Mapping[DirectionGroupKey, set[str]]],
+    stray_share: float,
+) -> tuple[
+    dict[tuple[str, CanonicalEdge], dict[DirectionGroupKey, list[float]]],
+    dict[tuple[str, CanonicalEdge], dict[DirectionGroupKey, set[str]]],
+]:
+    """Drop direction groups too small to count as service in that direction on a Corridor.
+
+    A few variant trips using the other direction's street would otherwise decide the
+    level and stop the Corridor being paired as one side of a split street.
+    """
+    kept_times: dict[tuple[str, CanonicalEdge], dict[DirectionGroupKey, list[float]]] = {}
+    kept_trips: dict[tuple[str, CanonicalEdge], dict[DirectionGroupKey, set[str]]] = {}
+    for rc_key, groups in group_trips.items():
+        largest = max(len(trip_ids) for trip_ids in groups.values())
+        limit = stray_share * largest
+        # The largest group always stays, even with a share of 1.
+        kept = [
+            key
+            for key, trip_ids in groups.items()
+            if len(trip_ids) == largest or len(trip_ids) > limit + _TIME_EPS_S
+        ]
+        kept_times[rc_key] = {key: group_times[rc_key][key] for key in kept}
+        kept_trips[rc_key] = {key: groups[key] for key in kept}
+    return kept_times, kept_trips
+
+
+def _unit_travel_vector(geom: LineString, ori: int) -> np.ndarray:
+    coords = geom.coords
+    if len(coords) >= _MIN_COORDS:
+        vec = np.array(
+            [coords[-1][0] - coords[0][0], coords[-1][1] - coords[0][1]],
+            dtype=float,
+        )
+        norm = float(np.linalg.norm(vec))
+        if norm > _CHORD_MIN_LEN_M:
+            return (vec / norm) * float(ori)
+    return tangent_at_dist(geom, _MIDPOINT_FACTOR * geom.length) * float(ori)
+
+
+def _find_split_street_partners(
+    route_id: str,
+    edges: set[CanonicalEdge],
+    group_trips: Mapping[tuple[str, CanonicalEdge], Mapping[DirectionGroupKey, set[str]]],
+    canonical_geoms: Mapping[CanonicalEdge, LineString],
+) -> dict[CanonicalEdge, CanonicalEdge]:
+    """Pair single-direction Corridors with the nearest anti-parallel opposite-direction Corridor."""
+    singles: list[tuple[CanonicalEdge, DirectionGroupKey, LineString, np.ndarray]] = []
+    for ce in sorted(edges):
+        groups = group_trips.get((route_id, ce))
+        if groups is None or len(groups) != 1:
+            continue
+        g_key = next(iter(groups))
+        geom = canonical_geoms[ce]
+        vec = _unit_travel_vector(geom, g_key[1])
+        singles.append((ce, g_key, geom, vec))
+
+    partners: dict[CanonicalEdge, CanonicalEdge] = {}
+    for ce1, (dir1, _ori1), geom1, vec1 in singles:
+        best: tuple[float, CanonicalEdge] | None = None
+        for ce2, (dir2, _ori2), geom2, vec2 in singles:
+            if ce2 == ce1:
+                continue
+            if dir1 is not None and dir2 is not None and dir1 == dir2:
+                continue
+            if float(np.dot(vec1, vec2)) > _SPLIT_STREET_OPPOSITE_DOT:
+                continue
+            dist = float(geom1.distance(geom2))
+            if dist > _SPLIT_STREET_MAX_DIST_M + _DIST_EPS_M:
+                continue
+            candidate = (dist, ce2)
+            if best is None or candidate < best:
+                best = candidate
+        if best is not None:
+            partners[ce1] = best[1]
+    return partners
+
+
+def _window_slice(sorted_times: Sequence[float], window: TimeWindow) -> Sequence[float]:
+    lo = bisect.bisect_left(sorted_times, window.start_s)
+    hi = bisect.bisect_left(sorted_times, window.end_s)
+    return sorted_times[lo:hi]
+
+
+def _group_passes_headway_window(
+    sorted_times: Sequence[float],
+    window: TimeWindow,
+    headway_s: float,
+    headway_allowance: float,
+    max_gap_factor: float,
+) -> bool:
+    w_times = _window_slice(sorted_times, window)
+    if len(w_times) < _MIN_TRIPS_PER_WINDOW:
+        return False
+    internal_gaps = [b - a for a, b in zip(w_times[:-1], w_times[1:])]
+    start_wait = w_times[0] - window.start_s
+    end_wait = window.end_s - w_times[-1]
+    max_median = headway_s * (1.0 + headway_allowance) + _TIME_EPS_S
+    max_gap = headway_s * max_gap_factor + _TIME_EPS_S
+    if statistics.median(internal_gaps) > max_median:
+        return False
+    return max(start_wait, end_wait, *internal_gaps) <= max_gap
+
+
+def _group_passes_all_day(
+    sorted_times: Sequence[float],
+    midday: TimeWindow,
+    max_gap_s: float,
+) -> bool:
+    w_times = _window_slice(sorted_times, midday)
+    if len(w_times) < _MIN_MIDDAY_TRIPS:
+        return False
+    internal_gaps = [b - a for a, b in zip(w_times[:-1], w_times[1:])]
+    start_wait = w_times[0] - midday.start_s
+    end_wait = midday.end_s - w_times[-1]
+    return max(start_wait, end_wait, *internal_gaps) <= max_gap_s + _TIME_EPS_S
+
+
+def _evaluate_corridor(
+    groups_times: Sequence[Sequence[float]],
+    levels: Sequence[ServiceLevelConfig],
+    classification_cfg: ClassificationConfig,
+) -> str:
+    windows = classification_cfg.windows
+    am = windows.am_peak
+    mid = windows.midday
+    pm = windows.pm_peak
+
+    for lvl in levels:
+        if lvl.kind == "headway":
+            headway_s = float(lvl.max_headway) * _SECONDS_PER_MINUTE
+            if all(
+                _group_passes_headway_window(
+                    times,
+                    win,
+                    headway_s,
+                    classification_cfg.headway_allowance,
+                    classification_cfg.max_gap_factor,
+                )
+                for times in groups_times
+                for win in (am, mid, pm)
+            ):
+                return lvl.name
+        elif lvl.kind == "all-day":
+            max_gap_s = float(lvl.max_gap) * _SECONDS_PER_MINUTE
+            if all(_group_passes_all_day(times, mid, max_gap_s) for times in groups_times):
+                return lvl.name
+
+    has_daytime = any(
+        bisect.bisect_left(times, pm.end_s) > bisect.bisect_left(times, am.start_s)
+        for times in groups_times
+    )
+    return "peak-only" if has_daytime else "infrequent"
+
+
+def _aligned_direction_trips(
+    trips_by_group: Mapping[DirectionGroupKey, set[str]],
+    node_sign: int,
+) -> dict[DirectionGroupKey, set[str]]:
+    return {
+        (dir_id, ori * node_sign): trip_ids
+        for (dir_id, ori), trip_ids in trips_by_group.items()
+    }
+
+
+def _edges_share_stretch(
+    trips1: Mapping[DirectionGroupKey, set[str]],
+    sign1: int,
+    trips2: Mapping[DirectionGroupKey, set[str]],
+    sign2: int,
+    level_change_share: float,
+) -> bool:
+    aligned1 = _aligned_direction_trips(trips1, sign1)
+    aligned2 = _aligned_direction_trips(trips2, sign2)
+    for key in aligned1.keys() | aligned2.keys():
+        set1 = aligned1.get(key, _EMPTY_TRIP_SET)
+        set2 = aligned2.get(key, _EMPTY_TRIP_SET)
+        denom = max(len(set1), len(set2))
+        if denom == 0:
+            continue
+        change = len(set1 ^ set2) / denom
+        if change > level_change_share + _TIME_EPS_S:
+            return False
+    return True
+
+
+def _build_node_adjacency(edges: set[CanonicalEdge]) -> dict[int, list[CanonicalEdge]]:
+    adj: dict[int, list[CanonicalEdge]] = {}
+    for ce in sorted(edges):
+        adj.setdefault(ce[0], []).append(ce)
+        if ce[1] != ce[0]:
+            adj.setdefault(ce[1], []).append(ce)
+    return adj
+
+
+def _group_stretches(
+    route_id: str,
+    edges: set[CanonicalEdge],
+    node_adj: Mapping[int, Sequence[CanonicalEdge]],
+    group_trips: Mapping[tuple[str, CanonicalEdge], Mapping[DirectionGroupKey, set[str]]],
+    level_change_share: float,
+) -> list[list[CanonicalEdge]]:
+    parent = {ce: ce for ce in edges}
+
+    def find(ce: CanonicalEdge) -> CanonicalEdge:
+        while parent[ce] != ce:
+            parent[ce] = parent[parent[ce]]
+            ce = parent[ce]
+        return ce
+
+    def union(a: CanonicalEdge, b: CanonicalEdge) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for node, incident in node_adj.items():
+        n_inc = len(incident)
+        for i in range(n_inc):
+            ce1 = incident[i]
+            sign1 = 1 if ce1[1] == node else -1
+            t1 = group_trips.get((route_id, ce1), {})
+            for j in range(i + 1, n_inc):
+                ce2 = incident[j]
+                sign2 = 1 if ce2[0] == node else -1
+                t2 = group_trips.get((route_id, ce2), {})
+                if _edges_share_stretch(t1, sign1, t2, sign2, level_change_share):
+                    union(ce1, ce2)
+
+    components: dict[CanonicalEdge, list[CanonicalEdge]] = {}
+    for ce in sorted(edges):
+        components.setdefault(find(ce), []).append(ce)
+    return list(components.values())
+
+
+def _apply_drift(
+    stretch: Sequence[CanonicalEdge],
+    raw_levels: Mapping[CanonicalEdge, str],
+    edge_lengths: Mapping[CanonicalEdge, float],
+    levels: Sequence[ServiceLevelConfig],
+    level_rank: Mapping[str, int],
+) -> str:
+    total_len = sum(edge_lengths[ce] for ce in stretch)
+    if total_len <= _DIST_EPS_M:
+        return min((raw_levels[ce] for ce in stretch), key=lambda name: level_rank[name])
+    threshold = _DRIFT_MIN_LENGTH_SHARE * total_len - _DIST_EPS_M
+    for lvl in levels:
+        target_rank = level_rank[lvl.name]
+        cum_len = sum(
+            edge_lengths[ce]
+            for ce in stretch
+            if level_rank[raw_levels[ce]] <= target_rank
+        )
+        if cum_len >= threshold:
+            return lvl.name
+    return levels[-1].name
+
+
+def _absorb_short_pieces(
+    edge_level: dict[CanonicalEdge, str],
+    node_adj: Mapping[int, Sequence[CanonicalEdge]],
+    edge_lengths: Mapping[CanonicalEdge, float],
+    level_rank: Mapping[str, int],
+    min_stretch_m: float,
+) -> None:
+    if min_stretch_m <= 0 or len(edge_level) <= 1:
+        return
+
+    threshold = min_stretch_m - _DIST_EPS_M
+    while True:
+        piece_of: dict[CanonicalEdge, int] = {}
+        pieces: list[set[CanonicalEdge]] = []
+        piece_level: list[str] = []
+        piece_len: list[float] = []
+
+        for start_ce in sorted(edge_level):
+            if start_ce in piece_of:
+                continue
+            pid = len(pieces)
+            lvl = edge_level[start_ce]
+            comp: set[CanonicalEdge] = {start_ce}
+            piece_of[start_ce] = pid
+            queue = deque([start_ce])
+            while queue:
+                cur = queue.popleft()
+                for node in (cur[0], cur[1]):
+                    for nbr in node_adj.get(node, ()):
+                        if nbr not in piece_of and edge_level[nbr] == lvl:
+                            piece_of[nbr] = pid
+                            comp.add(nbr)
+                            queue.append(nbr)
+            pieces.append(comp)
+            piece_level.append(lvl)
+            piece_len.append(sum(edge_lengths[ce] for ce in comp))
+
+        if len(pieces) <= 1:
+            break
+
+        neighbors: list[set[int]] = [set() for _ in pieces]
+        for incident in node_adj.values():
+            pids = {piece_of[ce] for ce in incident}
+            if len(pids) <= 1:
+                continue
+            for p1 in pids:
+                neighbors[p1].update(pids - {p1})
+
+        candidates = [
+            pid
+            for pid in range(len(pieces))
+            if piece_len[pid] < threshold and neighbors[pid]
+        ]
+        if not candidates:
+            break
+
+        short_pid = min(candidates, key=lambda pid: (piece_len[pid], min(pieces[pid])))
+        best_nbr = min(
+            neighbors[short_pid],
+            key=lambda qid: (
+                -piece_len[qid],
+                level_rank[piece_level[qid]],
+                min(pieces[qid]),
+            ),
+        )
+        new_level = piece_level[best_nbr]
+        for ce in pieces[short_pid]:
+            edge_level[ce] = new_level
+
+
+def _run_classification_pass(
+    route_edges: Mapping[str, set[CanonicalEdge]],
+    group_times: Mapping[tuple[str, CanonicalEdge], Mapping[DirectionGroupKey, list[float]]],
+    group_trips: Mapping[tuple[str, CanonicalEdge], Mapping[DirectionGroupKey, set[str]]],
+    split_partners: Mapping[str, Mapping[CanonicalEdge, CanonicalEdge]],
+    node_adjs: Mapping[str, Mapping[int, Sequence[CanonicalEdge]]],
+    stretches_by_route: Mapping[str, Sequence[Sequence[CanonicalEdge]]],
+    edge_lengths: Mapping[CanonicalEdge, float],
+    levels: Sequence[ServiceLevelConfig],
+    level_rank: Mapping[str, int],
+    classification_cfg: ClassificationConfig,
+) -> tuple[dict[str, str], dict[tuple[CanonicalEdge, str], str], dict[str, dict[str, float]]]:
+    route_levels: dict[str, str] = {}
+    corridor_levels: dict[tuple[CanonicalEdge, str], str] = {}
+    route_level_lengths_m: dict[str, dict[str, float]] = {}
+
+    for route_id in sorted(route_edges):
+        edges = route_edges[route_id]
+        if not edges:
+            continue
+        partners = split_partners[route_id]
+        raw_levels: dict[CanonicalEdge, str] = {}
+        for ce in sorted(edges):
+            groups = list(group_times.get((route_id, ce), {}).values())
+            partner = partners.get(ce)
+            if partner is not None:
+                groups.extend(group_times.get((route_id, partner), {}).values())
+            raw_levels[ce] = _evaluate_corridor(groups, levels, classification_cfg)
+
+        edge_level: dict[CanonicalEdge, str] = {}
+        for stretch in stretches_by_route[route_id]:
+            stretch_lvl = _apply_drift(
+                stretch, raw_levels, edge_lengths, levels, level_rank
+            )
+            for ce in stretch:
+                edge_level[ce] = stretch_lvl
+
+        _absorb_short_pieces(
+            edge_level,
+            node_adjs[route_id],
+            edge_lengths,
+            level_rank,
+            classification_cfg.min_stretch_m,
+        )
+
+        lengths_by_level: dict[str, float] = {}
+        for ce, lvl in edge_level.items():
+            corridor_levels[(ce, route_id)] = lvl
+            lengths_by_level[lvl] = lengths_by_level.get(lvl, 0.0) + edge_lengths[ce]
+
+        route_levels[route_id] = min(
+            edge_level.values(), key=lambda name: level_rank[name]
+        )
+        route_level_lengths_m[route_id] = lengths_by_level
+
+    return route_levels, corridor_levels, route_level_lengths_m
+
+
+def _discovery_candidates(
+    levels: Sequence[ServiceLevelConfig],
+    auto_idx: int,
+    discovery_headways: tuple[float, ...],
+) -> list[float]:
+    prev_h = next(
+        (
+            float(levels[i].max_headway)
+            for i in range(auto_idx - 1, -1, -1)
+            if levels[i].kind == "headway" and isinstance(levels[i].max_headway, (int, float))
+        ),
+        None,
+    )
+    next_h = next(
+        (
+            float(levels[i].max_headway)
+            for i in range(auto_idx + 1, len(levels))
+            if levels[i].kind == "headway" and isinstance(levels[i].max_headway, (int, float))
+        ),
+        None,
+    )
+    candidates = [
+        float(h)
+        for h in discovery_headways
+        if (prev_h is None or h > prev_h) and (next_h is None or h < next_h)
+    ]
+    if not candidates:
+        raise ValueError(
+            f"No candidate in discovery_headways {list(discovery_headways)} fits for "
+            f"auto Service Level {levels[auto_idx].name!r} between bounds ({prev_h}, {next_h})"
+        )
+    return candidates
+
+
+def classify_service_levels(
+    schedule,
+    fine_graph,
+    fine_paths: Mapping[str, Sequence[tuple[int, int, int]]],
+    utm,
+    classification_cfg: ClassificationConfig,
+    service_levels: Sequence[ServiceLevelConfig],
+) -> ServiceLevelResult:
+    """Classify every route and finest Corridor according to *schedule* and *service_levels*."""
+    levels_tuple = tuple(service_levels)
+    level_rank = {lvl.name: idx for idx, lvl in enumerate(levels_tuple)}
+
+    shape_infos, canonical_geoms, edge_lengths = _build_shape_infos(
+        fine_graph, fine_paths
+    )
+    stop_points = _build_stop_coords(schedule, utm)
+    trips = _expand_trips(schedule, set(shape_infos))
+    group_times, group_trips, route_edges = _collect_corridor_observations(
+        trips, shape_infos, stop_points
+    )
+
+    # Stretches still see every trip. Only the level test and pairing ignore strays.
+    level_times, level_trips = _drop_stray_directions(
+        group_times, group_trips, classification_cfg.level_change_share
+    )
+    split_partners = {
+        route_id: _find_split_street_partners(
+            route_id, edges, level_trips, canonical_geoms
+        )
+        for route_id, edges in route_edges.items()
+    }
+    node_adjs = {
+        route_id: _build_node_adjacency(edges) for route_id, edges in route_edges.items()
+    }
+    stretches_by_route = {
+        route_id: _group_stretches(
+            route_id,
+            edges,
+            node_adjs[route_id],
+            group_trips,
+            classification_cfg.level_change_share,
+        )
+        for route_id, edges in route_edges.items()
+    }
+
+    auto_idx = next(
+        (
+            idx
+            for idx, lvl in enumerate(levels_tuple)
+            if lvl.kind == "headway" and lvl.max_headway == AUTO_HEADWAY
+        ),
+        None,
+    )
+    if auto_idx is None:
+        route_levels, corridor_levels, route_level_lengths_m = _run_classification_pass(
+            route_edges,
+            level_times,
+            group_trips,
+            split_partners,
+            node_adjs,
+            stretches_by_route,
+            edge_lengths,
+            levels_tuple,
+            level_rank,
+            classification_cfg,
+        )
+        return ServiceLevelResult(
+            resolved_levels=levels_tuple,
+            level_rank=level_rank,
+            auto_level_name=None,
+            discovered_headway=None,
+            route_levels=route_levels,
+            corridor_levels=corridor_levels,
+            route_level_lengths_m=route_level_lengths_m,
+        )
+
+    auto_name = levels_tuple[auto_idx].name
+    auto_rank = level_rank[auto_name]
+    all_day_rank = level_rank["all-day"]
+    candidates = _discovery_candidates(
+        levels_tuple, auto_idx, classification_cfg.discovery_headways
+    )
+
+    chosen_h = candidates[-1]
+    chosen_levels = levels_tuple
+    chosen_output: tuple[
+        dict[str, str],
+        dict[tuple[CanonicalEdge, str], str],
+        dict[str, dict[str, float]],
+    ] | None = None
+    matched = False
+
+    for cand in candidates:
+        trial_levels = tuple(
+            replace(lvl, max_headway=cand) if idx == auto_idx else lvl
+            for idx, lvl in enumerate(levels_tuple)
+        )
+        output = _run_classification_pass(
+            route_edges,
+            level_times,
+            group_trips,
+            split_partners,
+            node_adjs,
+            stretches_by_route,
+            edge_lengths,
+            trial_levels,
+            level_rank,
+            classification_cfg,
+        )
+        r_levels = output[0]
+        n_meeting = sum(1 for name in r_levels.values() if level_rank[name] <= auto_rank)
+        n_all_day = sum(1 for name in r_levels.values() if level_rank[name] <= all_day_rank)
+        chosen_h = cand
+        chosen_levels = trial_levels
+        chosen_output = output
+        if (
+            n_all_day > 0
+            and n_meeting / n_all_day >= classification_cfg.discovery_share - _TIME_EPS_S
+        ):
+            matched = True
+            break
+
+    if not matched:
+        warnings.warn(
+            f"No candidate headway in {candidates} reached discovery_share "
+            f"({classification_cfg.discovery_share * _PERCENT_SCALE:.0f}%) for "
+            f"Service Level {auto_name!r}; falling back to {chosen_h:g} min.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    assert chosen_output is not None
+    route_levels, corridor_levels, route_level_lengths_m = chosen_output
+    return ServiceLevelResult(
+        resolved_levels=chosen_levels,
+        level_rank=level_rank,
+        auto_level_name=auto_name,
+        discovered_headway=chosen_h,
+        route_levels=route_levels,
+        corridor_levels=corridor_levels,
+        route_level_lengths_m=route_level_lengths_m,
+    )
+
+
+def _route_display_name(
+    route_id: str,
+    route_metadata: Mapping[str, Mapping[str, object]],
+) -> str:
+    meta = route_metadata.get(route_id)
+    if meta:
+        short = meta.get("route_short_name")
+        if short is not None and str(short).strip():
+            return str(short).strip()
+    return route_id
+
+
+def _route_sort_key(label: str) -> tuple[int, int, str]:
+    if label.isdigit():
+        return (0, int(label), label)
+    return (1, 0, label)
+
+
+def format_service_level_report(
+    result: ServiceLevelResult,
+    route_metadata: Mapping[str, Mapping[str, object]] | None = None,
+) -> str:
+    """Format a human-readable Service Level summary report."""
+    meta = route_metadata if route_metadata is not None else {}
+    lines: list[str] = ["Service Levels:"]
+
+    for lvl in result.resolved_levels:
+        if lvl.kind == "headway":
+            origin = "discovered" if lvl.name == result.auto_level_name else "configured"
+            hw = float(lvl.max_headway)
+            lines.append(f"  {lvl.name}: <= {hw:g} min ({origin})")
+        elif lvl.kind == "all-day":
+            gap = float(lvl.max_gap)
+            lines.append(f"  {lvl.name}: max midday gap <= {gap:g} min")
+
+    by_level: dict[str, list[str]] = {lvl.name: [] for lvl in result.resolved_levels}
+    for route_id, lvl_name in result.route_levels.items():
+        by_level.setdefault(lvl_name, []).append(_route_display_name(route_id, meta))
+
+    lines.append("")
+    lines.append("Routes by overall Service Level:")
+    for lvl in result.resolved_levels:
+        names = sorted(by_level.get(lvl.name, ()), key=_route_sort_key)
+        joined = ", ".join(names) if names else "(none)"
+        lines.append(f"  {lvl.name} ({len(names)}): {joined}")
+
+    multi_level_rows: list[tuple[tuple[int, int, str], str]] = []
+    for route_id, lengths in result.route_level_lengths_m.items():
+        if len(lengths) <= 1:
+            continue
+        label = _route_display_name(route_id, meta)
+        overall = result.route_levels[route_id]
+        ordered = sorted(
+            lengths.items(),
+            key=lambda item: result.level_rank.get(item[0], len(result.level_rank)),
+        )
+        parts = ", ".join(
+            f"{name} {metres * _KM_PER_METRE:.1f} km" for name, metres in ordered
+        )
+        multi_level_rows.append(
+            (_route_sort_key(label), f"  Route {label} ({overall}): {parts}")
+        )
+
+    if multi_level_rows:
+        multi_level_rows.sort(key=lambda item: item[0])
+        lines.append("")
+        lines.append("Routes changing Service Level along their length:")
+        lines.extend(text for _, text in multi_level_rows)
+
+    return "\n".join(lines)

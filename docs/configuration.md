@@ -34,6 +34,8 @@ Legacy keys are rejected with descriptive `ConfigError` messages:
 | [`[output]`](#output) | PMTiles archive, single-band GeoJSON, `max_tile_zoom`, packager, and overlay spec options |
 | [`[cache]`](#cache) | Local cache directories for content-addressed **Road Topology** pickles and GTFS downloads |
 | [`[route_groups.<name>]`](#route_groupsname) | Named, composable **Route Groups** shared by bands, rules, stations, and shields |
+| [`[classification]`](#classification) | Schedule-based **Service Level** classification thresholds, discovery candidates, and weekday windows |
+| [`[[service_levels]]`](#service_levels) | Ranked **Service Level** definitions (headway levels plus `all-day`, `peak-only`, and `infrequent`) |
 | [`[topology]`](#topology) | **Road Topology** simplification and map-matching parameters (px at **Reference Zoom** or `_m` overrides) |
 | [`[graph]`](#graph) | Manual **Interline** pairs between routes |
 | [`[stations]`](#stations) | **Station Catalog** selection, shape overrides, stop-name regexes, and **Station Thinning** |
@@ -135,6 +137,57 @@ routes = ["7", "200-299"]
 [route_groups.rapid]
 any_of = ["ion", "rapid_buses"]
 ```
+
+---
+
+## `[classification]`
+
+Controls schedule-based **Service Level** classification (`jarret/classify.py`) on the finest **Road Topology**.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | `bool` | `true` | Enable **Service Level** classification and reporting. When `false`, supplying `[[service_levels]]` or `bands[].style.level_widths` emits one `UserWarning` and those settings are ignored. |
+| `show_late_night` | `bool` | `false` | Reserved for late-night filtering in later rendering stages. |
+| `show_weekend_only` | `bool` | `false` | Reserved for weekend-only filtering in later rendering stages. |
+| `headway_allowance` | `float` | `0.10` | Fractional tolerance above a level's `max_headway` allowed for each window's median internal gap (`>= 0`). |
+| `max_gap_factor` | `float` | `2.25` | Maximum allowed gap (including window start/end waits) as a multiple of `max_headway` (`> 0`). |
+| `discovery_headways` | `list[float]` | `[10, 15, 20, 30, 60]` | Strictly ascending positive candidate headways (minutes) tested for an `"auto"` headway level. |
+| `discovery_share` | `float` | `0.10` | Share of all-day-or-better routes that must meet the `"auto"` threshold (`0 < x <= 1`). |
+| `level_change_share` | `float` | `0.10` | Maximum per-direction symmetric trip-set difference across adjacent **Corridors** that stay in the same stretch (`0 <= x <= 1`). A direction with no more than this share of the busiest direction's trips on a **Corridor** is also ignored there, so a few variant trips don't set its level. |
+| `min_stretch_m` | `float` | `300.0` | Minimum stretch piece length in ground metres before absorption by its longest neighbour (`>= 0`). |
+
+### `[classification.windows]`
+
+Defines the three ordered, non-overlapping half-open (`[start, end)`) weekday windows in `"HH:MM-HH:MM"` format (optional `:SS`). Unknown window names are rejected.
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `am_peak` | `"07:00-09:00"` | Morning peak window (`am_peak.end <= midday.start`). |
+| `midday` | `"09:00-15:00"` | Midday window used by both headway levels and `all-day` (`midday.end <= pm_peak.start`). |
+| `pm_peak` | `"15:00-18:30"` | Afternoon peak window; daytime span for `infrequent` vs `peak-only` is `[am_peak.start, pm_peak.end)`. |
+
+---
+
+## `[[service_levels]]`
+
+Optional ordered list defining **Service Levels** from highest to lowest. Built-in time-of-day levels (`all-day`, `peak-only`, `infrequent`) are always present and can be overridden in place; listing any headway level replaces the default `frequent` level.
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | Required unique non-empty level name. |
+| `max_headway` | `float \| "auto"` | Headway levels only (minutes, or `"auto"` for at most one level). Default `"auto"` for `frequent`; required for custom headway names. Numeric values must be strictly ascending. |
+| `max_gap` | `float` | `all-day` only: maximum allowed midday gap (including window start/end waits) in minutes. Default `180.0`. |
+| `width` | `float` | Positive nominal stroke width (px). Default `6.0` for `frequent`; required for custom headway names. |
+| `color` | `str` | 6-digit hex color (leading `#` optional). Default `"c8102e"` for headway levels. |
+| `dash` | `list[float]` | Dash pattern (`>= 2` positive floats), or `[]` for solid. |
+| `fade` | `float` | Fade factor in `[0.0, 1.0]`. |
+
+Built-in defaults:
+
+- `frequent`: `max_headway = "auto"`, `width = 6.0`, `color = "c8102e"`, solid, `fade = 0.0`
+- `all-day`: `max_gap = 180.0`, `width = 3.5`, `color = "00857c"`, solid, `fade = 0.0`
+- `peak-only`: `width = 2.5`, `color = "7a5195"`, `dash = [2.6, 1.4]`, `fade = 0.0`
+- `infrequent`: `width = 1.5`, `color = "6b7280"`, solid, `fade = 0.4`
 
 ---
 
@@ -263,7 +316,7 @@ Defines contiguous half-open **Zoom Bands** `[min_zoom, max_zoom)` in 512 px Map
 
 Each `[[bands]]` entry accepts partial overrides inheriting unset keys from the top-level config:
 
-- `[bands.style]`: `thickness`, `spacing`, `min_radius`, `max_angle`, and `[bands.style.station_marker]` (`stroke_color`, `stroke_width`, `stroke_opacity`, `fill_color`, `fill_opacity`).
+- `[bands.style]`: `thickness`, `spacing`, `min_radius`, `max_angle`, `level_widths` (`{level_name: positive_float}`, validated against resolved **Service Levels** when `classification.enabled = true`), and `[bands.style.station_marker]` (`stroke_color`, `stroke_width`, `stroke_opacity`, `fill_color`, `fill_opacity`).
 - `[bands.stations]`: `routes`, `extra`, `circular`, `along_route`, `min_spacing`, `priority`, `route_weights`. Specifying `routes` or `extra` marks a manual station override bypassing outward nesting for that band.
 - `[bands.topology]`: `thickness`/`thickness_m`, `min_inner_perimeter`/`min_inner_perimeter_m`, `turn_threshold`, `scope`/`scope_m`, `merge_gap`/`merge_gap_m`, `increment`/`increment_m`.
 

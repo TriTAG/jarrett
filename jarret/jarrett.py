@@ -15,6 +15,7 @@ from pathlib import Path
 import network_topology as nt
 from shapely.geometry import LineString, Point
 
+from .classify import classify_service_levels, format_service_level_report
 from .config import (
     DEFAULT_CONFIG_FILENAME,
     ConfigError,
@@ -520,6 +521,17 @@ def main(
         recompute_bands=args.recompute_bands,
     )
     utm = utm_projector_for_lon((bounds[0] + bounds[2]) / 2.0, latitude)
+    service_level_result = None
+    if cfg.classification.enabled:
+        service_level_result = classify_service_levels(
+            schedule,
+            fine_bt.graph,
+            fine_bt.paths,
+            utm,
+            cfg.classification,
+            cfg.service_levels,
+        )
+        print(format_service_level_report(service_level_result, route_meta))
     if args.debug_dir:
         _write_debug_topology(
             args.debug_dir,
@@ -644,6 +656,21 @@ def main(
             manual_station_override=manual_override,
             route_weights=resolved_band.stations.route_weights,
             map_routes=map_routes,
+            corridor_service_levels=(
+                service_level_result.corridor_levels
+                if service_level_result is not None and band_bt.provenance is None
+                else None
+            ),
+            route_service_levels=(
+                service_level_result.route_levels
+                if service_level_result is not None
+                else None
+            ),
+            service_level_rank=(
+                service_level_result.level_rank
+                if service_level_result is not None
+                else None
+            ),
         )
         M.record_fine_orders(prior_fine_orders)
         if cascade_direction != "coarse_to_fine":

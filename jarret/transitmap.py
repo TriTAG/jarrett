@@ -113,8 +113,14 @@ class SimpleMap():
                  prev_band_survivors: Collection[str] | None = None,
                  manual_station_override: bool = False,
                  route_weights: Mapping[str, float] | None = None,
-                 map_routes: Collection[str] | None = None):
+                 map_routes: Collection[str] | None = None,
+                 corridor_service_levels: Mapping[tuple[CanonicalEdge, str], str] | None = None,
+                 route_service_levels: Mapping[str, str] | None = None,
+                 service_level_rank: Mapping[str, int] | None = None):
         self.graph = transitGraph.clone_graph()
+        self.corridor_service_levels = corridor_service_levels
+        self.route_service_levels = route_service_levels
+        self.service_level_rank = service_level_rank
         self.schedule = transitGraph.schedule
         if style is None:
             style = StyleConfig(
@@ -313,6 +319,9 @@ class SimpleMap():
             label_style=self.style.station_label,
             label_mode=self.label_mode,
             band_name=self.band_name,
+            corridor_service_levels=self.corridor_service_levels,
+            route_service_levels=self.route_service_levels,
+            service_level_rank=self.service_level_rank,
         )
         scene.band_name = self.band_name
         scene.reference_zoom = self.reference_zoom

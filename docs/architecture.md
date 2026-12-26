@@ -61,7 +61,9 @@ flowchart TD
    - `fine_<hash>.pickle`: `(G_fine, paths_fine)` keyed by `TOPOLOGY_CACHE_VERSION`, `network_topology.__version__`, canonicalized UTM coordinates of cleaned and raw shapes for the full config's route union, roundabouts, finest-band resolved topology metres, and sorted union route IDs. Shared across full PMTiles builds and `--band` single-band exports.
    - `band_<name>_<hash>.pickle`: `(G_b, paths_b, provenance_b)` keyed by cache version, `network_topology.__version__`, `fine_<hash>`, band `b`'s resolved topology metres/degrees, band `pixel_size`, and sorted band route IDs.
 
-### 4. Zoom Band Cascade & TransitGraph Construction (`jarrett.py`, `graph.py`, `stations.py`)
+### 4. Service Level Classification, Zoom Band Cascade & TransitGraph Construction (`classify.py`, `jarrett.py`, `graph.py`, `stations.py`)
+
+When `classification.enabled` is `true`, `classify_service_levels()` runs once on `fine_bt` (`G_fine`, `paths_fine`) right after multi-scale **Road Topology** construction: expanding `frequencies.txt`, monotonically projecting stops onto each shape's edges via DP, interpolating edge-midpoint passing times, ignoring stray direction groups, pairing anti-parallel single-direction **Corridors** within 1 km, evaluating headway/`all-day`/`peak-only`/`infrequent` thresholds (including `"auto"` discovery), grouping stretches (`level_change_share`), applying 10%-length drift, absorbing short pieces (`min_stretch_m`), printing the summary report, and attaching `service_level` (finest band where `provenance is None`) and `route_service_level`. Pre-merge `agency` is always attached from `route_metadata` when available.
 
 Bands are processed in **fine-to-coarse** cascade order by default (`--band <name>` still runs ancestor bands so ordering and **Station Thinning** match the archive; an internal `coarse_to_fine` flag reverses only ordering over the same provenance):
 
@@ -117,6 +119,7 @@ Bands are processed in **fine-to-coarse** cascade order by default (`--band <nam
 | `jarret/jarrett.py` | CLI entrypoint (`jarrett`), runtime config resolution, multi-band cascade orchestration, PMTiles/overlay/GeoJSON output |
 | `jarret/config.py` | Frozen dataclasses for the multi-zoom TOML schema, `Dimension`, band resolution, strict validation (`ConfigError`), migration errors |
 | `jarret/route_groups.py` | Named **Route Group** validation, topological single-selector (`routes`, `route_types`, `agencies`, `any_of`, `all_of`, `none_of`) evaluation, and band nesting warnings |
+| `jarret/classify.py` | Schedule-based **Service Level** classifier (`classify_service_levels()`), `frequencies.txt` expansion, monotonic DP stop projection, couplet pairing, stretch/drift/absorption passes, `"auto"` discovery, and report formatter |
 | `jarret/gtfs.py` | Remote GTFS download/cache, `gtfs-kit` multi-feed loading with pre-merge agency resolution, metadata, stop ordering, and parent-station helpers |
 | `jarret/multiscale.py` | Hybrid `G_fine -> G_b` builder, bidirectional signed `ProvenanceMap`, and content-addressed `TopologyCache` |
 | `jarret/topology.py` | `removeReplayedSections()`, `pruneShapeEndDefects()`, `normalize_topology()`, `EdgeLineage` tracking, and px-scaled vs. metre-fixed cleanup passes |
@@ -164,7 +167,7 @@ All properties are MVT-safe scalars (arrays are encoded as pipe-delimited string
 
 | `source-layer` | Geometry | Buffer | Key Properties |
 | --- | --- | --- | --- |
-| `routes` | `LineString` | `32` | `kind` (`"stroke" \| "junction"`), `band`, `route`, `stroke`, `stroke-width`, `stroke-opacity`, `junction` (bool), `angles`, optional `interline` |
+| `routes` | `LineString` | `32` | `kind` (`"stroke" \| "junction"`), `band`, `route`, `stroke`, `stroke-width`, `stroke-opacity`, `junction` (bool), `angles`, optional `interline`, `service_level`, `route_service_level`, `agency` |
 | `stations` | `Polygon` | `32` | `kind` (`"station"`), `band`, `name`, `routes_pipe` (`"\|7\|301\|"`), `routes_json`, `station_routes_json`, `stop_ids_json`, `stroke`, `stroke-width`, `stroke-opacity`, `fill`, `fill-opacity` |
 | `shields` | `LineString` | `64` | `kind` (`"shield"`), `band`, `route`, `label`, `color`, `text_color`, `stroke-width`, `sort_key` |
 | `labels` | `Point` | `127` | `kind` (`"station"`), `band`, `name`, `raw_name`, `is_hub` (bool), `anchor_class` (`"ew" \| "ns" \| "ne" \| "nw" \| "circle"`), `clearance_px`, `sort_key`, `routes_pipe`, `routes_json` |

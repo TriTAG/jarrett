@@ -29,6 +29,7 @@ from .junctions import (
 from .labels import StationLabel, build_station_labels
 from .shields import RouteShield, build_route_shields
 from .stations import StationCatalog, StationRecord
+from .topology import CanonicalEdge, canonical_edge
 from .util import cubic_bezier_points as _cubic_bezier_points
 from .util import (
     fullEdge,
@@ -313,6 +314,9 @@ class RouteStroke:
     stroke_color: str
     stroke_width: float
     stroke_opacity: float = 1
+    service_level: str | None = None
+    route_service_level: str | None = None
+    agency: str | None = None
 
 
 @dataclass
@@ -326,6 +330,9 @@ class JunctionCurve:
     stroke_opacity: float = 1
     angles: str = ""
     interline: tuple[str, str] | None = None
+    service_level: str | None = None
+    route_service_level: str | None = None
+    agency: str | None = None
 
 
 @dataclass
@@ -382,6 +389,12 @@ class MapScene:
                 "stroke-opacity": stroke.stroke_opacity,
                 "route": stroke.route,
             }
+            if stroke.service_level is not None:
+                props["service_level"] = stroke.service_level
+            if stroke.route_service_level is not None:
+                props["route_service_level"] = stroke.route_service_level
+            if stroke.agency is not None:
+                props["agency"] = stroke.agency
             features.append(
                 {
                     "type": "Feature",
@@ -403,6 +416,12 @@ class MapScene:
             }
             if curve.interline is not None:
                 props["interline"] = f"{curve.interline[0]}<->{curve.interline[1]}"
+            if curve.service_level is not None:
+                props["service_level"] = curve.service_level
+            if curve.route_service_level is not None:
+                props["route_service_level"] = curve.route_service_level
+            if curve.agency is not None:
+                props["agency"] = curve.agency
             features.append(
                 {
                     "type": "Feature",
@@ -716,12 +735,24 @@ def _shift_interline_handoff_to_station(
     sp_idx, sp_end, _, sp_ls = split_info
     far_color = config.route_hex_color(r_far)
     far_thick = _handoff_route_stroke_width(line_items, r_far, handoff_pt, match_tol, config)
+    handoff_geom = Point(handoff_pt)
+    far_ref = min(
+        (item for item in line_items if item.route == r_far),
+        key=lambda item: float(item.geometry.distance(handoff_geom)),
+        default=None,
+    )
+    far_service_level = far_ref.service_level if far_ref is not None else None
+    far_route_service_level = far_ref.route_service_level if far_ref is not None else None
+    far_agency = far_ref.agency if far_ref is not None else None
 
     for idx in chain:
         item = line_items[idx]
         item.route = r_far
         item.stroke_color = far_color
         item.stroke_width = far_thick
+        item.service_level = far_service_level
+        item.route_service_level = far_route_service_level
+        item.agency = far_agency
     if r_line is not None and sp_ls.intersects(r_line):
         inter = sp_ls.intersection(r_line)
         if inter.geom_type == "Point":
@@ -750,6 +781,9 @@ def _shift_interline_handoff_to_station(
             geometry=far_geom,
             stroke_color=far_color,
             stroke_width=far_thick,
+            service_level=far_service_level,
+            route_service_level=far_route_service_level,
+            agency=far_agency,
         )
         line_items.append(far_item)
     elif (sp_end == 0 and s_split >= sp_ls.length - 1e-3) or (
@@ -759,6 +793,9 @@ def _shift_interline_handoff_to_station(
         sp_item.route = r_far
         sp_item.stroke_color = far_color
         sp_item.stroke_width = far_thick
+        sp_item.service_level = far_service_level
+        sp_item.route_service_level = far_route_service_level
+        sp_item.agency = far_agency
     return True
 
 
@@ -1737,13 +1774,18 @@ def _clip_station_dangling_overshoots(
                             if len(other_routes) != 1 or handoff_stub is None:
                                 continue
                             r_other = next(iter(other_routes))
-                            other_thick = next(
+                            other_item = next(
                                 (
-                                    line_items[other_idx].stroke_width
+                                    line_items[other_idx]
                                     for r2, other_idx in other_hits
                                     if r2 == r_other
                                 ),
-                                config.whole_route_line_thickness(r_other),
+                                None,
+                            )
+                            other_thick = (
+                                other_item.stroke_width
+                                if other_item is not None
+                                else config.whole_route_line_thickness(r_other)
                             )
                             stub_pts = [
                                 np.array(c, dtype=float) for c in handoff_stub.coords
@@ -1756,6 +1798,21 @@ def _clip_station_dangling_overshoots(
                                     stroke_color=config.route_hex_color(r_other),
                                     stroke_width=other_thick,
                                     stroke_opacity=1,
+                                    service_level=(
+                                        other_item.service_level
+                                        if other_item is not None
+                                        else None
+                                    ),
+                                    route_service_level=(
+                                        other_item.route_service_level
+                                        if other_item is not None
+                                        else None
+                                    ),
+                                    agency=(
+                                        other_item.agency
+                                        if other_item is not None
+                                        else None
+                                    ),
                                 )
                             )
                             by_route.setdefault(r_other, []).append(
@@ -1935,6 +1992,52 @@ def _hub_extent_line(info) -> LineString:
     return info["ls"]
 
 
+def _route_agency(
+    route: str,
+    route_metadata: Mapping[str, Mapping[str, object]] | None,
+) -> str | None:
+    if not route_metadata:
+        return None
+    meta = route_metadata.get(route)
+    if not meta:
+        return None
+    raw = meta.get("agency")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    return text if text else None
+
+
+def _lookup_corridor_service_level(
+    corridor_service_levels: Mapping[tuple[CanonicalEdge, str], str] | None,
+    route_service_levels: Mapping[str, str] | None,
+    ce: CanonicalEdge,
+    route: str,
+) -> str | None:
+    if corridor_service_levels is None:
+        return None
+    level = corridor_service_levels.get((ce, route))
+    if level is not None:
+        return level
+    return route_service_levels.get(route) if route_service_levels is not None else None
+
+
+def _worse_service_level(
+    lvl_a: str | None,
+    lvl_b: str | None,
+    service_level_rank: Mapping[str, int] | None,
+) -> str | None:
+    if lvl_a is None:
+        return lvl_b
+    if lvl_b is None or lvl_a == lvl_b:
+        return lvl_a
+    if service_level_rank is None:
+        return lvl_a
+    rank_a = service_level_rank.get(lvl_a, -1)
+    rank_b = service_level_rank.get(lvl_b, -1)
+    return lvl_a if rank_a >= rank_b else lvl_b
+
+
 def build_scene(
     graph,
     config: LayoutConfig,
@@ -1949,6 +2052,9 @@ def build_scene(
     label_style: StationLabelStyle | None = None,
     label_mode: str = "all",
     band_name: str | None = None,
+    corridor_service_levels: Mapping[tuple[CanonicalEdge, str], str] | None = None,
+    route_service_levels: Mapping[str, str] | None = None,
+    service_level_rank: Mapping[str, int] | None = None,
 ) -> MapScene:
     """Build a planar (UTM) MapScene from a laid-out graph: strokes, junctions, and stations."""
     strokes: list[RouteStroke] = []
@@ -1963,6 +2069,8 @@ def build_scene(
         if graph.edges[edge]["junction"]:
             continue
         A, B = fullEdge(edge[0])
+        ek = A[1]
+        ce = canonical_edge(ek[0], ek[1], ek[2])
         current_edge = graph.edges[edge]
         node_points[A] = {}
         node_points[B] = {}
@@ -1987,6 +2095,15 @@ def build_scene(
                     stroke_color=config.route_hex_color(route),
                     stroke_width=config.corridor_route_line_thickness(fullEdge(A), route),
                     stroke_opacity=1,
+                    service_level=_lookup_corridor_service_level(
+                        corridor_service_levels, route_service_levels, ce, route
+                    ),
+                    route_service_level=(
+                        route_service_levels.get(route)
+                        if route_service_levels is not None
+                        else None
+                    ),
+                    agency=_route_agency(route, route_metadata),
                 )
             )
             item_edges[id(strokes[-1])] = {fullEdge(A)}
@@ -2011,7 +2128,17 @@ def build_scene(
         thickB = config.corridor_route_line_thickness(fullEdge(info["B"]), rB)
         interline = (rA, rB) if info["is_interline"] else None
         joined_edges = {fullEdge(info["A"]), fullEdge(info["B"])}
+        ek_a = info["A"][1]
+        ek_b = info["B"][1]
+        ce_a = canonical_edge(ek_a[0], ek_a[1], ek_a[2])
+        ce_b = canonical_edge(ek_b[0], ek_b[1], ek_b[2])
         if not info["is_interline"] or rA == rB:
+            lvl_a = _lookup_corridor_service_level(
+                corridor_service_levels, route_service_levels, ce_a, rA
+            )
+            lvl_b = _lookup_corridor_service_level(
+                corridor_service_levels, route_service_levels, ce_b, rA
+            )
             junctions.append(
                 JunctionCurve(
                     route=rA,
@@ -2021,14 +2148,21 @@ def build_scene(
                     stroke_opacity=1,
                     angles=filler,
                     interline=interline,
+                    service_level=_worse_service_level(lvl_a, lvl_b, service_level_rank),
+                    route_service_level=(
+                        route_service_levels.get(rA)
+                        if route_service_levels is not None
+                        else None
+                    ),
+                    agency=_route_agency(rA, route_metadata),
                 )
             )
             item_edges[id(junctions[-1])] = joined_edges
         else:
             ptsA, ptsB = split_polyline_midpoint(valid_pts)
-            for half_pts, col, thick, route in (
-                (ptsA, colorA, thickA, rA),
-                (ptsB, colorB, thickB, rB),
+            for half_pts, col, thick, route, ce_half in (
+                (ptsA, colorA, thickA, rA, ce_a),
+                (ptsB, colorB, thickB, rB, ce_b),
             ):
                 if len(half_pts) < 2:
                     continue
@@ -2041,6 +2175,15 @@ def build_scene(
                         stroke_opacity=1,
                         angles=filler,
                         interline=interline,
+                        service_level=_lookup_corridor_service_level(
+                            corridor_service_levels, route_service_levels, ce_half, route
+                        ),
+                        route_service_level=(
+                            route_service_levels.get(route)
+                            if route_service_levels is not None
+                            else None
+                        ),
+                        agency=_route_agency(route, route_metadata),
                     )
                 )
                 item_edges[id(junctions[-1])] = joined_edges

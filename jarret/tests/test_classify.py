@@ -1,0 +1,893 @@
+"""Unit tests for schedule-based Service Level classification."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from types import SimpleNamespace
+
+import networkx as nx
+import pandas as pd
+import pytest
+from shapely.geometry import LineString
+
+from jarret.classify import classify_service_levels, format_service_level_report
+from jarret.config import (
+    DEFAULT_SERVICE_LEVELS,
+    ClassificationConfig,
+    ClassificationWindowsConfig,
+    ServiceLevelConfig,
+    TimeWindow,
+)
+from jarret.topology import canonical_edge
+
+
+class _IdentityUTM:
+    """Planar 1:1 projector treating ``(lon, lat)`` directly as metres ``(x, y)``."""
+
+    def __call__(self, x, y, inverse: bool = False):
+        return x, y
+
+
+def _fmt_time(seconds: float) -> str:
+    total = int(round(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def _edge_graph(
+    nodes: dict[int, tuple[float, float]],
+    edges: list[tuple[int, int, int] | tuple[int, int, int, LineString]],
+) -> nx.MultiDiGraph:
+    g = nx.MultiDiGraph()
+    for nid, (x, y) in nodes.items():
+        g.add_node(nid, x=float(x), y=float(y))
+    for entry in edges:
+        if len(entry) == 3:
+            u, v, k = entry
+            geom_uv = LineString([nodes[u], nodes[v]])
+        else:
+            u, v, k, geom_uv = entry
+        g.add_edge(u, v, key=k, geom=geom_uv, length=geom_uv.length)
+        rev = LineString(list(reversed(geom_uv.coords)))
+        g.add_edge(v, u, key=k, geom=rev, length=rev.length)
+    return g
+
+
+@dataclass
+class _TripSpec:
+    trip_id: str
+    route_id: str
+    shape_id: str
+    stop_ids: list[str]
+    times_s: list[float]
+    direction_id: int | str | None = None
+
+
+def _make_schedule(
+    stops: dict[str, tuple[float, float]],
+    trip_specs: list[_TripSpec],
+    *,
+    frequencies: list[dict[str, object]] | None = None,
+    include_direction_id: bool = True,
+):
+    stops_df = pd.DataFrame(
+        [
+            {"stop_id": sid, "stop_name": sid, "stop_lat": y, "stop_lon": x}
+            for sid, (x, y) in stops.items()
+        ]
+    )
+    trip_rows = []
+    st_rows = []
+    for spec in trip_specs:
+        row: dict[str, object] = {
+            "trip_id": spec.trip_id,
+            "route_id": spec.route_id,
+            "shape_id": spec.shape_id,
+        }
+        if include_direction_id:
+            row["direction_id"] = spec.direction_id
+        trip_rows.append(row)
+        for seq, (sid, t_s) in enumerate(zip(spec.stop_ids, spec.times_s)):
+            t_str = _fmt_time(t_s)
+            st_rows.append(
+                {
+                    "trip_id": spec.trip_id,
+                    "stop_id": sid,
+                    "stop_sequence": seq,
+                    "arrival_time": t_str,
+                    "departure_time": t_str,
+                }
+            )
+    trips_df = pd.DataFrame(trip_rows)
+    stop_times_df = pd.DataFrame(st_rows)
+    freq_df = pd.DataFrame(frequencies) if frequencies is not None else None
+    return SimpleNamespace(
+        stops=stops_df,
+        trips=trips_df,
+        stop_times=stop_times_df,
+        frequencies=freq_df,
+    )
+
+
+def _even_times(start_s: float, end_s: float, step_s: float) -> list[float]:
+    times: list[float] = []
+    t = start_s
+    while t < end_s - 1e-6:
+        times.append(t)
+        t += step_s
+    return times
+
+
+def _fixed_frequent_levels(max_headway_min: float = 15.0) -> tuple[ServiceLevelConfig, ...]:
+    return (
+        ServiceLevelConfig(
+            name="frequent",
+            kind="headway",
+            max_headway=max_headway_min,
+            width=6.0,
+            color="c8102e",
+        ),
+        *DEFAULT_SERVICE_LEVELS[1:],
+    )
+
+
+def _single_corridor_trips(
+    route_id: str,
+    fwd_times: list[float],
+    rev_times: list[float] | None = None,
+    *,
+    shape_fwd: str = "sf",
+    shape_rev: str = "sr",
+    stops_fwd: list[str] | None = None,
+    stops_rev: list[str] | None = None,
+    travel_s: float = 60.0,
+) -> list[_TripSpec]:
+    sf_stops = stops_fwd or ["s0", "s1"]
+    sr_stops = stops_rev or ["s1", "s0"]
+    specs: list[_TripSpec] = []
+    for idx, t in enumerate(fwd_times):
+        # Passing time at edge midpoint is t; offset stops symmetrically by travel_s / 2.
+        half = travel_s / 2.0
+        specs.append(
+            _TripSpec(
+                trip_id=f"{route_id}_f_{idx}",
+                route_id=route_id,
+                shape_id=shape_fwd,
+                stop_ids=sf_stops,
+                times_s=[t - half, t + half],
+                direction_id=0,
+            )
+        )
+    if rev_times is not None:
+        for idx, t in enumerate(rev_times):
+            half = travel_s / 2.0
+            specs.append(
+                _TripSpec(
+                    trip_id=f"{route_id}_r_{idx}",
+                    route_id=route_id,
+                    shape_id=shape_rev,
+                    stop_ids=sr_stops,
+                    times_s=[t - half, t + half],
+                    direction_id=1,
+                )
+            )
+    return specs
+
+
+def _single_corridor_setup():
+    nodes = {0: (0.0, 0.0), 1: (1000.0, 0.0)}
+    g = _edge_graph(nodes, [(0, 1, 0)])
+    paths = {"sf": [(0, 1, 0)], "sr": [(1, 0, 0)]}
+    stops = {"s0": (0.0, 0.0), "s1": (1000.0, 0.0)}
+    return g, paths, stops
+
+
+def test_every_window_required_independently():
+    g, paths, stops = _single_corridor_setup()
+    am = _even_times(7 * 3600, 9 * 3600, 900)
+    mid = _even_times(9 * 3600, 15 * 3600, 900)
+    pm = _even_times(15 * 3600, 18.5 * 3600, 900)
+    sparse_am = [7 * 3600 + 600, 8 * 3600 + 1800]
+    sparse_mid = [10 * 3600, 12 * 3600, 14 * 3600]
+    sparse_pm = [15 * 3600 + 600, 18 * 3600]
+
+    trips = (
+        _single_corridor_trips("all_ok", am + mid + pm, am + mid + pm)
+        + _single_corridor_trips("am_fail", sparse_am + mid + pm, am + mid + pm)
+        + _single_corridor_trips("mid_fail", am + sparse_mid + pm, am + mid + pm)
+        + _single_corridor_trips("pm_fail", am + mid + sparse_pm, am + mid + pm)
+    )
+    sched = _make_schedule(stops, trips)
+    res = classify_service_levels(
+        sched, g, paths, _IdentityUTM(), ClassificationConfig(), _fixed_frequent_levels(15.0)
+    )
+    assert res.route_levels == {
+        "all_ok": "frequent",
+        "am_fail": "all-day",
+        "mid_fail": "all-day",
+        "pm_fail": "all-day",
+    }
+
+
+def test_window_edges_and_waits_vs_median():
+    g, paths, stops = _single_corridor_setup()
+    # AM window [07:00, 09:00):
+    # Keep internal gaps tightly at 15m except a 33m start wait (2.2x 15m <= 2.25x).
+    am_start_wait_ok = [7 * 3600 + 33 * 60 + k * 900 for k in range(5)]  # last = 08:33 -> end wait 27m
+    # A 35m start wait (> 2.25 * 15 = 33.75m) fails max gap even though median is 15m.
+    am_start_wait_fail = [7 * 3600 + 35 * 60 + k * 900 for k in range(5)]
+    # Exact boundary: 09:00 trip is excluded from AM, so only 1 trip [07:00] remains in AM -> fails.
+    am_one_trip_plus_boundary = [7 * 3600, 9 * 3600]
+
+    # Exact 07:00 included in AM with 15m gaps -> passes!
+    am_exact_start = _even_times(7 * 3600, 9 * 3600, 900)
+    mid_ok = _even_times(9 * 3600, 15 * 3600, 900)
+    pm_ok = _even_times(15 * 3600, 18.5 * 3600, 900)
+
+    trips = (
+        _single_corridor_trips("exact_start", am_exact_start + mid_ok + pm_ok)
+        + _single_corridor_trips("wait_ok", am_start_wait_ok + mid_ok + pm_ok)
+        + _single_corridor_trips("wait_fail", am_start_wait_fail + mid_ok + pm_ok)
+        + _single_corridor_trips("boundary_fail", am_one_trip_plus_boundary + mid_ok + pm_ok)
+    )
+    sched = _make_schedule(stops, trips)
+    res = classify_service_levels(
+        sched, g, paths, _IdentityUTM(), ClassificationConfig(), _fixed_frequent_levels(15.0)
+    )
+    assert res.route_levels["exact_start"] == "frequent"
+    assert res.route_levels["wait_ok"] == "frequent"
+    assert res.route_levels["wait_fail"] == "all-day"
+    assert res.route_levels["boundary_fail"] == "all-day"
+
+
+def test_zero_or_one_trip_fails_headway_and_all_day():
+    g, paths, stops = _single_corridor_setup()
+    # 1 midday trip fails both frequent and all-day -> peak-only.
+    # 0 midday trips with AM+PM trips -> peak-only.
+    # 0 daytime trips -> infrequent.
+    trips = (
+        _single_corridor_trips("one_mid", [8 * 3600, 12 * 3600, 16 * 3600])
+        + _single_corridor_trips("zero_mid", [7.5 * 3600, 8 * 3600, 16 * 3600, 17 * 3600])
+        + _single_corridor_trips("night_only", [0.5 * 3600, 23.0 * 3600])
+        + _single_corridor_trips("at_pm_end", [18.5 * 3600])  # exact end excluded from daytime
+    )
+    sched = _make_schedule(stops, trips)
+    res = classify_service_levels(
+        sched, g, paths, _IdentityUTM(), ClassificationConfig(), _fixed_frequent_levels(15.0)
+    )
+    assert res.route_levels == {
+        "one_mid": "peak-only",
+        "zero_mid": "peak-only",
+        "night_only": "infrequent",
+        "at_pm_end": "infrequent",
+    }
+
+
+def test_headway_allowance_and_max_gap_factor():
+    g, paths, stops = _single_corridor_setup()
+    # 15m headway, 10% allowance -> 16.5m median passes, 17m fails.
+    am_16m = _even_times(7 * 3600, 9 * 3600, 16 * 60)
+    mid_16m = _even_times(9 * 3600, 15 * 3600, 16 * 60)
+    pm_16m = _even_times(15 * 3600, 18.5 * 3600, 16 * 60)
+    am_17m = _even_times(7 * 3600, 9 * 3600, 17 * 60)
+    mid_17m = _even_times(9 * 3600, 15 * 3600, 17 * 60)
+    pm_17m = _even_times(15 * 3600, 18.5 * 3600, 17 * 60)
+    # Internal max gap: 15m * 2.25 = 33.75m (33m ok, 34m fails).
+    mid_gap_ok = [9 * 3600 + k * 900 for k in range(10)] + [
+        9 * 3600 + 9 * 900 + 33 * 60 + k * 900 for k in range(14)
+    ]
+    mid_gap_fail = [9 * 3600 + k * 900 for k in range(10)] + [
+        9 * 3600 + 9 * 900 + 34 * 60 + k * 900 for k in range(14)
+    ]
+    am_15m = _even_times(7 * 3600, 9 * 3600, 900)
+    pm_15m = _even_times(15 * 3600, 18.5 * 3600, 900)
+
+    trips = (
+        _single_corridor_trips("allow_pass", am_16m + mid_16m + pm_16m)
+        + _single_corridor_trips("allow_fail", am_17m + mid_17m + pm_17m)
+        + _single_corridor_trips("gap_pass", am_15m + mid_gap_ok + pm_15m)
+        + _single_corridor_trips("gap_fail", am_15m + mid_gap_fail + pm_15m)
+    )
+    sched = _make_schedule(stops, trips)
+    res = classify_service_levels(
+        sched, g, paths, _IdentityUTM(), ClassificationConfig(), _fixed_frequent_levels(15.0)
+    )
+    assert res.route_levels == {
+        "allow_pass": "frequent",
+        "allow_fail": "all-day",
+        "gap_pass": "frequent",
+        "gap_fail": "all-day",
+    }
+
+
+def test_worse_direction_one_way_loop_and_commuter_with_stray_night_trip():
+    g, paths, stops = _single_corridor_setup()
+    freq = _even_times(7 * 3600, 18.5 * 3600, 900)
+    all_day_only = _even_times(9 * 3600, 15 * 3600, 3600)
+    trips = (
+        # One dir frequent, other dir all-day -> all-day
+        _single_corridor_trips("worse_dir", freq, all_day_only)
+        # One-way route uses only its one direction -> frequent
+        + _single_corridor_trips("one_way", freq)
+        # Directional peak commuter with stray night trip in opposite direction -> peak-only
+        + _single_corridor_trips("commuter", [8 * 3600], [23 * 3600])
+    )
+    sched = _make_schedule(stops, trips)
+    res = classify_service_levels(
+        sched, g, paths, _IdentityUTM(), ClassificationConfig(), _fixed_frequent_levels(15.0)
+    )
+    assert res.route_levels == {
+        "worse_dir": "all-day",
+        "one_way": "frequent",
+        "commuter": "peak-only",
+    }
+
+
+def test_doubling_back_with_and_without_direction_id_and_first_pass_dedup():
+    nodes = {0: (0.0, 0.0), 1: (1000.0, 0.0), 2: (2000.0, 0.0)}
+    g = _edge_graph(nodes, [(0, 1, 0), (1, 2, 0)])
+    # Trip travels 0->1->2->1->0 (doubles back over edges (0,1,0) and (1,2,0)).
+    paths = {"double": [(0, 1, 0), (1, 2, 0), (2, 1, 0), (1, 0, 0)]}
+    stops = {"s0": (0.0, 0.0), "s1": (1000.0, 0.0), "s2": (2000.0, 0.0)}
+
+    # With frequent outbound (0->1) and sparse return (1->0):
+    # Wait: single trip passing both dirs counts once in EACH direction!
+    # So hourly trips every 15 min gives frequent in both directions.
+    base_times = _even_times(7 * 3600, 18.5 * 3600, 900)
+    # Also test a trip passing (0,1,0) twice in the SAME direction (loop):
+    # 0->1->0->1 should count only ONCE per trip at its first pass!
+    nodes_loop = {0: (0.0, 0.0), 1: (1000.0, 0.0)}
+    g_loop = _edge_graph(nodes_loop, [(0, 1, 0), (0, 1, 1)])
+    # Replays edge (0,1,0) in same direction twice during one trip (0->1[k=0] -> 1->0[k=1] -> 0->1[k=0])
+    paths_loop = {"replay": [(0, 1, 0), (1, 0, 1), (0, 1, 0)]}
+    stops_loop = {"a": (0.0, 0.0), "b": (1000.0, 0.0)}
+    # Only 1 trip in AM window at 08:00; if counted twice it would falsely satisfy len >= 2!
+    trip_replay = [
+        _TripSpec(
+            trip_id="r_only",
+            route_id="loop_dedup",
+            shape_id="replay",
+            stop_ids=["a", "b", "a", "b"],
+            times_s=[7 * 3600 + 1800, 8 * 3600, 8 * 3600 + 100, 8 * 3600 + 600],
+            direction_id=0,
+        )
+    ]
+    res_loop = classify_service_levels(
+        _make_schedule(stops_loop, trip_replay),
+        g_loop,
+        paths_loop,
+        _IdentityUTM(),
+        ClassificationConfig(),
+        _fixed_frequent_levels(15.0),
+    )
+    assert res_loop.route_levels["loop_dedup"] == "peak-only"
+
+    # Doubling back WITHOUT direction_id: trip creates (None, +1) and (None, -1) groups.
+    double_trips = [
+        _TripSpec(
+            trip_id=f"d_{i}",
+            route_id="dbl",
+            shape_id="double",
+            stop_ids=["s0", "s1", "s2", "s1", "s0"],
+            times_s=[t, t + 120, t + 240, t + 360, t + 480],
+            direction_id=None,
+        )
+        for i, t in enumerate(base_times)
+    ]
+    res_no_dir = classify_service_levels(
+        _make_schedule(stops, double_trips, include_direction_id=False),
+        g,
+        paths,
+        _IdentityUTM(),
+        ClassificationConfig(),
+        _fixed_frequent_levels(15.0),
+    )
+    assert res_no_dir.route_levels["dbl"] == "frequent"
+
+    # Doubling back WITH direction_id=0.
+    double_trips_dir = [
+        _TripSpec(
+            trip_id=f"dd_{i}",
+            route_id="dbl_dir",
+            shape_id="double",
+            stop_ids=["s0", "s1", "s2", "s1", "s0"],
+            times_s=[t, t + 120, t + 240, t + 360, t + 480],
+            direction_id=0,
+        )
+        for i, t in enumerate(base_times)
+    ]
+    res_with_dir = classify_service_levels(
+        _make_schedule(stops, double_trips_dir, include_direction_id=True),
+        g,
+        paths,
+        _IdentityUTM(),
+        ClassificationConfig(),
+        _fixed_frequent_levels(15.0),
+    )
+    assert res_with_dir.route_levels["dbl_dir"] == "frequent"
+
+
+def test_split_street_pairing_rules():
+    # Pair: e0 (0->1 at y=0) and e1 (3->2 at y=200), anti-parallel within 1 km -> PAIRED.
+    # Perpendicular: e2 (4->5 vertical) -> NOT paired.
+    # Same direction parallel: e3 (6->7 at y=200) -> NOT paired.
+    # Too far: e4 (9->8 at y=1200) -> NOT paired.
+    nodes = {
+        0: (0.0, 0.0),
+        1: (1000.0, 0.0),
+        2: (0.0, 200.0),
+        3: (1000.0, 200.0),
+        4: (2000.0, 0.0),
+        5: (2000.0, 1000.0),
+        6: (0.0, 400.0),
+        7: (1000.0, 400.0),
+        8: (0.0, 1200.0),
+        9: (1000.0, 1200.0),
+    }
+    g = _edge_graph(nodes, [(0, 1, 0), (2, 3, 0), (4, 5, 0), (6, 7, 0), (8, 9, 0)])
+    paths = {
+        "p0": [(0, 1, 0)],
+        "p1": [(3, 2, 0)],
+        "p2": [(4, 5, 0)],
+        "p3": [(6, 7, 0)],
+        "p4": [(9, 8, 0)],
+    }
+    stops = {f"n{nid}": xy for nid, xy in nodes.items()}
+    freq = _even_times(7 * 3600, 18.5 * 3600, 900)
+    all_day = _even_times(9 * 3600, 15 * 3600, 3600)
+
+    def _leg(route_id, trip_prefix, shape_id, stop_ids, times, direction_id):
+        return [
+            _TripSpec(
+                trip_id=f"{trip_prefix}_{i}",
+                route_id=route_id,
+                shape_id=shape_id,
+                stop_ids=stop_ids,
+                times_s=[t - 30, t + 30],
+                direction_id=direction_id,
+            )
+            for i, t in enumerate(times)
+        ]
+
+    trips = (
+        # Paired anti-parallel within 1 km: worse (all-day) applies to BOTH e0 and e1.
+        _leg("paired", "pa", "p0", ["n0", "n1"], freq, 0)
+        + _leg("paired", "pb", "p1", ["n3", "n2"], all_day, 1)
+        # Perpendicular leg: e0 stays frequent even though e2 is all-day.
+        + _leg("perp", "xa", "p0", ["n0", "n1"], freq, 0)
+        + _leg("perp", "xb", "p2", ["n4", "n5"], all_day, 1)
+        # Same-direction parallel: NOT paired, e0 stays frequent.
+        + _leg("same_dir", "sa", "p0", ["n0", "n1"], freq, 0)
+        + _leg("same_dir", "sb", "p3", ["n6", "n7"], all_day, 1)
+        # Too far (> 1 km): NOT paired, e0 stays frequent.
+        + _leg("too_far", "fa", "p0", ["n0", "n1"], freq, 0)
+        + _leg("too_far", "fb", "p4", ["n9", "n8"], all_day, 1)
+    )
+    res = classify_service_levels(
+        _make_schedule(stops, trips),
+        g,
+        paths,
+        _IdentityUTM(),
+        ClassificationConfig(),
+        _fixed_frequent_levels(15.0),
+    )
+    e0 = canonical_edge(0, 1, 0)
+    e1 = canonical_edge(2, 3, 0)
+    assert res.corridor_levels[(e0, "paired")] == "all-day"
+    assert res.corridor_levels[(e1, "paired")] == "all-day"
+    assert res.corridor_levels[(e0, "perp")] == "frequent"
+    assert res.corridor_levels[(e0, "same_dir")] == "frequent"
+    assert res.corridor_levels[(e0, "too_far")] == "frequent"
+
+
+def test_trip_change_stretch_and_drift_rules():
+    # Three 1000m edges: 0-1-2-3.
+    nodes = {0: (0.0, 0.0), 1: (1000.0, 0.0), 2: (2000.0, 0.0), 3: (3000.0, 0.0)}
+    g = _edge_graph(nodes, [(0, 1, 0), (1, 2, 0), (2, 3, 0)])
+    # Long path covers all 3 edges; short path covers edges 0-1 only.
+    paths = {
+        "full": [(0, 1, 0), (1, 2, 0), (2, 3, 0)],
+        "short": [(0, 1, 0)],
+    }
+    stops = {f"s{i}": xy for i, xy in nodes.items()}
+    freq_times = _even_times(7 * 3600, 18.5 * 3600, 900)  # 46 trips
+    # Case A: 50% of trips drop off after edge 0 -> > 10% change -> separate stretches:
+    # edge 0 is frequent, edges 1 & 2 are all-day.
+    trips_split: list[_TripSpec] = []
+    for i, t in enumerate(freq_times):
+        if i % 2 == 0:
+            trips_split.append(
+                _TripSpec(f"sp_f_{i}", "split_r", "full", ["s0", "s1", "s2", "s3"], [t, t + 60, t + 120, t + 180], 0)
+            )
+        else:
+            trips_split.append(
+                _TripSpec(f"sp_s_{i}", "split_r", "short", ["s0", "s1"], [t, t + 60], 0)
+            )
+
+    # Case B: <= 10% trip change across edges (only 1 short-turn out of 46 trips = 2.2%)
+    # and drift: 1 edge out of 3 (33% >= 10%) meets frequent -> whole stretch upgrades to frequent!
+    # Also test drift < 10%: 950m all-day + 50m frequent (5% < 10%) -> stays all-day.
+    nodes_drift = {0: (0.0, 0.0), 1: (50.0, 0.0), 2: (1000.0, 0.0)}
+    g_drift = _edge_graph(nodes_drift, [(0, 1, 0), (1, 2, 0)])
+    paths_drift = {"full": [(0, 1, 0), (1, 2, 0)], "stub": [(0, 1, 0)]}
+    stops_drift = {f"s{i}": xy for i, xy in nodes_drift.items()}
+    all_day_times = _even_times(7 * 3600, 18.5 * 3600, 1800)  # 23 trips (every 30m -> all-day)
+    # Add 2 stub trips in AM/mid/PM so total change across edge 0/1 stays? Better: use
+    # 950m all-day (100 trips? No, just 10% of length threshold with level_change_share=0.5).
+    trips_drift = [
+        _TripSpec(f"df_{i}", "drift_low", "full", ["s0", "s1", "s2"], [t, t + 10, t + 100], 0)
+        for i, t in enumerate(all_day_times)
+    ] + [
+        _TripSpec(f"ds_{i}", "drift_low", "stub", ["s0", "s1"], [t + 900, t + 910], 0)
+        for i, t in enumerate(all_day_times)
+    ]
+
+    res_split = classify_service_levels(
+        _make_schedule(stops, trips_split),
+        g,
+        paths,
+        _IdentityUTM(),
+        ClassificationConfig(),
+        _fixed_frequent_levels(15.0),
+    )
+    assert res_split.corridor_levels[(canonical_edge(0, 1, 0), "split_r")] == "frequent"
+    assert res_split.corridor_levels[(canonical_edge(1, 2, 0), "split_r")] == "all-day"
+    assert res_split.corridor_levels[(canonical_edge(2, 3, 0), "split_r")] == "all-day"
+
+    # With level_change_share = 1.0, both edges are forced into one stretch.
+    # Edge 0 (50m) is frequent (5% of 1000m < 10%), so whole stretch stays all-day!
+    res_drift_low = classify_service_levels(
+        _make_schedule(stops_drift, trips_drift),
+        g_drift,
+        paths_drift,
+        _IdentityUTM(),
+        ClassificationConfig(level_change_share=1.0),
+        _fixed_frequent_levels(15.0),
+    )
+    assert res_drift_low.route_levels["drift_low"] == "all-day"
+
+    # Same setup on 100m + 900m (10% >= 10%) upgrades whole stretch to frequent!
+    nodes_drift_ok = {0: (0.0, 0.0), 1: (100.0, 0.0), 2: (1000.0, 0.0)}
+    g_drift_ok = _edge_graph(nodes_drift_ok, [(0, 1, 0), (1, 2, 0)])
+    stops_drift_ok = {f"s{i}": xy for i, xy in nodes_drift_ok.items()}
+    res_drift_ok = classify_service_levels(
+        _make_schedule(stops_drift_ok, trips_drift),
+        g_drift_ok,
+        paths_drift,
+        _IdentityUTM(),
+        ClassificationConfig(level_change_share=1.0),
+        _fixed_frequent_levels(15.0),
+    )
+    assert res_drift_ok.route_levels["drift_low"] == "frequent"
+
+
+def test_short_piece_absorption_tie_break_and_overall_level():
+    # Build 0-1 (200m, frequent) -- 1-2 (500m, all-day) -- 2-3 (500m, peak-only)
+    # Use level_change_share=0.0 so each edge is its own stretch before absorption.
+    # Edge 0-1 (200m < 300m) is absorbed by its neighbour 1-2 (all-day) ->
+    # overall route level becomes all-day (computed AFTER absorption)!
+    nodes = {0: (0.0, 0.0), 1: (200.0, 0.0), 2: (700.0, 0.0), 3: (1200.0, 0.0)}
+    g = _edge_graph(nodes, [(0, 1, 0), (1, 2, 0), (2, 3, 0)])
+    paths = {
+        "p0": [(0, 1, 0)],
+        "p01": [(0, 1, 0), (1, 2, 0)],
+        "p_all": [(0, 1, 0), (1, 2, 0), (2, 3, 0)],
+    }
+    stops = {f"s{i}": xy for i, xy in nodes.items()}
+    freq_times = _even_times(7 * 3600, 18.5 * 3600, 900)
+    # Give p0 extra trips so e0 is frequent, p01 has 30m trips (all-day), p_all has AM/PM only (peak-only).
+    trips = (
+        [
+            _TripSpec(f"f_{i}", "abs", "p0", ["s0", "s1"], [t, t + 20], 0)
+            for i, t in enumerate(freq_times)
+        ]
+        + [
+            _TripSpec(f"a_{i}", "abs", "p01", ["s0", "s1", "s2"], [t, t + 20, t + 70], 0)
+            for i, t in enumerate(_even_times(7 * 3600, 18.5 * 3600, 1800))
+        ]
+        + [
+            _TripSpec(f"p_{i}", "abs", "p_all", ["s0", "s1", "s2", "s3"], [t, t + 20, t + 70, t + 120], 0)
+            for i, t in enumerate([7.5 * 3600, 8.0 * 3600, 16.0 * 3600, 17.0 * 3600])
+        ]
+    )
+    res = classify_service_levels(
+        _make_schedule(stops, trips),
+        g,
+        paths,
+        _IdentityUTM(),
+        ClassificationConfig(level_change_share=0.0, min_stretch_m=300.0),
+        _fixed_frequent_levels(15.0),
+    )
+    # Short 200m frequent stub is absorbed into 500m all-day neighbour -> overall level is all-day!
+    assert res.corridor_levels[(canonical_edge(0, 1, 0), "abs")] == "all-day"
+    assert res.corridor_levels[(canonical_edge(1, 2, 0), "abs")] == "all-day"
+    assert res.corridor_levels[(canonical_edge(2, 3, 0), "abs")] == "peak-only"
+    assert res.route_levels["abs"] == "all-day"
+
+    # Tie-break: equal-length neighbours (500m frequent vs 500m all-day) around a 200m peak-only middle.
+    nodes_t = {0: (0.0, 0.0), 1: (500.0, 0.0), 2: (700.0, 0.0), 3: (1200.0, 0.0)}
+    g_t = _edge_graph(nodes_t, [(0, 1, 0), (1, 2, 0), (2, 3, 0)])
+    stops_t = {f"s{i}": xy for i, xy in nodes_t.items()}
+    paths_t = {
+        "left": [(0, 1, 0)],
+        "mid": [(1, 2, 0)],
+        "right": [(2, 3, 0)],
+    }
+    trips_t = (
+        [
+            _TripSpec(f"l_{i}", "tie", "left", ["s0", "s1"], [t, t + 20], 0)
+            for i, t in enumerate(freq_times)
+        ]
+        + [
+            _TripSpec(f"m_{i}", "tie", "mid", ["s1", "s2"], [t, t + 20], 0)
+            for i, t in enumerate([7.5 * 3600, 16.5 * 3600])
+        ]
+        + [
+            _TripSpec(f"r_{i}", "tie", "right", ["s2", "s3"], [t, t + 20], 0)
+            for i, t in enumerate(_even_times(7 * 3600, 18.5 * 3600, 1800))
+        ]
+    )
+    res_t = classify_service_levels(
+        _make_schedule(stops_t, trips_t),
+        g_t,
+        paths_t,
+        _IdentityUTM(),
+        ClassificationConfig(level_change_share=0.0, min_stretch_m=300.0),
+        _fixed_frequent_levels(15.0),
+    )
+    # Tie between 500m frequent and 500m all-day breaks to higher level (frequent)!
+    assert res_t.corridor_levels[(canonical_edge(1, 2, 0), "tie")] == "frequent"
+
+
+def test_frequencies_txt_expansion_multiple_windows():
+    g, paths, stops = _single_corridor_setup()
+    # One template trip expanded across three separate frequency windows.
+    template = [_TripSpec("tmpl_1", "freq_r", "sf", ["s0", "s1"], [0.0, 60.0], direction_id=0)]
+    freq_rows = [
+        {"trip_id": "tmpl_1", "start_time": "07:00:00", "end_time": "09:00:00", "headway_secs": 600},
+        {"trip_id": "tmpl_1", "start_time": "09:00:00", "end_time": "15:00:00", "headway_secs": 900},
+        {"trip_id": "tmpl_1", "start_time": "15:00:00", "end_time": "18:30:00", "headway_secs": 600},
+    ]
+    sched = _make_schedule(stops, template, frequencies=freq_rows)
+    res = classify_service_levels(
+        sched, g, paths, _IdentityUTM(), ClassificationConfig(), _fixed_frequent_levels(15.0)
+    )
+    assert res.route_levels["freq_r"] == "frequent"
+
+
+def test_moving_windows_shifts_daytime_span():
+    g, paths, stops = _single_corridor_setup()
+    # Trip at 20:00 is infrequent under default [07:00, 18:30), peak-only under extended PM window.
+    trips = _single_corridor_trips("eve", [20 * 3600])
+    sched = _make_schedule(stops, trips)
+    default_res = classify_service_levels(
+        sched, g, paths, _IdentityUTM(), ClassificationConfig(), _fixed_frequent_levels(15.0)
+    )
+    assert default_res.route_levels["eve"] == "infrequent"
+
+    extended_cfg = ClassificationConfig(
+        windows=ClassificationWindowsConfig(
+            am_peak=TimeWindow(7 * 3600, 9 * 3600),
+            midday=TimeWindow(9 * 3600, 15 * 3600),
+            pm_peak=TimeWindow(15 * 3600, 22 * 3600),
+        )
+    )
+    ext_res = classify_service_levels(
+        sched, g, paths, _IdentityUTM(), extended_cfg, _fixed_frequent_levels(15.0)
+    )
+    assert ext_res.route_levels["eve"] == "peak-only"
+
+
+def test_custom_headway_auto_discovery_and_report_format():
+    g, paths, stops = _single_corridor_setup()
+    t10 = _even_times(7 * 3600, 18.5 * 3600, 600)
+    t20 = _even_times(7 * 3600, 18.5 * 3600, 1200)
+    t60 = _even_times(9 * 3600, 15 * 3600, 3600)
+    trips = (
+        _single_corridor_trips("r10", t10)
+        + _single_corridor_trips("r20", t20)
+        + _single_corridor_trips("r60", t60)
+    )
+    sched = _make_schedule(stops, trips)
+    custom_levels = (
+        ServiceLevelConfig(name="very-frequent", kind="headway", max_headway=10.0, width=8.0, color="c8102e"),
+        ServiceLevelConfig(name="frequent", kind="headway", max_headway="auto", width=6.0, color="e11d48"),
+        *DEFAULT_SERVICE_LEVELS[1:],
+    )
+    # Candidate headways strictly > 10 are (15, 20, 30, 60).
+    # At 15 min: 1/3 (r10) meets auto_rank -> >= 10%, so discovers 15!
+    res = classify_service_levels(
+        sched, g, paths, _IdentityUTM(), ClassificationConfig(), custom_levels
+    )
+    assert res.auto_level_name == "frequent"
+    assert res.discovered_headway == 15.0
+    assert res.route_levels == {"r10": "very-frequent", "r20": "all-day", "r60": "all-day"}
+
+    report = format_service_level_report(
+        res,
+        route_metadata={
+            "r10": {"route_short_name": "10"},
+            "r20": {"route_short_name": "20"},
+            "r60": {"route_short_name": "60"},
+        },
+    )
+    assert "very-frequent: <= 10 min (configured)" in report
+    assert "frequent: <= 15 min (discovered)" in report
+    assert "very-frequent (1): 10" in report
+    assert "all-day (2): 20, 60" in report
+
+    # Fallback warning when NO candidate reaches discovery_share
+    only_all_day = _make_schedule(stops, _single_corridor_trips("slow", t60))
+    with pytest.warns(UserWarning, match="falling back"):
+        fallback_res = classify_service_levels(
+            only_all_day,
+            g,
+            paths,
+            _IdentityUTM(),
+            ClassificationConfig(discovery_headways=(10.0, 15.0, 20.0)),
+            DEFAULT_SERVICE_LEVELS,
+        )
+    assert fallback_res.discovered_headway == 20.0
+
+
+def test_report_lists_routes_changing_level_along_length():
+    nodes = {0: (0.0, 0.0), 1: (1000.0, 0.0), 2: (3000.0, 0.0)}
+    g = _edge_graph(nodes, [(0, 1, 0), (1, 2, 0)])
+    paths = {"full": [(0, 1, 0), (1, 2, 0)], "short": [(0, 1, 0)]}
+    stops = {f"s{i}": xy for i, xy in nodes.items()}
+    freq_times = _even_times(7 * 3600, 18.5 * 3600, 900)
+    trips = [
+        _TripSpec(f"f_{i}", "r51", "full", ["s0", "s1", "s2"], [t, t + 60, t + 180], 0)
+        if i % 2 == 0
+        else _TripSpec(f"s_{i}", "r51", "short", ["s0", "s1"], [t, t + 60], 0)
+        for i, t in enumerate(freq_times)
+    ]
+    res = classify_service_levels(
+        _make_schedule(stops, trips),
+        g,
+        paths,
+        _IdentityUTM(),
+        ClassificationConfig(),
+        _fixed_frequent_levels(15.0),
+    )
+    report = format_service_level_report(res, {"r51": {"route_short_name": "51"}})
+    assert "Route 51 (frequent): frequent 1.0 km, all-day 2.0 km" in report
+
+
+def test_trip_change_ten_percent_boundary_and_late_night_25h():
+    nodes = {0: (0.0, 0.0), 1: (1000.0, 0.0), 2: (2000.0, 0.0)}
+    g = _edge_graph(nodes, [(0, 1, 0), (1, 2, 0)])
+    paths = {"full": [(0, 1, 0), (1, 2, 0)], "short": [(0, 1, 0)]}
+    stops = {f"s{i}": xy for i, xy in nodes.items()}
+
+    # 10 total trips on edge 0: 9 continue to edge 1, 1 terminates (1/10 = 10% <= 10%).
+    # Make edge 0 frequent and edge 1 all-day by putting all 10 trips evenly except 1 extra short trip
+    # at exact boundary: use 10 trips over a compressed custom window so 10% = 1 trip!
+    compact_cfg = ClassificationConfig(
+        windows=ClassificationWindowsConfig(
+            am_peak=TimeWindow(7 * 3600, 7 * 3600 + 3600),
+            midday=TimeWindow(8 * 3600, 9 * 3600),
+            pm_peak=TimeWindow(9 * 3600, 10 * 3600),
+        ),
+        level_change_share=0.10,
+    )
+    # Put 1 short trip in midday (1/11 = 9.1% <= 10%) vs 2 short trips (2/12 = 16.7% > 10%).
+    am_ok = [7 * 3600 + 600, 7 * 3600 + 1500, 7 * 3600 + 2400, 7 * 3600 + 3300]
+    pm_ok = [9 * 3600 + 600, 9 * 3600 + 1500, 9 * 3600 + 2400, 9 * 3600 + 3300]
+    mid_sparse = [8 * 3600 + 900, 8 * 3600 + 2700]
+    sched = _make_schedule(
+        stops,
+        [
+            # Late-night-only route past 24:00:00
+            _TripSpec("ln_1", "late_night", "short", ["s0", "s1"], [24 * 3600 + 1800, 24 * 3600 + 1860], 0),
+            _TripSpec("ln_2", "late_night", "short", ["s0", "s1"], [25 * 3600 + 900, 25 * 3600 + 960], 0),
+        ]
+        + [
+            _TripSpec(f"f15_{i}", "mid_split_10", "full", ["s0", "s1", "s2"], [t, t + 60, t + 120], 0)
+            for i, t in enumerate(am_ok + mid_sparse + pm_ok)
+        ]
+        + [
+            # 1 short trip in midday (1/11 = 9.1% <= 10%) upgrades edge 0 raw level to frequent!
+            _TripSpec("s15_0", "mid_split_10", "short", ["s0", "s1"], [8 * 3600 + 1800, 8 * 3600 + 1860], 0)
+        ]
+        + [
+            _TripSpec(f"f15b_{i}", "mid_split_over", "full", ["s0", "s1", "s2"], [t, t + 60, t + 120], 0)
+            for i, t in enumerate(am_ok + mid_sparse + pm_ok)
+        ]
+        + [
+            # 2 short trips (2/12 = 16.7% > 10%) keep edge 0 and edge 1 separate!
+            _TripSpec("s15b_0", "mid_split_over", "short", ["s0", "s1"], [8 * 3600 + 1800, 8 * 3600 + 1860], 0),
+            _TripSpec("s15b_1", "mid_split_over", "short", ["s0", "s1"], [8 * 3600 + 1830, 8 * 3600 + 1890], 0),
+        ],
+    )
+    res = classify_service_levels(
+        sched, g, paths, _IdentityUTM(), compact_cfg, _fixed_frequent_levels(15.0)
+    )
+    e0 = canonical_edge(0, 1, 0)
+    e1 = canonical_edge(1, 2, 0)
+    assert res.route_levels["late_night"] == "infrequent"
+    # <= 10% change merges both edges into one stretch, so drift upgrades BOTH to frequent!
+    assert res.corridor_levels[(e0, "mid_split_10")] == "frequent"
+    assert res.corridor_levels[(e1, "mid_split_10")] == "frequent"
+    # > 10% change keeps edges separate, so edge 1 remains all-day!
+    assert res.corridor_levels[(e0, "mid_split_over")] == "frequent"
+    assert res.corridor_levels[(e1, "mid_split_over")] == "all-day"
+
+
+def test_short_pieces_absorbed_shortest_first():
+    # Chain: 0-1 (500m, frequent) -- 1-2 (200m, peak-only) -- 2-3 (100m, all-day) -- 3-4 (500m, peak-only)
+    # Shortest short piece is 2-3 (100m, all-day). Its neighbours are 1-2 (200m, peak-only)
+    # and 3-4 (500m, peak-only), so 2-3 becomes peak-only and merges with 1-2 and 3-4 into 800m peak-only!
+    # Therefore 1-2 is NO longer short and stays peak-only (instead of being absorbed into 500m frequent!).
+    nodes = {
+        0: (0.0, 0.0),
+        1: (500.0, 0.0),
+        2: (700.0, 0.0),
+        3: (800.0, 0.0),
+        4: (1300.0, 0.0),
+    }
+    g = _edge_graph(nodes, [(0, 1, 0), (1, 2, 0), (2, 3, 0), (3, 4, 0)])
+    paths = {
+        "e0": [(0, 1, 0)],
+        "e1": [(1, 2, 0)],
+        "e2": [(2, 3, 0)],
+        "e3": [(3, 4, 0)],
+    }
+    stops = {f"s{i}": xy for i, xy in nodes.items()}
+    freq_times = _even_times(7 * 3600, 18.5 * 3600, 900)
+    all_day_times = _even_times(7 * 3600, 18.5 * 3600, 1800)
+    peak_times = [7.5 * 3600, 16.5 * 3600]
+    trips = (
+        [_TripSpec(f"a_{i}", "ord", "e0", ["s0", "s1"], [t, t + 20], 0) for i, t in enumerate(freq_times)]
+        + [_TripSpec(f"b_{i}", "ord", "e1", ["s1", "s2"], [t, t + 20], 0) for i, t in enumerate(peak_times)]
+        + [_TripSpec(f"c_{i}", "ord", "e2", ["s2", "s3"], [t, t + 20], 0) for i, t in enumerate(all_day_times)]
+        + [_TripSpec(f"d_{i}", "ord", "e3", ["s3", "s4"], [t, t + 20], 0) for i, t in enumerate(peak_times)]
+    )
+    res = classify_service_levels(
+        _make_schedule(stops, trips),
+        g,
+        paths,
+        _IdentityUTM(),
+        ClassificationConfig(level_change_share=0.0, min_stretch_m=300.0),
+        _fixed_frequent_levels(15.0),
+    )
+    assert res.corridor_levels[(canonical_edge(0, 1, 0), "ord")] == "frequent"
+    assert res.corridor_levels[(canonical_edge(1, 2, 0), "ord")] == "peak-only"
+    assert res.corridor_levels[(canonical_edge(2, 3, 0), "ord")] == "peak-only"
+    assert res.corridor_levels[(canonical_edge(3, 4, 0), "ord")] == "peak-only"
+
+
+@pytest.mark.parametrize(("stray_count", "main_level"), [(1, "all-day"), (7, "peak-only")])
+def test_stray_trips_do_not_count_as_a_direction(stray_count, main_level):
+    # Direction 0 runs on e0, direction 1 on the parallel street e1, except for a few
+    # variant trips that use e0 the other way. e0 carries 64 direction-0 trips, so 1
+    # stray is under level_change_share (10%) and 7 are over it.
+    nodes = {0: (0.0, 0.0), 1: (1000.0, 0.0), 2: (0.0, 200.0), 3: (1000.0, 200.0)}
+    g = _edge_graph(nodes, [(0, 1, 0), (2, 3, 0)])
+    paths = {"east": [(0, 1, 0)], "west": [(3, 2, 0)], "stray": [(1, 0, 0)]}
+    stops = {f"n{nid}": xy for nid, xy in nodes.items()}
+    frequent = _even_times(7 * 3600, 18.5 * 3600, 650)
+    hourly = _even_times(9 * 3600, 15 * 3600, 3600)
+
+    def _leg(prefix, shape_id, stop_ids, times, direction_id):
+        return [
+            _TripSpec(f"{prefix}_{i}", "r", shape_id, stop_ids, [t - 30, t + 30], direction_id)
+            for i, t in enumerate(times)
+        ]
+
+    trips = (
+        _leg("e", "east", ["n0", "n1"], frequent, 0)
+        + _leg("w", "west", ["n3", "n2"], hourly, 1)
+        + _leg("s", "stray", ["n1", "n0"], [hourly[0]] + [16 * 3600 + 60 * i for i in range(stray_count - 1)], 1)
+    )
+    res = classify_service_levels(
+        _make_schedule(stops, trips),
+        g,
+        paths,
+        _IdentityUTM(),
+        ClassificationConfig(),
+        _fixed_frequent_levels(15.0),
+    )
+    # With the stray ignored, e0 is paired with e1 and takes its All-day level.
+    assert res.corridor_levels[(canonical_edge(0, 1, 0), "r")] == main_level
