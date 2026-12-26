@@ -241,7 +241,7 @@ Defines contiguous half-open **Zoom Bands** `[min_zoom, max_zoom)` in 512 px Map
 | --- | --- | --- | --- |
 | `min_zoom` | `int` | required | Inclusive lower zoom bound (`< max_zoom`). |
 | `max_zoom` | `int` | required | Exclusive upper zoom bound (must equal next band's `min_zoom`). |
-| `reference_zoom` | `float` | required | Nominal 512 px **Reference Zoom** (`min_zoom <= reference_zoom <= max_zoom`). |
+| `reference_zoom` | `float` | required | Nominal 512 px **Reference Zoom** (`min_zoom <= reference_zoom <= max_zoom`). **Route Strokes** and **Station Marker** outlines double in width with each zoom level across the full band in every band except the most zoomed-in one (keeping real-world size above and below `reference_zoom`); in the most zoomed-in band, width doubles up to `reference_zoom` and holds at `stroke-width` above it. |
 | `name` | `str` | `z<min>-<max>` | Unique non-empty band name. |
 | `routes` | `list[str]` | `["all"]` | **Route Group** names drawn in this band. |
 | `labels` | `str` | `"all"` | Station label visibility: `"all"`, `"priority"` (hubs only), or `"none"`. |
