@@ -737,3 +737,262 @@ def test_band_topology_from_parsing_and_validation():
     for data, pattern in bad_cases:
         with pytest.raises(ConfigError, match=pattern):
             parse_config(data)
+
+
+def test_classification_defaults_and_windows_validation():
+    cfg = parse_config({})
+    cls = cfg.classification
+    assert cls.enabled is True
+    assert cls.show_late_night is False
+    assert cls.show_weekend_only is False
+    assert cls.headway_allowance == 0.10
+    assert cls.max_gap_factor == 2.25
+    assert cls.discovery_headways == (10.0, 15.0, 20.0, 30.0, 60.0)
+    assert cls.discovery_share == 0.10
+    assert cls.level_change_share == 0.10
+    assert cls.min_stretch_m == 300.0
+    assert cls.windows.am_peak.start_s == 7 * 3600
+    assert cls.windows.am_peak.end_s == 9 * 3600
+    assert cls.windows.midday.start_s == 9 * 3600
+    assert cls.windows.midday.end_s == 15 * 3600
+    assert cls.windows.pm_peak.start_s == 15 * 3600
+    assert cls.windows.pm_peak.end_s == 18 * 3600 + 30 * 60
+
+    custom = parse_config(
+        {
+            "classification": {
+                "show_late_night": True,
+                "show_weekend_only": True,
+                "headway_allowance": 0.0,
+                "max_gap_factor": 2.5,
+                "discovery_headways": [5, 10, 15],
+                "discovery_share": 0.25,
+                "level_change_share": 0.0,
+                "min_stretch_m": 0.0,
+                "windows": {
+                    "am_peak": "06:30-08:30:30",
+                    "midday": "08:30:30-15:00",
+                    "pm_peak": "15:30-19:00",
+                },
+            }
+        }
+    )
+    assert custom.classification.windows.am_peak.end_s == 8 * 3600 + 30 * 60 + 30
+    assert custom.classification.windows.pm_peak.start_s == 15 * 3600 + 30 * 60
+
+    # Reversed window
+    with pytest.raises(ConfigError, match="start < end"):
+        parse_config({"classification": {"windows": {"am_peak": "09:00-07:00"}}})
+    # Overlapping / out-of-order windows
+    with pytest.raises(ConfigError, match="non-overlapping"):
+        parse_config(
+            {
+                "classification": {
+                    "windows": {"am_peak": "07:00-09:30", "midday": "09:00-15:00"}
+                }
+            }
+        )
+    with pytest.raises(ConfigError, match="non-overlapping"):
+        parse_config(
+            {
+                "classification": {
+                    "windows": {"midday": "09:00-16:00", "pm_peak": "15:00-18:30"}
+                }
+            }
+        )
+    # Unknown window key
+    with pytest.raises(ConfigError, match="Unknown key"):
+        parse_config({"classification": {"windows": {"evening": "18:30-22:00"}}})
+    # Invalid discovery_headways ordering / bounds
+    with pytest.raises(ConfigError, match="strictly ascending"):
+        parse_config({"classification": {"discovery_headways": [15, 15, 30]}})
+    with pytest.raises(ConfigError, match="non-empty"):
+        parse_config({"classification": {"discovery_headways": []}})
+    with pytest.raises(ConfigError, match="discovery_share"):
+        parse_config({"classification": {"discovery_share": 0.0}})
+    with pytest.raises(ConfigError, match="level_change_share"):
+        parse_config({"classification": {"level_change_share": 1.1}})
+    with pytest.raises(ConfigError, match="minutes and seconds"):
+        parse_config({"classification": {"windows": {"am_peak": "07:60-09:00"}}})
+
+
+def test_service_levels_defaults_overrides_and_validation():
+    cfg = parse_config({})
+    assert [lvl.name for lvl in cfg.service_levels] == [
+        "frequent",
+        "all-day",
+        "peak-only",
+        "infrequent",
+    ]
+    assert cfg.service_levels[0].kind == "headway"
+    assert cfg.service_levels[0].max_headway == "auto"
+    assert cfg.service_levels[0].width == 6.0
+    assert cfg.service_levels[0].color == "c8102e"
+    assert cfg.service_levels[0].dash is None
+    assert cfg.service_levels[0].fade == 0.0
+    assert cfg.service_levels[1].max_gap == 180.0
+    assert cfg.service_levels[2].dash == (2.6, 1.4)
+    assert cfg.service_levels[3].fade == 0.4
+
+    # Overriding built-ins does NOT drop default 'frequent'
+    override_builtin = parse_config(
+        {
+            "service_levels": [
+                {"name": "all-day", "max_gap": 120, "color": "#0055aa"},
+                {"name": "peak-only", "dash": []},
+                {"name": "infrequent", "fade": 0.6},
+            ]
+        }
+    )
+    assert [lvl.name for lvl in override_builtin.service_levels] == [
+        "frequent",
+        "all-day",
+        "peak-only",
+        "infrequent",
+    ]
+    assert override_builtin.service_levels[1].max_gap == 120.0
+    assert override_builtin.service_levels[1].color == "0055aa"
+    assert override_builtin.service_levels[2].dash is None
+    assert override_builtin.service_levels[3].fade == 0.6
+
+    # Custom headway levels replace default 'frequent' and default to c8102e / solid
+    custom_hw = parse_config(
+        {
+            "service_levels": [
+                {"name": "rapid", "max_headway": 10, "width": 8.0},
+                {"name": "regular", "max_headway": "auto", "width": 5.0},
+                {"name": "baseline", "max_headway": 30, "width": 4.0},
+            ]
+        }
+    )
+    assert [lvl.name for lvl in custom_hw.service_levels] == [
+        "rapid",
+        "regular",
+        "baseline",
+        "all-day",
+        "peak-only",
+        "infrequent",
+    ]
+    assert custom_hw.service_levels[0].color == "c8102e"
+    assert custom_hw.service_levels[0].dash is None
+    assert custom_hw.service_levels[1].max_headway == "auto"
+
+    # Missing max_headway or width on non-'frequent' headway level
+    with pytest.raises(ConfigError, match="missing required key 'max_headway'"):
+        parse_config({"service_levels": [{"name": "rapid", "width": 8.0}]})
+    with pytest.raises(ConfigError, match="missing required key 'width'"):
+        parse_config({"service_levels": [{"name": "rapid", "max_headway": 10}]})
+    # Built-in 'frequent' defaults omitted max_headway and width
+    freq_only = parse_config({"service_levels": [{"name": "frequent", "color": "112233"}]})
+    assert freq_only.service_levels[0].max_headway == "auto"
+    assert freq_only.service_levels[0].width == 6.0
+    assert freq_only.service_levels[0].color == "112233"
+
+    # Reject max_headway on built-ins, max_gap on non-all-day
+    with pytest.raises(ConfigError, match="not allowed on built-in"):
+        parse_config({"service_levels": [{"name": "all-day", "max_headway": 30}]})
+    with pytest.raises(ConfigError, match="only allowed on 'all-day'"):
+        parse_config({"service_levels": [{"name": "peak-only", "max_gap": 120}]})
+    with pytest.raises(ConfigError, match="not allowed on headway"):
+        parse_config({"service_levels": [{"name": "frequent", "max_gap": 120}]})
+
+    # Duplicate / empty names, out-of-order headways, multiple auto, no fitting auto candidate
+    with pytest.raises(ConfigError, match="Duplicate Service Level name"):
+        parse_config(
+            {"service_levels": [{"name": "all-day"}, {"name": "all-day"}]}
+        )
+    with pytest.raises(ConfigError, match="non-empty"):
+        parse_config({"service_levels": [{"name": "  "}]})
+    with pytest.raises(ConfigError, match="strictly ascending"):
+        parse_config(
+            {
+                "service_levels": [
+                    {"name": "a", "max_headway": 20, "width": 6},
+                    {"name": "b", "max_headway": 10, "width": 4},
+                ]
+            }
+        )
+    with pytest.raises(ConfigError, match="At most one headway Service Level"):
+        parse_config(
+            {
+                "service_levels": [
+                    {"name": "a", "max_headway": "auto", "width": 6},
+                    {"name": "b", "max_headway": "auto", "width": 4},
+                ]
+            }
+        )
+    with pytest.raises(ConfigError, match="No candidate in classification.discovery_headways"):
+        parse_config(
+            {
+                "classification": {"discovery_headways": [10, 15, 20]},
+                "service_levels": [
+                    {"name": "a", "max_headway": 10, "width": 6},
+                    {"name": "b", "max_headway": "auto", "width": 5},
+                    {"name": "c", "max_headway": 15, "width": 4},
+                ],
+            }
+        )
+    # Invalid dash / fade
+    with pytest.raises(ConfigError, match="at least 2"):
+        parse_config({"service_levels": [{"name": "peak-only", "dash": [2.0]}]})
+    with pytest.raises(ConfigError, match="fade"):
+        parse_config({"service_levels": [{"name": "infrequent", "fade": 1.5}]})
+
+
+def test_band_level_widths_and_classification_disabled_warning():
+    cfg = parse_config(
+        {
+            "bands": [
+                {
+                    "min_zoom": 13,
+                    "max_zoom": 17,
+                    "reference_zoom": 14,
+                    "style": {"level_widths": {"frequent": 7.5, "all-day": 4.0}},
+                }
+            ]
+        }
+    )
+    resolved = cfg.resolve_band(cfg.bands[0])
+    assert resolved.style.level_widths == {"frequent": 7.5, "all-day": 4.0}
+
+    with pytest.raises(ConfigError, match="Unknown Service Level 'bogus'"):
+        parse_config(
+            {
+                "bands": [
+                    {
+                        "min_zoom": 13,
+                        "max_zoom": 17,
+                        "reference_zoom": 14,
+                        "style": {"level_widths": {"bogus": 5.0}},
+                    }
+                ]
+            }
+        )
+
+    # When classification.enabled = false, emit EXACTLY ONE warning and ignore invalid settings
+    with pytest.warns(UserWarning) as record:
+        disabled = parse_config(
+            {
+                "classification": {"enabled": False},
+                "service_levels": [
+                    {"name": "broken", "max_headway": "not-a-number"}
+                ],
+                "bands": [
+                    {
+                        "min_zoom": 13,
+                        "max_zoom": 17,
+                        "reference_zoom": 14,
+                        "style": {"level_widths": {"unknown": 9.0}},
+                    }
+                ],
+            }
+        )
+    assert len(record) == 1
+    assert "classification.enabled = false" in str(record[0].message)
+    assert [lvl.name for lvl in disabled.service_levels] == [
+        "frequent",
+        "all-day",
+        "peak-only",
+        "infrequent",
+    ]
+    assert disabled.resolve_band(disabled.bands[0]).style.level_widths == {}

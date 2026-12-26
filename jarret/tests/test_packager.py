@@ -509,3 +509,63 @@ def test_default_run_command_raises_runtime_error_with_stderr():
         _default_run_command(
             [sys.executable, "-c", "import sys; sys.stderr.write('boom\\n'); sys.exit(3)"]
         )
+
+
+def test_serialize_routes_emits_service_level_and_agency_when_present():
+    utm = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    x0, y0 = utm(-80.5, 43.45)
+    x1, y1 = utm(-80.49, 43.46)
+    line = LineString([(x0, y0), (x1, y1)])
+    scene = MapScene(
+        strokes=[
+            RouteStroke(
+                route="r1",
+                geometry=line,
+                stroke_color="#c8102e",
+                stroke_width=3.0,
+                service_level="all-day",
+                route_service_level="frequent",
+                agency="GRT",
+            ),
+            RouteStroke(
+                route="r2",
+                geometry=line,
+                stroke_color="#666666",
+                stroke_width=2.0,
+            ),
+        ],
+        junctions=[
+            JunctionCurve(
+                route="r1",
+                geometry=line,
+                stroke_color="#c8102e",
+                stroke_width=3.0,
+                service_level="frequent",
+                route_service_level="frequent",
+                agency="GRT",
+            ),
+            JunctionCurve(
+                route="r2",
+                geometry=line,
+                stroke_color="#666666",
+                stroke_width=2.0,
+            ),
+        ],
+        stations=[],
+        utm=utm,
+    )
+    feats = serialize_scene_layers(scene, "urban")["routes"]
+    assert len(feats) == 4
+    s1, s2, j1, j2 = (f["properties"] for f in feats)
+    assert s1["service_level"] == "all-day"
+    assert s1["route_service_level"] == "frequent"
+    assert s1["agency"] == "GRT"
+    assert "service_level" not in s2
+    assert "route_service_level" not in s2
+    assert "agency" not in s2
+    assert j1["service_level"] == "frequent"
+    assert j1["route_service_level"] == "frequent"
+    assert j1["agency"] == "GRT"
+    assert "service_level" not in j2
+    assert "route_service_level" not in j2
+    assert "agency" not in j2

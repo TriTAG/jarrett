@@ -160,25 +160,32 @@ def _serialize_routes(scene: MapScene, band_name: str) -> list[dict[str, object]
     features: list[dict[str, object]] = []
     for stroke in scene.strokes:
         coords = [list(scene.utm(*c, inverse=True)) for c in stroke.geometry.coords]
+        props: dict[str, object] = {
+            "kind": "stroke",
+            "band": band_name,
+            "route": str(stroke.route),
+            "stroke": stroke.stroke_color,
+            "stroke-width": float(stroke.stroke_width),
+            "stroke-opacity": float(stroke.stroke_opacity),
+            "junction": False,
+            "angles": "",
+        }
+        if stroke.service_level is not None:
+            props["service_level"] = stroke.service_level
+        if stroke.route_service_level is not None:
+            props["route_service_level"] = stroke.route_service_level
+        if stroke.agency is not None:
+            props["agency"] = stroke.agency
         features.append(
             {
                 "type": "Feature",
-                "properties": {
-                    "kind": "stroke",
-                    "band": band_name,
-                    "route": str(stroke.route),
-                    "stroke": stroke.stroke_color,
-                    "stroke-width": float(stroke.stroke_width),
-                    "stroke-opacity": float(stroke.stroke_opacity),
-                    "junction": False,
-                    "angles": "",
-                },
+                "properties": props,
                 "geometry": {"type": "LineString", "coordinates": coords},
             }
         )
     for curve in scene.junctions:
         coords = [list(scene.utm(*c, inverse=True)) for c in curve.geometry.coords]
-        props: dict[str, object] = {
+        props = {
             "kind": "junction",
             "band": band_name,
             "route": str(curve.route),
@@ -190,6 +197,12 @@ def _serialize_routes(scene: MapScene, band_name: str) -> list[dict[str, object]
         }
         if curve.interline is not None:
             props["interline"] = f"{curve.interline[0]}<->{curve.interline[1]}"
+        if curve.service_level is not None:
+            props["service_level"] = curve.service_level
+        if curve.route_service_level is not None:
+            props["route_service_level"] = curve.route_service_level
+        if curve.agency is not None:
+            props["agency"] = curve.agency
         features.append(
             {
                 "type": "Feature",
