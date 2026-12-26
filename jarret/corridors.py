@@ -411,6 +411,28 @@ def pixel_size_for_zoom(latitude: float, reference_zoom: float) -> float:
     return METRES_PER_PIXEL_Z0_512 * math.cos(math.radians(latitude)) / (2.0 ** reference_zoom)
 
 
+# Tuple lengths for normalizing Corridor references in corridor_edge_key().
+_CORRIDOR_REF_TUPLE_LEN = 2  # Full edge (A, B) or half-edge node (u, edge_key)
+_HALF_EDGE_NODE_LEN = 2  # Half-edge node (u, (a, b, i))
+_EDGE_KEY_LEN = 3  # Canonical Road Topology edge key (a, b, i)
+
+
+def corridor_edge_key(corridor: object) -> object:
+    """Normalize a Corridor reference (full edge, half-edge node, or edge key) to ``(a, b, i)``."""
+    if isinstance(corridor, tuple) and len(corridor) == _CORRIDOR_REF_TUPLE_LEN:
+        first = corridor[0]
+        if (
+            isinstance(first, tuple)
+            and len(first) == _HALF_EDGE_NODE_LEN
+            and isinstance(first[1], tuple)
+            and len(first[1]) == _EDGE_KEY_LEN
+        ):
+            return first[1]
+        if isinstance(corridor[1], tuple) and len(corridor[1]) == _EDGE_KEY_LEN:
+            return corridor[1]
+    return corridor
+
+
 @dataclass(frozen=True)
 class LayoutConfig:
     """Resolved visual and geometric parameters shared across all layout and scene stages."""
@@ -424,6 +446,18 @@ class LayoutConfig:
     route_colors: Mapping[str, str] = field(default_factory=dict)
     fallback_color: str = "666666"
     station_marker: StationMarkerStyle = field(default_factory=StationMarkerStyle)
+    standard_thickness: float | None = None
+    corridor_route_widths: Mapping[tuple[object, str], float] = field(default_factory=dict)
+    _normalized_corridor_route_widths: dict[tuple[object, str], float] = field(
+        init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        normalized = {
+            (corridor_edge_key(corridor), str(route)): float(width)
+            for (corridor, route), width in self.corridor_route_widths.items()
+        }
+        object.__setattr__(self, "_normalized_corridor_route_widths", normalized)
 
     @classmethod
     def from_style(
@@ -453,14 +487,42 @@ class LayoutConfig:
         )
 
     @property
-    def total_thickness(self) -> float:
-        return (self.thickness + self.spacing) * self.pixel_size
+    def standard_line_thickness(self) -> float:
+        """Stroke thickness (px) for the standard Route Slot used by fixed clearances and details."""
+        return self.standard_thickness if self.standard_thickness is not None else self.thickness
 
-    def route_line_thickness(self, route) -> float:
+    @property
+    def standard_slot(self) -> float:
+        """Standard Route Slot width (metres) used for fixed clearances and details."""
+        return (self.standard_line_thickness + self.spacing) * self.pixel_size
+
+    @property
+    def total_thickness(self) -> float:
+        """Alias for ``standard_slot`` retained for backward compatibility with existing tests."""
+        return self.standard_slot
+
+    def whole_route_line_thickness(self, route) -> float:
+        """Return whole-route stroke thickness (px) for *route*."""
         return self.route_widths.get(str(route), self.thickness)
 
+    def corridor_route_line_thickness(self, corridor, route) -> float:
+        """Return stroke thickness (px) for *route* on *corridor*, falling back to whole-route width."""
+        key = (corridor_edge_key(corridor), str(route))
+        if key in self._normalized_corridor_route_widths:
+            return self._normalized_corridor_route_widths[key]
+        return self.whole_route_line_thickness(route)
+
+    def corridor_route_total_thickness(self, corridor, route) -> float:
+        """Return Route Slot width (metres) for *route* on *corridor*."""
+        return (self.corridor_route_line_thickness(corridor, route) + self.spacing) * self.pixel_size
+
+    def route_line_thickness(self, route) -> float:
+        """Backward-compatible alias for ``whole_route_line_thickness`` (tests only)."""
+        return self.whole_route_line_thickness(route)
+
     def route_total_thickness(self, route) -> float:
-        return (self.route_line_thickness(route) + self.spacing) * self.pixel_size
+        """Backward-compatible alias for whole-route slot width (tests only)."""
+        return (self.whole_route_line_thickness(route) + self.spacing) * self.pixel_size
 
     def route_color(self, route) -> str:
         """Return resolved hex color (without leading ``#``) for *route*."""
@@ -681,7 +743,7 @@ def sort_routes(
             if len(routes) <= 1:
                 for r in routes:
                     current_edge.setdefault("sequence", []).append(r)
-                    current_edge["width"] = current_edge.get("width", 0.0) + config.route_total_thickness(r)
+                    current_edge["width"] = current_edge.get("width", 0.0) + config.corridor_route_total_thickness(canon, r)
             else:
                 edge_routes[canon] = routes
 
@@ -1008,7 +1070,7 @@ def sort_routes(
                 current_edge = graph.edges[orig_e]
                 current_edge.setdefault("sequence", []).extend(seq)
                 current_edge["width"] = current_edge.get("width", 0.0) + sum(
-                    config.route_total_thickness(r) for r in seq
+                    config.corridor_route_total_thickness(orig_e, r) for r in seq
                 )
     print("total crossings objective:", total_obj)
     return total_obj
@@ -1018,10 +1080,11 @@ def find_offsets(graph, config: LayoutConfig):
     """Compute signed transverse offsets for every route along each corridor edge."""
     for edge in graph.edges:
         if not graph.edges[edge]["junction"]:
+            fe = fullEdge(edge[0])
             offset = -graph.edges[edge]["width"] / 2.0
             graph.edges[edge]["offsets"] = {}
             for route in graph.edges[edge]["sequence"]:
-                thickness = config.route_total_thickness(route)
+                thickness = config.corridor_route_total_thickness(fe, route)
                 offset += thickness / 2.0
                 graph.edges[edge]["offsets"][route] = (
                     0.0 if abs(offset) < 1e-9 else offset
@@ -1029,8 +1092,8 @@ def find_offsets(graph, config: LayoutConfig):
                 offset += thickness / 2.0
 
 
-# Parallel corridor separation thresholds expressed as multiples of one Route Slot
-# (config.total_thickness = (thickness + spacing) * pixel_size).
+# Parallel corridor separation thresholds expressed as multiples of the standard Route Slot
+# (config.standard_slot = (standard_line_thickness + spacing) * pixel_size).
 # Multipliers preserve legacy GRT z_ML=14 behaviour (S ≈ 13.87 m) when scaled across Zoom Bands.
 # Max length of a connecting cross-street stub still treated as linking two corridors (~20 m at z14).
 PARALLEL_CORRIDOR_LINK_STUB_SLOTS = 1.5
@@ -1058,7 +1121,7 @@ PARALLEL_CORRIDOR_SIMPLIFY_SLOTS = 0.5
 
 def separate_parallel_corridors(graph, config: LayoutConfig):
     """Push smaller non-touching parallel corridors away from wider bundles to prevent crowding."""
-    slot_w = config.total_thickness
+    slot_w = config.standard_slot
     short_edge_len = PARALLEL_CORRIDOR_LINK_STUB_SLOTS * slot_w
     tiny_edge_len = max(PARALLEL_CORRIDOR_TINY_STUB_MIN_M, PARALLEL_CORRIDOR_TINY_STUB_SLOTS * slot_w)
     min_corridor_len = PARALLEL_CORRIDOR_MIN_LENGTH_SLOTS * slot_w
@@ -1297,7 +1360,7 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
 
     for fe, (pts, _) in updated_pts.items():
         graph.edges[fe]["geom"] = LineString([tuple(p) for p in pts]).simplify(
-            config.total_thickness * PARALLEL_CORRIDOR_SIMPLIFY_SLOTS
+            config.standard_slot * PARALLEL_CORRIDOR_SIMPLIFY_SLOTS
         )
 
 
@@ -1349,7 +1412,7 @@ def separate_linked_parallel_blocks(graph, config: LayoutConfig):
     alone, since pushing one edge would tear it from the shared node. Here each block moves
     rigidly with its nodes and short neighbours, which lengthens the cross street instead.
     """
-    slot_w = config.total_thickness
+    slot_w = config.standard_slot
     max_block_len = PARALLEL_CORRIDOR_MIN_LENGTH_SLOTS * slot_w
     min_block_len = LINKED_BLOCK_MIN_LENGTH_SLOTS * slot_w
     max_group_extent = LINKED_BLOCK_MAX_GROUP_SLOTS * slot_w
@@ -1438,7 +1501,7 @@ def separate_linked_parallel_blocks(graph, config: LayoutConfig):
             still if push_b is None else push_b,
             geom.length if short else LINKED_BLOCK_BLEND_SLOTS * slot_w,
             PARALLEL_CORRIDOR_DENSIFY_STEP_SLOTS * slot_w,
-        ).simplify(config.total_thickness * PARALLEL_CORRIDOR_SIMPLIFY_SLOTS)
+        ).simplify(config.standard_slot * PARALLEL_CORRIDOR_SIMPLIFY_SLOTS)
 
 
 def layout_corridors(
