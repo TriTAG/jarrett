@@ -258,7 +258,7 @@ Defines contiguous half-open **Zoom Bands** `[min_zoom, max_zoom)` in 512 px Map
 | `routes` | `list[str]` | `["all"]` | **Route Group** names drawn in this band. |
 | `labels` | `str` | `"all"` | Station label visibility: `"all"`, `"priority"` (hubs only), or `"none"`. |
 | `shields` | `"all" \| "none" \| list[str]` | `"all"` | **Route Shield** visibility (`"all"`, `"none"`, or a list of **Route Group** names). |
-| `topology_from` | `str` (optional) | omitted (`None`) | Name of another **Zoom Band** whose **Road Topology** (and provenance) this band reuses directly, filtering paths to its own `routes`. Must target a band that owns its own topology (no self-reference or chaining) and cannot be combined with `[bands.topology]` overrides. Referenced bands do not shift `G_fine`'s **Reference Zoom**, so a finer `street` band can share `urban`'s topology while laying out strokes at `reference_zoom = 16`. |
+| `topology_from` | `str` (optional) | omitted (`None`) | Name of another **Zoom Band** whose **Road Topology** (and provenance) this band reuses directly, filtering paths to its own `routes`. Must target a band that owns its own topology (no self-reference or chaining) and cannot be combined with `[bands.topology]` overrides. Referenced bands do not shift `G_fine`'s **Reference Zoom**, so a finer `street` band can share `urban`'s topology while laying out strokes at `reference_zoom = 15`. |
 
 ```toml
 [[bands]]
@@ -271,8 +271,8 @@ routes = ["regular"]
 [[bands]]
 name = "street"
 min_zoom = 15
-max_zoom = 17
-reference_zoom = 16
+max_zoom = 18
+reference_zoom = 15
 routes = ["regular"]
 topology_from = "urban"
 ```

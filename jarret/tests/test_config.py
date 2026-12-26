@@ -366,7 +366,7 @@ def test_topology_dimensions_mutual_exclusion_and_px_defaults():
     assert grt.output.max_tile_zoom == 16
     grt_bands = {b.name: b for b in grt.bands}
     assert (grt_bands["urban"].min_zoom, grt_bands["urban"].max_zoom, grt_bands["urban"].reference_zoom) == (13, 15, 14)
-    assert (grt_bands["street"].min_zoom, grt_bands["street"].max_zoom, grt_bands["street"].reference_zoom) == (15, 17, 16)
+    assert (grt_bands["street"].min_zoom, grt_bands["street"].max_zoom, grt_bands["street"].reference_zoom) == (15, 18, 15)
     assert grt_bands["street"].topology_from == "urban"
 
     ml = load_config(repo_root / "examples" / "metrolinx.toml")
@@ -381,7 +381,7 @@ def test_topology_dimensions_mutual_exclusion_and_px_defaults():
     assert ml.output.max_tile_zoom == 16
     ml_bands = {b.name: b for b in ml.bands}
     assert (ml_bands["urban"].min_zoom, ml_bands["urban"].max_zoom, ml_bands["urban"].reference_zoom) == (13, 15, 14)
-    assert (ml_bands["street"].min_zoom, ml_bands["street"].max_zoom, ml_bands["street"].reference_zoom) == (15, 17, 16)
+    assert (ml_bands["street"].min_zoom, ml_bands["street"].max_zoom, ml_bands["street"].reference_zoom) == (15, 18, 15)
     assert ml_bands["street"].topology_from == "urban"
 
 
