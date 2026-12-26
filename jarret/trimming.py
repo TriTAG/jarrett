@@ -928,6 +928,15 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
     keep_floor = TRIM_BRANCH_CLEARANCE_SLOTS * slot_w
     extra_r_floor = TRIM_MAX_EXTRA_RADIUS_SLOTS * slot_w
 
+    def _curve_slot_width(info):
+        w_a = config.corridor_route_total_thickness(fullEdge(info["A"]), info["routeA"])
+        if info["routeA"] == info["routeB"]:
+            return min(
+                w_a,
+                config.corridor_route_total_thickness(fullEdge(info["B"]), info["routeB"]),
+            )
+        return w_a
+
     def _widen_corner(candidates, k_a, k_b, cur_gap, deficit, node_dirs):
         local_edges = {
             fullEdge(n) for n in (k_a[0][0], k_a[0][1], k_b[0][0], k_b[0][1])
@@ -1133,15 +1142,7 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
                         continue
                 else:
                     continue
-                w1 = min(
-                    config.corridor_route_total_thickness(fullEdge(A1), i1["routeA"]),
-                    config.corridor_route_total_thickness(fullEdge(B1), i1["routeB"]),
-                )
-                w2 = min(
-                    config.corridor_route_total_thickness(fullEdge(A2), i2["routeA"]),
-                    config.corridor_route_total_thickness(fullEdge(B2), i2["routeB"]),
-                )
-                sep = _HALF_FACTOR * (w1 + w2)
+                sep = _HALF_FACTOR * (_curve_slot_width(i1) + _curve_slot_width(i2))
                 gap = i1["ls"].distance(i2["ls"])
                 if gap >= sep * 0.9:
                     continue
