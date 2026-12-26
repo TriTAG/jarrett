@@ -13,6 +13,7 @@ from pathlib import Path
 
 from .route_groups import (
     ALL_ROUTES_GROUP,
+    SELECTOR_KEYS,
     RouteGroupConfig,
     validate_route_groups,
 )
@@ -719,35 +720,48 @@ def _parse_cache(raw: Mapping[str, object], base_dir: Path | None) -> CacheConfi
     )
 
 
+_REMOVED_ROUTE_GROUP_KEYS: dict[str, str] = {
+    "include": "use 'any_of' (or 'all_of')",
+    "exclude": "use 'none_of' (combined with 'all_of')",
+    "exclude_routes": "define a 'routes' group and combine with 'none_of' / 'all_of'",
+    "exclude_route_types": "define a 'route_types' group and combine with 'none_of' / 'all_of'",
+}
+
+
 def _parse_route_groups(raw: Mapping[str, object]) -> dict[str, RouteGroupConfig]:
+    allowed = set(SELECTOR_KEYS)
+    selector_list = ", ".join(repr(k) for k in SELECTOR_KEYS)
     groups: dict[str, RouteGroupConfig] = {}
     for name, value in raw.items():
         if not isinstance(name, str):
             raise ConfigError("Route Group names under [route_groups] must be strings")
         section = f"[route_groups.{name}]"
         table = _expect_table(value, section)
-        _check_keys(
-            table,
-            {
-                "routes",
-                "route_types",
-                "include",
-                "exclude",
-                "exclude_routes",
-                "exclude_route_types",
-            },
-            section,
-        )
-        groups[name] = RouteGroupConfig(
-            routes=_expect_str_tuple(table.get("routes", []), f"{section}.routes"),
-            route_types=_expect_int_tuple(table.get("route_types", []), f"{section}.route_types"),
-            include=_expect_str_tuple(table.get("include", []), f"{section}.include"),
-            exclude=_expect_str_tuple(table.get("exclude", []), f"{section}.exclude"),
-            exclude_routes=_expect_str_tuple(table.get("exclude_routes", []), f"{section}.exclude_routes"),
-            exclude_route_types=_expect_int_tuple(
-                table.get("exclude_route_types", []), f"{section}.exclude_route_types"
-            ),
-        )
+        removed = [k for k in _REMOVED_ROUTE_GROUP_KEYS if k in table]
+        if removed:
+            hints = "; ".join(f"{k!r} -> {_REMOVED_ROUTE_GROUP_KEYS[k]}" for k in removed)
+            raise ConfigError(f"Removed key(s) in {section}: {hints}")
+        _check_keys(table, allowed, section)
+        if not table:
+            raise ConfigError(
+                f"{section} must specify exactly one selector key ({selector_list})"
+            )
+        if len(table) > 1:
+            got = ", ".join(repr(k) for k in sorted(table))
+            raise ConfigError(
+                f"{section} may specify only one selector key, got {got}; "
+                "combine groups using 'any_of', 'all_of', or 'none_of'"
+            )
+        key = next(iter(table))
+        if key == "route_types":
+            parsed: tuple[int, ...] | tuple[str, ...] = _expect_int_tuple(
+                table[key], f"{section}.{key}"
+            )
+        else:
+            parsed = _expect_str_tuple(table[key], f"{section}.{key}")
+        if not parsed:
+            raise ConfigError(f"{section}.{key} must be a non-empty list")
+        groups[name] = RouteGroupConfig(**{key: parsed})
     validate_route_groups(groups)
     return groups
 

@@ -33,13 +33,17 @@ gtfs_dir = ".gtfs_cache"
 routes = ["301", "302"]
 
 # 3011 is the "301R ION Shuttle" that replaces ION trains during closures.
+[route_groups.shuttle]
+routes = ["3011"]
+
 [route_groups.regular]
-include = ["all"]
-exclude_routes = ["3011"]
+none_of = ["shuttle"]
+
+[route_groups.rapid_buses]
+routes = ["7", "200-299"]
 
 [route_groups.rapid]
-include = ["ion"]
-routes = ["7", "200-299"]
+any_of = ["ion", "rapid_buses"]
 
 # Spatial parameters are authored in px at Reference Zoom (turn_threshold in degrees).
 [topology]

@@ -24,7 +24,7 @@ from ..config import (
     load_config,
     parse_config,
 )
-from ..route_groups import RouteGroupConfig
+from ..route_groups import ResolvedRouteGroups, RouteGroupConfig
 
 
 def test_parse_empty_config_uses_defaults():
@@ -350,8 +350,29 @@ def test_topology_dimensions_mutual_exclusion_and_px_defaults():
     grt = load_config(repo_root / "jarrett.toml")
     assert grt.topology.thickness == Dimension(2.3, "px")
     assert grt.topology.resolve_metres(pixel_size=4.0).thickness == pytest.approx(9.2)
+    grt_meta = {
+        "301": {"route_id": "301", "route_short_name": "301", "route_type": 0},
+        "302": {"route_id": "302", "route_short_name": "302", "route_type": 3},
+        "3011": {"route_id": "3011", "route_short_name": "3011", "route_type": 3},
+        "7": {"route_id": "7", "route_short_name": "7", "route_type": 3},
+        "201": {"route_id": "201", "route_short_name": "201", "route_type": 3},
+        "299": {"route_id": "299", "route_short_name": "299", "route_type": 3},
+        "6": {"route_id": "6", "route_short_name": "6", "route_type": 3},
+    }
+    grt_resolved = ResolvedRouteGroups.from_metadata(grt.route_groups, grt_meta)
+    assert grt_resolved.members(("ion",)) == frozenset({"301", "302"})
+    assert grt_resolved.members(("regular",)) == frozenset({"301", "302", "7", "201", "299", "6"})
+    assert grt_resolved.members(("rapid",)) == frozenset({"301", "302", "7", "201", "299"})
+
     ml = load_config(repo_root / "examples" / "metrolinx.toml")
     assert ml.topology.thickness == Dimension(3.6, "px")
+    ml_meta = {
+        "LW": {"route_id": "LW", "route_short_name": "LW", "route_type": 2},
+        "UP": {"route_id": "UP", "route_short_name": "UP", "route_type": 2},
+        "40": {"route_id": "40", "route_short_name": "40", "route_type": 3},
+    }
+    ml_resolved = ResolvedRouteGroups.from_metadata(ml.route_groups, ml_meta)
+    assert ml_resolved.members(("rail",)) == frozenset({"LW", "UP"})
 
 
 def test_route_groups_station_label_shield_and_route_rule_groups():
@@ -359,8 +380,12 @@ def test_route_groups_station_label_shield_and_route_rule_groups():
         {
             "route_groups": {
                 "ion": {"routes": ["301", "302"]},
-                "rail": {"route_types": [2], "exclude_routes": ["UP"]},
-                "rapid": {"include": ["ion", "rail"], "exclude": []},
+                "rail_all": {"route_types": [2]},
+                "up": {"routes": ["UP"]},
+                "not_up": {"none_of": ["up"]},
+                "rail": {"all_of": ["rail_all", "not_up"]},
+                "go": {"agencies": ["GO"]},
+                "rapid": {"any_of": ["ion", "rail"]},
             },
             "stations": {
                 "routes": ["ion"],
@@ -396,8 +421,12 @@ def test_route_groups_station_label_shield_and_route_rule_groups():
     )
     assert cfg.route_groups == {
         "ion": RouteGroupConfig(routes=("301", "302")),
-        "rail": RouteGroupConfig(route_types=(2,), exclude_routes=("UP",)),
-        "rapid": RouteGroupConfig(include=("ion", "rail")),
+        "rail_all": RouteGroupConfig(route_types=(2,)),
+        "up": RouteGroupConfig(routes=("UP",)),
+        "not_up": RouteGroupConfig(none_of=("up",)),
+        "rail": RouteGroupConfig(all_of=("rail_all", "not_up")),
+        "go": RouteGroupConfig(agencies=("GO",)),
+        "rapid": RouteGroupConfig(any_of=("ion", "rail")),
     }
     assert cfg.stations.min_spacing == 48.0
     assert cfg.stations.priority == ("Central Station",)
@@ -427,11 +456,24 @@ def test_route_groups_station_label_shield_and_route_rule_groups():
 
     with pytest.raises(ConfigError, match="Cannot redefine reserved"):
         parse_config({"route_groups": {"all": {"routes": ["1"]}}})
-    with pytest.raises(ConfigError, match="positive selector"):
+    with pytest.raises(ConfigError, match="exactly one selector key"):
+        parse_config({"route_groups": {"empty": {}}})
+    with pytest.raises(ConfigError, match="only one selector key"):
+        parse_config({"route_groups": {"multi": {"routes": ["1"], "agencies": ["GO"]}}})
+    for key in ("routes", "route_types", "agencies", "any_of", "all_of", "none_of"):
+        with pytest.raises(ConfigError, match="non-empty list"):
+            parse_config({"route_groups": {"bad": {key: []}}})
+    with pytest.raises(ConfigError, match="any_of"):
+        parse_config({"route_groups": {"bad": {"include": ["a"]}}})
+    with pytest.raises(ConfigError, match="none_of"):
+        parse_config({"route_groups": {"bad": {"exclude": ["a"]}}})
+    with pytest.raises(ConfigError, match="none_of"):
         parse_config({"route_groups": {"bad": {"exclude_routes": ["1"]}}})
+    with pytest.raises(ConfigError, match="none_of"):
+        parse_config({"route_groups": {"bad": {"exclude_route_types": [3]}}})
     with pytest.raises(ConfigError, match="cycle"):
         parse_config(
-            {"route_groups": {"a": {"include": ["b"]}, "b": {"include": ["a"]}}}
+            {"route_groups": {"a": {"any_of": ["b"]}, "b": {"any_of": ["a"]}}}
         )
     with pytest.raises(ConfigError, match="Invalid regex"):
         parse_config({"style": {"station_label": {"strip_patterns": ["["]}}})

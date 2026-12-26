@@ -8,6 +8,17 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
 ALL_ROUTES_GROUP = "all"
+SELECTOR_KEYS: tuple[str, ...] = (
+    "routes",
+    "route_types",
+    "agencies",
+    "any_of",
+    "all_of",
+    "none_of",
+)
+_DFS_UNVISITED = 0
+_DFS_VISITING = 1
+_DFS_VISITED = 2
 _NUMERIC_RANGE_RE = re.compile(r"^(\d+)-(\d+)$")
 
 
@@ -41,29 +52,35 @@ def match_route_pattern(identifier: str, pattern: str) -> bool:
 class RouteGroupConfig:
     """Declarative definition of a named Route Group.
 
-    Evaluated as the union of all positive selectors (``routes``, ``route_types``,
-    ``include``) minus the union of all negative selectors (``exclude``,
-    ``exclude_routes``, ``exclude_route_types``). ``service_levels`` and
-    ``exclude_service_levels`` are reserved slots for Milestone 2 frequency tiers.
+    Exactly one selector field must be non-empty: ``routes``, ``route_types``,
+    ``agencies``, ``any_of``, ``all_of``, or ``none_of``.
     """
 
     routes: tuple[str, ...] = ()
     route_types: tuple[int, ...] = ()
-    include: tuple[str, ...] = ()
-    exclude: tuple[str, ...] = ()
-    exclude_routes: tuple[str, ...] = ()
-    exclude_route_types: tuple[int, ...] = ()
-    service_levels: tuple[str, ...] = ()
-    exclude_service_levels: tuple[str, ...] = ()
+    agencies: tuple[str, ...] = ()
+    any_of: tuple[str, ...] = ()
+    all_of: tuple[str, ...] = ()
+    none_of: tuple[str, ...] = ()
+
+
+def _active_selectors(group: RouteGroupConfig) -> tuple[str, ...]:
+    return tuple(key for key in SELECTOR_KEYS if getattr(group, key))
+
+
+def _group_refs(group: RouteGroupConfig) -> tuple[str, ...]:
+    return (*group.any_of, *group.all_of, *group.none_of)
 
 
 def validate_route_groups(groups: Mapping[str, RouteGroupConfig]) -> tuple[str, ...]:
     """Validate *groups* and return a deterministic topological evaluation order.
 
-    Raises ``ConfigError`` when redefining the reserved ``"all"`` group, omitting
-    positive selectors, referencing unknown Route Groups, supplying inverted numeric
-    ranges, or introducing cycles through ``include`` or ``exclude``.
+    Raises ``ConfigError`` when redefining the reserved ``"all"`` group, specifying
+    zero or multiple selector keys, referencing unknown Route Groups, supplying
+    inverted numeric ranges, or introducing cycles through ``any_of``, ``all_of``,
+    or ``none_of``.
     """
+    selector_list = ", ".join(repr(k) for k in SELECTOR_KEYS)
     for name, group in groups.items():
         if not name or not name.strip():
             raise _config_error("Route Group name must be a non-empty string")
@@ -71,49 +88,46 @@ def validate_route_groups(groups: Mapping[str, RouteGroupConfig]) -> tuple[str, 
             raise _config_error(
                 f"Cannot redefine reserved built-in Route Group {ALL_ROUTES_GROUP!r}"
             )
-        if not (group.routes or group.route_types or group.include):
+        active = _active_selectors(group)
+        if not active:
             raise _config_error(
-                f"Route Group {name!r} must specify at least one positive selector "
-                "('routes', 'route_types', or 'include'; use include = [\"all\"] for complement groups)"
+                f"Route Group {name!r} must specify one non-empty selector ({selector_list})"
+            )
+        if len(active) > 1:
+            got = ", ".join(repr(k) for k in active)
+            raise _config_error(
+                f"Route Group {name!r} may specify only one selector key, got {got}; "
+                "combine groups using 'any_of', 'all_of', or 'none_of'"
             )
         for pat in group.routes:
             validate_route_pattern(pat, f"route_groups.{name}.routes")
-        for pat in group.exclude_routes:
-            validate_route_pattern(pat, f"route_groups.{name}.exclude_routes")
 
-        for ref in (*group.include, *group.exclude):
+        for ref in _group_refs(group):
             if ref != ALL_ROUTES_GROUP and ref not in groups:
                 raise _config_error(
                     f"Unknown Route Group {ref!r} referenced by route_groups.{name}"
                 )
 
-    # Depth-first topological sort with explicit cycle detection across include & exclude.
+    # Depth-first topological sort with explicit cycle detection across combinators.
     visiting: dict[str, int] = {}
     stack: list[str] = []
     order: list[str] = []
 
     def _visit(name: str) -> None:
-        state = visiting.get(name, 0)
-        if state == 2:
+        state = visiting.get(name, _DFS_UNVISITED)
+        if state == _DFS_VISITED:
             return
-        if state == 1:
+        if state == _DFS_VISITING:
             start = stack.index(name)
             cycle = " -> ".join((*stack[start:], name))
             raise _config_error(f"Route Group dependency cycle detected: {cycle}")
-        visiting[name] = 1
+        visiting[name] = _DFS_VISITING
         stack.append(name)
-        group = groups[name]
-        deps = sorted(
-            {
-                ref
-                for ref in (*group.include, *group.exclude)
-                if ref != ALL_ROUTES_GROUP
-            }
-        )
+        deps = sorted({ref for ref in _group_refs(groups[name]) if ref != ALL_ROUTES_GROUP})
         for dep in deps:
             _visit(dep)
         stack.pop()
-        visiting[name] = 2
+        visiting[name] = _DFS_VISITED
         order.append(name)
 
     for name in sorted(groups.keys()):
@@ -138,26 +152,15 @@ def _route_type_int(info: Mapping[str, object]) -> int | None:
     return int(route_type)
 
 
-def _match_routes(
-    route_index: Mapping[str, tuple[tuple[str, ...], int | None]],
-    patterns: Sequence[str],
-    route_types: Sequence[int],
-) -> set[str]:
-    if not patterns and not route_types:
-        return set()
-    type_set = set(route_types)
-    matched: set[str] = set()
-    for route_id, (idents, rtype) in route_index.items():
-        if patterns and any(
-            match_route_pattern(ident, pat)
-            for ident in idents
-            for pat in patterns
-        ):
-            matched.add(route_id)
-            continue
-        if type_set and rtype is not None and rtype in type_set:
-            matched.add(route_id)
-    return matched
+def _route_agencies(info: Mapping[str, object]) -> tuple[str, ...]:
+    values: list[str] = []
+    for key in ("agency_id", "agency_name"):
+        raw = info.get(key)
+        if raw is not None:
+            text = str(raw)
+            if text and text not in values:
+                values.append(text)
+    return tuple(values)
 
 
 class ResolvedRouteGroups:
@@ -174,24 +177,50 @@ class ResolvedRouteGroups:
     ) -> ResolvedRouteGroups:
         """Validate *groups* and evaluate every group's membership over *route_metadata*."""
         order = validate_route_groups(groups)
-        route_index: dict[str, tuple[tuple[str, ...], int | None]] = {
-            str(rid): (_route_identifiers(str(rid), info), _route_type_int(info))
+        route_index: dict[str, tuple[tuple[str, ...], int | None, tuple[str, ...]]] = {
+            str(rid): (
+                _route_identifiers(str(rid), info),
+                _route_type_int(info),
+                _route_agencies(info),
+            )
             for rid, info in route_metadata.items()
         }
-        resolved: dict[str, frozenset[str]] = {
-            ALL_ROUTES_GROUP: frozenset(route_index.keys())
-        }
+        all_routes = frozenset(route_index.keys())
+        resolved: dict[str, frozenset[str]] = {ALL_ROUTES_GROUP: all_routes}
         for name in order:
             group = groups[name]
-            positive = _match_routes(route_index, group.routes, group.route_types)
-            for ref in group.include:
-                positive.update(resolved[ref])
-            negative = _match_routes(
-                route_index, group.exclude_routes, group.exclude_route_types
-            )
-            for ref in group.exclude:
-                negative.update(resolved[ref])
-            resolved[name] = frozenset(positive - negative)
+            if group.routes:
+                matched = {
+                    route_id
+                    for route_id, (idents, _, _) in route_index.items()
+                    if any(
+                        match_route_pattern(ident, pat)
+                        for ident in idents
+                        for pat in group.routes
+                    )
+                }
+            elif group.route_types:
+                type_set = set(group.route_types)
+                matched = {
+                    route_id
+                    for route_id, (_, rtype, _) in route_index.items()
+                    if rtype is not None and rtype in type_set
+                }
+            elif group.agencies:
+                agency_set = set(group.agencies)
+                matched = {
+                    route_id
+                    for route_id, (_, _, agencies) in route_index.items()
+                    if any(agency in agency_set for agency in agencies)
+                }
+            elif group.any_of:
+                matched = set().union(*(resolved[ref] for ref in group.any_of))
+            elif group.all_of:
+                matched = set.intersection(*(set(resolved[ref]) for ref in group.all_of))
+            else:
+                excluded = set().union(*(resolved[ref] for ref in group.none_of))
+                matched = set(all_routes - excluded)
+            resolved[name] = frozenset(matched)
         return cls(resolved)
 
     def _require(self, group_name: str) -> frozenset[str]:
