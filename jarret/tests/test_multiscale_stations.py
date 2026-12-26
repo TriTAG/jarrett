@@ -899,8 +899,12 @@ def test_overlay_station_marker_outline_follows_route_stroke_width_curve():
         for layer in spec["layers"]["under_labels"]
         if layer["metadata"]["jarrett:kind"] == "stations-outline"
     }
-    assert outlines["city"]["paint"]["line-width"] == build_line_width_expression(11, 12.0)
-    assert outlines["urban"]["paint"]["line-width"] == build_line_width_expression(13, 14.0)
+    assert outlines["city"]["paint"]["line-width"] == build_line_width_expression(
+        11, 12.0, 13, is_top=False
+    )
+    assert outlines["urban"]["paint"]["line-width"] == build_line_width_expression(
+        13, 14.0, 17, is_top=True
+    )
 
 
 def test_thin_stations_retains_connecting_routes_for_merged_couplet_station():

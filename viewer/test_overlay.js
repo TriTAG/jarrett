@@ -2,9 +2,12 @@
 "use strict";
 
 const assert = require("assert");
+const fs = require("fs");
 const path = require("path");
+const vm = require("vm");
 
 const OVERLAY_MODULE = path.join(__dirname, "static", "jarrett-overlay.js");
+const APP_SCRIPT = path.join(__dirname, "static", "app.js");
 const JarrettOverlay = require(OVERLAY_MODULE);
 
 function sampleVectorBasemap() {
@@ -340,6 +343,7 @@ const tests = [
   testStaleBeforeLayerWarnsAndFallsBack,
   testHideBasemapTransitFalseAndPmtilesPrefixAndNoMutation,
   testSpecInterleaveSnakeCaseFields,
+  testAppLineWidthAndScaleExpressions,
 ];
 
 function testStaleBeforeLayerWarnsAndFallsBack() {
@@ -432,6 +436,178 @@ function testSpecInterleaveSnakeCaseFields() {
   assert.notStrictEqual(byId.road_shield_us.layout?.visibility, "none");
   const ids = composed.layers.map((l) => l.id);
   assert.ok(ids.indexOf("highway-name-major") > ids.indexOf("jarrett-stations-outline-local"));
+}
+
+function extractFunctionSource(source, name) {
+  const marker = `function ${name}(`;
+  const start = source.indexOf(marker);
+  assert.ok(start !== -1, `Could not find ${marker} in app.js`);
+  const bodyStart = source.indexOf("{", start);
+  assert.ok(bodyStart !== -1, `Could not find body start for ${name}`);
+  let depth = 0;
+  for (let i = bodyStart; i < source.length; i += 1) {
+    if (source[i] === "{") depth += 1;
+    else if (source[i] === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return source.slice(start, i + 1);
+      }
+    }
+  }
+  throw new Error(`Unterminated function ${name}`);
+}
+
+function loadAppLineWidthHelpers() {
+  const src = fs.readFileSync(APP_SCRIPT, "utf8");
+  const constMatch = src.match(/const ZOOM_SCALE_BASE = [^;]+;/);
+  assert.ok(constMatch, "Could not find ZOOM_SCALE_BASE in app.js");
+  const snippet = [
+    constMatch[0],
+    extractFunctionSource(src, "scaledStrokeWidth"),
+    extractFunctionSource(src, "buildLineWidthExpression"),
+    extractFunctionSource(src, "scaleWidthExpression"),
+    "({ buildLineWidthExpression, scaleWidthExpression, ZOOM_SCALE_BASE })",
+  ].join("\n");
+  const helpers = vm.runInNewContext(snippet);
+  const toPlain = (v) => JSON.parse(JSON.stringify(v));
+  return {
+    ZOOM_SCALE_BASE: helpers.ZOOM_SCALE_BASE,
+    buildLineWidthExpression: (...args) => toPlain(helpers.buildLineWidthExpression(...args)),
+    scaleWidthExpression: (...args) => toPlain(helpers.scaleWidthExpression(...args)),
+  };
+}
+
+function evalWidthExpr(expr, zoom, strokeWidth) {
+  if (Array.isArray(expr) && expr[0] === "coalesce") {
+    return strokeWidth === undefined || strokeWidth === null ? expr[2] : strokeWidth;
+  }
+  if (Array.isArray(expr) && expr[0] === "*") {
+    return evalWidthExpr(expr[1], zoom, strokeWidth) * expr[2];
+  }
+  if (Array.isArray(expr) && expr[0] === "max") {
+    return Math.max(expr[1], evalWidthExpr(expr[2], zoom, strokeWidth));
+  }
+  assert.strictEqual(expr[0], "interpolate");
+  assert.deepStrictEqual(expr[1], ["exponential", 2]);
+  assert.deepStrictEqual(expr[2], ["zoom"]);
+  const [, , , z0, out0, z1, out1] = expr;
+  assert.ok(z0 < z1, `Zoom stops must be strictly ascending, got ${z0} >= ${z1}`);
+  const v0 = evalWidthExpr(out0, z0, strokeWidth);
+  const v1 = evalWidthExpr(out1, z1, strokeWidth);
+  if (zoom <= z0) return v0;
+  if (zoom >= z1) return v1;
+  const t = (Math.pow(2, zoom - z0) - 1) / (Math.pow(2, z1 - z0) - 1);
+  return v0 + t * (v1 - v0);
+}
+
+function assertClose(actual, expected, eps = 1e-9) {
+  assert.ok(Math.abs(actual - expected) <= eps, `Expected ${actual} to be close to ${expected}`);
+}
+
+function testAppLineWidthAndScaleExpressions() {
+  const { buildLineWidthExpression, scaleWidthExpression, ZOOM_SCALE_BASE } = loadAppLineWidthHelpers();
+  assert.strictEqual(ZOOM_SCALE_BASE, 2);
+  const baseWidth = ["coalesce", ["get", "stroke-width"], 3];
+
+  // Top band doubles up to referenceZoom and holds at stroke-width above it.
+  const topExpr = buildLineWidthExpression(13, 14, 17, true);
+  assert.deepStrictEqual(topExpr, [
+    "interpolate",
+    ["exponential", 2],
+    ["zoom"],
+    13,
+    ["*", baseWidth, 0.5],
+    14,
+    baseWidth,
+  ]);
+  assertClose(evalWidthExpr(topExpr, 13, 4), 2);
+  assertClose(evalWidthExpr(topExpr, 14, 4), 4);
+  assertClose(evalWidthExpr(topExpr, 16, 4), 4);
+  assert.deepStrictEqual(buildLineWidthExpression(13, 14, null, false), topExpr);
+
+  // Top band edge cases: referenceZoom == minZoom and referenceZoom == maxZoom.
+  assert.deepStrictEqual(buildLineWidthExpression(13, 13, 17, true), baseWidth);
+  assert.deepStrictEqual(buildLineWidthExpression(15, 14, 17, true), baseWidth);
+  const topAtMax = buildLineWidthExpression(13, 17, 17, true);
+  assertClose(evalWidthExpr(topAtMax, 13, 4), 0.25);
+  assertClose(evalWidthExpr(topAtMax, 17, 4), 4);
+
+  // Non-top band doubles across [minZoom, maxZoom].
+  const midExpr = buildLineWidthExpression(9, 10, 11, false);
+  assert.deepStrictEqual(midExpr, [
+    "interpolate",
+    ["exponential", 2],
+    ["zoom"],
+    9,
+    ["*", baseWidth, 0.5],
+    11,
+    ["*", baseWidth, 2],
+  ]);
+  assertClose(evalWidthExpr(midExpr, 9, 4), 2);
+  assertClose(evalWidthExpr(midExpr, 10, 4), 4);
+  assertClose(evalWidthExpr(midExpr, 11, 4), 8);
+
+  // Non-top edge cases: referenceZoom == minZoom and referenceZoom == maxZoom.
+  const midAtMin = buildLineWidthExpression(9, 9, 11, false);
+  assert.deepStrictEqual(midAtMin, [
+    "interpolate",
+    ["exponential", 2],
+    ["zoom"],
+    9,
+    baseWidth,
+    11,
+    ["*", baseWidth, 4],
+  ]);
+  assertClose(evalWidthExpr(midAtMin, 9, 3), 3);
+  assertClose(evalWidthExpr(midAtMin, 10, 3), 6);
+  assertClose(evalWidthExpr(midAtMin, 11, 3), 12);
+
+  const midAtMax = buildLineWidthExpression(9, 11, 11, false);
+  assert.deepStrictEqual(midAtMax, [
+    "interpolate",
+    ["exponential", 2],
+    ["zoom"],
+    9,
+    ["*", baseWidth, 0.25],
+    11,
+    baseWidth,
+  ]);
+  assertClose(evalWidthExpr(midAtMax, 9, 4), 1);
+  assertClose(evalWidthExpr(midAtMax, 10, 4), 2);
+  assertClose(evalWidthExpr(midAtMax, 11, 4), 4);
+
+  // Non-top single-zoom bands.
+  assert.deepStrictEqual(buildLineWidthExpression(10, 10, 10, false), baseWidth);
+  assert.deepStrictEqual(buildLineWidthExpression(9, 10, 9, false), ["*", baseWidth, 0.5]);
+
+  // Missing or non-finite referenceZoom / minZoom falls back to flat baseWidth.
+  for (const badZoom of [null, undefined, NaN]) {
+    assert.deepStrictEqual(buildLineWidthExpression(13, badZoom, 17, true), baseWidth);
+    assert.deepStrictEqual(buildLineWidthExpression(9, badZoom, 11, false), baseWidth);
+    assert.deepStrictEqual(buildLineWidthExpression(badZoom, 14, 17, true), baseWidth);
+    assert.deepStrictEqual(buildLineWidthExpression(badZoom, 10, 11, false), baseWidth);
+  }
+
+  // Non-finite maxZoom is treated as null (top-style hold above referenceZoom).
+  assert.deepStrictEqual(buildLineWidthExpression(13, 14, NaN, false), topExpr);
+  assert.deepStrictEqual(buildLineWidthExpression(13, 14, undefined, false), topExpr);
+
+  // Width slider scaling applies to every stop output (top, non-top, flat, single-zoom).
+  const scaledMid = scaleWidthExpression(midExpr, 1.5);
+  assertClose(evalWidthExpr(scaledMid, 9, 4), 3);
+  assertClose(evalWidthExpr(scaledMid, 10, 4), 6);
+  assertClose(evalWidthExpr(scaledMid, 11, 4), 12);
+
+  const scaledTop = scaleWidthExpression(topExpr, 1.5);
+  assertClose(evalWidthExpr(scaledTop, 13, 4), 3);
+  assertClose(evalWidthExpr(scaledTop, 14, 4), 6);
+  assertClose(evalWidthExpr(scaledTop, 16, 4), 6);
+
+  const scaledFlat = scaleWidthExpression(baseWidth, 2);
+  assertClose(evalWidthExpr(scaledFlat, 14, 4), 8);
+
+  const scaledTiny = scaleWidthExpression(buildLineWidthExpression(9, 10, 9, false), 0.1);
+  assertClose(evalWidthExpr(scaledTiny, 9, 2), 0.5);
 }
 
 for (const fn of tests) {

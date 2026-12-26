@@ -105,25 +105,54 @@ def build_route_catalog(
     return catalog
 
 
-def build_line_width_expression(min_zoom: int, reference_zoom: float) -> list[object]:
-    """Return the provisional MapLibre ``line-width`` expression for one Zoom Band.
+def _scaled_stroke_width(zoom_level: float, reference_zoom: float) -> list[object]:
+    """Return ``stroke-width`` scaled by base-2 Web Mercator zoom factor relative to *reference_zoom*."""
+    z = float(zoom_level)
+    ref_z = float(reference_zoom)
+    if z == ref_z:
+        return ["get", "stroke-width"]
+    return ["*", ["get", "stroke-width"], float(_ZOOM_SCALE_BASE) ** (z - ref_z)]
 
-    Shrinks exponentially below *reference_zoom* and holds at ``stroke-width`` above it.
-    Falls back to a flat ``["get", "stroke-width"]`` expression when ``min_zoom >= reference_zoom``
-    so zoom stops are always strictly ascending.
+
+def build_line_width_expression(
+    min_zoom: int,
+    reference_zoom: float,
+    max_zoom: int | None = None,
+    *,
+    is_top: bool = True,
+) -> list[object]:
+    """Return the MapLibre ``line-width`` expression for one Zoom Band.
+
+    In every band except the most zoomed-in one (``is_top=False`` with ``max_zoom`` set), widths
+    double with each zoom level across ``[min_zoom, max_zoom]`` so strokes keep their real-world
+    size on both sides of *reference_zoom*. In the most zoomed-in band (or when ``max_zoom`` is
+    omitted), widths double up to *reference_zoom* and hold at ``stroke-width`` above it (falling
+    back to flat ``["get", "stroke-width"]`` when ``min_zoom >= reference_zoom``).
     """
-    if min_zoom < reference_zoom:
-        scale = 2.0 ** (float(min_zoom) - float(reference_zoom))
+    if is_top or max_zoom is None:
+        if min_zoom < reference_zoom:
+            return [
+                "interpolate",
+                ["exponential", _ZOOM_SCALE_BASE],
+                ["zoom"],
+                int(min_zoom),
+                _scaled_stroke_width(min_zoom, reference_zoom),
+                float(reference_zoom),
+                ["get", "stroke-width"],
+            ]
+        return ["get", "stroke-width"]
+
+    if min_zoom < max_zoom:
         return [
             "interpolate",
-            ["exponential", 2],
+            ["exponential", _ZOOM_SCALE_BASE],
             ["zoom"],
             int(min_zoom),
-            ["*", ["get", "stroke-width"], scale],
-            float(reference_zoom),
-            ["get", "stroke-width"],
+            _scaled_stroke_width(min_zoom, reference_zoom),
+            int(max_zoom),
+            _scaled_stroke_width(max_zoom, reference_zoom),
         ]
-    return ["get", "stroke-width"]
+    return _scaled_stroke_width(min_zoom, reference_zoom)
 
 
 def _apply_zoom_bounds(layer: dict[str, object], min_zoom: int, max_zoom: int, is_top: bool) -> dict[str, object]:
@@ -233,7 +262,12 @@ def _build_band_layers(
         band = rb.band
         is_top = idx == last_idx
         band_filter = ["==", ["get", "band"], band.name]
-        line_width = build_line_width_expression(band.min_zoom, band.reference_zoom)
+        line_width = build_line_width_expression(
+            band.min_zoom,
+            band.reference_zoom,
+            band.max_zoom,
+            is_top=is_top,
+        )
 
         route_layers.append(
             _apply_zoom_bounds(
