@@ -580,6 +580,18 @@ function testAppLineWidthAndScaleExpressions() {
   assert.deepStrictEqual(buildLineWidthExpression(10, 10, 10, false), baseWidth);
   assert.deepStrictEqual(buildLineWidthExpression(9, 10, 9, false), ["*", baseWidth, 0.5]);
 
+  // Missing or non-finite referenceZoom / minZoom falls back to flat baseWidth.
+  for (const badZoom of [null, undefined, NaN]) {
+    assert.deepStrictEqual(buildLineWidthExpression(13, badZoom, 17, true), baseWidth);
+    assert.deepStrictEqual(buildLineWidthExpression(9, badZoom, 11, false), baseWidth);
+    assert.deepStrictEqual(buildLineWidthExpression(badZoom, 14, 17, true), baseWidth);
+    assert.deepStrictEqual(buildLineWidthExpression(badZoom, 10, 11, false), baseWidth);
+  }
+
+  // Non-finite maxZoom is treated as null (top-style hold above referenceZoom).
+  assert.deepStrictEqual(buildLineWidthExpression(13, 14, NaN, false), topExpr);
+  assert.deepStrictEqual(buildLineWidthExpression(13, 14, undefined, false), topExpr);
+
   // Width slider scaling applies to every stop output (top, non-top, flat, single-zoom).
   const scaledMid = scaleWidthExpression(midExpr, 1.5);
   assertClose(evalWidthExpr(scaledMid, 9, 4), 3);

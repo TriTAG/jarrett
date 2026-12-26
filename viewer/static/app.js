@@ -498,9 +498,20 @@
 
   function buildLineWidthExpression(minZoom, referenceZoom, maxZoom = null, isTop = true) {
     const baseWidth = ["coalesce", ["get", "stroke-width"], 3];
+    if (
+      referenceZoom === null ||
+      referenceZoom === undefined ||
+      !Number.isFinite(Number(referenceZoom)) ||
+      minZoom === null ||
+      minZoom === undefined ||
+      !Number.isFinite(Number(minZoom))
+    ) {
+      return baseWidth;
+    }
     const minZ = Number(minZoom);
     const refZ = Number(referenceZoom);
-    if (isTop || maxZoom === null) {
+    const hasMaxZ = maxZoom !== null && maxZoom !== undefined && Number.isFinite(Number(maxZoom));
+    if (isTop || !hasMaxZ) {
       if (minZ < refZ) {
         return [
           "interpolate",
