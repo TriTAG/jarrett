@@ -51,6 +51,14 @@ TRIM_REMNANT_MARGIN_SLOTS = 0.35
 TRIM_BRANCH_CLEARANCE_SLOTS = 1.1
 # Minimum leg length kept when balancing T-stub corner radii (~20 m at z14).
 TRIM_T_STUB_KEEP_SLOTS = 1.5
+# Cosine of the outward-direction angle below which a bend counts as obtuse (deflection <= ~45 deg;
+# matches the existing obtuse-bend guard in calc_edge_trim and resolve_corner_overshoots).
+TRIM_OBTUSE_BEND_COS_THRESHOLD = -0.7
+# Maximum overshoot (in standard Route Slots) on an obtuse bend's under-trimmed arm that
+# resolve_corner_overshoots may trim even when the opposite arm already has surplus setback
+# past -config.min_radius. Recovers monotonic circular arcs on small overshoots while leaving
+# large outer-lane mismatches (e.g. Duke St W) on their compact straight-trim fallback.
+TRIM_OBTUSE_MAX_OVERSHOOT_SLOTS = 1.0
 # Floor on max overshoot trim and T-stub extra radius (~50 m at z14).
 TRIM_MAX_OVERSHOOT_SLOTS = 3.6
 # Floor on max extra corner radius in resolve_pinched_corners (~120 m at z14).
@@ -1398,7 +1406,14 @@ def resolve_corner_overshoots(graph, config: LayoutConfig, *, snap_cache=None):
                 endB = corner + dB * setback
                 overA = float(np.dot(endA - ptA, dA))
                 overB = float(np.dot(endB - ptB, dB))
-                if cosAB < -0.7 and min(overA, overB) < -config.min_radius:
+                max_obtuse_overshoot = max(
+                    TRIM_OBTUSE_MAX_OVERSHOOT_SLOTS * slot_w, config.min_radius
+                )
+                if (
+                    cosAB < TRIM_OBTUSE_BEND_COS_THRESHOLD
+                    and min(overA, overB) < -config.min_radius
+                    and max(overA, overB) > max_obtuse_overshoot
+                ):
                     continue
                 if fine_tol < overA <= max_overshoot:
                     extra_trims[A] = max(extra_trims.get(A, 0.0), overA + step_tol)

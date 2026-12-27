@@ -11,8 +11,23 @@ from ..corridors import LayoutConfig
 from ..junctions import build_junction_curves
 from ..trimming import (
     _trimmed_offset_snapshot,
+    resolve_corner_overshoots,
     resolve_mid_curve_pinches,
 )
+
+
+def _count_inflections(pts) -> int:
+    """Return number of curvature sign changes along polyline *pts*."""
+    signs = []
+    for a, b, c in zip(pts[:-2], pts[1:-1], pts[2:]):
+        ux, uy = float(b[0] - a[0]), float(b[1] - a[1])
+        vx, vy = float(c[0] - b[0]), float(c[1] - b[1])
+        ul, vl = math.hypot(ux, uy), math.hypot(vx, vy)
+        if ul > 1e-4 and vl > 1e-4:
+            cross = (ux * vy - uy * vx) / (ul * vl)
+            if abs(cross) > 1e-4:
+                signs.append(1 if cross > 0.0 else -1)
+    return sum(1 for x, y in zip(signs[:-1], signs[1:]) if x != y)
 
 
 def test_resolve_mid_curve_pinches_clears_moderate_scurve_vs_turning_arc():
@@ -99,3 +114,107 @@ def test_resolve_mid_curve_pinches_clears_moderate_scurve_vs_turning_arc():
     dist_13_29 = by_r_after["13"].distance(by_r_after["29"])
     assert dist_29_5 >= sep * 0.95, f"Expected 29-5 >= 0.95*sep ({sep * 0.95:.2f}m), got {dist_29_5:.2f}m"
     assert dist_13_29 >= sep * 0.98, f"Expected 13-29 >= 0.98*sep ({sep * 0.98:.2f}m), got {dist_13_29:.2f}m"
+
+
+def test_resolve_corner_overshoots_fixes_obtuse_bend_with_small_overshoot():
+    """Obtuse bends (135-155 deg) with small positive overshoot trim to monotonic circular arcs."""
+    px = 1.7336
+    slot = 7.801
+    min_r = 5.027
+
+    # Mirror Kitchener City Hall (issue 6bec24): 146.5 deg interior angle, cos = -0.834 < -0.7,
+    # 3-route bundle (301, 8, 204) with small positive overA (~4.4 m) and surplus overB (~-9.1 m).
+    routes = ["301", "8", "204"]
+    widths_px = {"301": 9.0, "8": 6.0, "204": 6.0}
+    offs = {
+        "301": 0.0,
+        "8": 0.5 * (9.0 + 6.0) * px + px,
+        "204": (9.0 + 6.0) * px + 2.0 * px + 0.5 * (6.0 + 6.0) * px,
+    }
+    center_shift = 0.5 * (offs["301"] + offs["204"])
+    offs = {r: v - center_shift for r, v in offs.items()}
+    cfg = LayoutConfig(
+        thickness=3.5,
+        standard_thickness=3.5,
+        spacing=1.0,
+        pixel_size=px,
+        min_radius=min_r,
+        max_angle=math.radians(20.0),
+        route_widths=widths_px,
+    )
+
+    deflection = math.radians(33.5)
+    e_a = (1, 2, 0)
+    e_b = (2, 3, 0)
+    n1, n_a = (1, e_a), (2, e_a)
+    n_b, n3 = (2, e_b), (3, e_b)
+    g = nx.Graph()
+    g.add_node(n1, order=[], trim=0.0)
+    g.add_node(n_a, order=[n_b], trim=0.0)
+    g.add_node(n_b, order=[n_a], trim=0.0)
+    g.add_node(n3, order=[], trim=0.0)
+    g.add_edge(
+        n1, n_a, junction=False,
+        geom=LineString([(-120.0, 0.0), (0.0, 0.0)]),
+        sequence=routes, offsets=offs,
+        routes={r: [("t", 1)] for r in routes},
+    )
+    g.add_edge(
+        n_b, n3, junction=False,
+        geom=LineString([(0.0, 0.0), (120.0 * math.cos(deflection), 120.0 * math.sin(deflection))]),
+        sequence=routes, offsets=offs,
+        routes={r: [("t", 1)] for r in routes},
+    )
+    g.add_edge(n_a, n_b, junction=True, routes={r: [("t", 1)] for r in routes})
+
+    # Seed trims giving overA = +4.4 m and overB = -9.1 m (< -min_radius = -5.03 m).
+    angle = math.pi - deflection
+    sb_301 = min_r / math.tan(angle / 2.0)
+    off_inner = -offs["301"]
+    exact_trim = sb_301 + off_inner / math.tan(angle / 2.0)
+    g.nodes[n_a]["trim"] = max(0.0, exact_trim - 4.4)
+    g.nodes[n_b]["trim"] = exact_trim + 9.1
+
+    resolve_corner_overshoots(g, cfg)
+
+    np_after, nd_after, _ = _trimmed_offset_snapshot(g, cfg)
+    jc = build_junction_curves(g, np_after, nd_after, cfg)
+    assert len(jc) == len(routes)
+    by_r = {info["routeA"]: info for info in jc.values()}
+    for r in routes:
+        info = by_r[r]
+        assert not info["used_fallback"], f"Route {r} fell back to Bezier instead of circular arc"
+        assert _count_inflections(info["pts"]) == 0, f"Route {r} has an inflection / zig-zag"
+    for r1, r2 in zip(routes[:-1], routes[1:]):
+        expected = abs(offs[r2] - offs[r1])
+        actual = by_r[r1]["ls"].distance(by_r[r2]["ls"])
+        assert actual >= expected * 0.98, f"{r1}-{r2} pinched to {actual:.2f}m vs {expected:.2f}m"
+    assert g.nodes[n_a]["trim"] <= exact_trim + slot
+
+
+def test_resolve_corner_overshoots_skips_obtuse_bend_with_large_overshoot():
+    """Obtuse bends with large outer-lane offset mismatch (> 1 slot) are still left alone."""
+    e_a = (1, 2, 0)
+    e_b = (2, 3, 0)
+    n_a, n_b = (2, e_a), (2, e_b)
+    g = nx.Graph()
+    g.add_node((1, e_a), order=[], trim=0.0)
+    g.add_node(n_a, order=[n_b], trim=0.0)
+    g.add_node(n_b, order=[n_a], trim=6.8)
+    g.add_node((3, e_b), order=[], trim=0.0)
+    g.add_edge(
+        (1, e_a), n_a, junction=False,
+        geom=LineString([(0.0, 128.8), (51.9, 10.8)]),
+        sequence=["20"], offsets={"20": 0.0},
+    )
+    g.add_edge(
+        n_b, (3, e_b), junction=False,
+        geom=LineString([(66.0, 10.5), (730.0, -266.0)]),
+        sequence=["20"], offsets={"20": -50.3},
+    )
+    g.add_edge(n_a, n_b, junction=True, routes={"20": [("t1", 1)]})
+
+    cfg = LayoutConfig(min_radius=10.0, max_angle=math.radians(20.0))
+    resolve_corner_overshoots(g, cfg)
+    assert g.nodes[n_a]["trim"] == 0.0
+    assert g.nodes[n_b]["trim"] == 6.8
