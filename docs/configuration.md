@@ -35,6 +35,7 @@ Legacy keys are rejected with descriptive `ConfigError` messages:
 | [`[cache]`](#cache) | Local cache directories for content-addressed **Road Topology** pickles and GTFS downloads |
 | [`[route_groups.<name>]`](#route_groupsname) | Named, composable **Route Groups** shared by bands, rules, stations, and shields |
 | [`[classification]`](#classification) | Schedule-based **Service Level** classification thresholds, discovery candidates, and weekday windows |
+| [`[[classification_overrides]]`](#classification_overrides) | Manual **Service Level** assignments and per-group `max_headway` overrides |
 | [`[[service_levels]]`](#service_levels) | Ranked **Service Level** definitions (headway levels plus `all-day`, `peak-only`, and `infrequent`) |
 | [`[topology]`](#topology) | **Road Topology** simplification and map-matching parameters (px at **Reference Zoom** or `_m` overrides) |
 | [`[graph]`](#graph) | Manual **Interline** pairs between routes |
@@ -108,18 +109,21 @@ Controls the basemap-agnostic MapLibre overlay spec JSON written alongside `outp
 
 ## `[route_groups.<name>]`
 
-Named, composable **Route Groups** evaluated in topological order. Each group must specify **exactly one** non-empty selector key (`routes`, `route_types`, `agencies`, `any_of`, `all_of`, or `none_of`). The built-in group `all` contains every route in the GTFS schedule and cannot be redefined.
+Named, composable **Route Groups** evaluated in topological order. Each group must specify **exactly one** non-empty selector key (`routes`, `route_types`, `agencies`, `service_levels`, `any_of`, `all_of`, or `none_of`). The built-in group `all` contains every route in the GTFS schedule and cannot be redefined.
 
 | Key | Type | Description |
 | --- | --- | --- |
 | `routes` | `list[str]` | Exact route identifiers (`route_short_name` or `route_id`) or inclusive numeric ranges (e.g., `"200-299"`). |
 | `route_types` | `list[int]` | GTFS `route_type` integers (e.g., `0` tram/light rail, `1` subway, `2` rail, `3` bus). |
 | `agencies` | `list[str]` | Exact pre-merge GTFS `agency_id` or `agency_name` strings (blank `routes.agency_id` in single-agency feeds is resolved before merging; ID prefixing from `combine_feeds` does not alter matched values). |
+| `service_levels` | `list[str]` | Routes whose overall classified **Service Level** matches any listed level name (must exist in resolved **Service Levels**; raises `ConfigError` when `classification.enabled = false`). |
 | `any_of` | `list[str]` | Union of the listed **Route Groups** (or `"all"`). |
 | `all_of` | `list[str]` | Intersection of the listed **Route Groups** (or `"all"`). |
 | `none_of` | `list[str]` | Complement of the union of the listed **Route Groups** (i.e., `all` minus those groups). |
 
-**Validation rules:** Every group must define exactly one non-empty selector key; removed keys (`include`, `exclude`, `exclude_routes`, `exclude_route_types`), empty lists, unknown group references, inverted numeric ranges, and `any_of`/`all_of`/`none_of` cycles raise `ConfigError`. Non-nested **Zoom Band** route sets emit a `UserWarning`.
+**Tip — keeping excluded routes out of `G_fine`:** Before classification runs, Jarrett evaluates `(certain, possible)` bounds for every **Route Group** (`service_levels` alone has bounds `(∅, all)`). If a **Zoom Band** selects a `service_levels` group directly, every route must enter `G_fine` so it can be classified. Combine the level group with a static exclusion group via `all_of` (for example, `all_of = ["regular", "frequent"]` where `regular` excludes shuttle route `3011`) so unwanted routes never enter `G_fine`.
+
+**Validation rules:** Every group must define exactly one non-empty selector key; removed keys (`include`, `exclude`, `exclude_routes`, `exclude_route_types`), empty lists, unknown group references, unknown **Service Level** names, `service_levels` selectors while `classification.enabled = false`, inverted numeric ranges, and `any_of`/`all_of`/`none_of` cycles raise `ConfigError`. Non-nested **Zoom Band** route sets emit a `UserWarning`.
 
 ```toml
 [route_groups.ion]
@@ -130,6 +134,12 @@ routes = ["3011"]
 
 [route_groups.regular]
 none_of = ["shuttle"]
+
+[route_groups.frequent]
+service_levels = ["frequent"]
+
+[route_groups.regular_frequent]
+all_of = ["regular", "frequent"]
 
 [route_groups.rapid_buses]
 routes = ["7", "200-299"]
@@ -146,7 +156,7 @@ Controls schedule-based **Service Level** classification (`jarret/classify.py`) 
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `enabled` | `bool` | `true` | Enable **Service Level** classification and reporting. When `false`, supplying `[[service_levels]]` or `bands[].style.level_widths` emits one `UserWarning` and those settings are ignored. |
+| `enabled` | `bool` | `true` | Enable **Service Level** classification and reporting. When `false`, supplying `[[service_levels]]`, `bands[].style.level_widths`, or `[[classification_overrides]]` emits one `UserWarning` and those settings are ignored. |
 | `show_late_night` | `bool` | `false` | Reserved for late-night filtering in later rendering stages. |
 | `show_weekend_only` | `bool` | `false` | Reserved for weekend-only filtering in later rendering stages. |
 | `headway_allowance` | `float` | `0.10` | Fractional tolerance above a level's `max_headway` allowed for each window's median internal gap (`>= 0`). |
@@ -165,6 +175,30 @@ Defines the three ordered, non-overlapping half-open (`[start, end)`) weekday wi
 | `am_peak` | `"07:00-09:00"` | Morning peak window (`am_peak.end <= midday.start`). |
 | `midday` | `"09:00-15:00"` | Midday window used by both headway levels and `all-day` (`midday.end <= pm_peak.start`). |
 | `pm_peak` | `"15:00-18:30"` | Afternoon peak window; daytime span for `infrequent` vs `peak-only` is `[am_peak.start, pm_peak.end)`. |
+
+---
+
+## `[[classification_overrides]]`
+
+Optional ordered list overriding **Service Level** classification for static **Route Groups**. Later entries win per route for `service_level` and per `(route, level_name)` for `max_headway`.
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `groups` | `list[str]` | Required non-empty list of **Route Group** names (or `"all"`). Groups cannot depend on **Service Level** or **Stopping Pattern**, directly or through `any_of`/`all_of`/`none_of` (`ConfigError`). |
+| `service_level` | `str` (optional) | Forces matching routes and all of their **Corridors** to this **Service Level** name (marked `(manual)` in the build report). |
+| `max_headway` | `table[str, float]` (optional) | Non-empty table mapping **headway** level names (not `all-day`/`peak-only`/`infrequent`) to positive custom headway thresholds in minutes for matching routes only. |
+
+At least one of `service_level` or `max_headway` must be specified on each entry. When `classification.enabled = false`, overrides are included in the single ignored-level-settings `UserWarning` and ignored.
+
+```toml
+[[classification_overrides]]
+groups = ["ion"]
+service_level = "frequent"
+
+[[classification_overrides]]
+groups = ["rural_express"]
+max_headway = { frequent = 20 }
+```
 
 ---
 

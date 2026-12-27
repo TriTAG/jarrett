@@ -9,8 +9,10 @@ import pytest
 
 from ..config import ConfigError
 from ..route_groups import (
+    PartialRouteGroups,
     ResolvedRouteGroups,
     RouteGroupConfig,
+    group_classification_dependencies,
     validate_route_groups,
 )
 
@@ -234,3 +236,101 @@ def test_route_groups_accept_numpy_integral_route_types():
     resolved = ResolvedRouteGroups.from_metadata(groups, metadata)
     assert resolved.members(("buses",)) == frozenset({"bus_np"})
     assert resolved.members(("non_bus",)) == frozenset({"rail_np", "bool_bad"})
+
+
+def test_route_groups_service_levels_selector_and_missing_levels_error():
+    groups = {
+        "frequent": RouteGroupConfig(service_levels=("frequent",)),
+        "regular": RouteGroupConfig(none_of=("shuttle",)),
+        "shuttle": RouteGroupConfig(routes=("3011",)),
+        "regular_frequent": RouteGroupConfig(all_of=("regular", "frequent")),
+    }
+    metadata = {
+        "301": {"route_id": "301", "route_short_name": "301", "route_type": 0},
+        "7": {"route_id": "7", "route_short_name": "7", "route_type": 3},
+        "6": {"route_id": "6", "route_short_name": "6", "route_type": 3},
+        "3011": {"route_id": "3011", "route_short_name": "3011", "route_type": 3},
+    }
+    with pytest.raises(ConfigError, match="without Service Level classification"):
+        ResolvedRouteGroups.from_metadata(groups, metadata)
+
+    resolved = ResolvedRouteGroups.from_metadata(
+        groups,
+        metadata,
+        route_service_levels={
+            "301": "frequent",
+            "7": "frequent",
+            "6": "all-day",
+            "3011": "frequent",
+        },
+    )
+    assert resolved.members(("frequent",)) == frozenset({"301", "7", "3011"})
+    assert resolved.members(("regular_frequent",)) == frozenset({"301", "7"})
+
+
+def test_partial_route_groups_bounds_and_classification_dependencies():
+    metadata = {
+        "301": {"route_id": "301", "route_short_name": "301", "route_type": 0},
+        "7": {"route_id": "7", "route_short_name": "7", "route_type": 3},
+        "6": {"route_id": "6", "route_short_name": "6", "route_type": 3},
+        "3011": {"route_id": "3011", "route_short_name": "3011", "route_type": 3},
+    }
+    all_r = frozenset(metadata.keys())
+    groups = {
+        "shuttle": RouteGroupConfig(routes=("3011",)),
+        "regular": RouteGroupConfig(none_of=("shuttle",)),
+        "ion": RouteGroupConfig(routes=("301",)),
+        "frequent": RouteGroupConfig(service_levels=("frequent",)),
+        "regular_frequent": RouteGroupConfig(all_of=("regular", "frequent")),
+        "ion_or_frequent": RouteGroupConfig(any_of=("ion", "frequent")),
+        "not_frequent": RouteGroupConfig(none_of=("frequent",)),
+        "not_not_frequent": RouteGroupConfig(none_of=("not_frequent",)),
+        "not_ion_or_frequent": RouteGroupConfig(none_of=("ion_or_frequent",)),
+    }
+
+    partial = ResolvedRouteGroups.partial_from_metadata(groups, metadata)
+    assert isinstance(partial, PartialRouteGroups)
+
+    # Static groups have certain == possible.
+    assert partial.certain(("regular",)) == all_r - {"3011"}
+    assert partial.possible(("regular",)) == all_r - {"3011"}
+    assert partial.resolve_static(("regular",)) == all_r - {"3011"}
+
+    # service_levels alone is completely unknown before classification.
+    assert partial.certain(("frequent",)) == frozenset()
+    assert partial.possible(("frequent",)) == all_r
+
+    # all_of(["regular", "frequent"]) excludes 3011 from possible!
+    assert partial.certain(("regular_frequent",)) == frozenset()
+    assert partial.possible(("regular_frequent",)) == frozenset({"301", "7", "6"})
+
+    # any_of(["ion", "frequent"]) guarantees 301 and could be anything.
+    assert partial.certain(("ion_or_frequent",)) == frozenset({"301"})
+    assert partial.possible(("ion_or_frequent",)) == all_r
+
+    # none_of a level flips (certain, possible): (all - all, all - empty) = (empty, all).
+    assert partial.certain(("not_frequent",)) == frozenset()
+    assert partial.possible(("not_frequent",)) == all_r
+
+    # Nested none_of stays exact: not(not(frequent)) = (empty, all).
+    assert partial.certain(("not_not_frequent",)) == frozenset()
+    assert partial.possible(("not_not_frequent",)) == all_r
+
+    # none_of(any_of(["ion", "frequent"])) definitely excludes 301 from possible.
+    assert partial.certain(("not_ion_or_frequent",)) == frozenset()
+    assert partial.possible(("not_ion_or_frequent",)) == frozenset({"7", "6", "3011"})
+
+    # resolve_static rejects any group where certain != possible.
+    with pytest.raises(ConfigError, match="depends on classification"):
+        partial.resolve_static(("regular_frequent",))
+    with pytest.raises(ConfigError, match="depends on classification"):
+        partial.resolve_static(("not_frequent",))
+
+    # Classification dependencies track direct and transitive references.
+    assert group_classification_dependencies(groups, ("all", "regular", "ion")) == frozenset()
+    assert group_classification_dependencies(groups, ("frequent",)) == frozenset({"service_levels"})
+    assert group_classification_dependencies(groups, ("regular_frequent",)) == frozenset({"service_levels"})
+    assert group_classification_dependencies(groups, ("ion_or_frequent",)) == frozenset({"service_levels"})
+    assert group_classification_dependencies(groups, ("not_not_frequent",)) == frozenset({"service_levels"})
+    with pytest.raises(ConfigError, match="Unknown Route Group"):
+        group_classification_dependencies(groups, ("missing",))

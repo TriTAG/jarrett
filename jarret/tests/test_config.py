@@ -996,3 +996,158 @@ def test_band_level_widths_and_classification_disabled_warning():
         "infrequent",
     ]
     assert disabled.resolve_band(disabled.bands[0]).style.level_widths == {}
+
+
+def test_route_group_service_levels_validation_in_config():
+    cfg = parse_config(
+        {
+            "route_groups": {
+                "ion": {"routes": ["301", "302"]},
+                "freq": {"service_levels": ["frequent"]},
+                "freq_or_all_day": {"service_levels": ["frequent", "all-day"]},
+            }
+        }
+    )
+    assert cfg.route_groups["freq"].service_levels == ("frequent",)
+    assert cfg.route_groups["freq_or_all_day"].service_levels == ("frequent", "all-day")
+
+    # Empty service_levels list rejected
+    with pytest.raises(ConfigError, match="non-empty list"):
+        parse_config({"route_groups": {"freq": {"service_levels": []}}})
+
+    # Unknown level name rejected
+    with pytest.raises(ConfigError, match="Unknown Service Level 'rapid'"):
+        parse_config({"route_groups": {"freq": {"service_levels": ["rapid"]}}})
+
+    # Selecting by service_levels is an error when classification.enabled = false
+    with pytest.raises(ConfigError, match="classification.enabled = false"):
+        parse_config(
+            {
+                "classification": {"enabled": False},
+                "route_groups": {"freq": {"service_levels": ["frequent"]}},
+            }
+        )
+
+
+def test_classification_overrides_parsing_validation_and_circularity():
+    cfg = parse_config(
+        {
+            "route_groups": {
+                "ion": {"routes": ["301", "302"]},
+                "special": {"routes": ["7"]},
+            },
+            "service_levels": [
+                {"name": "rapid", "max_headway": 10, "width": 8.0},
+                {"name": "frequent", "max_headway": "auto", "width": 6.0},
+            ],
+            "classification_overrides": [
+                {"groups": ["ion"], "service_level": "rapid"},
+                {"groups": ["special"], "max_headway": {"frequent": 20}},
+                {"groups": ["all"], "max_headway": {"rapid": 12.5}},
+            ],
+        }
+    )
+    assert len(cfg.classification_overrides) == 3
+    assert cfg.classification_overrides[0].groups == ("ion",)
+    assert cfg.classification_overrides[0].service_level == "rapid"
+    assert cfg.classification_overrides[1].max_headway == {"frequent": 20.0}
+    assert cfg.classification_overrides[2].max_headway == {"rapid": 12.5}
+
+    # Missing groups / empty groups / missing both fields / empty max_headway / non-positive headway
+    with pytest.raises(ConfigError, match="must specify 'groups'"):
+        parse_config({"classification_overrides": [{"service_level": "frequent"}]})
+    with pytest.raises(ConfigError, match="non-empty list"):
+        parse_config(
+            {"classification_overrides": [{"groups": [], "service_level": "frequent"}]}
+        )
+    with pytest.raises(ConfigError, match="at least one of 'service_level' or 'max_headway'"):
+        parse_config({"classification_overrides": [{"groups": ["all"]}]})
+    with pytest.raises(ConfigError, match="non-empty table"):
+        parse_config({"classification_overrides": [{"groups": ["all"], "max_headway": {}}]})
+    with pytest.raises(ConfigError, match="must be positive"):
+        parse_config(
+            {
+                "classification_overrides": [
+                    {"groups": ["all"], "max_headway": {"frequent": 0}}
+                ]
+            }
+        )
+
+    # Unknown group / unknown service_level / non-headway max_headway level / unknown max_headway level
+    with pytest.raises(ConfigError, match="Unknown Route Group 'missing'"):
+        parse_config(
+            {"classification_overrides": [{"groups": ["missing"], "service_level": "frequent"}]}
+        )
+    with pytest.raises(ConfigError, match="Unknown Service Level 'bogus'"):
+        parse_config(
+            {"classification_overrides": [{"groups": ["all"], "service_level": "bogus"}]}
+        )
+    with pytest.raises(ConfigError, match="not a headway Service Level"):
+        parse_config(
+            {
+                "classification_overrides": [
+                    {"groups": ["all"], "max_headway": {"all-day": 30}}
+                ]
+            }
+        )
+    with pytest.raises(ConfigError, match="Unknown Service Level 'bogus'"):
+        parse_config(
+            {
+                "classification_overrides": [
+                    {"groups": ["all"], "max_headway": {"bogus": 30}}
+                ]
+            }
+        )
+
+    # Direct and transitive circularity rejected (any_of / all_of / none_of)
+    for bad_groups in (
+        {"freq": {"service_levels": ["frequent"]}},
+        {
+            "freq": {"service_levels": ["frequent"]},
+            "ion": {"routes": ["301"]},
+            "target": {"any_of": ["ion", "freq"]},
+        },
+        {
+            "freq": {"service_levels": ["frequent"]},
+            "ion": {"routes": ["301"]},
+            "target": {"all_of": ["ion", "freq"]},
+        },
+        {
+            "freq": {"service_levels": ["frequent"]},
+            "target": {"none_of": ["freq"]},
+        },
+    ):
+        target = "target" if "target" in bad_groups else "freq"
+        with pytest.raises(ConfigError, match="cannot depend on Service Level or Stopping Pattern"):
+            parse_config(
+                {
+                    "route_groups": bad_groups,
+                    "classification_overrides": [
+                        {"groups": [target], "service_level": "all-day"}
+                    ],
+                }
+            )
+
+    # When classification.enabled = false, emit EXACTLY ONE warning across
+    # [[service_levels]], bands[].style.level_widths, and [[classification_overrides]].
+    with pytest.warns(UserWarning) as record:
+        disabled = parse_config(
+            {
+                "classification": {"enabled": False},
+                "service_levels": [{"name": "broken", "max_headway": "nope"}],
+                "classification_overrides": [
+                    {"groups": ["missing"], "service_level": "nope"}
+                ],
+                "bands": [
+                    {
+                        "min_zoom": 13,
+                        "max_zoom": 17,
+                        "reference_zoom": 14,
+                        "style": {"level_widths": {"unknown": 9.0}},
+                    }
+                ],
+            }
+        )
+    assert len(record) == 1
+    assert "classification.enabled = false" in str(record[0].message)
+    assert disabled.classification_overrides == ()

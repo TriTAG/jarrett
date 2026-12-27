@@ -10,14 +10,20 @@ import pandas as pd
 import pytest
 from shapely.geometry import LineString
 
-from jarret.classify import classify_service_levels, format_service_level_report
+from jarret.classify import (
+    classify_service_levels,
+    format_service_level_report,
+    resolve_classification_overrides,
+)
 from jarret.config import (
     DEFAULT_SERVICE_LEVELS,
     ClassificationConfig,
+    ClassificationOverrideConfig,
     ClassificationWindowsConfig,
     ServiceLevelConfig,
     TimeWindow,
 )
+from jarret.route_groups import ResolvedRouteGroups, RouteGroupConfig
 from jarret.topology import canonical_edge
 
 
@@ -891,3 +897,147 @@ def test_stray_trips_do_not_count_as_a_direction(stray_count, main_level):
     )
     # With the stray ignored, e0 is paired with e1 and takes its All-day level.
     assert res.corridor_levels[(canonical_edge(0, 1, 0), "r")] == main_level
+
+
+def test_classification_overrides_manual_level_headway_precedence_and_report():
+    nodes = {0: (0.0, 0.0), 1: (1000.0, 0.0), 2: (2000.0, 0.0)}
+    g = _edge_graph(nodes, [(0, 1, 0), (1, 2, 0)])
+    paths = {
+        "s7_full": [(0, 1, 0), (1, 2, 0)],
+        "s7_short": [(0, 1, 0)],
+        "s10": [(0, 1, 0), (1, 2, 0)],
+        "s20": [(0, 1, 0), (1, 2, 0)],
+    }
+    stops = {f"s{i}": xy for i, xy in nodes.items()}
+    t20 = _even_times(7 * 3600, 18.5 * 3600, 1200)
+    t60 = _even_times(7 * 3600, 18.5 * 3600, 3600)
+
+    # r7 runs every 20 min on edge 0 and every 40 min on edge 1 (would normally split).
+    trips = [
+        _TripSpec(f"r7_{i}", "r7", "s7_full", ["s0", "s1", "s2"], [t, t + 60, t + 120], 0)
+        if i % 2 == 0
+        else _TripSpec(f"r7_{i}", "r7", "s7_short", ["s0", "s1"], [t, t + 60], 0)
+        for i, t in enumerate(t20)
+    ]
+    # r10 runs every 20 min; r20 runs every 20 min too.
+    trips += [
+        _TripSpec(f"r10_{i}", "r10", "s10", ["s0", "s1", "s2"], [t, t + 60, t + 120], 0)
+        for i, t in enumerate(t20)
+    ]
+    trips += [
+        _TripSpec(f"r20_{i}", "r20", "s20", ["s0", "s1", "s2"], [t, t + 60, t + 120], 0)
+        for i, t in enumerate(t20)
+    ]
+    # r60 runs hourly so auto discovery wouldn't pick 10/15 from r10/r20 alone.
+    trips += [
+        _TripSpec(f"r60_{i}", "r60", "s20", ["s0", "s1", "s2"], [t, t + 60, t + 120], 0)
+        for i, t in enumerate(t60)
+    ]
+    sched = _make_schedule(stops, trips)
+    metadata = {
+        "r7": {"route_id": "r7", "route_short_name": "7"},
+        "r10": {"route_id": "r10", "route_short_name": "10"},
+        "r20": {"route_id": "r20", "route_short_name": "20"},
+        "r60": {"route_id": "r60", "route_short_name": "60"},
+    }
+    groups = {
+        "g7": RouteGroupConfig(routes=("7",)),
+        "g10": RouteGroupConfig(routes=("10",)),
+        "g20": RouteGroupConfig(routes=("20",)),
+    }
+    partial = ResolvedRouteGroups.partial_from_metadata(groups, metadata)
+    overrides = (
+        # First set r7 to all-day, then override to frequent (later wins).
+        ClassificationOverrideConfig(groups=("g7",), service_level="all-day"),
+        ClassificationOverrideConfig(groups=("g7",), service_level="frequent"),
+        # First relax r10 to 25 min, then tighten r10 to 15 min (later wins).
+        ClassificationOverrideConfig(groups=("g10",), max_headway={"frequent": 25.0}),
+        ClassificationOverrideConfig(groups=("g10",), max_headway={"frequent": 15.0}),
+        # Relax r20 only to 25 min so it passes frequent while r10 (15 min) does not.
+        ClassificationOverrideConfig(groups=("g20",), max_headway={"frequent": 25.0}),
+    )
+    manual_map, hw_map = resolve_classification_overrides(overrides, partial)
+    assert manual_map == {"r7": "frequent"}
+    assert hw_map == {"r10": {"frequent": 15.0}, "r20": {"frequent": 25.0}}
+
+    res = classify_service_levels(
+        sched,
+        g,
+        paths,
+        _IdentityUTM(),
+        ClassificationConfig(),
+        _fixed_frequent_levels(15.0),
+        manual_route_levels=manual_map,
+        route_max_headways=hw_map,
+    )
+    # r7 is forced to 'frequent' on the whole route AND every Corridor.
+    assert res.route_levels["r7"] == "frequent"
+    assert res.corridor_levels[(canonical_edge(0, 1, 0), "r7")] == "frequent"
+    assert res.corridor_levels[(canonical_edge(1, 2, 0), "r7")] == "frequent"
+    assert res.manual_routes == frozenset({"r7"})
+    # r20 passes because of its 25-min override; r10 stays all-day because later override set 15 min.
+    assert res.route_levels["r20"] == "frequent"
+    assert res.route_levels["r10"] == "all-day"
+    assert res.route_levels["r60"] == "all-day"
+
+    report = format_service_level_report(res, metadata)
+    # Numeric sort keeps '7 (manual)' before '20'.
+    assert "frequent (2): 7 (manual), 20" in report
+    assert "all-day (2): 10, 60" in report
+
+
+def test_classification_overrides_do_not_shift_auto_discovery():
+    nodes = {0: (0.0, 0.0), 1: (1000.0, 0.0)}
+    g = _edge_graph(nodes, [(0, 1, 0)])
+    paths = {"s": [(0, 1, 0)]}
+    stops = {f"s{i}": xy for i, xy in nodes.items()}
+    t15 = _even_times(7 * 3600, 18.5 * 3600, 900)
+    t60 = _even_times(7 * 3600, 18.5 * 3600, 3600)
+    trips = [
+        _TripSpec(f"a_{i}", "r_a", "s", ["s0", "s1"], [t, t + 60], 0)
+        for i, t in enumerate(t15)
+    ] + [
+        _TripSpec(f"b_{i}", "r_b", "s", ["s0", "s1"], [t, t + 60], 0)
+        for i, t in enumerate(t60)
+    ]
+    sched = _make_schedule(stops, trips)
+
+    # Without overrides, 15-min route sets the discovered headway to 15 min.
+    res_plain = classify_service_levels(
+        sched,
+        g,
+        paths,
+        _IdentityUTM(),
+        ClassificationConfig(),
+        DEFAULT_SERVICE_LEVELS,
+    )
+    assert res_plain.discovered_headway == 15.0
+    assert res_plain.route_levels == {"r_a": "frequent", "r_b": "all-day"}
+
+    # Manual service_level override applies after discovery and does not shift r_a.
+    res_manual = classify_service_levels(
+        sched,
+        g,
+        paths,
+        _IdentityUTM(),
+        ClassificationConfig(),
+        DEFAULT_SERVICE_LEVELS,
+        manual_route_levels={"r_b": "frequent"},
+    )
+    assert res_manual.discovered_headway == 15.0
+    assert res_manual.route_levels == {"r_a": "frequent", "r_b": "frequent"}
+    assert res_manual.manual_routes == frozenset({"r_b"})
+
+    # Per-route max_headway override applies after discovery and does not shift r_a.
+    res_hw = classify_service_levels(
+        sched,
+        g,
+        paths,
+        _IdentityUTM(),
+        ClassificationConfig(),
+        DEFAULT_SERVICE_LEVELS,
+        route_max_headways={"r_b": {"frequent": 60.0}},
+    )
+    assert res_hw.discovered_headway == 15.0
+    assert res_hw.route_levels == {"r_a": "frequent", "r_b": "frequent"}
+    assert res_hw.manual_routes == frozenset()

@@ -19,7 +19,7 @@ import networkx as nx
 import numpy as np
 from shapely.geometry import LineString, Point
 
-from .config import JarrettConfig, ResolvedTopologyConfig
+from .config import BandConfig, JarrettConfig, ResolvedTopologyConfig
 from .corridors import pixel_size_for_zoom
 from .topology import (
     CanonicalEdge,
@@ -583,53 +583,41 @@ def _filter_shapes_for_routes(
     }
 
 
-def build_multiscale_topologies(
+def build_fine_topology(
     cfg: JarrettConfig,
     *,
-    route_groups,
+    union_routes: Collection[str],
     schedule,
     clean_linestrings: Mapping[str, LineString],
     raw_linestrings: Mapping[str, LineString] | None = None,
     roundabouts: Sequence[LineString] = (),
     latitude: float,
     cache_dir: str | os.PathLike[str] | None = None,
-    target_bands: Collection[str] | None = None,
     recompute_all: bool = False,
-    recompute_bands: bool = False,
-) -> tuple[BandTopology, dict[str, BandTopology]]:
-    """Build or load ``G_fine`` (over all bands' route union) and derived coarser band topologies.
+) -> tuple[BandTopology, str, BandConfig]:
+    """Build or load ``G_fine`` over *union_routes* at the finest band's Reference Zoom.
 
     Bands with ``topology_from`` reuse the referenced owning band's graph and
     provenance (filtering ``paths`` to their own route set) rather than building
     a separate Road Topology or shifting ``G_fine``'s Reference Zoom.
 
-    Returns ``(fine_topology, band_topologies)`` where ``fine_topology`` holds the
-    normalized union base graph/paths (``provenance=None``) and ``band_topologies``
-    maps each requested band name to its :class:`BandTopology`.
+    Returns ``(fine_topology, fine_hash, finest_band)`` so callers can run
+    classification on ``G_fine`` before deriving coarser Zoom Band topologies.
     """
     raw_map = clean_linestrings if raw_linestrings is None else raw_linestrings
     shape_to_routes = _build_shape_to_routes(schedule)
 
     owning_bands = [b for b in cfg.bands if b.topology_from is None]
     finest_band = max(owning_bands, key=lambda b: (b.reference_zoom, b.min_zoom, b.max_zoom))
-    band_route_sets = {b.name: route_groups.members(b.routes) for b in cfg.bands}
-    union_routes: frozenset[str] = frozenset().union(*band_route_sets.values())
+    route_union = frozenset(str(r) for r in union_routes)
 
-    owner_effective_routes: dict[str, frozenset[str]] = {}
-    for owner in owning_bands:
-        eff = set(band_route_sets[owner.name])
-        for child in cfg.bands:
-            if child.topology_from == owner.name:
-                eff.update(band_route_sets[child.name])
-        owner_effective_routes[owner.name] = frozenset(eff)
-
-    union_clean = _filter_shapes_for_routes(clean_linestrings, shape_to_routes, union_routes)
-    union_raw = _filter_shapes_for_routes(raw_map, shape_to_routes, union_routes)
+    union_clean = _filter_shapes_for_routes(clean_linestrings, shape_to_routes, route_union)
+    union_raw = _filter_shapes_for_routes(raw_map, shape_to_routes, route_union)
 
     finest_resolved = cfg.resolve_band(finest_band)
     fine_px = pixel_size_for_zoom(latitude, finest_band.reference_zoom)
     fine_topo_m = finest_resolved.topology.resolve_metres(fine_px)
-    fine_hash = compute_fine_hash(union_clean, union_raw, roundabouts, fine_topo_m, union_routes)
+    fine_hash = compute_fine_hash(union_clean, union_raw, roundabouts, fine_topo_m, route_union)
 
     cache = TopologyCache(cache_dir if cache_dir is not None else cfg.cache.topology_dir)
     cached_fine = None if recompute_all else cache.load_fine(fine_hash)
@@ -683,12 +671,46 @@ def build_multiscale_topologies(
         paths=paths_fine,
         provenance=None,
     )
+    return fine_topology, fine_hash, finest_band
 
+
+def build_coarse_band_topologies(
+    cfg: JarrettConfig,
+    *,
+    fine_topology: BandTopology,
+    fine_hash: str,
+    finest_band: BandConfig,
+    route_groups,
+    schedule,
+    clean_linestrings: Mapping[str, LineString],
+    roundabouts: Sequence[LineString] = (),
+    latitude: float,
+    cache_dir: str | os.PathLike[str] | None = None,
+    target_bands: Collection[str] | None = None,
+    recompute_all: bool = False,
+    recompute_bands: bool = False,
+) -> dict[str, BandTopology]:
+    """Derive or load per-band Road Topologies from a pre-built *fine_topology*."""
+    shape_to_routes = _build_shape_to_routes(schedule)
+    G_fine = fine_topology.graph
+    paths_fine = fine_topology.paths
+    cache = TopologyCache(cache_dir if cache_dir is not None else cfg.cache.topology_dir)
+
+    band_route_sets = {b.name: route_groups.members(b.routes) for b in cfg.bands}
     selected = (
         [b for b in cfg.bands if b.name in set(target_bands)]
         if target_bands is not None
         else list(cfg.bands)
     )
+    owning_bands = [b for b in cfg.bands if b.topology_from is None]
+    owner_effective_routes: dict[str, frozenset[str]] = {}
+    for owner in owning_bands:
+        eff = set(band_route_sets[owner.name])
+        for child in cfg.bands:
+            if child.topology_from == owner.name:
+                eff.update(band_route_sets[child.name])
+        owner_effective_routes[owner.name] = frozenset(eff)
+
     needed_owners = {
         b.topology_from if b.topology_from is not None else b.name for b in selected
     }
@@ -705,7 +727,9 @@ def build_multiscale_topologies(
 
         o_routes = owner_effective_routes[owner.name]
         o_shape_ids = [
-            sid for sid in sorted(union_clean) if shape_to_routes.get(sid, set()) & o_routes
+            sid
+            for sid in sorted(clean_linestrings)
+            if shape_to_routes.get(sid, set()) & o_routes
         ]
         o_resolved = cfg.resolve_band(owner)
         o_px = pixel_size_for_zoom(latitude, owner.reference_zoom)
@@ -736,7 +760,9 @@ def build_multiscale_topologies(
         src_graph, src_paths, src_prov = owner_topologies[source_name]
         b_routes = band_route_sets[band.name]
         b_shape_ids = [
-            sid for sid in sorted(union_clean) if shape_to_routes.get(sid, set()) & b_routes
+            sid
+            for sid in sorted(clean_linestrings)
+            if shape_to_routes.get(sid, set()) & b_routes
         ]
         filtered_paths = {sid: src_paths[sid] for sid in b_shape_ids if sid in src_paths}
         band_topologies[band.name] = BandTopology(
@@ -746,4 +772,56 @@ def build_multiscale_topologies(
             provenance=src_prov,
         )
 
+    return band_topologies
+
+
+def build_multiscale_topologies(
+    cfg: JarrettConfig,
+    *,
+    route_groups,
+    schedule,
+    clean_linestrings: Mapping[str, LineString],
+    raw_linestrings: Mapping[str, LineString] | None = None,
+    roundabouts: Sequence[LineString] = (),
+    latitude: float,
+    cache_dir: str | os.PathLike[str] | None = None,
+    target_bands: Collection[str] | None = None,
+    recompute_all: bool = False,
+    recompute_bands: bool = False,
+) -> tuple[BandTopology, dict[str, BandTopology]]:
+    """Build or load ``G_fine`` (over all bands' route union) and derived coarser band topologies.
+
+    Returns ``(fine_topology, band_topologies)`` where ``fine_topology`` holds the
+    normalized union base graph/paths (``provenance=None``) and ``band_topologies``
+    maps each requested band name to its :class:`BandTopology`.
+    """
+    union_routes: frozenset[str] = frozenset().union(
+        *(route_groups.members(b.routes) for b in cfg.bands)
+    )
+    fine_topology, fine_hash, finest_band = build_fine_topology(
+        cfg,
+        union_routes=union_routes,
+        schedule=schedule,
+        clean_linestrings=clean_linestrings,
+        raw_linestrings=raw_linestrings,
+        roundabouts=roundabouts,
+        latitude=latitude,
+        cache_dir=cache_dir,
+        recompute_all=recompute_all,
+    )
+    band_topologies = build_coarse_band_topologies(
+        cfg,
+        fine_topology=fine_topology,
+        fine_hash=fine_hash,
+        finest_band=finest_band,
+        route_groups=route_groups,
+        schedule=schedule,
+        clean_linestrings=clean_linestrings,
+        roundabouts=roundabouts,
+        latitude=latitude,
+        cache_dir=cache_dir,
+        target_bands=target_bands,
+        recompute_all=recompute_all,
+        recompute_bands=recompute_bands,
+    )
     return fine_topology, band_topologies

@@ -24,6 +24,8 @@ from ..multiscale import (
     ProvenanceMap,
     ProvenanceTarget,
     TopologyCache,
+    build_coarse_band_topologies,
+    build_fine_topology,
     build_multiscale_topologies,
     compute_band_hash,
     compute_fine_hash,
@@ -376,16 +378,21 @@ def test_cli_flags_clean_cache_recompute_bands_and_full_run(tmp_path, monkeypatc
     assert not stale_band.exists()
     assert keep_file.exists()
 
-    # --recompute-bands and --full-run are forwarded into build_multiscale_topologies.
-    recorded: list[dict[str, object]] = []
+    # --recompute-bands and --full-run are forwarded into build_fine_topology / build_coarse_band_topologies.
+    fine_recorded: list[dict[str, object]] = []
+    coarse_recorded: list[dict[str, object]] = []
 
-    def fake_build(cfg, **kwargs):
-        recorded.append(kwargs)
-        by_band = {
+    def fake_build_fine(cfg, **kwargs):
+        fine_recorded.append(kwargs)
+        finest = max(cfg.bands, key=lambda b: (b.reference_zoom, b.min_zoom, b.max_zoom))
+        return BandTopology(finest.name, nx.MultiDiGraph(), {}, None), "fakehash", finest
+
+    def fake_build_coarse(cfg, **kwargs):
+        coarse_recorded.append(kwargs)
+        return {
             name: BandTopology(name, nx.MultiDiGraph(), {}, ProvenanceMap({}))
             for name in kwargs["target_bands"]
         }
-        return by_band[kwargs["target_bands"][0]], by_band
 
     class FakeScene:
         def to_geojson(self):
@@ -419,7 +426,8 @@ def test_cli_flags_clean_cache_recompute_bands_and_full_run(tmp_path, monkeypatc
         lambda schedule: {"r1": {"route_id": "r1", "route_short_name": "1", "route_type": 3}},
     )
     monkeypatch.setattr(jarrett_mod, "get_stop_bounding_box", lambda schedule: (43.4, -80.6, 43.6, -80.4))
-    monkeypatch.setattr(jarrett_mod, "build_multiscale_topologies", fake_build)
+    monkeypatch.setattr(jarrett_mod, "build_fine_topology", fake_build_fine)
+    monkeypatch.setattr(jarrett_mod, "build_coarse_band_topologies", fake_build_coarse)
     monkeypatch.setattr(jarrett_mod, "TransitGraph", lambda *args, **kwargs: object())
     monkeypatch.setattr(jarrett_mod, "SimpleMap", FakeMap)
 
@@ -459,10 +467,12 @@ reference_zoom = 14
             "--recompute-bands",
         ]
     )
-    assert len(recorded) == 1
-    assert recorded[0]["target_bands"] == ("urban", "region")
-    assert recorded[0]["recompute_bands"] is True
-    assert recorded[0]["recompute_all"] is False
+    assert len(fine_recorded) == 1
+    assert fine_recorded[0]["recompute_all"] is False
+    assert len(coarse_recorded) == 1
+    assert coarse_recorded[0]["target_bands"] == ("urban", "region")
+    assert coarse_recorded[0]["recompute_bands"] is True
+    assert coarse_recorded[0]["recompute_all"] is False
 
     jarrett_mod.main(
         [
@@ -475,9 +485,11 @@ reference_zoom = 14
             "--full-run",
         ]
     )
-    assert len(recorded) == 2
-    assert recorded[1]["recompute_all"] is True
-    assert recorded[1]["recompute_bands"] is False
+    assert len(fine_recorded) == 2
+    assert fine_recorded[1]["recompute_all"] is True
+    assert len(coarse_recorded) == 2
+    assert coarse_recorded[1]["recompute_all"] is True
+    assert coarse_recorded[1]["recompute_bands"] is False
 
     # --clean-cache with [output] in TOML (and no --output/--full-run/--recompute-bands)
     # still wipes the cache and exits cleanly without kicking off a full build.
@@ -489,7 +501,8 @@ reference_zoom = 14
     (cache_dir / "fine_stale.pickle").write_bytes(b"stale")
     jarrett_mod.main(["--config", str(out_cfg_path), "--clean-cache"])
     assert not (cache_dir / "fine_stale.pickle").exists()
-    assert len(recorded) == 2
+    assert len(fine_recorded) == 2
+    assert len(coarse_recorded) == 2
 
     # --clean-cache --full-run with no output fails before wiping cached files.
     sentinel = cache_dir / "fine_keep.pickle"
@@ -815,3 +828,79 @@ def test_ordering_cascade_preserves_order_across_street_and_urban(tmp_path, pinn
         fine_paths=fine_bt.paths,
     )
     assert urban_map.corridor_orders == street_map.corridor_orders
+
+
+def test_split_fine_and_coarse_topology_excludes_non_possible_routes(tmp_path):
+    route_meta = {
+        "7": {"route_id": "7", "route_short_name": "7", "route_type": 3},
+        "6": {"route_id": "6", "route_short_name": "6", "route_type": 3},
+        "3011": {"route_id": "3011", "route_short_name": "3011", "route_type": 3},
+    }
+    groups = {
+        "shuttle": RouteGroupConfig(routes=("3011",)),
+        "regular": RouteGroupConfig(none_of=("shuttle",)),
+        "frequent": RouteGroupConfig(service_levels=("frequent",)),
+        "regular_frequent": RouteGroupConfig(all_of=("regular", "frequent")),
+    }
+    cfg = JarrettConfig(
+        route_groups=groups,
+        bands=(
+            BandConfig(
+                name="city",
+                min_zoom=11,
+                max_zoom=13,
+                reference_zoom=12.0,
+                routes=("regular_frequent",),
+            ),
+            BandConfig(
+                name="urban",
+                min_zoom=13,
+                max_zoom=17,
+                reference_zoom=14.0,
+                routes=("regular",),
+            ),
+        ),
+    )
+    partial = ResolvedRouteGroups.partial_from_metadata(groups, route_meta)
+    possible_union = frozenset().union(*(partial.possible(b.routes) for b in cfg.bands))
+    assert possible_union == frozenset({"7", "6"})
+
+    clean = {
+        "s7": LineString([(0.0, 0.0), (1500.0, 0.0)]),
+        "s6": LineString([(0.0, 300.0), (1500.0, 300.0)]),
+        "s3011": LineString([(0.0, 600.0), (1500.0, 600.0)]),
+    }
+    schedule = _make_schedule([("s7", "7"), ("s6", "6"), ("s3011", "3011")])
+
+    fine_bt, fine_hash, finest_band = build_fine_topology(
+        cfg,
+        union_routes=possible_union,
+        schedule=schedule,
+        clean_linestrings=clean,
+        latitude=43.5,
+        cache_dir=tmp_path,
+    )
+    assert set(fine_bt.paths) == {"s7", "s6"}
+    assert "s3011" not in fine_bt.paths
+    assert finest_band.name == "urban"
+
+    resolved = ResolvedRouteGroups.from_metadata(
+        groups,
+        route_meta,
+        route_service_levels={"7": "frequent", "6": "all-day", "3011": "frequent"},
+    )
+    band_bts = build_coarse_band_topologies(
+        cfg,
+        fine_topology=fine_bt,
+        fine_hash=fine_hash,
+        finest_band=finest_band,
+        route_groups=resolved,
+        schedule=schedule,
+        clean_linestrings=clean,
+        latitude=43.5,
+        cache_dir=tmp_path,
+    )
+    assert set(band_bts["city"].paths) == {"s7"}
+    assert set(band_bts["urban"].paths) == {"s7", "s6"}
+    assert band_bts["city"].provenance is not None
+    assert band_bts["urban"].provenance is None

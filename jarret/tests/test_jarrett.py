@@ -1778,3 +1778,187 @@ def test_build_scene_corridor_service_level_falls_back_to_route_level():
     )
     assert scene_coarse.strokes[0].service_level is None
     assert scene_coarse.strokes[0].route_service_level == "frequent"
+
+
+def test_main_service_level_groups_and_overrides_end_to_end(tmp_path, monkeypatch, capsys):
+    from .. import jarrett as cli_mod
+    from ..classify import classify_service_levels as real_classify
+    from ..jarrett import main
+    from ..multiscale import build_coarse_band_topologies as real_build_coarse
+    from ..multiscale import build_fine_topology as real_build_fine
+    from ..packager import FakePackager, serialize_scene_layers
+    from ..util import utm_projector_for_schedule
+
+    stops = pd.DataFrame(
+        [
+            {"stop_id": "s1", "stop_name": "Alpha", "stop_lat": 43.45, "stop_lon": -80.50},
+            {"stop_id": "s2", "stop_name": "Beta", "stop_lat": 43.46, "stop_lon": -80.49},
+            {"stop_id": "s3", "stop_name": "Gamma", "stop_lat": 43.47, "stop_lon": -80.48},
+        ]
+    )
+    routes = pd.DataFrame(
+        [
+            {"route_id": "r7", "route_short_name": "7", "route_type": 3, "route_color": "0000FF", "agency_id": "grt"},
+            {"route_id": "r301", "route_short_name": "301", "route_type": 0, "route_color": "00AA00", "agency_id": "grt"},
+            {"route_id": "r3011", "route_short_name": "3011", "route_type": 3, "route_color": "999999", "agency_id": "grt"},
+        ]
+    )
+    agencies = pd.DataFrame([{"agency_id": "grt", "agency_name": "GRT"}])
+    # r7 runs every 15 min from 07:00 to 18:30 (classified 'frequent').
+    # r301 runs only peak-only (will be forced to 'frequent' via [[classification_overrides]]).
+    # r3011 runs every 15 min too, but is excluded by 'regular' so must NOT enter G_fine.
+    trip_rows = []
+    st_rows = []
+    for idx, hour in enumerate(range(7, 19)):
+        for quarter in (0, 15, 30, 45):
+            if hour == 18 and quarter > 30:
+                continue
+            t0 = f"{hour:02d}:{quarter:02d}:00"
+            t1 = f"{hour:02d}:{quarter + 5:02d}:00"
+            for rid, sid in (("r7", "sh7"), ("r3011", "sh3011")):
+                tid = f"{rid}_{idx}_{quarter}"
+                trip_rows.append({"trip_id": tid, "route_id": rid, "shape_id": sid, "direction_id": 0})
+                st_rows.append({"trip_id": tid, "stop_id": "s1", "stop_sequence": 1, "arrival_time": t0, "departure_time": t0})
+                st_rows.append({"trip_id": tid, "stop_id": "s2", "stop_sequence": 2, "arrival_time": t1, "departure_time": t1})
+    trip_rows.append({"trip_id": "r301_am", "route_id": "r301", "shape_id": "sh301", "direction_id": 0})
+    st_rows.append({"trip_id": "r301_am", "stop_id": "s1", "stop_sequence": 1, "arrival_time": "08:00:00", "departure_time": "08:00:00"})
+    st_rows.append({"trip_id": "r301_am", "stop_id": "s2", "stop_sequence": 2, "arrival_time": "08:05:00", "departure_time": "08:05:00"})
+
+    feed = SimpleNamespace(
+        agency=agencies,
+        routes=routes,
+        stops=stops,
+        trips=pd.DataFrame(trip_rows),
+        stop_times=pd.DataFrame(st_rows),
+        shapes=pd.DataFrame(
+            [
+                {"shape_id": "sh7", "shape_pt_lat": 43.45, "shape_pt_lon": -80.50, "shape_pt_sequence": 1},
+                {"shape_id": "sh7", "shape_pt_lat": 43.46, "shape_pt_lon": -80.49, "shape_pt_sequence": 2},
+                {"shape_id": "sh301", "shape_pt_lat": 43.45, "shape_pt_lon": -80.50, "shape_pt_sequence": 1},
+                {"shape_id": "sh301", "shape_pt_lat": 43.46, "shape_pt_lon": -80.49, "shape_pt_sequence": 2},
+                {"shape_id": "sh3011", "shape_pt_lat": 43.46, "shape_pt_lon": -80.49, "shape_pt_sequence": 1},
+                {"shape_id": "sh3011", "shape_pt_lat": 43.47, "shape_pt_lon": -80.48, "shape_pt_sequence": 2},
+            ]
+        ),
+    )
+    utm = utm_projector_for_schedule(feed)
+    ls_main = LineString([utm(-80.50, 43.45), utm(-80.49, 43.46)])
+    ls_shuttle = LineString([utm(-80.49, 43.46), utm(-80.48, 43.47)])
+    raw_lines = {"sh7": ls_main, "sh301": ls_main, "sh3011": ls_shuttle}
+
+    events: list[str] = []
+    seen_union_routes: list[frozenset[str]] = []
+
+    def fake_get_schedule(**_kwargs):
+        return feed, dict(raw_lines), [], []
+
+    def spy_build_fine(*args, **kwargs):
+        events.append("build_fine_topology")
+        seen_union_routes.append(frozenset(kwargs["union_routes"]))
+        return real_build_fine(*args, **kwargs)
+
+    def spy_classify(*args, **kwargs):
+        events.append("classify_service_levels")
+        return real_classify(*args, **kwargs)
+
+    def spy_build_coarse(*args, **kwargs):
+        events.append("build_coarse_band_topologies")
+        return real_build_coarse(*args, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "getScheduleAndShapes", fake_get_schedule)
+    monkeypatch.setattr(cli_mod, "build_fine_topology", spy_build_fine)
+    monkeypatch.setattr(cli_mod, "classify_service_levels", spy_classify)
+    monkeypatch.setattr(cli_mod, "build_coarse_band_topologies", spy_build_coarse)
+
+    cache_dir = tmp_path / "cache"
+    pmtiles_path = tmp_path / "out" / "map.pmtiles"
+    cfg_path = tmp_path / "jarrett.toml"
+    cfg_path.write_text(
+        f"""
+[inputs]
+feeds = ["local.zip"]
+
+[output]
+pmtiles = "{pmtiles_path.as_posix()}"
+max_tile_zoom = 14
+
+[cache]
+topology_dir = "{cache_dir.as_posix()}"
+
+[route_groups.shuttle]
+routes = ["3011"]
+
+[route_groups.regular]
+none_of = ["shuttle"]
+
+[route_groups.ion]
+routes = ["301"]
+
+[route_groups.frequent]
+service_levels = ["frequent"]
+
+[route_groups.regular_frequent]
+all_of = ["regular", "frequent"]
+
+[[service_levels]]
+name = "frequent"
+max_headway = 15
+width = 6.0
+
+[[classification_overrides]]
+groups = ["ion"]
+service_level = "frequent"
+
+[stations]
+routes = ["frequent"]
+
+[[style.route_rules]]
+groups = ["frequent"]
+color = "c8102e"
+width = 8.0
+
+[[bands]]
+name = "city"
+min_zoom = 11
+max_zoom = 13
+reference_zoom = 12
+routes = ["regular_frequent"]
+shields = ["frequent"]
+
+[[bands]]
+name = "urban"
+min_zoom = 13
+max_zoom = 17
+reference_zoom = 14
+routes = ["regular_frequent"]
+shields = ["frequent"]
+""",
+        encoding="utf-8",
+    )
+
+    pk = FakePackager()
+    main(["--config", str(cfg_path)], packager=pk)
+    stdout = capsys.readouterr().out
+
+    # Exact two-phase order: G_fine -> classify -> G_b.
+    assert events == [
+        "build_fine_topology",
+        "classify_service_levels",
+        "build_coarse_band_topologies",
+    ]
+    # Shuttle route 3011 is excluded from G_fine before classification even runs!
+    assert seen_union_routes == [frozenset({"r7", "r301"})]
+    assert "301 (manual)" in stdout
+
+    urban_layers = serialize_scene_layers(pk.artifacts[1].scene, "urban")
+    drawn_routes = {f["properties"]["route"] for f in urban_layers["routes"]}
+    assert drawn_routes == {"r7", "r301"}
+    assert "r3011" not in drawn_routes
+    # Route Style Rule targeting the service_levels group applied color & width.
+    for feat in urban_layers["routes"]:
+        assert feat["properties"]["stroke"] == "#c8102e"
+        assert feat["properties"]["stroke-width"] == pytest.approx(8.0)
+    # Stations and shields targeting the service_levels group were populated.
+    assert len(urban_layers["stations"]) >= 1
+    assert len(urban_layers["shields"]) >= 1
+    assert {f["properties"]["route"] for f in urban_layers["shields"]} <= {"r7", "r301"}
