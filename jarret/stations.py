@@ -40,6 +40,8 @@ CONNECTING_ROUTE_RADIUS_M = 250.0
 _UNKNOWN_STOP_SEQUENCE = sys.maxsize
 # Tie-break epsilon (metres) when snapping stations to nearest Road Topology edges.
 _STATION_ANCHOR_TIE_EPS = 1e-9
+# Minimum word-prefix length for matching bus terminal stems to extended station names.
+_CONNECTING_PREFIX_MIN_LEN = 4
 # Decimal rounding precision to stabilize float interchange weights during ranking.
 _INTERCHANGE_WEIGHT_DECIMALS = 9
 # Max extra distance beyond a station's nearest significant mapped coarse edge (as a fraction
@@ -248,6 +250,12 @@ class StationCatalog:
     _stop_route_directions: dict[tuple[str, str], frozenset[int]] = field(
         default_factory=dict
     )
+    _stop_ids_by_key: dict[
+        str, tuple[tuple[str, float, float, tuple[str, ...]], ...]
+    ] = field(default_factory=dict)
+    _connecting_stop_ids_by_key: dict[
+        str, tuple[tuple[str, float, float, tuple[str, ...], bool], ...]
+    ] = field(default_factory=dict)
 
     @classmethod
     def from_config(
@@ -369,18 +377,27 @@ class StationCatalog:
 
         by_key: dict[str, list[tuple[float, float, tuple[str, ...]]]] = {}
         conn_by_key: dict[str, list[tuple[float, float, tuple[str, ...], bool]]] = {}
+        id_by_key: dict[str, list[tuple[str, float, float, tuple[str, ...]]]] = {}
+        conn_id_by_key: dict[
+            str, list[tuple[str, float, float, tuple[str, ...], bool]]
+        ] = {}
         for stop in get_route_stops(schedule, None, stop_routes=stop_routes):
+            sid = str(stop["stop_id"])
             sx, sy = utm_proj(stop["stop_lon"], stop["stop_lat"])
             fx, fy = float(sx), float(sy)
             rts = tuple(stop["routes"])
             key = canonical_station_key(stop["stop_name"], dir_re)
             by_key.setdefault(key, []).append((fx, fy, rts))
+            id_by_key.setdefault(key, []).append((sid, fx, fy, rts))
             for c_key, is_bus in _connecting_keys_for_stop(
                 stop["stop_name"], dir_re, bus_re
             ):
                 conn_by_key.setdefault(c_key, []).append((fx, fy, rts, is_bus))
+                conn_id_by_key.setdefault(c_key, []).append((sid, fx, fy, rts, is_bus))
         frozen_by_key = {k: tuple(v) for k, v in by_key.items()}
         frozen_conn_by_key = {k: tuple(v) for k, v in conn_by_key.items()}
+        frozen_id_by_key = {k: tuple(v) for k, v in id_by_key.items()}
+        frozen_conn_id_by_key = {k: tuple(v) for k, v in conn_id_by_key.items()}
         return cls(
             stations=tuple(records),
             _stops_by_key=frozen_by_key,
@@ -388,6 +405,8 @@ class StationCatalog:
             _bus_re=bus_re,
             _connecting_stops_by_key=frozen_conn_by_key,
             _stop_route_directions=stop_route_dirs,
+            _stop_ids_by_key=frozen_id_by_key,
+            _connecting_stop_ids_by_key=frozen_conn_id_by_key,
         )
 
     def stop_route_directions(self, station: StationRecord, route: str) -> frozenset[int]:
@@ -428,6 +447,30 @@ class StationCatalog:
             if r in allowed
         }
 
+        filtered_stop_ids_by_key: dict[
+            str, tuple[tuple[str, float, float, tuple[str, ...]], ...]
+        ] = {}
+        for key, entries in self._stop_ids_by_key.items():
+            kept_entries = [
+                (sid, sx, sy, tuple(r for r in srts if r in allowed))
+                for sid, sx, sy, srts in entries
+            ]
+            non_empty = tuple(e for e in kept_entries if e[3])
+            if non_empty:
+                filtered_stop_ids_by_key[key] = non_empty
+
+        filtered_conn_stop_ids_by_key: dict[
+            str, tuple[tuple[str, float, float, tuple[str, ...], bool], ...]
+        ] = {}
+        for key, entries in self._connecting_stop_ids_by_key.items():
+            kept_entries = [
+                (sid, sx, sy, tuple(r for r in srts if r in allowed), is_bus)
+                for sid, sx, sy, srts, is_bus in entries
+            ]
+            non_empty = tuple(e for e in kept_entries if e[3])
+            if non_empty:
+                filtered_conn_stop_ids_by_key[key] = non_empty
+
         base_filtered = StationCatalog(
             stations=(),
             _stops_by_key=filtered_stops_by_key,
@@ -435,6 +478,8 @@ class StationCatalog:
             _bus_re=self._bus_re,
             _connecting_stops_by_key=filtered_conn_by_key,
             _stop_route_directions=filtered_dirs,
+            _stop_ids_by_key=filtered_stop_ids_by_key,
+            _connecting_stop_ids_by_key=filtered_conn_stop_ids_by_key,
         )
 
         kept_stations: list[StationRecord] = []
@@ -496,11 +541,51 @@ class StationCatalog:
                 words = station_key.split()
                 for count in range(1, len(words)):
                     prefix = " ".join(words[:count])
-                    if len(prefix) < 4:
+                    if len(prefix) < _CONNECTING_PREFIX_MIN_LEN:
                         continue
                     for sx, sy, srts, is_bus in self._connecting_stops_by_key.get(prefix, ()):
                         if is_bus and math.hypot(sx - station.x, sy - station.y) <= max_dist:
                             found.update(srts)
+        return found
+
+    def connecting_stop_ids_for(
+        self, station: StationRecord, max_dist: float = CONNECTING_ROUTE_RADIUS_M
+    ) -> set[str]:
+        """Return all GTFS ``stop_id``s matched as part of *station* within *max_dist* metres.
+
+        Uses the same canonical-name, bus-terminal suffix, and word-prefix matching rules as
+        :meth:`connecting_routes_for`, plus the station's own ``stop_ids``.
+        """
+        found = {str(sid) for sid in station.stop_ids}
+        if not self._stop_ids_by_key and not self._connecting_stop_ids_by_key:
+            return found
+        candidate_names = station.merged_names if station.merged_names else (station.name,)
+        for cand_name in candidate_names:
+            key = canonical_station_key(cand_name, self._dir_re)
+            for sid, sx, sy, _ in self._stop_ids_by_key.get(key, ()):
+                if math.hypot(sx - station.x, sy - station.y) <= max_dist:
+                    found.add(sid)
+
+            station_key, _ = _strip_connecting_qualifiers(
+                cand_name, self._dir_re, self._bus_re
+            )
+            if station_key and self._connecting_stop_ids_by_key:
+                for sid, sx, sy, _, _ in self._connecting_stop_ids_by_key.get(
+                    station_key, ()
+                ):
+                    if math.hypot(sx - station.x, sy - station.y) <= max_dist:
+                        found.add(sid)
+
+                words = station_key.split()
+                for count in range(1, len(words)):
+                    prefix = " ".join(words[:count])
+                    if len(prefix) < _CONNECTING_PREFIX_MIN_LEN:
+                        continue
+                    for sid, sx, sy, _, is_bus in self._connecting_stop_ids_by_key.get(
+                        prefix, ()
+                    ):
+                        if is_bus and math.hypot(sx - station.x, sy - station.y) <= max_dist:
+                            found.add(sid)
         return found
 
     def interchange_routes_for(self, station: StationRecord) -> set[str]:
