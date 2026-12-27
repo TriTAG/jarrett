@@ -8,9 +8,10 @@ import os
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 
-from .config import JarrettConfig, OverlayConfig, ResolvedBandConfig
+from .config import JarrettConfig, OverlayConfig, ResolvedBandConfig, ServiceLevelConfig
 from .labels import LABEL_GAP_PX
-from .packager import build_band_metadata
+from .packager import build_band_metadata, dashed_service_levels
+from .scene import DARK_THEME_BG_COLOR
 
 # Anchors MapLibre may try for a label on each side of its Station Marker. The label's point is
 # already on that edge of the marker, so every one of these keeps the text off the marker.
@@ -188,17 +189,36 @@ def build_label_anchor_offset_expression(font_size: float) -> list[object]:
 
 def _build_band_layers(
     resolved_bands: Sequence[ResolvedBandConfig],
+    *,
+    dashed_levels: Sequence[ServiceLevelConfig] = (),
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     route_layers: list[dict[str, object]] = []
     station_layers: list[dict[str, object]] = []
     shield_layers: list[dict[str, object]] = []
     label_layers: list[dict[str, object]] = []
     last_idx = len(resolved_bands) - 1
+    dashed_names = [lvl.name for lvl in dashed_levels]
 
     for idx, rb in enumerate(resolved_bands):
         band = rb.band
         is_top = idx == last_idx
         band_filter = ["==", ["get", "band"], band.name]
+        solid_route_filter: list[object] = (
+            [
+                "all",
+                band_filter,
+                [
+                    "!",
+                    [
+                        "in",
+                        ["coalesce", ["get", "service_level"], ""],
+                        ["literal", list(dashed_names)],
+                    ],
+                ],
+            ]
+            if dashed_names
+            else band_filter
+        )
         line_width = build_line_width_expression(
             band.min_zoom,
             band.reference_zoom,
@@ -206,6 +226,38 @@ def _build_band_layers(
             is_top=is_top,
         )
 
+        # Emit dashed layers before the solid route layer so solid lines stay unbroken at crossings.
+        for lvl in dashed_levels:
+            assert lvl.dash is not None
+            route_layers.append(
+                _apply_zoom_bounds(
+                    {
+                        "id": f"jarrett-routes-{band.name}-{lvl.name}",
+                        "type": "line",
+                        "source": SOURCE_ID,
+                        "source-layer": "routes",
+                        "filter": [
+                            "all",
+                            list(band_filter),
+                            ["==", ["get", "service_level"], lvl.name],
+                        ],
+                        "layout": {
+                            "line-cap": "butt",
+                            "line-join": "round",
+                        },
+                        "paint": {
+                            "line-color": ["get", "stroke"],
+                            "line-width": line_width,
+                            "line-opacity": ["get", "stroke-opacity"],
+                            "line-dasharray": [float(v) for v in lvl.dash],
+                        },
+                        "metadata": {"jarrett:kind": "routes", "jarrett:band": band.name},
+                    },
+                    band.min_zoom,
+                    band.max_zoom,
+                    is_top,
+                )
+            )
         route_layers.append(
             _apply_zoom_bounds(
                 {
@@ -213,7 +265,7 @@ def _build_band_layers(
                     "type": "line",
                     "source": SOURCE_ID,
                     "source-layer": "routes",
-                    "filter": band_filter,
+                    "filter": solid_route_filter,
                     "layout": {
                         "line-cap": "round",
                         "line-join": "round",
@@ -447,12 +499,18 @@ def build_overlay_spec(
 
     bands = [rb.band for rb in resolved_bands]
     band_entries = build_band_metadata(bands, cfg.output.max_tile_zoom)
+    active_dashed = dashed_service_levels(
+        cfg.service_levels,
+        classification_enabled=cfg.classification.enabled,
+    )
     under_labels, over_labels = _build_band_layers(
         resolved_bands,
+        dashed_levels=active_dashed,
     )
 
-    theme_overrides: dict[str, dict[str, dict[str, str]]] = {
+    theme_overrides: dict[str, dict[str, dict[str, object]]] = {
         "light": {
+            "routes": {"line-color": ["get", "stroke"]},
             "stations-fill": {"fill-color": cfg.style.station_marker.fill_color},
             "stations-outline": {"line-color": cfg.style.station_marker.stroke_color},
             "labels": {
@@ -461,11 +519,14 @@ def build_overlay_spec(
             },
         },
         "dark": {
-            "stations-fill": {"fill-color": "#0f172a"},
+            "routes": {
+                "line-color": ["coalesce", ["get", "stroke_dark"], ["get", "stroke"]]
+            },
+            "stations-fill": {"fill-color": DARK_THEME_BG_COLOR},
             "stations-outline": {"line-color": "#e2e8f0"},
             "labels": {
                 "text-color": "#f1f5f9",
-                "text-halo-color": "#0f172a",
+                "text-halo-color": DARK_THEME_BG_COLOR,
             },
         },
     }

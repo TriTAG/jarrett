@@ -1,7 +1,8 @@
 """Planar (UTM) Map Scene representation, station placement, and GeoJSON export."""
 import json
 import math
-from collections.abc import Collection, Mapping
+import re
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import combinations
 
@@ -12,6 +13,7 @@ from shapely.ops import linemerge, nearest_points, substring
 
 from .config import (
     RouteShieldStyle,
+    ServiceLevelConfig,
     StationLabelStyle,
     StationMarkerStyle,
     StationsConfig,
@@ -80,6 +82,46 @@ STATION_TRUNK_DETOUR_SLOTS = 1.0
 DEFAULT_STATION_SNAP_DIST_M = 500.0
 # Fixed physical walking-transfer radius for GTFS connecting-stop lookup (never scaled with zoom).
 GTFS_CONNECTING_STOP_RADIUS_M = 250.0
+
+# Theme canvas colours used when fading Service Level strokes.
+# #f4f4f1 is the light canvas background from issue #100 / the prototype; DARK_THEME_BG_COLOR is shared with overlay.py.
+LIGHT_THEME_BG_COLOR = "#f4f4f1"
+DARK_THEME_BG_COLOR = "#0f172a"
+_HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
+_HEX_BASE = 16
+_HEX_CHANNEL_OFFSETS: tuple[int, int, int] = (0, 2, 4)
+_HEX_CHANNEL_WIDTH = 2
+_MAX_SRGB_BYTE = 255
+
+
+def _parse_rgb_bytes(hex_color: str) -> tuple[int, int, int]:
+    """Parse a 6-digit hex colour string into integer sRGB byte channels."""
+    match = _HEX_COLOR_RE.match(hex_color.strip())
+    if not match:
+        raise ValueError(f"Expected a 6-digit hex color, got {hex_color!r}")
+    raw = match.group(1)
+    r, g, b = (
+        int(raw[offset : offset + _HEX_CHANNEL_WIDTH], _HEX_BASE)
+        for offset in _HEX_CHANNEL_OFFSETS
+    )
+    return (r, g, b)
+
+
+def fade_hex_color(hex_color: str, bg_hex_color: str, fade: float) -> str:
+    """Linearly blend *hex_color* toward *bg_hex_color* in sRGB by *fade* in ``[0, 1]``."""
+    src_rgb = _parse_rgb_bytes(hex_color)
+    bg_rgb = _parse_rgb_bytes(bg_hex_color)
+    fade_val = float(fade)
+    if fade_val < 0.0 or fade_val > 1.0:
+        raise ValueError(f"fade must be in [0, 1], got {fade!r}")
+    if fade_val == 0.0:
+        return f"#{src_rgb[0]:02x}{src_rgb[1]:02x}{src_rgb[2]:02x}"
+    inv_fade = 1.0 - fade_val
+    blended = [
+        max(0, min(_MAX_SRGB_BYTE, round(inv_fade * c + fade_val * bg)))
+        for c, bg in zip(src_rgb, bg_rgb)
+    ]
+    return f"#{blended[0]:02x}{blended[1]:02x}{blended[2]:02x}"
 
 
 def _transect_signed_distance(transect, geom, p0, n):
@@ -318,6 +360,7 @@ class RouteStroke:
     route_service_level: str | None = None
     stopping_pattern: str | None = None
     agency: str | None = None
+    stroke_color_dark: str | None = None
 
 
 @dataclass
@@ -335,6 +378,37 @@ class JunctionCurve:
     route_service_level: str | None = None
     stopping_pattern: str | None = None
     agency: str | None = None
+    stroke_color_dark: str | None = None
+
+
+def apply_service_level_fades(
+    items: Sequence[RouteStroke | JunctionCurve],
+    service_levels: Sequence[ServiceLevelConfig] | None,
+) -> None:
+    """Fade each stroke/curve toward light and dark backgrounds when its Service Level fades."""
+    level_fades = (
+        {lvl.name: float(lvl.fade) for lvl in service_levels if lvl.fade > 0.0}
+        if service_levels
+        else {}
+    )
+    if not level_fades:
+        for item in items:
+            item.stroke_color_dark = None
+        return
+    for item in items:
+        fade = (
+            level_fades.get(item.service_level, 0.0)
+            if item.service_level is not None
+            else 0.0
+        )
+        if fade > 0.0:
+            base_color = item.stroke_color
+            item.stroke_color = fade_hex_color(base_color, LIGHT_THEME_BG_COLOR, fade)
+            item.stroke_color_dark = fade_hex_color(
+                base_color, DARK_THEME_BG_COLOR, fade
+            )
+        else:
+            item.stroke_color_dark = None
 
 
 @dataclass
@@ -398,6 +472,8 @@ class MapScene:
                 props["route_service_level"] = stroke.route_service_level
             if stroke.stopping_pattern is not None:
                 props["stopping_pattern"] = stroke.stopping_pattern
+            if stroke.stroke_color_dark is not None:
+                props["stroke_dark"] = stroke.stroke_color_dark
             if stroke.agency is not None:
                 props["agency"] = stroke.agency
             features.append(
@@ -427,6 +503,8 @@ class MapScene:
                 props["route_service_level"] = curve.route_service_level
             if curve.stopping_pattern is not None:
                 props["stopping_pattern"] = curve.stopping_pattern
+            if curve.stroke_color_dark is not None:
+                props["stroke_dark"] = curve.stroke_color_dark
             if curve.agency is not None:
                 props["agency"] = curve.agency
             features.append(
@@ -2073,6 +2151,7 @@ def build_scene(
     route_service_levels: Mapping[str, str] | None = None,
     service_level_rank: Mapping[str, int] | None = None,
     route_stopping_patterns: Mapping[str, str] | None = None,
+    service_levels: Sequence[ServiceLevelConfig] | None = None,
 ) -> MapScene:
     """Build a planar (UTM) MapScene from a laid-out graph: strokes, junctions, and stations."""
     strokes: list[RouteStroke] = []
@@ -3151,6 +3230,7 @@ def build_scene(
             if st.routes and any(item.geometry.intersects(st.polygon) for item in line_items)
         ]
 
+    apply_service_level_fades(line_items, service_levels)
     final_strokes = [item for item in line_items if isinstance(item, RouteStroke)]
     final_junctions = [item for item in line_items if isinstance(item, JunctionCurve)]
     shields = (

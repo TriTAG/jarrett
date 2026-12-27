@@ -344,6 +344,8 @@ const tests = [
   testHideBasemapTransitFalseAndPmtilesPrefixAndNoMutation,
   testSpecInterleaveSnakeCaseFields,
   testAppLineWidthAndScaleExpressions,
+  testDashedLayersAndDarkThemeRouteColorOverrides,
+  testAppColorExpressionAndFilterPreservation,
 ];
 
 function testStaleBeforeLayerWarnsAndFallsBack() {
@@ -615,6 +617,172 @@ function testAppLineWidthAndScaleExpressions() {
 
   const scaledTiny = scaleWidthExpression(buildLineWidthExpression(9, 10, 9, false), 0.1);
   assertClose(evalWidthExpr(scaledTiny, 9, 2), 0.5);
+}
+
+function testDashedLayersAndDarkThemeRouteColorOverrides() {
+  const basemap = sampleVectorBasemap();
+  const overlay = sampleOverlaySpec();
+  overlay.layers.under_labels = [
+    {
+      id: "jarrett-routes-local-peak-only",
+      type: "line",
+      source: "jarrett",
+      "source-layer": "routes",
+      filter: [
+        "all",
+        ["==", ["get", "band"], "local"],
+        ["==", ["get", "service_level"], "peak-only"],
+      ],
+      layout: { "line-cap": "butt", "line-join": "round" },
+      paint: {
+        "line-color": ["get", "stroke"],
+        "line-width": ["get", "stroke-width"],
+        "line-opacity": ["get", "stroke-opacity"],
+        "line-dasharray": [2.6, 1.4],
+      },
+      metadata: { "jarrett:kind": "routes", "jarrett:band": "local" },
+    },
+    {
+      id: "jarrett-routes-local",
+      type: "line",
+      source: "jarrett",
+      "source-layer": "routes",
+      filter: [
+        "all",
+        ["==", ["get", "band"], "local"],
+        ["!", ["in", ["coalesce", ["get", "service_level"], ""], ["literal", ["peak-only"]]]],
+      ],
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: {
+        "line-color": ["get", "stroke"],
+        "line-width": ["get", "stroke-width"],
+        "line-opacity": ["get", "stroke-opacity"],
+      },
+      metadata: { "jarrett:kind": "routes", "jarrett:band": "local" },
+    },
+  ];
+  overlay.theme_overrides.light.routes = { "line-color": ["get", "stroke"] };
+  overlay.theme_overrides.dark.routes = {
+    "line-color": ["coalesce", ["get", "stroke_dark"], ["get", "stroke"]],
+  };
+
+  const dark = JarrettOverlay.composeStyle(basemap, overlay, { theme: "dark" });
+  const darkIds = dark.layers.map((l) => l.id);
+  const darkDashedIdx = darkIds.indexOf("jarrett-routes-local-peak-only");
+  const darkSolidIdx = darkIds.indexOf("jarrett-routes-local");
+  assert.ok(darkDashedIdx >= 0 && darkSolidIdx >= 0 && darkDashedIdx < darkSolidIdx);
+  const darkById = Object.fromEntries(dark.layers.map((l) => [l.id, l]));
+  const solidDark = darkById["jarrett-routes-local"];
+  const dashedDark = darkById["jarrett-routes-local-peak-only"];
+  assert.deepStrictEqual(solidDark.paint["line-color"], [
+    "coalesce",
+    ["get", "stroke_dark"],
+    ["get", "stroke"],
+  ]);
+  assert.deepStrictEqual(dashedDark.paint["line-color"], [
+    "coalesce",
+    ["get", "stroke_dark"],
+    ["get", "stroke"],
+  ]);
+  assert.strictEqual(dashedDark.layout["line-cap"], "butt");
+  assert.deepStrictEqual(dashedDark.paint["line-dasharray"], [2.6, 1.4]);
+  assert.strictEqual(dashedDark.metadata["jarrett:kind"], "routes");
+
+  // Mutating composed expression arrays must not affect input spec or sibling layers.
+  solidDark.paint["line-color"][0] = "MUTATED";
+  assert.strictEqual(dashedDark.paint["line-color"][0], "coalesce");
+  assert.strictEqual(overlay.theme_overrides.dark.routes["line-color"][0], "coalesce");
+
+  const light = JarrettOverlay.composeStyle(basemap, overlay, { theme: "light" });
+  const lightIds = light.layers.map((l) => l.id);
+  const lightDashedIdx = lightIds.indexOf("jarrett-routes-local-peak-only");
+  const lightSolidIdx = lightIds.indexOf("jarrett-routes-local");
+  assert.ok(lightDashedIdx >= 0 && lightSolidIdx >= 0 && lightDashedIdx < lightSolidIdx);
+  const lightById = Object.fromEntries(light.layers.map((l) => [l.id, l]));
+  assert.deepStrictEqual(lightById["jarrett-routes-local"].paint["line-color"], ["get", "stroke"]);
+  assert.deepStrictEqual(lightById["jarrett-routes-local-peak-only"].paint["line-color"], [
+    "get",
+    "stroke",
+  ]);
+}
+
+function loadAppColorAndFilterHelpers(state) {
+  const src = fs.readFileSync(APP_SCRIPT, "utf8");
+  const snippet = [
+    extractFunctionSource(src, "buildColorExpression"),
+    extractFunctionSource(src, "combineFilters"),
+    extractFunctionSource(src, "buildRouteMatchFilter"),
+    "({ buildColorExpression, combineFilters, buildRouteMatchFilter })",
+  ].join("\n");
+  const helpers = vm.runInNewContext(snippet, { state });
+  const toPlain = (v) => JSON.parse(JSON.stringify(v));
+  return {
+    buildColorExpression: (...args) => toPlain(helpers.buildColorExpression(...args)),
+    combineFilters: (...args) => toPlain(helpers.combineFilters(...args)),
+    buildRouteMatchFilter: (...args) => toPlain(helpers.buildRouteMatchFilter(...args)),
+  };
+}
+
+function testAppColorExpressionAndFilterPreservation() {
+  const state = {
+    theme: "light",
+    colorMode: "original",
+    legacyJunctionColors: false,
+    routeColorMap: new Map([["7", "#dc2626"]]),
+    mode: "pmtiles",
+    showJunctions: true,
+    routes: [{ id: "7" }, { id: "8" }],
+    enabledRoutes: new Set(["7"]),
+  };
+  const { buildColorExpression, combineFilters, buildRouteMatchFilter } =
+    loadAppColorAndFilterHelpers(state);
+
+  assert.deepStrictEqual(buildColorExpression(), ["coalesce", ["get", "stroke"], "#2563eb"]);
+
+  state.theme = "dark";
+  assert.deepStrictEqual(buildColorExpression(), [
+    "coalesce",
+    ["get", "stroke_dark"],
+    ["get", "stroke"],
+    "#2563eb",
+  ]);
+
+  state.legacyJunctionColors = true;
+  const legacyDark = buildColorExpression();
+  assert.strictEqual(legacyDark[0], "case");
+  assert.deepStrictEqual(legacyDark[2][3], [
+    "coalesce",
+    ["get", "stroke_dark"],
+    ["get", "stroke"],
+    "#94a3b8",
+  ]);
+  assert.deepStrictEqual(legacyDark[3], [
+    "coalesce",
+    ["get", "stroke_dark"],
+    ["get", "stroke"],
+    "#2563eb",
+  ]);
+
+  state.legacyJunctionColors = false;
+  state.colorMode = "route";
+  const byRouteDark = buildColorExpression();
+  assert.strictEqual(byRouteDark[0], "match");
+  assert.deepStrictEqual(byRouteDark[byRouteDark.length - 1], [
+    "coalesce",
+    ["get", "stroke_dark"],
+    ["get", "stroke"],
+    "#2563eb",
+  ]);
+
+  // Filtering routes must preserve each solid/dashed layer's base service_level filter.
+  const dashedBaseFilter = [
+    "all",
+    ["==", ["get", "band"], "urban"],
+    ["==", ["get", "service_level"], "peak-only"],
+  ];
+  const extraRouteFilter = buildRouteMatchFilter("routes");
+  const combined = combineFilters(dashedBaseFilter, extraRouteFilter);
+  assert.deepStrictEqual(combined, ["all", dashedBaseFilter, extraRouteFilter]);
 }
 
 for (const fn of tests) {

@@ -267,6 +267,7 @@
     mode: "geojson", // "pmtiles" | "geojson"
     cartoKeyConfigured: false,
     basemapKey: els.basemapSelect.value || "positron",
+    theme: "light",
     hideBasemapTransit: !els.showBasemapTransitCheckbox.checked,
     colorMode: els.colorModeSelect.value || "original",
     legacyJunctionColors: Boolean(els.legacyJunctionColorsCheckbox.checked),
@@ -827,11 +828,15 @@
       layers: { under_labels: underLabels, over_labels: overLabels },
       theme_overrides: {
         light: {
+          routes: { "line-color": ["coalesce", ["get", "stroke"], "#2563eb"] },
           "stations-fill": { "fill-color": "#ffffff" },
           "stations-outline": { "line-color": "#1e293b" },
           labels: { "text-color": "#0f172a", "text-halo-color": "#ffffff" },
         },
         dark: {
+          routes: {
+            "line-color": ["coalesce", ["get", "stroke_dark"], ["get", "stroke"], "#2563eb"],
+          },
           "stations-fill": { "fill-color": "#0f172a" },
           "stations-outline": { "line-color": "#e2e8f0" },
           labels: { "text-color": "#f1f5f9", "text-halo-color": "#0f172a" },
@@ -938,11 +943,15 @@
       },
       theme_overrides: {
         light: {
+          routes: { "line-color": ["coalesce", ["get", "stroke"], "#2563eb"] },
           "stations-fill": { "fill-color": "#ffffff" },
           "stations-outline": { "line-color": "#1e293b" },
           labels: { "text-color": "#0f172a", "text-halo-color": "#ffffff" },
         },
         dark: {
+          routes: {
+            "line-color": ["coalesce", ["get", "stroke_dark"], ["get", "stroke"], "#2563eb"],
+          },
           "stations-fill": { "fill-color": "#0f172a" },
           "stations-outline": { "line-color": "#e2e8f0" },
           labels: { "text-color": "#f1f5f9", "text-halo-color": "#0f172a" },
@@ -1183,8 +1192,15 @@
       .filter((id) => Boolean(map.getLayer(id)));
   }
 
-  function buildColorExpression() {
-    const originalExpr = ["coalesce", ["get", "stroke"], "#2563eb"];
+  function buildColorExpression(theme = state.theme) {
+    const originalExpr =
+      theme === "dark"
+        ? ["coalesce", ["get", "stroke_dark"], ["get", "stroke"], "#2563eb"]
+        : ["coalesce", ["get", "stroke"], "#2563eb"];
+    const junctionFallbackExpr =
+      theme === "dark"
+        ? ["coalesce", ["get", "stroke_dark"], ["get", "stroke"], "#94a3b8"]
+        : ["coalesce", ["get", "stroke"], "#94a3b8"];
     let baseExpr = originalExpr;
 
     if (state.colorMode === "route" && state.routeColorMap.size > 0) {
@@ -1216,7 +1232,7 @@
           "case",
           ["==", ["downcase", ["coalesce", ["get", "stroke"], ""]], "#666666"],
           "#94a3b8",
-          ["coalesce", ["get", "stroke"], "#94a3b8"],
+          junctionFallbackExpr,
         ],
         baseExpr,
       ];
@@ -1544,6 +1560,7 @@
     const gen = ++state.styleGen;
     const { style: basemapStyle, theme } = await resolveBasemapStyle(state.basemapKey);
     if (gen !== state.styleGen) return;
+    state.theme = theme;
 
     const composeOpts = {
       theme,

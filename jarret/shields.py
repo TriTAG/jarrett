@@ -139,7 +139,7 @@ def _cluster_endpoints(
     return edges
 
 
-def _chain_route_segments(
+def chain_route_segments(
     segments: Sequence[LineString],
     endpoint_tol: float,
 ) -> list[LineString]:
@@ -271,7 +271,7 @@ def build_route_shields(
     for route_id in ranked_routes:
         label, _, color, text_color, stroke_width = route_info[route_id]
         sort_key = sort_keys[route_id]
-        chains = _chain_route_segments(segments_by_route[route_id], endpoint_tol)
+        chains = chain_route_segments(segments_by_route[route_id], endpoint_tol)
 
         raw_trim = ((slot_order[route_id] * _PHASE_STEP) % 1.0) * spacing_m
         for chain in chains:

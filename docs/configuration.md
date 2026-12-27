@@ -239,8 +239,8 @@ Optional ordered list defining **Service Levels** from highest to lowest. Built-
 | `max_gap` | `float` | `all-day` only: maximum allowed midday gap (including window start/end waits) in minutes. Default `180.0`. |
 | `width` | `float` | Positive nominal stroke width (px). Default `6.0` for `frequent`; required for custom headway names. |
 | `color` | `str` | 6-digit hex color (leading `#` optional). Default `"c8102e"` for headway levels. |
-| `dash` | `list[float]` | Dash pattern (`>= 2` positive floats), or `[]` for solid. |
-| `fade` | `float` | Fade factor in `[0.0, 1.0]`. |
+| `dash` | `list[float]` | Dash pattern (`>= 2` positive floats, in line widths), or `[]` for solid. Rendered as a flat-ended (`line-cap: "butt"`) MapLibre layer per **Zoom Band** in PMTiles/overlay output; small jumps in the dash pattern at tile edges are accepted. GeoJSON exports keep separate **Route Strokes** and **Junction Curves** unmerged. |
+| `fade` | `float` | Fade factor in `[0.0, 1.0]`. Values `> 0` linearly blend each **Route Stroke** and **Junction Curve** drawn at that level in sRGB toward `#f4f4f1` (`stroke`) and `#0f172a` (`stroke_dark`); unfaded lines omit `stroke_dark`. **Route Shields** always keep the route's full unfaded colour. |
 
 Built-in defaults:
 

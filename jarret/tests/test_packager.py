@@ -573,3 +573,271 @@ def test_serialize_routes_emits_service_level_and_agency_when_present():
     assert "route_service_level" not in j2
     assert "stopping_pattern" not in j2
     assert "agency" not in j2
+
+
+def test_dashed_service_level_helpers_respect_custom_levels_and_disabled_flag():
+    from ..config import ServiceLevelConfig
+    from ..packager import dashed_service_level_names, dashed_service_levels
+
+    levels = (
+        ServiceLevelConfig(name="frequent", kind="headway", max_headway=10.0, width=6.0, color="c8102e"),
+        ServiceLevelConfig(name="express-rush", kind="headway", max_headway=20.0, width=4.0, color="123456", dash=(3.0, 1.5)),
+        ServiceLevelConfig(name="peak-only", kind="peak-only", width=2.5, color="7a5195", dash=(2.6, 1.4)),
+    )
+    assert [lvl.name for lvl in dashed_service_levels(levels)] == ["express-rush", "peak-only"]
+    assert dashed_service_level_names(levels) == frozenset({"express-rush", "peak-only"})
+    assert dashed_service_levels(levels, classification_enabled=False) == ()
+    assert dashed_service_level_names(levels, classification_enabled=False) == frozenset()
+
+
+def test_serialize_routes_joins_dashed_stretches_and_emits_stroke_dark():
+    utm = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm(-80.5, 43.45)
+
+    def ls(*pts):
+        return LineString([(ox + x, oy + y) for x, y in pts])
+
+    scene = MapScene(
+        strokes=[
+            # r1 peak-only: continuous chain (s1 -> j1 -> s2) totaling 300 m.
+            RouteStroke(
+                route="r1",
+                geometry=ls((0, 0), (100, 0)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                service_level="peak-only",
+                route_service_level="peak-only",
+                agency="GRT",
+            ),
+            RouteStroke(
+                route="r1",
+                geometry=ls((150, 0), (250, 0)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                service_level="peak-only",
+                route_service_level="peak-only",
+                agency="GRT",
+            ),
+            # r2 custom-dash+fade: Y-branch at (100, 0) -> MUST stay 3 separate pieces.
+            RouteStroke(
+                route="r2",
+                geometry=ls((0, 200), (100, 200)),
+                stroke_color="#aa0000",
+                stroke_color_dark="#550000",
+                stroke_width=2.0,
+                service_level="custom-dash",
+            ),
+            RouteStroke(
+                route="r2",
+                geometry=ls((100, 200), (200, 250)),
+                stroke_color="#aa0000",
+                stroke_color_dark="#550000",
+                stroke_width=2.0,
+                service_level="custom-dash",
+            ),
+            RouteStroke(
+                route="r2",
+                geometry=ls((100, 200), (200, 150)),
+                stroke_color="#aa0000",
+                stroke_color_dark="#550000",
+                stroke_width=2.0,
+                service_level="custom-dash",
+            ),
+            # r3 solid non-dashed: MUST NOT join even though it touches j3.
+            RouteStroke(
+                route="r3",
+                geometry=ls((0, 400), (100, 400)),
+                stroke_color="#00857c",
+                stroke_width=3.5,
+                service_level="all-day",
+            ),
+            RouteStroke(
+                route="r3",
+                geometry=ls((150, 400), (250, 400)),
+                stroke_color="#00857c",
+                stroke_width=3.5,
+                service_level="all-day",
+            ),
+            # r4 dashed stroke meeting a cross-route interline half -> MUST NOT join curve.
+            RouteStroke(
+                route="r4",
+                geometry=ls((0, 600), (100, 600)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                service_level="peak-only",
+            ),
+        ],
+        junctions=[
+            JunctionCurve(
+                route="r1",
+                geometry=ls((100, 0), (150, 0)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                service_level="peak-only",
+                route_service_level="peak-only",
+                agency="GRT",
+            ),
+            JunctionCurve(
+                route="r3",
+                geometry=ls((100, 400), (150, 400)),
+                stroke_color="#00857c",
+                stroke_width=3.5,
+                service_level="all-day",
+            ),
+            JunctionCurve(
+                route="r4",
+                geometry=ls((100, 600), (140, 600)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                interline=("r4", "r5"),
+                service_level="peak-only",
+            ),
+        ],
+        stations=[],
+        utm=utm,
+    )
+
+    # GeoJSON keeps every stroke & junction separate.
+    gj_routes = [
+        f for f in scene.to_geojson()["features"]
+        if f["properties"].get("kind") in ("stroke", "junction")
+    ]
+    assert len(gj_routes) == 11
+
+    feats = serialize_scene_layers(
+        scene, "urban", dashed_levels={"peak-only", "custom-dash"}
+    )["routes"]
+
+    r1 = [f for f in feats if f["properties"]["route"] == "r1"]
+    assert len(r1) == 1
+    assert r1[0]["properties"]["kind"] == "stroke"
+    assert r1[0]["properties"]["junction"] is False
+    assert r1[0]["properties"]["service_level"] == "peak-only"
+    assert r1[0]["properties"]["route_service_level"] == "peak-only"
+    assert r1[0]["properties"]["agency"] == "GRT"
+    assert "stroke_dark" not in r1[0]["properties"]
+    assert len(r1[0]["geometry"]["coordinates"]) == 4
+
+    r2 = [f for f in feats if f["properties"]["route"] == "r2"]
+    assert len(r2) == 3
+    for feat in r2:
+        assert feat["properties"]["stroke"] == "#aa0000"
+        assert feat["properties"]["stroke_dark"] == "#550000"
+
+    r3 = [f for f in feats if f["properties"]["route"] == "r3"]
+    assert len(r3) == 3
+    assert sum(1 for f in r3 if f["properties"]["kind"] == "junction") == 1
+
+    r4 = [f for f in feats if f["properties"]["route"] == "r4"]
+    assert len(r4) == 2
+    assert {f["properties"]["kind"] for f in r4} == {"stroke", "junction"}
+    j4 = next(f for f in r4 if f["properties"]["kind"] == "junction")
+    assert j4["properties"]["interline"] == "r4<->r5"
+
+
+def test_serialize_routes_breaks_dashed_chain_on_style_change():
+    utm = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm(-80.5, 43.45)
+
+    def ls(*pts):
+        return LineString([(ox + x, oy + y) for x, y in pts])
+
+    scene = MapScene(
+        strokes=[
+            RouteStroke(
+                route="r1",
+                geometry=ls((0, 0), (100, 0)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                service_level="peak-only",
+            ),
+            RouteStroke(
+                route="r1",
+                geometry=ls((100, 0), (200, 0)),
+                stroke_color="#7a5195",
+                stroke_width=4.0,
+                service_level="peak-only",
+            ),
+            RouteStroke(
+                route="r1",
+                geometry=ls((200, 0), (300, 0)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                service_level="other-dash",
+            ),
+        ],
+        junctions=[],
+        stations=[],
+        utm=utm,
+    )
+    feats = serialize_scene_layers(
+        scene, "urban", dashed_levels={"peak-only", "other-dash"}
+    )["routes"]
+    assert len(feats) == 3
+
+
+def test_serialize_routes_drops_sub_tol_slivers_before_chaining_dashed():
+    utm = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm(-80.5, 43.45)
+
+    def ls(*pts):
+        return LineString([(ox + x, oy + y) for x, y in pts])
+
+    scene = MapScene(
+        strokes=[
+            # r1: two long dashed strokes separated by a 0.3 m sliver (<= 0.5 m default endpoint_tol).
+            # Keeping the sliver would create a self-loop raising node degree from 2 to 4 and splitting r1.
+            RouteStroke(
+                route="r1",
+                geometry=ls((0, 0), (100, 0)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                service_level="peak-only",
+            ),
+            RouteStroke(
+                route="r1",
+                geometry=ls((100, 0), (100.3, 0)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                service_level="peak-only",
+            ),
+            RouteStroke(
+                route="r1",
+                geometry=ls((100.3, 0), (200, 0)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                service_level="peak-only",
+            ),
+            # r2: a lone sliver <= endpoint_tol must also be dropped consistently.
+            RouteStroke(
+                route="r2",
+                geometry=ls((0, 100), (0.4, 100)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                service_level="peak-only",
+            ),
+            # r3: two slivers <= endpoint_tol leaving an empty usable list must not raise.
+            RouteStroke(
+                route="r3",
+                geometry=ls((0, 200), (0.2, 200)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                service_level="peak-only",
+            ),
+            RouteStroke(
+                route="r3",
+                geometry=ls((0.2, 200), (0.4, 200)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                service_level="peak-only",
+            ),
+        ],
+        junctions=[],
+        stations=[],
+        utm=utm,
+    )
+    feats = serialize_scene_layers(scene, "urban", dashed_levels={"peak-only"})["routes"]
+    r1 = [f for f in feats if f["properties"]["route"] == "r1"]
+    assert len(r1) == 1
+    assert len(r1[0]["geometry"]["coordinates"]) == 3
+    assert [f for f in feats if f["properties"]["route"] in ("r2", "r3")] == []

@@ -2293,3 +2293,148 @@ def test_build_scene_carries_stopping_pattern_on_strokes_and_junctions():
         props = feat["properties"]
         if props.get("kind") in ("stroke", "junction"):
             assert props["stopping_pattern"] == expected[props["route"]]
+
+
+def test_fade_hex_color_blends_in_srgb():
+    from ..scene import DARK_THEME_BG_COLOR, LIGHT_THEME_BG_COLOR, fade_hex_color
+
+    assert LIGHT_THEME_BG_COLOR == "#f4f4f1"
+    assert DARK_THEME_BG_COLOR == "#0f172a"
+    # fade == 0 leaves colour unchanged (lowercased with leading #).
+    assert fade_hex_color("#00857C", LIGHT_THEME_BG_COLOR, 0.0) == "#00857c"
+    # fade == 1 reaches exact background colour.
+    assert fade_hex_color("#6b7280", LIGHT_THEME_BG_COLOR, 1.0) == "#f4f4f1"
+    assert fade_hex_color("#6b7280", DARK_THEME_BG_COLOR, 1.0) == "#0f172a"
+    # 0.4 fade of #6b7280 (107, 114, 128) toward #f4f4f1 (244, 244, 241)
+    # -> round(0.6*107 + 0.4*244)=162 (a2), round(0.6*114 + 0.4*244)=166 (a6), round(0.6*128 + 0.4*241)=173 (ad)
+    assert fade_hex_color("#6b7280", LIGHT_THEME_BG_COLOR, 0.4) == "#a2a6ad"
+    # 0.4 fade of #00857c (0, 133, 124) toward #f4f4f1 (244, 244, 241) -> #62b1ab (GRT route 62).
+    assert fade_hex_color("#00857c", LIGHT_THEME_BG_COLOR, 0.4) == "#62b1ab"
+    # 0.4 fade of #6b7280 (107, 114, 128) toward #0f172a (15, 23, 42)
+    # -> round(0.6*107 + 0.4*15)=70 (46), round(0.6*114 + 0.4*23)=78 (4e), round(0.6*128 + 0.4*42)=94 (5e)
+    assert fade_hex_color("#6b7280", DARK_THEME_BG_COLOR, 0.4) == "#464e5e"
+    # Custom fade value works identically.
+    assert fade_hex_color("#ff0000", "#000000", 0.5) == "#800000"
+    with pytest.raises(ValueError, match="fade must be in"):
+        fade_hex_color("#ffffff", "#000000", 1.2)
+    with pytest.raises(ValueError, match="6-digit hex"):
+        fade_hex_color("#fff", "#000000", 0.4)
+
+
+def test_build_scene_fades_per_stretch_and_keeps_shields_unfaded_and_continuous():
+    from ..config import RouteShieldStyle, ServiceLevelConfig, StyleConfig
+    from ..corridors import LayoutConfig
+    from ..scene import (
+        DARK_THEME_BG_COLOR,
+        LIGHT_THEME_BG_COLOR,
+        build_scene,
+        fade_hex_color,
+    )
+    from ..topology import canonical_edge
+    from ..util import utm_projector_for_lon
+
+    ek1 = (0, 1, 0)
+    ek2 = (1, 2, 0)
+    n0, n1_a = (0, ek1), (1, ek1)
+    n1_b, n2 = (1, ek2), (2, ek2)
+
+    g = nx.Graph()
+    g.add_node(n0, order=[])
+    g.add_node(n1_a, order=[n1_b], level_split=True)
+    g.add_node(n1_b, order=[n1_a], level_split=True)
+    g.add_node(n2, order=[])
+    g.add_edge(
+        n0,
+        n1_a,
+        junction=False,
+        geom=LineString([(0.0, 0.0), (200.0, 0.0)]),
+        sequence=["r1"],
+        offsets={"r1": 0.0},
+    )
+    g.add_edge(
+        n1_b,
+        n2,
+        junction=False,
+        geom=LineString([(210.0, 10.0), (410.0, 10.0)]),
+        sequence=["r1"],
+        offsets={"r1": 0.0},
+    )
+    g.add_edge(
+        n1_a,
+        n1_b,
+        junction=True,
+        routes={"r1": [("t1", 1)]},
+    )
+
+    levels = (
+        ServiceLevelConfig(name="all-day", kind="all-day", max_gap=180.0, width=3.5, color="00857c"),
+        ServiceLevelConfig(name="custom-fade", kind="infrequent", width=1.5, color="6b7280", fade=0.5),
+    )
+    route_meta = {"r1": {"route_short_name": "7", "route_color": "0055aa"}}
+    cfg = LayoutConfig.from_style(
+        StyleConfig(),
+        route_meta,
+        latitude=43.45,
+        reference_zoom=14.0,
+        service_levels=levels,
+        route_service_levels={"r1": "all-day"},
+        corridor_service_levels={
+            (canonical_edge(0, 1, 0), "r1"): "all-day",
+            (canonical_edge(1, 2, 0), "r1"): "custom-fade",
+        },
+    )
+    utm = utm_projector_for_lon(-80.5, 43.45)
+    scene = build_scene(
+        g,
+        cfg,
+        utm,
+        route_metadata=route_meta,
+        shield_routes={"r1"},
+        shield_style=RouteShieldStyle(),
+        band_name="urban",
+        corridor_service_levels={
+            (canonical_edge(0, 1, 0), "r1"): "all-day",
+            (canonical_edge(1, 2, 0), "r1"): "custom-fade",
+        },
+        route_service_levels={"r1": "all-day"},
+        service_level_rank={"all-day": 0, "custom-fade": 1},
+        service_levels=levels,
+    )
+
+    by_level = {s.service_level: s for s in scene.strokes}
+    assert set(by_level.keys()) == {"all-day", "custom-fade"}
+    assert by_level["all-day"].stroke_color == "#0055aa"
+    assert by_level["all-day"].stroke_color_dark is None
+    assert by_level["custom-fade"].stroke_color == fade_hex_color(
+        "#0055aa", LIGHT_THEME_BG_COLOR, 0.5
+    )
+    assert by_level["custom-fade"].stroke_color_dark == fade_hex_color(
+        "#0055aa", DARK_THEME_BG_COLOR, 0.5
+    )
+
+    # Junction connecting all-day and custom-fade takes worse level -> also faded.
+    assert len(scene.junctions) == 1
+    assert scene.junctions[0].service_level == "custom-fade"
+    assert scene.junctions[0].stroke_color == fade_hex_color(
+        "#0055aa", LIGHT_THEME_BG_COLOR, 0.5
+    )
+    assert scene.junctions[0].stroke_color_dark == fade_hex_color(
+        "#0055aa", DARK_THEME_BG_COLOR, 0.5
+    )
+
+    # GeoJSON keeps separate strokes & junctions and omits stroke_dark on unfaded features.
+    gj = scene.to_geojson()
+    stroke_feats = [f for f in gj["features"] if f["properties"].get("kind") == "stroke"]
+    junc_feats = [f for f in gj["features"] if f["properties"].get("kind") == "junction"]
+    assert len(stroke_feats) == 2
+    assert len(junc_feats) == 1
+    unfaded = next(f for f in stroke_feats if f["properties"]["service_level"] == "all-day")
+    faded = next(f for f in stroke_feats if f["properties"]["service_level"] == "custom-fade")
+    assert "stroke_dark" not in unfaded["properties"]
+    assert faded["properties"]["stroke_dark"] == by_level["custom-fade"].stroke_color_dark
+    assert junc_feats[0]["properties"]["stroke_dark"] == scene.junctions[0].stroke_color_dark
+
+    # Route Shield keeps full unfaded colour and chains continuously across the level split.
+    assert len(scene.shields) == 1
+    assert scene.shields[0].color == "#0055aa"
+    assert scene.shields[0].geometry.length > 400.0
