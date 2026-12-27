@@ -6,6 +6,7 @@ import math
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+import heapq
 
 from shapely.geometry import Point
 
@@ -16,10 +17,20 @@ from .stations import (
     StationCatalog,
     normalize_station_name,
 )
+from .util import tangent_at_dist
 
 # Maximum separation (metres) for merging opposite-direction stops sharing a route and normalized
 # name into a single Stop Dot. Matches GTFS_CONNECTING_STOP_RADIUS_M / CONNECTING_ROUTE_RADIUS_M.
 STOP_DOT_MERGE_RADIUS_M = CONNECTING_ROUTE_RADIUS_M
+# Endpoint-matching tolerance (metres) for linking adjacent Route Stroke / Junction Curve pieces
+# belonging to one route's continuous drawn line.
+STOP_DOT_ENDPOINT_TOL_M = 1.0
+# Minimum max(|dot(chord, tang_a)|, |dot(chord, tang_b)|) (~60 deg) between two snapped points
+# so parallel Split Street / Couplet lines joined by a short cross-street do not merge while
+# straight streets, curves, and 90-degree corners do.
+STOP_DOT_SAME_LINE_CHORD_MIN_DOT = 0.5
+# Below this separation (metres), two snapped points coincide on the same drawn line.
+_CHORD_ZERO_EPS_M = 1e-3
 
 
 @dataclass(frozen=True)
@@ -117,32 +128,147 @@ def excluded_stop_ids_for_stations(
     return excluded
 
 
-def _cluster_stops_by_proximity(
-    stops: Sequence[StopRecord],
+@dataclass(frozen=True)
+class _SnappedStop:
+    """A StopRecord snapped onto its nearest drawn item for one route."""
+
+    stop: StopRecord
+    item_idx: int
+    proj_s: float
+    point: Point
+    tangent: tuple[float, float]
+
+
+def _build_route_line_graph(
+    route_items: Sequence[object],
+    endpoint_tol: float,
+) -> tuple[list[tuple[int, int, float]], list[list[tuple[int, float]]]]:
+    """Build an endpoint-adjacency graph over *route_items* using *endpoint_tol*."""
+    endpoints: list[tuple[float, float]] = []
+    item_ends: list[tuple[int, int, float]] = []
+    tol = max(0.0, float(endpoint_tol))
+
+    def _node_for(x: float, y: float) -> int:
+        for nid, (nx, ny) in enumerate(endpoints):
+            if math.hypot(x - nx, y - ny) <= tol:
+                return nid
+        nid = len(endpoints)
+        endpoints.append((x, y))
+        return nid
+
+    for item in route_items:
+        geom = item.geometry
+        coords = geom.coords
+        n_start = _node_for(float(coords[0][0]), float(coords[0][1]))
+        n_end = _node_for(float(coords[-1][0]), float(coords[-1][1]))
+        item_ends.append((n_start, n_end, float(geom.length)))
+
+    adj: list[list[tuple[int, float]]] = [[] for _ in endpoints]
+    for n_start, n_end, length in item_ends:
+        if n_start != n_end:
+            adj[n_start].append((n_end, length))
+            adj[n_end].append((n_start, length))
+    return item_ends, adj
+
+
+def _within_along_line_distance(
+    a: _SnappedStop,
+    b: _SnappedStop,
+    item_ends: Sequence[tuple[int, int, float]],
+    adj: Sequence[Sequence[tuple[int, float]]],
+    max_dist: float,
+) -> bool:
+    """Return True if *a* and *b* are connected along *adj* within *max_dist* metres."""
+    if a.item_idx == b.item_idx:
+        return abs(a.proj_s - b.proj_s) <= max_dist
+
+    sa, ea, len_a = item_ends[a.item_idx]
+    sb, eb, len_b = item_ends[b.item_idx]
+    targets = {sb: b.proj_s, eb: max(0.0, len_b - b.proj_s)}
+    if sb == eb:
+        targets = {sb: min(b.proj_s, max(0.0, len_b - b.proj_s))}
+
+    best: dict[int, float] = {}
+    heap: list[tuple[float, int]] = []
+    for node, d0 in ((sa, a.proj_s), (ea, max(0.0, len_a - a.proj_s))):
+        if d0 > max_dist:
+            continue
+        if node in targets and d0 + targets[node] <= max_dist:
+            return True
+        if d0 < best.get(node, math.inf):
+            best[node] = d0
+            heapq.heappush(heap, (d0, node))
+
+    while heap:
+        d, u = heapq.heappop(heap)
+        if d > best.get(u, math.inf) or d > max_dist:
+            continue
+        if u in targets and d + targets[u] <= max_dist:
+            return True
+        for v, w in adj[u]:
+            nd = d + w
+            if nd <= max_dist and nd < best.get(v, math.inf):
+                best[v] = nd
+                heapq.heappush(heap, (nd, v))
+    return False
+
+
+def _on_same_drawn_line(
+    a: _SnappedStop,
+    b: _SnappedStop,
+    item_ends: Sequence[tuple[int, int, float]],
+    adj: Sequence[Sequence[tuple[int, float]]],
     merge_radius_m: float,
-) -> list[list[StopRecord]]:
-    """Group stops deterministically so stops within *merge_radius_m* of a cluster centroid merge."""
-    ordered = sorted(stops, key=lambda s: s.stop_id)
-    clusters: list[list[StopRecord]] = []
+) -> bool:
+    """Return True when two snapped stops fall on the same drawn line within *merge_radius_m*."""
+    if math.hypot(a.stop.x - b.stop.x, a.stop.y - b.stop.y) > merge_radius_m:
+        return False
+    if not _within_along_line_distance(a, b, item_ends, adj, merge_radius_m):
+        return False
+    dx = b.point.x - a.point.x
+    dy = b.point.y - a.point.y
+    chord_len = math.hypot(dx, dy)
+    if chord_len <= _CHORD_ZERO_EPS_M:
+        return True
+    ux = dx / chord_len
+    uy = dy / chord_len
+    dot_a = abs(ux * a.tangent[0] + uy * a.tangent[1])
+    dot_b = abs(ux * b.tangent[0] + uy * b.tangent[1])
+    return max(dot_a, dot_b) >= STOP_DOT_SAME_LINE_CHORD_MIN_DOT
+
+
+def _cluster_snapped_stops(
+    snapped: Sequence[_SnappedStop],
+    item_ends: Sequence[tuple[int, int, float]],
+    adj: Sequence[Sequence[tuple[int, float]]],
+    merge_radius_m: float,
+) -> list[list[_SnappedStop]]:
+    """Cluster snapped stops deterministically only when they share one drawn line."""
+    ordered = sorted(snapped, key=lambda s: s.stop.stop_id)
+    clusters: list[list[_SnappedStop]] = []
     centroids: list[tuple[float, float]] = []
-    for stop in ordered:
+    for cand in ordered:
         assigned_idx: int | None = None
         best_dist = math.inf
-        for idx, (cx, cy) in enumerate(centroids):
-            dist = math.hypot(stop.x - cx, stop.y - cy)
-            if dist <= merge_radius_m and dist < best_dist:
+        for idx, cluster in enumerate(clusters):
+            cx, cy = centroids[idx]
+            dist = math.hypot(cand.stop.x - cx, cand.stop.y - cy)
+            if dist <= merge_radius_m and dist < best_dist and all(
+                _on_same_drawn_line(cand, member, item_ends, adj, merge_radius_m)
+                for member in cluster
+            ):
                 best_dist = dist
                 assigned_idx = idx
         if assigned_idx is None:
-            clusters.append([stop])
-            centroids.append((stop.x, stop.y))
+            clusters.append([cand])
+            centroids.append((cand.stop.x, cand.stop.y))
         else:
             cluster = clusters[assigned_idx]
-            cluster.append(stop)
+            cluster.append(cand)
             count = len(cluster)
             centroids[assigned_idx] = (
-                sum(s.x for s in cluster) / count,
-                sum(s.y for s in cluster) / count,
+                sum(m.stop.x for m in cluster) / count,
+                sum(m.stop.y for m in cluster) / count,
             )
     return clusters
 
@@ -158,13 +284,15 @@ def build_stop_dots(
     directional_suffix_pattern: str | re.Pattern[str] | None = None,
     merge_radius_m: float = STOP_DOT_MERGE_RADIUS_M,
     max_snap_dist: float | None = None,
+    endpoint_tol: float = STOP_DOT_ENDPOINT_TOL_M,
 ) -> list[StopDot]:
     """Build Stop Dots for drawn Limited Stop Express routes from *stops* and *line_items*.
 
-    Each non-excluded stop is matched to its own route's drawn geometry (taking that line's
-    ``stroke_width``, ``stroke_color``, and ``stroke_color_dark`` at the snapped point). Stops
-    serving the same route with the same :func:`normalize_station_name` within *merge_radius_m*
-    share one Stop Dot.
+    Each non-excluded stop is snapped first to its own route's nearest drawn geometry (taking
+    that line's ``stroke_width``, ``stroke_color``, and ``stroke_color_dark`` at the snapped
+    point). Opposite-direction stops serving the same route with the same
+    :func:`normalize_station_name` merge into one Stop Dot only when they lie within
+    *merge_radius_m* on the same continuous drawn line.
     """
     if not stops or not route_stopping_patterns or not line_items:
         return []
@@ -180,6 +308,11 @@ def build_stop_dots(
         items_by_route.setdefault(route, []).append(item)
     if not items_by_route:
         return []
+
+    route_graphs = {
+        route: _build_route_line_graph(route_items, endpoint_tol)
+        for route, route_items in items_by_route.items()
+    }
 
     excluded_ids = excluded_stop_ids_for_stations(
         drawn_stations,
@@ -205,21 +338,54 @@ def build_stop_dots(
     dots: list[StopDot] = []
     for (route, _), (display_name, bucket_stops) in sorted(stops_by_route_name.items()):
         route_items = items_by_route[route]
-        for cluster in _cluster_stops_by_proximity(bucket_stops, merge_radius_m):
-            cx = sum(s.x for s in cluster) / len(cluster)
-            cy = sum(s.y for s in cluster) / len(cluster)
+        item_ends, adj = route_graphs[route]
+
+        snapped_stops: list[_SnappedStop] = []
+        for stop in bucket_stops:
+            stop_pt = Point(stop.x, stop.y)
+            best_idx = -1
+            best_dist = math.inf
+            for item_idx, item in enumerate(route_items):
+                dist = float(item.geometry.distance(stop_pt))
+                if dist < best_dist:
+                    best_dist = dist
+                    best_idx = item_idx
+            if best_idx < 0:
+                continue
+            if max_snap_dist is not None and best_dist > max_snap_dist:
+                continue
+            geom = route_items[best_idx].geometry
+            proj_s = float(geom.project(stop_pt))
+            snap_pt = geom.interpolate(proj_s)
+            tang = tangent_at_dist(geom, proj_s)
+            snapped_stops.append(
+                _SnappedStop(
+                    stop=stop,
+                    item_idx=best_idx,
+                    proj_s=proj_s,
+                    point=Point(float(snap_pt.x), float(snap_pt.y)),
+                    tangent=(float(tang[0]), float(tang[1])),
+                )
+            )
+
+        if not snapped_stops:
+            continue
+
+        for cluster in _cluster_snapped_stops(snapped_stops, item_ends, adj, merge_radius_m):
+            cx = sum(m.stop.x for m in cluster) / len(cluster)
+            cy = sum(m.stop.y for m in cluster) / len(cluster)
             query_pt = Point(cx, cy)
 
+            cluster_item_indices = sorted({m.item_idx for m in cluster})
             best_item = None
             best_dist = math.inf
-            for item in route_items:
+            for item_idx in cluster_item_indices:
+                item = route_items[item_idx]
                 dist = float(item.geometry.distance(query_pt))
                 if dist < best_dist:
                     best_dist = dist
                     best_item = item
             if best_item is None:
-                continue
-            if max_snap_dist is not None and best_dist > max_snap_dist:
                 continue
 
             geom = best_item.geometry

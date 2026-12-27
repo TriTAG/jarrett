@@ -36,7 +36,7 @@ from .labels import StationLabel, build_station_labels
 from .route_groups import match_route_pattern, route_identifiers
 from .shields import RouteShield, build_route_shields
 from .stations import StationCatalog, StationRecord
-from .stop_dots import StopDot, StopRecord, build_stop_dots
+from .stop_dots import STOP_DOT_ENDPOINT_TOL_M, StopDot, StopRecord, build_stop_dots
 from .topology import CanonicalEdge, canonical_edge
 from .util import cubic_bezier_points as _cubic_bezier_points
 from .util import (
@@ -3920,6 +3920,9 @@ def build_scene(
             directional_suffix_pattern=stations_cfg.directional_suffix_pattern,
             merge_radius_m=GTFS_CONNECTING_STOP_RADIUS_M,
             max_snap_dist=stop_dot_snap_dist,
+            endpoint_tol=max(
+                STOP_DOT_ENDPOINT_TOL_M, TAPER_ENDPOINT_TOL_SLOTS * config.standard_slot
+            ),
         )
         if stop_dots_enabled and stops
         else []

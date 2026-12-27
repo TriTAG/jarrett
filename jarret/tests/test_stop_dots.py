@@ -284,3 +284,57 @@ def test_map_scene_geojson_serializes_stop_dots():
     assert "stroke_dark" not in f1["properties"]
     assert f2["properties"]["stroke_dark"] == "#454c57"
     assert f2["properties"]["line_width"] == 1.5
+
+
+def test_parallel_split_street_stops_keep_separate_dots():
+    """Same-name stops on two parallel lines 150 m apart (Split Street) get one dot each."""
+    lines = [
+        _stroke("201", [(0.0, 0.0), (1000.0, 0.0)]),
+        _stroke("201", [(0.0, 150.0), (1000.0, 150.0)]),
+    ]
+    stops = [
+        StopRecord("s_eb", "King / Main - Eastbound", 500.0, 0.0, ("201",)),
+        StopRecord("s_wb", "King / Main - Westbound", 500.0, 150.0, ("201",)),
+    ]
+    dots = build_stop_dots(
+        lines, [], None, stops, {"201": "limited-stop-express"}, band_name="street"
+    )
+    assert len(dots) == 2
+    assert sorted(d.point.y for d in dots) == [pytest.approx(0.0), pytest.approx(150.0)]
+    assert all(d.point.x == pytest.approx(500.0) for d in dots)
+
+
+def test_connected_split_street_stops_do_not_merge_across_cross_street():
+    """Parallel lines 100 m apart joined by a short cross-street still keep one dot per line."""
+    lines = [
+        _stroke("201", [(0.0, 0.0), (540.0, 0.0)]),
+        _stroke("201", [(540.0, 0.0), (540.0, 100.0)]),
+        _stroke("201", [(0.0, 100.0), (540.0, 100.0)]),
+    ]
+    stops = [
+        StopRecord("s_eb", "King / Main - Eastbound", 500.0, 0.0, ("201",)),
+        StopRecord("s_wb", "King / Main - Westbound", 500.0, 100.0, ("201",)),
+    ]
+    dots = build_stop_dots(
+        lines, [], None, stops, {"201": "limited-stop-express"}, band_name="street"
+    )
+    assert len(dots) == 2
+    assert sorted(d.point.y for d in dots) == [pytest.approx(0.0), pytest.approx(100.0)]
+
+
+def test_same_line_stops_across_adjacent_segments_merge_into_one_dot():
+    """Opposite-direction stops on two touching segments of one continuous street share a dot."""
+    lines = [
+        _stroke("201", [(0.0, 0.0), (500.0, 0.0)]),
+        _stroke("201", [(500.0, 0.0), (1000.0, 0.0)]),
+    ]
+    stops = [
+        StopRecord("s_eb", "King / Main - Eastbound", 440.0, 5.0, ("201",)),
+        StopRecord("s_wb", "King / Main - Westbound", 560.0, -5.0, ("201",)),
+    ]
+    dots = build_stop_dots(
+        lines, [], None, stops, {"201": "limited-stop-express"}, band_name="street"
+    )
+    assert len(dots) == 1
+    assert dots[0].point.x == pytest.approx(500.0)
+    assert dots[0].point.y == pytest.approx(0.0)
