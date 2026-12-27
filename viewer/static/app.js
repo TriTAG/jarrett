@@ -107,34 +107,30 @@
   const LABEL_DIAG = 0.70710678;
   const LABEL_BASE_FONT_SIZE = 11;
   const LABEL_HUB_FONT_SIZE = 13;
-  const LABEL_EDGE_GAP_EM = 0.4;
-  const LABEL_MIN_BASE_PX = 6;
-  const LABEL_CLEARANCE_TRIM_PX = 1;
-  const LABEL_MIN_ZOOM = 13;
-  const GEOJSON_LABEL_MAX_ZOOM = 18;
-  const LABEL_NEIGHBOR_RADIUS_M = 350;
-  const LABEL_NEIGHBOR_DOT_THRESHOLD = 0.7;
-  const METRES_PER_DEG_LAT = 111320;
-  const LABEL_ANCHOR_ORDERS = {
-    ew: ["bottom", "top", "bottom-left", "bottom-right", "top-left", "top-right", "left", "right"],
-    ns: ["left", "right", "top-left", "bottom-left", "top-right", "bottom-right", "bottom", "top"],
-    ne: ["bottom-right", "top-left", "bottom", "top", "right", "left", "top-right", "bottom-left"],
-    nw: ["bottom-left", "top-right", "bottom", "top", "left", "right", "bottom-right", "top-left"],
-    circle: ["bottom", "top", "left", "right", "bottom-left", "bottom-right", "top-left", "top-right"],
+  // Screen gap between a Station Marker's edge and its label (mirrors jarret/labels.py).
+  const LABEL_GAP_PX = 3;
+  // Anchors tried for each label_side (mirrors jarret/overlay.py _SIDE_ANCHORS).
+  const LABEL_SIDE_ANCHORS = {
+    n: ["bottom", "bottom-left", "bottom-right"],
+    s: ["top", "top-left", "top-right"],
+    e: ["left", "bottom-left", "top-left"],
+    w: ["right", "bottom-right", "top-right"],
+    ne: ["bottom-left", "bottom", "left"],
+    nw: ["bottom-right", "bottom", "right"],
+    se: ["top-left", "top", "left"],
+    sw: ["top-right", "top", "right"],
   };
-  // Unit vectors [east, north] for where MapLibre places a label relative to its point anchor.
-  const LABEL_ANCHOR_GEO_DIRS = {
-    bottom: [0, 1],
-    top: [0, -1],
+  // Unit [x, y] direction, in MapLibre's +y-down ems, that moves each anchor off its point.
+  const LABEL_ANCHOR_DIRS = {
+    bottom: [0, -1],
+    top: [0, 1],
     left: [1, 0],
     right: [-1, 0],
-    "bottom-left": [LABEL_DIAG, LABEL_DIAG],
-    "top-right": [-LABEL_DIAG, -LABEL_DIAG],
-    "bottom-right": [-LABEL_DIAG, LABEL_DIAG],
-    "top-left": [LABEL_DIAG, -LABEL_DIAG],
+    "bottom-left": [LABEL_DIAG, -LABEL_DIAG],
+    "bottom-right": [-LABEL_DIAG, -LABEL_DIAG],
+    "top-left": [LABEL_DIAG, LABEL_DIAG],
+    "top-right": [-LABEL_DIAG, LABEL_DIAG],
   };
-  const LABEL_ANCHOR_CLASSES = Object.keys(LABEL_ANCHOR_ORDERS);
-  const LABEL_ANCHOR_NAMES = Object.keys(LABEL_ANCHOR_GEO_DIRS);
 
   const els = {
     sidebar: document.getElementById("sidebar"),
@@ -556,44 +552,31 @@
     return ["max", 0.5, ["*", baseExpr, factor]];
   }
 
-  function buildLabelRadialOffsetExpression(referenceZoom, minZoom, maxZoom) {
-    // clearance_px includes 4px padding at reference_zoom; trim 1px so labels track ~3px off the pill at refZ.
-    const basePx = [
-      "max",
-      LABEL_MIN_BASE_PX,
-      ["-", ["coalesce", ["get", "clearance_px"], 12], LABEL_CLEARANCE_TRIM_PX],
+  // A label's point is on its Station Marker's edge, so the gap is a fixed number of pixels.
+  function buildLabelAnchorOffsetExpression(fontSize) {
+    const offsets = (side) => [
+      "literal",
+      LABEL_SIDE_ANCHORS[side].flatMap((anchor) => [
+        anchor,
+        LABEL_ANCHOR_DIRS[anchor].map((d) => (d * LABEL_GAP_PX) / fontSize),
+      ]),
     ];
-    const fontSize = ["case", ["==", ["get", "is_hub"], true], LABEL_HUB_FONT_SIZE, LABEL_BASE_FONT_SIZE];
-    if (!Number.isFinite(Number(referenceZoom)) || referenceZoom === null) {
-      return ["/", basePx, fontSize];
-    }
-    const refZ = Number(referenceZoom);
-    const startZ = Number.isFinite(Number(minZoom)) ? Math.max(0, Number(minZoom)) : LABEL_MIN_ZOOM;
-    const endZ = Number.isFinite(Number(maxZoom))
-      ? Math.max(startZ + 1, Number(maxZoom))
-      : GEOJSON_LABEL_MAX_ZOOM;
-    const scaleMin = Math.pow(2, startZ - refZ);
-    const scaleMax = Math.pow(2, endZ - refZ);
-    // Pure exponential base-2 interpolation with unclamped endpoints matches 2^(z - refZ) exactly at every z.
     return [
-      "interpolate",
-      ["exponential", 2],
-      ["zoom"],
-      startZ,
-      ["/", ["*", basePx, scaleMin], fontSize],
-      endZ,
-      ["/", ["*", basePx, scaleMax], fontSize],
+      "match",
+      ["get", "label_side"],
+      ...Object.keys(LABEL_SIDE_ANCHORS).filter((s) => s !== "n").flatMap((s) => [s, offsets(s)]),
+      offsets("n"),
     ];
   }
 
-  function makeLabelLayersForAnchors(idPrefix, bandName, textSize, baseFilter, zoomBounds, referenceZoom, minZoom, maxZoom, sourceLayer = "labels") {
-    const radialOffset = buildLabelRadialOffsetExpression(referenceZoom, minZoom, maxZoom);
-    return LABEL_ANCHOR_CLASSES.map((anchorClass) => {
-      const classFilter = ["==", ["coalesce", ["get", "anchor_class"], "circle"], anchorClass];
-      const filter = baseFilter ? ["all", baseFilter, classFilter] : classFilter;
+  function makeLabelLayers(idPrefix, bandName, textSize, baseFilter, zoomBounds, sourceLayer = "labels") {
+    // One layer per tier: MapLibre needs one offset collection per font size.
+    return [false, true].map((isHub) => {
+      const tierFilter = [isHub ? "==" : "!=", ["get", "is_hub"], true];
+      const filter = baseFilter ? ["all", baseFilter, tierFilter] : tierFilter;
       return Object.assign(
         {
-          id: `${idPrefix}-${anchorClass}`,
+          id: isHub ? `${idPrefix}-hub` : idPrefix,
           type: "symbol",
           source: "jarrett",
           filter,
@@ -610,8 +593,9 @@
             "text-size": textSize,
             "text-max-width": 10,
             "text-justify": "auto",
-            "text-variable-anchor": LABEL_ANCHOR_ORDERS[anchorClass],
-            "text-radial-offset": radialOffset,
+            "text-variable-anchor-offset": buildLabelAnchorOffsetExpression(
+              isHub ? LABEL_HUB_FONT_SIZE : LABEL_BASE_FONT_SIZE
+            ),
             "text-allow-overlap": false,
             "text-ignore-placement": false,
             "text-padding": 2,
@@ -769,15 +753,12 @@
           makeShieldLayer(`jarrett-shields-${band.name}`, band.name, shieldTextSize, filter, zoomBounds)
         );
         labelLayers.push(
-          ...makeLabelLayersForAnchors(
+          ...makeLabelLayers(
             `jarrett-labels-${band.name}`,
             band.name,
             labelTextSize,
             filter,
-            zoomBounds,
-            band.reference_zoom,
-            minZ,
-            isTop ? GEOJSON_LABEL_MAX_ZOOM : maxZ
+            zoomBounds
           )
         );
       });
@@ -826,11 +807,10 @@
       );
       overLabels.push(
         makeShieldLayer("jarrett-shields-all", null, 10, null, null),
-        ...makeLabelLayersForAnchors(
+        ...makeLabelLayers(
           "jarrett-labels-all",
           null,
           ["case", ["==", ["get", "is_hub"], true], LABEL_HUB_FONT_SIZE, LABEL_BASE_FONT_SIZE],
-          null,
           null
         )
       );
@@ -858,41 +838,6 @@
         },
       },
     };
-  }
-
-  function makeGeojsonEdgeLabelLayers(bandName) {
-    return LABEL_ANCHOR_NAMES.map((anchor) => ({
-      id: `jarrett-labels-geojson-${anchor}`,
-      type: "symbol",
-      source: "jarrett",
-      filter: ["==", ["coalesce", ["get", "_label_anchor"], "bottom"], anchor],
-      layout: {
-        "symbol-placement": "point",
-        "symbol-sort-key": ["coalesce", ["get", "sort_key"], 0],
-        "text-field": ["coalesce", ["get", "name"], ""],
-        "text-font": [
-          "case",
-          ["==", ["get", "is_hub"], true],
-          ["literal", ["Noto Sans Bold"]],
-          ["literal", ["Noto Sans Regular"]],
-        ],
-        "text-size": ["case", ["==", ["get", "is_hub"], true], LABEL_HUB_FONT_SIZE, LABEL_BASE_FONT_SIZE],
-        "text-max-width": 10,
-        "text-justify": "auto",
-        "text-anchor": anchor,
-        "text-radial-offset": LABEL_EDGE_GAP_EM,
-        "text-allow-overlap": false,
-        "text-ignore-placement": false,
-        "text-padding": 2,
-      },
-      paint: {
-        "text-color": "#1e293b",
-        "text-halo-color": "#ffffff",
-        "text-halo-width": 1.5,
-        "text-halo-blur": 0.5,
-      },
-      metadata: { "jarrett:kind": "labels", "jarrett:band": bandName || null },
-    }));
   }
 
   function buildGeojsonOverlaySpec(bandName, bounds, referenceZoom = null, rotateShields = true) {
@@ -981,7 +926,14 @@
             },
             metadata: { "jarrett:kind": "shields", "jarrett:band": bandName || null },
           },
-          ...makeGeojsonEdgeLabelLayers(bandName),
+          ...makeLabelLayers(
+            "jarrett-labels-geojson",
+            bandName || null,
+            ["case", ["==", ["get", "is_hub"], true], LABEL_HUB_FONT_SIZE, LABEL_BASE_FONT_SIZE],
+            null,
+            null,
+            null
+          ),
         ],
       },
       theme_overrides: {
@@ -1060,94 +1012,6 @@
     return [minLon, minLat, maxLon, maxLat];
   }
 
-  function placeStationLabelsOnPolygonEdges(outFeatures) {
-    const labels = [];
-    const stationRingsByName = new Map();
-
-    for (const f of outFeatures) {
-      const g = f.geometry;
-      const p = f.properties || {};
-      if (!g) continue;
-      if (g.type === "Point" && p.kind === "label" && Array.isArray(g.coordinates) && g.coordinates.length >= 2) {
-        labels.push({
-          feature: f,
-          lon: Number(g.coordinates[0]),
-          lat: Number(g.coordinates[1]),
-        });
-      } else if (g.type === "Polygon" && p.kind === "station" && p.name && Array.isArray(g.coordinates?.[0])) {
-        stationRingsByName.set(String(p.name), g.coordinates[0]);
-      } else if (g.type === "MultiPolygon" && p.kind === "station" && p.name && Array.isArray(g.coordinates)) {
-        const flat = [];
-        for (const poly of g.coordinates) {
-          if (Array.isArray(poly?.[0])) flat.push(...poly[0]);
-        }
-        if (flat.length) stationRingsByName.set(String(p.name), flat);
-      }
-    }
-    if (!labels.length) return;
-
-    const meanLat = labels.reduce((sum, l) => sum + l.lat, 0) / labels.length;
-    const metresPerDegLon = METRES_PER_DEG_LAT * Math.cos((meanLat * Math.PI) / 180);
-
-    for (let i = 0; i < labels.length; i += 1) {
-      const item = labels[i];
-      const props = item.feature.properties;
-      const cls = LABEL_ANCHOR_ORDERS[props.anchor_class] ? props.anchor_class : "circle";
-      const order = LABEL_ANCHOR_ORDERS[cls];
-      let anchor = order[0];
-
-      if (cls !== "circle" && order.length >= 2) {
-        const d0 = LABEL_ANCHOR_GEO_DIRS[order[0]];
-        const d1 = LABEL_ANCHOR_GEO_DIRS[order[1]];
-        let bestDist = Infinity;
-        let ux = 0;
-        let uy = 0;
-        for (let j = 0; j < labels.length; j += 1) {
-          if (i === j) continue;
-          const dx = (labels[j].lon - item.lon) * metresPerDegLon;
-          const dy = (labels[j].lat - item.lat) * METRES_PER_DEG_LAT;
-          const dist = Math.hypot(dx, dy);
-          if (dist > 0 && dist < bestDist) {
-            bestDist = dist;
-            ux = dx / dist;
-            uy = dy / dist;
-          }
-        }
-        if (bestDist <= LABEL_NEIGHBOR_RADIUS_M && d0 && d1) {
-          const dot0 = d0[0] * ux + d0[1] * uy;
-          const dot1 = d1[0] * ux + d1[1] * uy;
-          if (dot0 > LABEL_NEIGHBOR_DOT_THRESHOLD && dot1 < dot0) {
-            anchor = order[1];
-          }
-        }
-      }
-
-      const dir = LABEL_ANCHOR_GEO_DIRS[anchor];
-      const ring =
-        stationRingsByName.get(String(props.raw_name || "")) ||
-        stationRingsByName.get(String(props.name || ""));
-      if (ring && dir) {
-        let maxProj = 0;
-        for (const pt of ring) {
-          const dx = (Number(pt[0]) - item.lon) * metresPerDegLon;
-          const dy = (Number(pt[1]) - item.lat) * METRES_PER_DEG_LAT;
-          const proj = dx * dir[0] + dy * dir[1];
-          if (proj > maxProj) maxProj = proj;
-        }
-        if (maxProj > 0) {
-          item.feature.geometry = {
-            type: "Point",
-            coordinates: [
-              item.lon + (dir[0] * maxProj) / metresPerDegLon,
-              item.lat + (dir[1] * maxProj) / METRES_PER_DEG_LAT,
-            ],
-          };
-        }
-      }
-      props._label_anchor = anchor;
-    }
-  }
-
   function normalizeGeojsonForMap(data) {
     const features = Array.isArray(data.features) ? data.features : [];
     const byUid = new Map();
@@ -1211,7 +1075,6 @@
       });
     });
 
-    placeStationLabelsOnPolygonEdges(outFeatures);
 
     const sortedIds = Array.from(counts.keys()).sort(naturalSort);
     const catalog = sortedIds.map((id) => ({

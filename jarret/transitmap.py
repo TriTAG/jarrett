@@ -394,7 +394,7 @@ class SimpleMap():
             fine_graph=eff_graph,
         )
 
-    def build_scene(self) -> MapScene:
+    def build_scene(self, preferred_label_sides: Mapping[str, str] | None = None) -> MapScene:
         """Build the planar (UTM) MapScene with strokes, junctions, stations, shields, and labels."""
         scene = build_scene(
             self.graph,
@@ -407,6 +407,7 @@ class SimpleMap():
             shield_style=self.style.route_shield,
             label_style=self.style.station_label,
             label_mode=self.label_mode,
+            preferred_label_sides=preferred_label_sides,
             band_name=self.band_name,
             corridor_service_levels=self.corridor_service_levels,
             route_service_levels=self.route_service_levels,

@@ -492,8 +492,7 @@ class MapScene:
                         "name": label.name,
                         "raw_name": label.raw_name,
                         "is_hub": label.is_hub,
-                        "anchor_class": label.anchor_class,
-                        "clearance_px": label.clearance_px,
+                        "label_side": label.side,
                         "sort_key": label.sort_key,
                         "routes": routes_list,
                         "routes_pipe": _pipe_delimited(routes_list),
@@ -2068,6 +2067,7 @@ def build_scene(
     shield_style: RouteShieldStyle | None = None,
     label_style: StationLabelStyle | None = None,
     label_mode: str = "all",
+    preferred_label_sides: Mapping[str, str] | None = None,
     band_name: str | None = None,
     corridor_service_levels: Mapping[tuple[CanonicalEdge, str], str] | None = None,
     route_service_levels: Mapping[str, str] | None = None,
@@ -3174,6 +3174,8 @@ def build_scene(
             label_mode,
             pixel_size,
             band_name or "",
+            final_strokes,
+            preferred_label_sides,
         )
         if label_style is not None
         else []

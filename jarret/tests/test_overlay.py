@@ -25,22 +25,15 @@ from ..overlay import (
     write_overlay_spec,
 )
 
-_ANCHOR_CLASSES = ("ew", "ns", "ne", "nw", "circle")
+_SIDES = ("n", "s", "e", "w", "ne", "nw", "se", "sw")
 
 
-def _anchor_offsets(match_expr, anchor_class, clearance_px):
-    """Evaluate one zoom stop's ``anchor_class`` match and linear ``clearance_px`` interpolation."""
-    assert match_expr[:2] == ["match", ["get", "anchor_class"]]
+def _anchor_offsets(match_expr, side):
+    """Evaluate the ``label_side`` match into ``{anchor: (x, y)}``."""
+    assert match_expr[:2] == ["match", ["get", "label_side"]]
     branches = dict(zip(match_expr[2:-1:2], match_expr[3:-1:2]))
-    interp = branches.get(anchor_class, match_expr[-1])
-    assert interp[:2] == ["interpolate", ["linear"]]
-    lo, (_, lo_pairs), hi, (_, hi_pairs) = interp[3:]
-    assert lo_pairs[::2] == hi_pairs[::2]
-    t = min(1.0, max(0.0, (clearance_px - lo) / (hi - lo)))
-    return {
-        anchor: tuple(a + t * (b - a) for a, b in zip(v_lo, v_hi))
-        for anchor, v_lo, v_hi in zip(lo_pairs[::2], lo_pairs[1::2], hi_pairs[1::2])
-    }
+    _, pairs = branches.get(side, match_expr[-1])
+    return dict(zip(pairs[::2], map(tuple, pairs[1::2])))
 
 
 def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
@@ -118,11 +111,14 @@ def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
         if layer["source-layer"] == "labels"
     }
     expected_first_anchors = {
-        "ew": ["bottom", "top"],
-        "ns": ["left", "right"],
-        "ne": ["bottom-right", "top-left"],
-        "nw": ["bottom-left", "top-right"],
-        "circle": ["bottom", "top", "left", "right"],
+        "n": "bottom",
+        "s": "top",
+        "e": "left",
+        "w": "right",
+        "ne": "bottom-left",
+        "nw": "bottom-right",
+        "se": "top-left",
+        "sw": "top-right",
     }
     over_ids = [layer["id"] for layer in over]
     for band_name, min_z, max_z, end_z in (
@@ -204,17 +200,14 @@ def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
             assert lbl_layout["text-justify"] == "auto"
             assert lbl_layout["text-allow-overlap"] is False
             assert lbl_layout["text-ignore-placement"] is False
-            # One layer holds every anchor class so symbol-sort-key ranks stations across classes.
+            # One layer holds every side so symbol-sort-key ranks stations across sides, and the
+            # offsets never depend on zoom.
             offset_expr = lbl_layout["text-variable-anchor-offset"]
-            assert offset_expr[:3] == ["interpolate", ["exponential", 2], ["zoom"]]
-            assert offset_expr[3] == min_z
-            # Top multi-zoom band uses 3 stops: min_z, band max_zoom, overzoom end_z.
-            assert offset_expr[3::2] == ([min_z, 17, end_z] if max_z is None else [min_z, end_z])
-            for cls_name in _ANCHOR_CLASSES:
-                offsets = _anchor_offsets(offset_expr[4], cls_name, 12.0)
-                expected_first = expected_first_anchors[cls_name]
-                assert list(offsets)[: len(expected_first)] == expected_first
-                assert len(offsets) == 8
+            assert "zoom" not in json.dumps(offset_expr)
+            for side in _SIDES:
+                offsets = _anchor_offsets(offset_expr, side)
+                assert list(offsets)[0] == expected_first_anchors[side]
+                assert len(offsets) == 3
             assert lbl_paint["text-color"] == "#1e293b"
             assert lbl_paint["text-halo-color"] == "#ffffff"
             assert lbl_paint["text-halo-width"] == 1.5
@@ -516,7 +509,7 @@ def test_overlay_skips_label_layer_when_band_labels_is_none():
         "jarrett-labels-urban-hub",
     ]
     urban = over[1]
-    assert urban["layout"]["text-variable-anchor-offset"][0] == "interpolate"
+    assert urban["layout"]["text-variable-anchor-offset"][0] == "match"
     assert urban["layout"]["text-max-width"] == 8.0
     assert urban["paint"]["text-color"] == "#0f172a"
     assert urban["paint"]["text-halo-color"] == "#fefefe"
@@ -525,7 +518,6 @@ def test_overlay_skips_label_layer_when_band_labels_is_none():
 
 def test_overlay_single_zoom_band_omits_degenerate_text_size_interpolate():
     from ..config import BandConfig, JarrettConfig
-    from ..overlay import build_label_anchor_offset_expression
 
     cfg = JarrettConfig(
         bands=(
@@ -547,35 +539,13 @@ def test_overlay_single_zoom_band_omits_degenerate_text_size_interpolate():
     assert isinstance(shield_size, float)
     assert label_layout["text-size"] == 11.0
     assert hub_layout["text-size"] == 13.0
-    label_offset = label_layout["text-variable-anchor-offset"]
-    hub_offset = hub_layout["text-variable-anchor-offset"]
-    assert label_offset[0] == "interpolate"
-    assert label_offset[3::2] == [14, 18]
-    # 12 px clearance less the 1 px trim, in ems of each tier's own font size.
-    assert _anchor_offsets(label_offset[4], "ew", 12.0)["top"] == pytest.approx((0.0, 1.0), abs=1e-3)
-    assert _anchor_offsets(hub_offset[4], "ew", 12.0)["top"] == pytest.approx(
-        (0.0, 11.0 / 13.0), abs=1e-3
-    )
-    # Overzoom keeps the offset locked to the marker's ground size: 2^(18 - 14) = 16x.
-    assert _anchor_offsets(label_offset[6], "ew", 12.0)["top"] == pytest.approx(
-        (0.0, 16.0), abs=1e-3
-    )
-    # Top band respects max_tile_zoom above default overzoom max zoom (18).
-    over_max = build_label_anchor_offset_expression(
-        cfg.bands[0], 11.0, is_top=True, max_tile_zoom=19
-    )
-    assert over_max[5] == 19
-    # Non-top single-zoom band omits the degenerate zoom interpolate.
-    non_top = build_label_anchor_offset_expression(cfg.bands[0], 11.0, is_top=False)
-    offsets = _anchor_offsets(non_top, "circle", 23.0)
-    assert offsets["bottom"] == pytest.approx((0.0, -2.0), abs=1e-3)
-    # Diagonal anchors keep the same radial distance, and small clearances hold the 6 px minimum.
-    assert math.hypot(*offsets["top-left"]) == pytest.approx(2.0, abs=1e-3)
-    assert _anchor_offsets(non_top, "circle", 0.0)["left"] == pytest.approx((6.0 / 11.0, 0.0), abs=1e-3)
-    # Non-top single-zoom band with reference_zoom != min_zoom scales offsets directly.
-    shifted_band = BandConfig(name="shifted", min_zoom=13, max_zoom=13, reference_zoom=14.0)
-    shifted = build_label_anchor_offset_expression(shifted_band, 11.0, is_top=False)
-    assert _anchor_offsets(shifted, "circle", 23.0)["bottom"] == pytest.approx((0.0, -1.0), abs=1e-3)
+    # A fixed 3 px gap, in ems of each tier's own font size.
+    label_offsets = _anchor_offsets(label_layout["text-variable-anchor-offset"], "n")
+    hub_offsets = _anchor_offsets(hub_layout["text-variable-anchor-offset"], "n")
+    assert label_offsets["bottom"] == pytest.approx((0.0, -3.0 / 11.0), abs=1e-3)
+    assert hub_offsets["bottom"] == pytest.approx((0.0, -3.0 / 13.0), abs=1e-3)
+    # Diagonal anchors sit at the same radial distance.
+    assert math.hypot(*label_offsets["bottom-left"]) == pytest.approx(3.0 / 11.0, abs=1e-3)
 
 
 @pytest.mark.parametrize(("rotate", "alignment"), [(True, "map"), (False, "viewport")])

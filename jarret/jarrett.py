@@ -749,6 +749,7 @@ def main(
             outward_prev = tuple(st.name for st in prepared_b.stations)
 
     scenes_by_band = {}
+    label_sides: dict[str, str] = {}
     all_allowed_routes: set[str] = set()
     prev_band_survivors: tuple[str, ...] | None = None
     for resolved_band in layout_bands:
@@ -827,7 +828,9 @@ def main(
         if cascade_direction != "coarse_to_fine":
             prev_band_survivors = M.surviving_station_names
         if band.name in output_band_names:
-            scenes_by_band[band.name] = M.build_scene()
+            scene = M.build_scene(preferred_label_sides=label_sides)
+            label_sides.update((label.raw_name, label.side) for label in scene.labels)
+            scenes_by_band[band.name] = scene
 
     if want_pmtiles:
         tile_zooms = compute_band_tile_zooms(cfg.bands, cfg.output.max_tile_zoom)

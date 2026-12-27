@@ -395,6 +395,8 @@ def test_cli_flags_clean_cache_recompute_bands_and_full_run(tmp_path, monkeypatc
         }
 
     class FakeScene:
+        labels = ()
+
         def to_geojson(self):
             return {"type": "FeatureCollection", "features": []}
 
@@ -407,7 +409,7 @@ def test_cli_flags_clean_cache_recompute_bands_and_full_run(tmp_path, monkeypatc
         def record_fine_orders(self, *args, **kwargs):
             pass
 
-        def build_scene(self):
+        def build_scene(self, preferred_label_sides=None):
             return FakeScene()
 
     monkeypatch.setattr(
