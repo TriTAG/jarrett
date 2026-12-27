@@ -58,16 +58,22 @@ _WIDTH_GROWTH_MAX_ZOOM = 17
 STOP_DOT_OUTER_PADDING_PX = 4.0
 STOP_DOT_RING_WIDTH_PX = 1.4
 _DIAMETER_TO_RADIUS = 2.0
+# Ring runs on both sides of a mini-pill line stroke, so inner width = outer - 2 * ring width.
+_PILL_RING_SIDES = 2.0
 STOP_DOT_RADIUS_OFFSET_PX = (
     STOP_DOT_OUTER_PADDING_PX - STOP_DOT_RING_WIDTH_PX
 ) / _DIAMETER_TO_RADIUS
+_SIZE_DECIMALS = 2
+STOP_DOT_PILL_INNER_PADDING_PX = round(
+    STOP_DOT_OUTER_PADDING_PX - _PILL_RING_SIDES * STOP_DOT_RING_WIDTH_PX,
+    _SIZE_DECIMALS,
+)
 STOP_DOT_LIGHT_FILL_COLOR = "#ffffff"
 # Provisional min-zoom text-size ramp factors and label typography spacing defaults.
 _SHIELD_MIN_ZOOM_FONT_SCALE = 0.85
 _LABEL_MIN_ZOOM_FONT_SCALE = 0.9
 _LABEL_PADDING_PX = 2.0
 _LABEL_HALO_BLUR_PX = 0.5
-_SIZE_DECIMALS = 2
 
 BASEMAP_URLS: dict[str, str] = {
     "positron": "https://tiles.openfreemap.org/styles/positron",
@@ -237,6 +243,42 @@ def build_stop_dot_stroke_width_expression(
     )
 
 
+def build_stop_dot_pill_outer_width_expression(
+    min_zoom: int,
+    reference_zoom: float,
+    max_zoom: int | None = None,
+    *,
+    is_top: bool = True,
+) -> float | list[object]:
+    """Return the MapLibre outer ``line-width`` expression for Stop Dot mini-pills in one Zoom Band."""
+    base_width: list[object] = ["+", ["get", "line_width"], STOP_DOT_OUTER_PADDING_PX]
+    return _build_zoom_scaled_expression(
+        base_width,
+        min_zoom,
+        reference_zoom,
+        max_zoom,
+        is_top=is_top,
+    )
+
+
+def build_stop_dot_pill_inner_width_expression(
+    min_zoom: int,
+    reference_zoom: float,
+    max_zoom: int | None = None,
+    *,
+    is_top: bool = True,
+) -> float | list[object]:
+    """Return the MapLibre inner fill ``line-width`` expression for Stop Dot mini-pills in one Zoom Band."""
+    base_width: list[object] = ["+", ["get", "line_width"], STOP_DOT_PILL_INNER_PADDING_PX]
+    return _build_zoom_scaled_expression(
+        base_width,
+        min_zoom,
+        reference_zoom,
+        max_zoom,
+        is_top=is_top,
+    )
+
+
 def _apply_zoom_bounds(layer: dict[str, object], min_zoom: int, max_zoom: int, is_top: bool) -> dict[str, object]:
     layer["minzoom"] = int(min_zoom)
     if not is_top:
@@ -385,7 +427,11 @@ def _build_band_layers(
                         "type": "circle",
                         "source": SOURCE_ID,
                         "source-layer": "stop_dots",
-                        "filter": list(band_filter),
+                        "filter": [
+                            "all",
+                            list(band_filter),
+                            ["==", ["geometry-type"], "Point"],
+                        ],
                         "paint": {
                             "circle-radius": build_stop_dot_radius_expression(
                                 band.min_zoom,
@@ -405,6 +451,75 @@ def _build_band_layers(
                             "circle-stroke-opacity": 1.0,
                         },
                         "metadata": {"jarrett:kind": "stop_dots", "jarrett:band": band.name},
+                    },
+                    band.min_zoom,
+                    band.max_zoom,
+                    is_top,
+                )
+            )
+            pill_filter: list[object] = [
+                "all",
+                list(band_filter),
+                ["==", ["geometry-type"], "LineString"],
+            ]
+            stop_dot_layers.append(
+                _apply_zoom_bounds(
+                    {
+                        "id": f"jarrett-stop-dots-pills-outline-{band.name}",
+                        "type": "line",
+                        "source": SOURCE_ID,
+                        "source-layer": "stop_dots",
+                        "filter": list(pill_filter),
+                        "layout": {
+                            "line-cap": "round",
+                            "line-join": "round",
+                        },
+                        "paint": {
+                            "line-color": ["get", "stroke"],
+                            "line-width": build_stop_dot_pill_outer_width_expression(
+                                band.min_zoom,
+                                band.reference_zoom,
+                                band.max_zoom,
+                                is_top=is_top,
+                            ),
+                            "line-opacity": 1.0,
+                        },
+                        "metadata": {
+                            "jarrett:kind": "stop_dots-outline",
+                            "jarrett:band": band.name,
+                        },
+                    },
+                    band.min_zoom,
+                    band.max_zoom,
+                    is_top,
+                )
+            )
+            stop_dot_layers.append(
+                _apply_zoom_bounds(
+                    {
+                        "id": f"jarrett-stop-dots-pills-fill-{band.name}",
+                        "type": "line",
+                        "source": SOURCE_ID,
+                        "source-layer": "stop_dots",
+                        "filter": list(pill_filter),
+                        "layout": {
+                            "line-cap": "round",
+                            "line-join": "round",
+                        },
+                        "paint": {
+                            "line-color": STOP_DOT_LIGHT_FILL_COLOR,
+                            "line-width": build_stop_dot_pill_inner_width_expression(
+                                band.min_zoom,
+                                band.reference_zoom,
+                                band.max_zoom,
+                                is_top=is_top,
+                            ),
+                            "line-opacity": 1.0,
+                        },
+                        "metadata": {
+                            "jarrett:kind": "stop_dots-fill",
+                            "jarrett:band": band.name,
+                        },
                     },
                     band.min_zoom,
                     band.max_zoom,
@@ -644,6 +759,8 @@ def build_overlay_spec(
                 "circle-color": STOP_DOT_LIGHT_FILL_COLOR,
                 "circle-stroke-color": ["get", "stroke"],
             },
+            "stop_dots-outline": {"line-color": ["get", "stroke"]},
+            "stop_dots-fill": {"line-color": STOP_DOT_LIGHT_FILL_COLOR},
             "stations-fill": {"fill-color": cfg.style.station_marker.fill_color},
             "stations-outline": {"line-color": cfg.style.station_marker.stroke_color},
             "labels": {
@@ -659,6 +776,10 @@ def build_overlay_spec(
                 "circle-color": DARK_THEME_BG_COLOR,
                 "circle-stroke-color": ["coalesce", ["get", "stroke_dark"], ["get", "stroke"]],
             },
+            "stop_dots-outline": {
+                "line-color": ["coalesce", ["get", "stroke_dark"], ["get", "stroke"]]
+            },
+            "stop_dots-fill": {"line-color": DARK_THEME_BG_COLOR},
             "stations-fill": {"fill-color": DARK_THEME_BG_COLOR},
             "stations-outline": {"line-color": "#e2e8f0"},
             "labels": {

@@ -1071,11 +1071,13 @@ class MapScene:
             )
 
         for dot in self.stop_dots:
-            lon, lat = self.utm(dot.point.x, dot.point.y, inverse=True)
+            routes_list = [str(r) for r in (dot.routes or (dot.route,))]
             props: dict[str, object] = {
                 "kind": "stop_dot",
                 "band": dot.band or self.band_name,
                 "route": dot.route,
+                "routes_pipe": "|" + "|".join(routes_list) + "|",
+                "routes_json": json.dumps(routes_list, separators=(",", ":")),
                 "stop_name": dot.stop_name,
                 "line_width": dot.line_width,
                 "stroke": dot.stroke_color,
@@ -1088,11 +1090,17 @@ class MapScene:
                 props["stopping_pattern"] = dot.stopping_pattern
             if dot.agency is not None:
                 props["agency"] = dot.agency
+            if dot.pill_line is not None:
+                coords = [list(self.utm(*c, inverse=True)) for c in dot.pill_line.coords]
+                geometry: dict[str, object] = {"type": "LineString", "coordinates": coords}
+            else:
+                lon, lat = self.utm(dot.point.x, dot.point.y, inverse=True)
+                geometry = {"type": "Point", "coordinates": [lon, lat]}
             features.append(
                 {
                     "type": "Feature",
                     "properties": props,
-                    "geometry": {"type": "Point", "coordinates": [lon, lat]},
+                    "geometry": geometry,
                 }
             )
 
@@ -3985,6 +3993,7 @@ def build_scene(
             band_name=band_name or "",
             directional_suffix_pattern=stations_cfg.directional_suffix_pattern,
             merge_radius_m=GTFS_CONNECTING_STOP_RADIUS_M,
+            pixel_size=pixel_size,
             max_snap_dist=stop_dot_snap_dist,
             endpoint_tol=max(
                 STOP_DOT_ENDPOINT_TOL_M, TAPER_ENDPOINT_TOL_SLOTS * config.standard_slot

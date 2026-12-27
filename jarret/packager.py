@@ -446,11 +446,13 @@ def _serialize_labels(scene: MapScene, band_name: str) -> list[dict[str, object]
 def _serialize_stop_dots(scene: MapScene, band_name: str) -> list[dict[str, object]]:
     features: list[dict[str, object]] = []
     for dot in scene.stop_dots:
-        lon, lat = scene.utm(dot.point.x, dot.point.y, inverse=True)
+        routes = [str(r) for r in (dot.routes or (dot.route,))]
         props: dict[str, object] = {
             "kind": "stop_dot",
             "band": dot.band or band_name,
             "route": str(dot.route),
+            "routes_pipe": _pipe_delimited(routes),
+            "routes_json": json.dumps(routes, separators=(",", ":")),
             "stop_name": str(dot.stop_name),
             "line_width": float(dot.line_width),
             "stroke": dot.stroke_color,
@@ -463,11 +465,17 @@ def _serialize_stop_dots(scene: MapScene, band_name: str) -> list[dict[str, obje
             props["stopping_pattern"] = dot.stopping_pattern
         if dot.agency is not None:
             props["agency"] = dot.agency
+        if dot.pill_line is not None:
+            coords = [list(scene.utm(*c, inverse=True)) for c in dot.pill_line.coords]
+            geometry: dict[str, object] = {"type": "LineString", "coordinates": coords}
+        else:
+            lon, lat = scene.utm(dot.point.x, dot.point.y, inverse=True)
+            geometry = {"type": "Point", "coordinates": [lon, lat]}
         features.append(
             {
                 "type": "Feature",
                 "properties": props,
-                "geometry": {"type": "Point", "coordinates": [lon, lat]},
+                "geometry": geometry,
             }
         )
     return features
