@@ -213,6 +213,7 @@ def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
             assert lbl_paint["text-halo-width"] == 1.5
     assert [layer["source-layer"] for layer in under] == [
         *(["routes"] * 6),
+        "stop_dots",
         *(["stations"] * 6),
     ]
     assert [layer["id"] for layer in under[:6]] == [
@@ -621,6 +622,153 @@ def test_overlay_dashed_layers_respect_custom_levels_and_classification_disabled
     ]
     assert [layer["id"] for layer in disabled_routes] == ["jarrett-routes-urban"]
     assert disabled_routes[0]["filter"] == ["==", ["get", "band"], "urban"]
+
+
+def _eval_stop_dot_expr(expr, line_width: float, zoom: float) -> float:
+    """Evaluate a restricted MapLibre numeric expression used for Stop Dot sizing."""
+    if isinstance(expr, (int, float)):
+        return float(expr)
+    op = expr[0]
+    if op == "get":
+        assert expr[1] == "line_width"
+        return float(line_width)
+    if op == "+":
+        return _eval_stop_dot_expr(expr[1], line_width, zoom) + _eval_stop_dot_expr(
+            expr[2], line_width, zoom
+        )
+    if op == "/":
+        return _eval_stop_dot_expr(expr[1], line_width, zoom) / _eval_stop_dot_expr(
+            expr[2], line_width, zoom
+        )
+    if op == "*":
+        return _eval_stop_dot_expr(expr[1], line_width, zoom) * _eval_stop_dot_expr(
+            expr[2], line_width, zoom
+        )
+    if op == "interpolate":
+        assert expr[1] == ["exponential", 2] and expr[2] == ["zoom"]
+        z0, v0, z1, v1 = expr[3], expr[4], expr[5], expr[6]
+        val0 = _eval_stop_dot_expr(v0, line_width, zoom)
+        val1 = _eval_stop_dot_expr(v1, line_width, zoom)
+        if zoom <= z0:
+            return val0
+        if zoom >= z1:
+            return val1
+        t = (2.0 ** (zoom - z0) - 1.0) / (2.0 ** (z1 - z0) - 1.0)
+        return val0 + (val1 - val0) * t
+    raise AssertionError(f"Unexpected expression: {expr!r}")
+
+
+def test_overlay_stop_dots_sizing_z_order_gating_and_themes():
+    cfg = parse_config(
+        {
+            "bands": [
+                {"name": "city", "min_zoom": 11, "max_zoom": 13, "reference_zoom": 12},
+                {"name": "urban", "min_zoom": 13, "max_zoom": 15, "reference_zoom": 14},
+                {"name": "street", "min_zoom": 15, "max_zoom": 18, "reference_zoom": 15},
+            ]
+        }
+    )
+    spec = build_overlay_spec(cfg, [cfg.resolve_band(b) for b in cfg.bands], [], None)
+    under = spec["layers"]["under_labels"]
+    ids = [layer["id"] for layer in under]
+
+    # Default: stop_dots only emitted for the most zoomed-in band (street).
+    assert "jarrett-stop-dots-city" not in ids
+    assert "jarrett-stop-dots-urban" not in ids
+    assert "jarrett-stop-dots-street" in ids
+
+    # Z-order: after all route layers (dashed and solid), before all station layers.
+    last_route_idx = max(
+        i for i, layer in enumerate(under) if layer["metadata"]["jarrett:kind"] == "routes"
+    )
+    stop_dot_idx = ids.index("jarrett-stop-dots-street")
+    first_station_idx = min(
+        i
+        for i, layer in enumerate(under)
+        if layer["metadata"]["jarrett:kind"].startswith("stations")
+    )
+    assert last_route_idx < stop_dot_idx < first_station_idx
+
+    dot_layer = under[stop_dot_idx]
+    assert dot_layer["type"] == "circle"
+    assert dot_layer["source-layer"] == "stop_dots"
+    assert dot_layer["minzoom"] == 15
+    assert "maxzoom" not in dot_layer
+    assert dot_layer["paint"]["circle-color"] == "#ffffff"
+    assert dot_layer["paint"]["circle-stroke-color"] == ["get", "stroke"]
+
+    radius_expr = dot_layer["paint"]["circle-radius"]
+    stroke_expr = dot_layer["paint"]["circle-stroke-width"]
+
+    # At Reference Zoom (15): outer_diameter = 2 * radius + stroke_width = line_width + 4.0 px.
+    for line_w, expected_outer in ((6.0, 10.0), (3.5, 7.5), (2.5, 6.5), (1.5, 5.5)):
+        r = _eval_stop_dot_expr(radius_expr, line_w, 15.0)
+        sw = _eval_stop_dot_expr(stroke_expr, line_w, 15.0)
+        assert sw == pytest.approx(1.4)
+        assert 2.0 * r + sw == pytest.approx(expected_outer)
+
+    # Doubles with zoom up to zoom 17, then clamps above 17 on the top band.
+    r16 = _eval_stop_dot_expr(radius_expr, 6.0, 16.0)
+    sw16 = _eval_stop_dot_expr(stroke_expr, 6.0, 16.0)
+    assert sw16 == pytest.approx(2.8)
+    assert 2.0 * r16 + sw16 == pytest.approx(20.0)
+
+    r17 = _eval_stop_dot_expr(radius_expr, 6.0, 17.0)
+    sw17 = _eval_stop_dot_expr(stroke_expr, 6.0, 17.0)
+    r18 = _eval_stop_dot_expr(radius_expr, 6.0, 18.0)
+    sw18 = _eval_stop_dot_expr(stroke_expr, 6.0, 18.0)
+    assert 2.0 * r17 + sw17 == pytest.approx(40.0)
+    assert r18 == pytest.approx(r17)
+    assert sw18 == pytest.approx(sw17)
+
+    # Light & dark theme overrides.
+    assert spec["theme_overrides"]["light"]["stop_dots"] == {
+        "circle-color": "#ffffff",
+        "circle-stroke-color": ["get", "stroke"],
+    }
+    assert spec["theme_overrides"]["dark"]["stop_dots"] == {
+        "circle-color": "#0f172a",
+        "circle-stroke-color": ["coalesce", ["get", "stroke_dark"], ["get", "stroke"]],
+    }
+
+    # Explicit stop_dots overrides work per band.
+    cfg_override = parse_config(
+        {
+            "bands": [
+                {
+                    "name": "urban",
+                    "min_zoom": 13,
+                    "max_zoom": 15,
+                    "reference_zoom": 14,
+                    "stop_dots": True,
+                },
+                {
+                    "name": "street",
+                    "min_zoom": 15,
+                    "max_zoom": 18,
+                    "reference_zoom": 15,
+                    "stop_dots": False,
+                },
+            ]
+        }
+    )
+    override_spec = build_overlay_spec(
+        cfg_override, [cfg_override.resolve_band(b) for b in cfg_override.bands], [], None
+    )
+    override_ids = [layer["id"] for layer in override_spec["layers"]["under_labels"]]
+    assert "jarrett-stop-dots-urban" in override_ids
+    assert "jarrett-stop-dots-street" not in override_ids
+    # Non-top band scales smoothly across [min_zoom, max_zoom] (0.5x at 13, 1x at 14, 2x at 15).
+    urban_dot = next(
+        layer for layer in override_spec["layers"]["under_labels"] if layer["id"] == "jarrett-stop-dots-urban"
+    )
+    assert urban_dot["maxzoom"] == 15
+    ur13 = _eval_stop_dot_expr(urban_dot["paint"]["circle-radius"], 6.0, 13.0)
+    usw13 = _eval_stop_dot_expr(urban_dot["paint"]["circle-stroke-width"], 6.0, 13.0)
+    assert 2.0 * ur13 + usw13 == pytest.approx(5.0)
+    ur15 = _eval_stop_dot_expr(urban_dot["paint"]["circle-radius"], 6.0, 15.0)
+    usw15 = _eval_stop_dot_expr(urban_dot["paint"]["circle-stroke-width"], 6.0, 15.0)
+    assert 2.0 * ur15 + usw15 == pytest.approx(20.0)
 
     cfg_custom = parse_config(
         {
