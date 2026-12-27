@@ -2932,3 +2932,38 @@ def test_snap_shares_a_tight_gap_by_what_each_neighbour_needs():
         for other in (wide, narrow)
     }
     assert min(share.values()) >= 0.6, share
+
+
+def test_connecting_stop_ids_for_matches_station_and_bus_stops():
+    """connecting_stop_ids_for returns own, same-name, and connecting bus stops within radius."""
+    x, y = 540000.0, 4810000.0
+    st = StationRecord("Fairway Station", ["ion_nb", "ion_sb"], ["301"], x, y)
+    catalog = StationCatalog(
+        stations=(st,),
+        _stops_by_key={"fairway station": ((x, y, ("301",)),)},
+        _stop_ids_by_key={
+            "fairway station": (
+                ("ion_nb", x, y, ("301",)),
+                ("bus_near", x + 200.0, y, ("201",)),
+                ("bus_far", x + 300.0, y, ("201",)),
+            )
+        },
+        _connecting_stop_ids_by_key={
+            "fairway station": (("bus_corner", x + 150.0, y, ("202",), True),),
+            "fairway": (("bus_prefix", x + 120.0, y, ("203",), True),),
+        },
+    )
+    assert catalog.connecting_stop_ids_for(st, max_dist=250.0) == {
+        "ion_nb",
+        "ion_sb",
+        "bus_near",
+        "bus_corner",
+        "bus_prefix",
+    }
+    filtered = catalog.filter_for_band({"201", "202"})
+    assert filtered.connecting_stop_ids_for(st, max_dist=250.0) == {
+        "ion_nb",
+        "ion_sb",
+        "bus_near",
+        "bus_corner",
+    }

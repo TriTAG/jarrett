@@ -373,6 +373,7 @@ Defines contiguous half-open **Zoom Bands** `[min_zoom, max_zoom)` in 512 px Map
 | `routes` | `list[str]` | `["all"]` | **Route Group** names drawn in this band. |
 | `labels` | `str` | `"all"` | Station label visibility: `"all"`, `"priority"` (hubs only), or `"none"`. |
 | `shields` | `"all" \| "none" \| list[str]` | `"all"` | **Route Shield** visibility (`"all"`, `"none"`, or a list of **Route Group** names). |
+| `stop_dots` | `bool` (optional) | `true` on `bands[-1]`, `false` elsewhere | Draw **Stop Dots** on **Limited Stop Express** routes in this band (excluding stops counted as part of a drawn **Station Marker**). On by default only in the most zoomed-in band (`bands[-1]`); set `true` or `false` explicitly to override. |
 | `topology_from` | `str` (optional) | omitted (`None`) | Name of another **Zoom Band** whose **Road Topology** (and provenance) this band reuses directly, filtering paths to its own `routes`. Must target a band that owns its own topology (no self-reference or chaining) and cannot be combined with `[bands.topology]` overrides. Referenced bands do not shift `G_fine`'s **Reference Zoom**, so a finer `street` band can share `urban`'s topology while laying out strokes at `reference_zoom = 15`. |
 
 ```toml

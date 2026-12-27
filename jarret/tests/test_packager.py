@@ -277,7 +277,7 @@ def test_compute_band_tile_zooms_and_metadata_are_disjoint():
 def test_serialize_scene_layers_emits_scalar_mvt_properties():
     scene = _sample_scene("urban")
     layers = serialize_scene_layers(scene, "urban")
-    assert set(layers.keys()) == {"routes", "stations", "shields", "labels"}
+    assert set(layers.keys()) == {"routes", "stations", "stop_dots", "shields", "labels"}
 
     routes = layers["routes"]
     assert len(routes) == 2
@@ -893,3 +893,98 @@ def test_serialize_routes_keeps_taper_pieces_separate_from_dashed_chains():
     assert len(dashed_feats) == 1
     assert "taper" not in dashed_feats[0]["properties"]
     assert len(dashed_feats[0]["geometry"]["coordinates"]) == 3
+
+
+def test_stop_dots_layer_serialized_in_32px_buffer_group(tmp_path):
+    from shapely.geometry import Point
+
+    from ..config import BandConfig
+    from ..packager import (
+        BUFFER_GROUPS,
+        ArchiveMetadata,
+        BandArtifact,
+        FakePackager,
+        TippecanoePackager,
+    )
+    from ..stop_dots import StopDot
+
+    assert BUFFER_GROUPS[0] == (32, ("routes", "stations", "stop_dots"))
+
+    utm = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm(-80.5, 43.45)
+    scene = MapScene(
+        strokes=[],
+        junctions=[],
+        stations=[],
+        utm=utm,
+        band_name="street",
+        stop_dots=[
+            StopDot(
+                point=Point(ox, oy),
+                route="201",
+                stop_name="King / University",
+                line_width=6.0,
+                stroke_color="#c8102e",
+                band="street",
+                service_level="frequent",
+                stopping_pattern="limited-stop-express",
+                agency="GRT",
+            ),
+            StopDot(
+                point=Point(ox + 50.0, oy),
+                route="203",
+                stop_name="Weber / Northfield",
+                line_width=1.5,
+                stroke_color="#b3b7bc",
+                stroke_color_dark="#454c57",
+                band="street",
+                service_level="infrequent",
+                stopping_pattern="limited-stop-express",
+                agency="GRT",
+            ),
+        ],
+    )
+    layers = serialize_scene_layers(scene, "street")
+    dots = layers["stop_dots"]
+    assert len(dots) == 2
+    assert dots[0]["geometry"]["type"] == "Point"
+    assert dots[0]["properties"] == {
+        "kind": "stop_dot",
+        "band": "street",
+        "route": "201",
+        "stop_name": "King / University",
+        "line_width": 6.0,
+        "stroke": "#c8102e",
+        "service_level": "frequent",
+        "stopping_pattern": "limited-stop-express",
+        "agency": "GRT",
+    }
+    assert "stroke_dark" not in dots[0]["properties"]
+    assert dots[1]["properties"]["stroke_dark"] == "#454c57"
+
+    band = BandConfig(name="street", min_zoom=15, max_zoom=18, reference_zoom=15.0)
+    artifact = BandArtifact(band=band, scene=scene, tile_min_zoom=15, tile_max_zoom=16)
+    fake = FakePackager()
+    fake.package([artifact], tmp_path / "out.pmtiles", ArchiveMetadata(bands=[], routes=[]))
+    assert len(fake.artifacts) == 1
+    assert len(fake.artifacts[0].scene.stop_dots) == 2
+
+    recorded_cmds: list[list[str]] = []
+
+    def fake_runner(cmd: list[str]) -> None:
+        recorded_cmds.append(cmd)
+        out_arg = next(arg for arg in cmd if arg.startswith("--output="))
+        out_file = Path(out_arg.split("=", 1)[1])
+        if out_file.name.endswith(".tmp.pmtiles"):
+            out_file.write_bytes(_build_pmtiles_v3())
+
+    from unittest.mock import patch
+
+    packager = TippecanoePackager(runner=fake_runner)
+    with patch("jarret.packager.shutil.which", return_value="/usr/bin/fake"):
+        packager.package([artifact], tmp_path / "real.pmtiles", ArchiveMetadata(bands=[], routes=[]))
+
+    tippe_cmds = [cmd for cmd in recorded_cmds if any(a.startswith("--named-layer=") for a in cmd)]
+    assert len(tippe_cmds) == 1
+    assert "--buffer=32" in tippe_cmds[0]
+    assert any(a.startswith("--named-layer=stop_dots:") for a in tippe_cmds[0])

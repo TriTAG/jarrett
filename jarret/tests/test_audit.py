@@ -882,3 +882,42 @@ def test_audit_ignores_straight_short_taper_slice_but_flags_looping_taper():
     report = audit_geojson_data(geojson)
     assert report["taper_pieces"] == 2
     assert report["counts"]["zero_chord_loop"] == 1
+
+
+def test_audit_skips_stop_dot_features():
+    """Stop Dot Point features are ignored by line checks and metadata validation."""
+    geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {
+                    "kind": "stop_dot",
+                    "band": "street",
+                    "route": "201",
+                    "stop_name": "King / University",
+                    "line_width": 6.0,
+                    "stroke": "#c8102e",
+                },
+                "geometry": {"type": "Point", "coordinates": [-80.52, 43.47]},
+            },
+            {
+                "type": "Feature",
+                "properties": {
+                    "kind": "stop_dot",
+                    "band": "street",
+                    "route": "203",
+                    "stop_name": "Weber / Northfield",
+                    "line_width": 1.5,
+                    "stroke": "#b3b7bc",
+                    "stroke_dark": "#454c57",
+                },
+                "geometry": {"type": "Point", "coordinates": [-80.53, 43.48]},
+            },
+        ],
+    }
+    report = audit_geojson_data(geojson)
+    assert report["total_features"] == 2
+    assert report["counts"] == {}
+    assert report["severe_count"] == 0
+    assert report["anomalies"] == []

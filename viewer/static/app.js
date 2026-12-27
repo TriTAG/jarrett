@@ -99,6 +99,13 @@
   const ZOOM_SCALE_BASE = 2;
   // Top-band widths stop growing here (mirrors jarret/overlay.py _WIDTH_GROWTH_MAX_ZOOM).
   const WIDTH_GROWTH_MAX_ZOOM = 17;
+  // Stop Dot sizing at Reference Zoom (px) mirroring jarret/overlay.py:
+  // outer_diameter = 2 * circle-radius + circle-stroke-width = line_width + 4.0 px with 1.4 px ring.
+  const STOP_DOT_OUTER_PADDING_PX = 4.0;
+  const STOP_DOT_RING_WIDTH_PX = 1.4;
+  const STOP_DOT_RADIUS_OFFSET_PX = (STOP_DOT_OUTER_PADDING_PX - STOP_DOT_RING_WIDTH_PX) / 2;
+  const STOP_DOT_LIGHT_FILL_COLOR = "#ffffff";
+  const STOP_DOT_DARK_FILL_COLOR = "#0f172a";
   const DEFAULT_GLYPHS = "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf";
   const CLICK_TOLERANCE_PX = 6;
   const DEFAULT_SHIELD_SPACING_PX = 800;
@@ -495,8 +502,13 @@
     return ["*", baseWidth, Math.pow(ZOOM_SCALE_BASE, z - refZ)];
   }
 
-  function buildLineWidthExpression(minZoom, referenceZoom, maxZoom = null, isTop = true) {
-    const baseWidth = ["coalesce", ["get", "stroke-width"], 3];
+  function buildLineWidthExpression(
+    minZoom,
+    referenceZoom,
+    maxZoom = null,
+    isTop = true,
+    baseWidth = ["coalesce", ["get", "stroke-width"], 3]
+  ) {
     if (
       referenceZoom === null ||
       referenceZoom === undefined ||
@@ -539,6 +551,21 @@
       ];
     }
     return scaledStrokeWidth(minZ, refZ, baseWidth);
+  }
+
+  function buildStopDotBaseRadiusExpression() {
+    return ["+", ["/", ["coalesce", ["get", "line_width"], 3], 2], STOP_DOT_RADIUS_OFFSET_PX];
+  }
+
+  function buildStopDotCirclePaint(radiusExpr, strokeWidthExpr) {
+    return {
+      "circle-radius": radiusExpr,
+      "circle-color": STOP_DOT_LIGHT_FILL_COLOR,
+      "circle-opacity": 1,
+      "circle-stroke-width": strokeWidthExpr,
+      "circle-stroke-color": ["coalesce", ["get", "stroke"], "#2563eb"],
+      "circle-stroke-opacity": 1,
+    };
   }
 
   function scaleWidthExpression(baseExpr, factor) {
@@ -620,6 +647,7 @@
     const underLabels = [];
     const overLabels = [];
     const routeLayers = [];
+    const stopDotLayers = [];
     const stationLayers = [];
     const shieldLayers = [];
     const labelLayers = [];
@@ -718,6 +746,35 @@
             zoomBounds
           )
         );
+        stopDotLayers.push(
+          Object.assign(
+            {
+              id: `jarrett-stop-dots-${band.name}`,
+              type: "circle",
+              source: "jarrett",
+              "source-layer": "stop_dots",
+              filter,
+              paint: buildStopDotCirclePaint(
+                buildLineWidthExpression(
+                  minZ,
+                  band.reference_zoom,
+                  hasMaxZ ? maxZ : null,
+                  isTop || !hasMaxZ,
+                  buildStopDotBaseRadiusExpression()
+                ),
+                buildLineWidthExpression(
+                  minZ,
+                  band.reference_zoom,
+                  hasMaxZ ? maxZ : null,
+                  isTop || !hasMaxZ,
+                  STOP_DOT_RING_WIDTH_PX
+                )
+              ),
+              metadata: { "jarrett:kind": "stop_dots", "jarrett:band": band.name },
+            },
+            zoomBounds
+          )
+        );
         stationLayers.push(
           Object.assign(
             {
@@ -767,7 +824,7 @@
           )
         );
       });
-      underLabels.push(...routeLayers, ...stationLayers);
+      underLabels.push(...routeLayers, ...stopDotLayers, ...stationLayers);
       // Station labels render after shields so station names always win collision checks.
       overLabels.push(...shieldLayers, ...labelLayers);
     } else {
@@ -788,6 +845,17 @@
             "line-opacity": ["coalesce", ["get", "stroke-opacity"], 1],
           },
           metadata: { "jarrett:kind": "routes", "jarrett:band": null },
+        },
+        {
+          id: "jarrett-stop-dots-all",
+          type: "circle",
+          source: "jarrett",
+          "source-layer": "stop_dots",
+          paint: buildStopDotCirclePaint(
+            buildStopDotBaseRadiusExpression(),
+            STOP_DOT_RING_WIDTH_PX
+          ),
+          metadata: { "jarrett:kind": "stop_dots", "jarrett:band": null },
         },
         {
           id: "jarrett-stations-fill-all",
@@ -837,6 +905,10 @@
       theme_overrides: {
         light: {
           routes: { "line-color": ["coalesce", ["get", "stroke"], "#2563eb"] },
+          stop_dots: {
+            "circle-color": STOP_DOT_LIGHT_FILL_COLOR,
+            "circle-stroke-color": ["coalesce", ["get", "stroke"], "#2563eb"],
+          },
           "stations-fill": { "fill-color": "#ffffff" },
           "stations-outline": { "line-color": "#1e293b" },
           labels: { "text-color": "#0f172a", "text-halo-color": "#ffffff" },
@@ -844,6 +916,15 @@
         dark: {
           routes: {
             "line-color": ["coalesce", ["get", "stroke_dark"], ["get", "stroke"], "#2563eb"],
+          },
+          stop_dots: {
+            "circle-color": STOP_DOT_DARK_FILL_COLOR,
+            "circle-stroke-color": [
+              "coalesce",
+              ["get", "stroke_dark"],
+              ["get", "stroke"],
+              "#2563eb",
+            ],
           },
           "stations-fill": { "fill-color": "#0f172a" },
           "stations-outline": { "line-color": "#e2e8f0" },
@@ -884,6 +965,17 @@
               "line-opacity": ["coalesce", ["get", "stroke-opacity"], 1],
             },
             metadata: { "jarrett:kind": "routes", "jarrett:band": bandName || null },
+          },
+          {
+            id: "jarrett-stop-dots-geojson",
+            type: "circle",
+            source: "jarrett",
+            filter: ["==", ["get", "kind"], "stop_dot"],
+            paint: buildStopDotCirclePaint(
+              buildStopDotBaseRadiusExpression(),
+              STOP_DOT_RING_WIDTH_PX
+            ),
+            metadata: { "jarrett:kind": "stop_dots", "jarrett:band": bandName || null },
           },
           {
             id: "jarrett-stations-fill-geojson",
@@ -956,6 +1048,10 @@
       theme_overrides: {
         light: {
           routes: { "line-color": ["coalesce", ["get", "stroke"], "#2563eb"] },
+          stop_dots: {
+            "circle-color": STOP_DOT_LIGHT_FILL_COLOR,
+            "circle-stroke-color": ["coalesce", ["get", "stroke"], "#2563eb"],
+          },
           "stations-fill": { "fill-color": "#ffffff" },
           "stations-outline": { "line-color": "#1e293b" },
           labels: { "text-color": "#0f172a", "text-halo-color": "#ffffff" },
@@ -963,6 +1059,15 @@
         dark: {
           routes: {
             "line-color": ["coalesce", ["get", "stroke_dark"], ["get", "stroke"], "#2563eb"],
+          },
+          stop_dots: {
+            "circle-color": STOP_DOT_DARK_FILL_COLOR,
+            "circle-stroke-color": [
+              "coalesce",
+              ["get", "stroke_dark"],
+              ["get", "stroke"],
+              "#2563eb",
+            ],
           },
           "stations-fill": { "fill-color": "#0f172a" },
           "stations-outline": { "line-color": "#e2e8f0" },
@@ -975,6 +1080,7 @@
   function inferFeatureKind(feature) {
     const props = (feature && feature.properties) || {};
     const geomType = feature && feature.geometry ? feature.geometry.type : "";
+    if (props.kind === "stop_dot") return "stop_dot";
     if (props.kind === "shield") return "shield";
     if (props.kind === "label" || (geomType === "Point" && props.station !== true)) return "label";
     if (props.kind === "station" || props.station === true) return "station";
@@ -1059,11 +1165,13 @@
         sourceLayer:
           kind === "station"
             ? "stations"
-            : kind === "shield"
-              ? "shields"
-              : kind === "label"
-                ? "labels"
-                : "routes",
+            : kind === "stop_dot"
+              ? "stop_dots"
+              : kind === "shield"
+                ? "shields"
+                : kind === "label"
+                  ? "labels"
+                  : "routes",
         kind,
       });
 
@@ -1351,6 +1459,21 @@
       return combineFilters(...clauses);
     }
 
+    if (kind === "stop_dots") {
+      const clauses = [];
+      if (state.mode === "geojson") {
+        clauses.push(["==", ["get", "kind"], "stop_dot"]);
+      }
+      if (!allEnabled) {
+        if (!enabled.length) {
+          clauses.push(["==", 1, 0]);
+        } else {
+          clauses.push(["in", ["to-string", ["coalesce", ["get", "route"], ""]], ["literal", enabled]]);
+        }
+      }
+      return combineFilters(...clauses);
+    }
+
     if (kind === "shields") {
       const clauses = [];
       if (state.mode === "geojson") {
@@ -1395,6 +1518,29 @@
           0.05,
           ["min", 1, ["*", ["coalesce", ["get", "stroke-opacity"], 1], state.opacityScale]],
         ]);
+      } else if (kind === "stop_dots") {
+        const baseRadius = (layer.paint && layer.paint["circle-radius"]) || buildStopDotBaseRadiusExpression();
+        const baseStrokeWidth = (layer.paint && layer.paint["circle-stroke-width"]) || STOP_DOT_RING_WIDTH_PX;
+        const fillColor = state.theme === "dark" ? STOP_DOT_DARK_FILL_COLOR : STOP_DOT_LIGHT_FILL_COLOR;
+        const baseStrokeColor =
+          state.theme === "dark"
+            ? ["coalesce", ["get", "stroke_dark"], ["get", "stroke"], "#2563eb"]
+            : ["coalesce", ["get", "stroke"], "#2563eb"];
+        let strokeColor = baseStrokeColor;
+        if (state.colorMode === "route" && state.routeColorMap.size > 0) {
+          const expr = ["match", ["to-string", ["coalesce", ["get", "route"], ""]]];
+          for (const [rid, color] of state.routeColorMap.entries()) {
+            expr.push(rid, color);
+          }
+          expr.push(baseStrokeColor);
+          strokeColor = expr;
+        }
+        map.setPaintProperty(layer.id, "circle-color", fillColor);
+        map.setPaintProperty(layer.id, "circle-stroke-color", strokeColor);
+        map.setPaintProperty(layer.id, "circle-radius", scaleWidthExpression(baseRadius, state.widthScale));
+        map.setPaintProperty(layer.id, "circle-stroke-width", scaleWidthExpression(baseStrokeWidth, state.widthScale));
+        map.setPaintProperty(layer.id, "circle-opacity", state.opacityScale);
+        map.setPaintProperty(layer.id, "circle-stroke-opacity", state.opacityScale);
       } else if (kind === "stations-fill") {
         map.setLayoutProperty(layer.id, "visibility", state.showStations ? "visible" : "none");
         map.setPaintProperty(layer.id, "fill-opacity", [
@@ -1759,19 +1905,23 @@
     const kind =
       sourceLayer === "labels"
         ? "label"
-        : props.kind ||
-          (sourceLayer === "stations"
-            ? "station"
-            : sourceLayer === "shields"
-              ? "shield"
-              : props.junction
-                ? "junction"
-                : "stroke");
+        : sourceLayer === "stop_dots"
+          ? "stop_dot"
+          : props.kind ||
+            (sourceLayer === "stations"
+              ? "station"
+              : sourceLayer === "shields"
+                ? "shield"
+                : props.junction
+                  ? "junction"
+                  : "stroke");
     const route = props.route !== undefined && props.route !== null && props.route !== "" ? String(props.route) : null;
 
     let title;
     if (sourceLayer === "labels" || kind === "label") {
       title = props.name || "Station Label";
+    } else if (sourceLayer === "stop_dots" || kind === "stop_dot") {
+      title = props.stop_name || "Stop Dot";
     } else if (sourceLayer === "stations" || kind === "station") {
       title = props.name || "Station";
     } else if (sourceLayer === "shields" || kind === "shield") {
@@ -1812,6 +1962,7 @@
               rProps.band || "",
               rProps.route || "",
               rProps.name || "",
+              rProps.stop_name || "",
               rProps.label || "",
               rProps.angles || "",
               rProps.interline || "",
@@ -1950,6 +2101,8 @@
     if (info.sourceLayer === "stations" || info.sourceLayer === "labels") {
       const routes = getFeatureRoutesArray(props);
       if (routes.length) sub = `Routes: ${routes.join(", ")}`;
+    } else if (info.sourceLayer === "stop_dots" || info.kind === "stop_dot") {
+      if (info.route !== null) sub = `Route: ${info.route}`;
     } else if (props.route_long_name) {
       sub = String(props.route_long_name);
     } else if (props.band) {

@@ -192,13 +192,15 @@ class SimpleMap():
                  route_service_levels: Mapping[str, str] | None = None,
                  service_level_rank: Mapping[str, int] | None = None,
                  route_stopping_patterns: Mapping[str, str] | None = None,
-                 service_levels: Sequence[ServiceLevelConfig] | None = None):
+                 service_levels: Sequence[ServiceLevelConfig] | None = None,
+                 stop_dots: bool = False):
         self.graph = transitGraph.clone_graph()
         self.corridor_service_levels = corridor_service_levels
         self.route_service_levels = route_service_levels
         self.service_level_rank = service_level_rank
         self.route_stopping_patterns = route_stopping_patterns
         self.service_levels = service_levels
+        self.stop_dots = bool(stop_dots)
         self.schedule = transitGraph.schedule
         if style is None:
             style = StyleConfig(
@@ -396,6 +398,20 @@ class SimpleMap():
 
     def build_scene(self, preferred_label_sides: Mapping[str, str] | None = None) -> MapScene:
         """Build the planar (UTM) MapScene with strokes, junctions, stations, shields, and labels."""
+        stop_records = None
+        if self.stop_dots and self.route_stopping_patterns:
+            from .config import LIMITED_STOP_EXPRESS_PATTERN
+            from .stop_dots import extract_stop_records
+
+            express_routes = [
+                r
+                for r, pattern in self.route_stopping_patterns.items()
+                if pattern == LIMITED_STOP_EXPRESS_PATTERN
+            ]
+            if express_routes:
+                stop_records = extract_stop_records(
+                    self.schedule, self.utm, express_routes
+                )
         scene = build_scene(
             self.graph,
             self.config,
@@ -415,6 +431,8 @@ class SimpleMap():
             route_stopping_patterns=self.route_stopping_patterns,
             service_levels=self.service_levels,
             route_order=self.style.route_order,
+            stop_dots_enabled=self.stop_dots,
+            stops=stop_records,
         )
         scene.band_name = self.band_name
         scene.reference_zoom = self.reference_zoom

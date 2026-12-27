@@ -850,6 +850,7 @@ def main(
                 if service_level_result is not None
                 else None
             ),
+            stop_dots=cfg.stop_dots_enabled(band),
         )
         M.record_fine_orders(prior_fine_orders)
         if cascade_direction != "coarse_to_fine":

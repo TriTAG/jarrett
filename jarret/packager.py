@@ -438,9 +438,39 @@ def _serialize_labels(scene: MapScene, band_name: str) -> list[dict[str, object]
     return features
 
 
+def _serialize_stop_dots(scene: MapScene, band_name: str) -> list[dict[str, object]]:
+    features: list[dict[str, object]] = []
+    for dot in scene.stop_dots:
+        lon, lat = scene.utm(dot.point.x, dot.point.y, inverse=True)
+        props: dict[str, object] = {
+            "kind": "stop_dot",
+            "band": dot.band or band_name,
+            "route": str(dot.route),
+            "stop_name": str(dot.stop_name),
+            "line_width": float(dot.line_width),
+            "stroke": dot.stroke_color,
+        }
+        if dot.stroke_color_dark is not None:
+            props["stroke_dark"] = dot.stroke_color_dark
+        if dot.service_level is not None:
+            props["service_level"] = dot.service_level
+        if dot.stopping_pattern is not None:
+            props["stopping_pattern"] = dot.stopping_pattern
+        if dot.agency is not None:
+            props["agency"] = dot.agency
+        features.append(
+            {
+                "type": "Feature",
+                "properties": props,
+                "geometry": {"type": "Point", "coordinates": [lon, lat]},
+            }
+        )
+    return features
+
+
 # Buffer groups drive separate tippecanoe invocations merged via tile-join.
 BUFFER_GROUPS: tuple[tuple[int, tuple[str, ...]], ...] = (
-    (32, ("routes", "stations")),
+    (32, ("routes", "stations", "stop_dots")),
     (64, ("shields",)),
     # tippecanoe v2.x caps --buffer at 127.
     (127, ("labels",)),
@@ -449,6 +479,7 @@ BUFFER_GROUPS: tuple[tuple[int, tuple[str, ...]], ...] = (
 LAYER_SERIALIZERS: dict[str, Callable[[MapScene, str], list[dict[str, object]]]] = {
     "routes": _serialize_routes,
     "stations": _serialize_stations,
+    "stop_dots": _serialize_stop_dots,
     "shields": _serialize_shields,
     "labels": _serialize_labels,
 }

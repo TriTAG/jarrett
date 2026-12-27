@@ -8,7 +8,13 @@ import os
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 
-from .config import JarrettConfig, OverlayConfig, ResolvedBandConfig, ServiceLevelConfig
+from .config import (
+    JarrettConfig,
+    OverlayConfig,
+    ResolvedBandConfig,
+    ServiceLevelConfig,
+    band_stop_dots_enabled,
+)
 from .labels import LABEL_GAP_PX
 from .packager import build_band_metadata, dashed_service_levels
 from .scene import DARK_THEME_BG_COLOR
@@ -45,6 +51,17 @@ _OFFSET_DECIMALS = 4
 _ZOOM_SCALE_BASE = 2
 # Top-band widths stop growing here (mirrors viewer/static/app.js WIDTH_GROWTH_MAX_ZOOM).
 _WIDTH_GROWTH_MAX_ZOOM = 17
+# Stop Dot sizing at Reference Zoom (px) from issue #112 / #74: outer diameter = line_width + 4.0 px
+# with a 1.4 px ring. MapLibre centers circle-stroke-width on circle-radius, so
+# outer_diameter = 2 * circle-radius + circle-stroke-width, yielding
+# circle-radius = (line_width + 4.0 - 1.4) / 2 = line_width / 2 + 1.3.
+STOP_DOT_OUTER_PADDING_PX = 4.0
+STOP_DOT_RING_WIDTH_PX = 1.4
+_DIAMETER_TO_RADIUS = 2.0
+STOP_DOT_RADIUS_OFFSET_PX = (
+    STOP_DOT_OUTER_PADDING_PX - STOP_DOT_RING_WIDTH_PX
+) / _DIAMETER_TO_RADIUS
+STOP_DOT_LIGHT_FILL_COLOR = "#ffffff"
 # Provisional min-zoom text-size ramp factors and label typography spacing defaults.
 _SHIELD_MIN_ZOOM_FONT_SCALE = 0.85
 _LABEL_MIN_ZOOM_FONT_SCALE = 0.9
@@ -100,13 +117,61 @@ def build_route_catalog(
     return catalog
 
 
-def _scaled_stroke_width(zoom_level: float, reference_zoom: float) -> list[object]:
-    """Return ``stroke-width`` scaled by base-2 Web Mercator zoom factor relative to *reference_zoom*."""
+def _scaled_value_or_expr(
+    base_value: float | list[object],
+    zoom_level: float,
+    reference_zoom: float,
+) -> float | list[object]:
+    """Scale *base_value* (literal px or expression) by base-2 Web Mercator zoom factor."""
     z = float(zoom_level)
     ref_z = float(reference_zoom)
     if z == ref_z:
-        return ["get", "stroke-width"]
-    return ["*", ["get", "stroke-width"], float(_ZOOM_SCALE_BASE) ** (z - ref_z)]
+        return base_value
+    factor = float(_ZOOM_SCALE_BASE) ** (z - ref_z)
+    if isinstance(base_value, (int, float)):
+        return float(base_value) * factor
+    return ["*", base_value, factor]
+
+
+def _build_zoom_scaled_expression(
+    base_value: float | list[object],
+    min_zoom: int,
+    reference_zoom: float,
+    max_zoom: int | None = None,
+    *,
+    is_top: bool = True,
+) -> float | list[object]:
+    """Build a MapLibre zoom-scaled expression matching line-width scaling and top-band clamp."""
+    if is_top or max_zoom is None:
+        growth_cap = (
+            _WIDTH_GROWTH_MAX_ZOOM
+            if max_zoom is None
+            else min(max_zoom, _WIDTH_GROWTH_MAX_ZOOM)
+        )
+        hold_zoom = max(float(reference_zoom), float(growth_cap))
+        if min_zoom < hold_zoom:
+            return [
+                "interpolate",
+                ["exponential", _ZOOM_SCALE_BASE],
+                ["zoom"],
+                int(min_zoom),
+                _scaled_value_or_expr(base_value, min_zoom, reference_zoom),
+                hold_zoom,
+                _scaled_value_or_expr(base_value, hold_zoom, reference_zoom),
+            ]
+        return _scaled_value_or_expr(base_value, hold_zoom, reference_zoom)
+
+    if min_zoom < max_zoom:
+        return [
+            "interpolate",
+            ["exponential", _ZOOM_SCALE_BASE],
+            ["zoom"],
+            int(min_zoom),
+            _scaled_value_or_expr(base_value, min_zoom, reference_zoom),
+            int(max_zoom),
+            _scaled_value_or_expr(base_value, max_zoom, reference_zoom),
+        ]
+    return _scaled_value_or_expr(base_value, min_zoom, reference_zoom)
 
 
 def build_line_width_expression(
@@ -124,32 +189,52 @@ def build_line_width_expression(
     without ``max_zoom``) stops growing at zoom 17, or at its ``max_zoom`` if that is lower, but
     never below *reference_zoom*, and holds that width above it.
     """
-    if is_top or max_zoom is None:
-        growth_cap = _WIDTH_GROWTH_MAX_ZOOM if max_zoom is None else min(max_zoom, _WIDTH_GROWTH_MAX_ZOOM)
-        hold_zoom = max(float(reference_zoom), float(growth_cap))
-        if min_zoom < hold_zoom:
-            return [
-                "interpolate",
-                ["exponential", _ZOOM_SCALE_BASE],
-                ["zoom"],
-                int(min_zoom),
-                _scaled_stroke_width(min_zoom, reference_zoom),
-                hold_zoom,
-                _scaled_stroke_width(hold_zoom, reference_zoom),
-            ]
-        return _scaled_stroke_width(hold_zoom, reference_zoom)
+    return _build_zoom_scaled_expression(
+        ["get", "stroke-width"],
+        min_zoom,
+        reference_zoom,
+        max_zoom,
+        is_top=is_top,
+    )
 
-    if min_zoom < max_zoom:
-        return [
-            "interpolate",
-            ["exponential", _ZOOM_SCALE_BASE],
-            ["zoom"],
-            int(min_zoom),
-            _scaled_stroke_width(min_zoom, reference_zoom),
-            int(max_zoom),
-            _scaled_stroke_width(max_zoom, reference_zoom),
-        ]
-    return _scaled_stroke_width(min_zoom, reference_zoom)
+
+def build_stop_dot_radius_expression(
+    min_zoom: int,
+    reference_zoom: float,
+    max_zoom: int | None = None,
+    *,
+    is_top: bool = True,
+) -> float | list[object]:
+    """Return the MapLibre ``circle-radius`` expression for Stop Dots in one Zoom Band."""
+    base_radius: list[object] = [
+        "+",
+        ["/", ["get", "line_width"], _DIAMETER_TO_RADIUS],
+        STOP_DOT_RADIUS_OFFSET_PX,
+    ]
+    return _build_zoom_scaled_expression(
+        base_radius,
+        min_zoom,
+        reference_zoom,
+        max_zoom,
+        is_top=is_top,
+    )
+
+
+def build_stop_dot_stroke_width_expression(
+    min_zoom: int,
+    reference_zoom: float,
+    max_zoom: int | None = None,
+    *,
+    is_top: bool = True,
+) -> float | list[object]:
+    """Return the MapLibre ``circle-stroke-width`` expression for Stop Dots in one Zoom Band."""
+    return _build_zoom_scaled_expression(
+        STOP_DOT_RING_WIDTH_PX,
+        min_zoom,
+        reference_zoom,
+        max_zoom,
+        is_top=is_top,
+    )
 
 
 def _apply_zoom_bounds(layer: dict[str, object], min_zoom: int, max_zoom: int, is_top: bool) -> dict[str, object]:
@@ -193,6 +278,7 @@ def _build_band_layers(
     dashed_levels: Sequence[ServiceLevelConfig] = (),
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     route_layers: list[dict[str, object]] = []
+    stop_dot_layers: list[dict[str, object]] = []
     station_layers: list[dict[str, object]] = []
     shield_layers: list[dict[str, object]] = []
     label_layers: list[dict[str, object]] = []
@@ -290,6 +376,41 @@ def _build_band_layers(
                 is_top,
             )
         )
+
+        if band_stop_dots_enabled(band, is_top=is_top):
+            stop_dot_layers.append(
+                _apply_zoom_bounds(
+                    {
+                        "id": f"jarrett-stop-dots-{band.name}",
+                        "type": "circle",
+                        "source": SOURCE_ID,
+                        "source-layer": "stop_dots",
+                        "filter": list(band_filter),
+                        "paint": {
+                            "circle-radius": build_stop_dot_radius_expression(
+                                band.min_zoom,
+                                band.reference_zoom,
+                                band.max_zoom,
+                                is_top=is_top,
+                            ),
+                            "circle-color": STOP_DOT_LIGHT_FILL_COLOR,
+                            "circle-opacity": 1.0,
+                            "circle-stroke-width": build_stop_dot_stroke_width_expression(
+                                band.min_zoom,
+                                band.reference_zoom,
+                                band.max_zoom,
+                                is_top=is_top,
+                            ),
+                            "circle-stroke-color": ["get", "stroke"],
+                            "circle-stroke-opacity": 1.0,
+                        },
+                        "metadata": {"jarrett:kind": "stop_dots", "jarrett:band": band.name},
+                    },
+                    band.min_zoom,
+                    band.max_zoom,
+                    is_top,
+                )
+            )
 
         station_layers.append(
             _apply_zoom_bounds(
@@ -480,7 +601,7 @@ def _build_band_layers(
                     )
                 )
 
-    under_labels = [*route_layers, *station_layers]
+    under_labels = [*route_layers, *stop_dot_layers, *station_layers]
     # Station labels render after shields so station names always win collision checks.
     over_labels = [*shield_layers, *label_layers]
     return under_labels, over_labels
@@ -519,6 +640,10 @@ def build_overlay_spec(
     theme_overrides: dict[str, dict[str, dict[str, object]]] = {
         "light": {
             "routes": {"line-color": ["get", "stroke"]},
+            "stop_dots": {
+                "circle-color": STOP_DOT_LIGHT_FILL_COLOR,
+                "circle-stroke-color": ["get", "stroke"],
+            },
             "stations-fill": {"fill-color": cfg.style.station_marker.fill_color},
             "stations-outline": {"line-color": cfg.style.station_marker.stroke_color},
             "labels": {
@@ -529,6 +654,10 @@ def build_overlay_spec(
         "dark": {
             "routes": {
                 "line-color": ["coalesce", ["get", "stroke_dark"], ["get", "stroke"]]
+            },
+            "stop_dots": {
+                "circle-color": DARK_THEME_BG_COLOR,
+                "circle-stroke-color": ["coalesce", ["get", "stroke_dark"], ["get", "stroke"]],
             },
             "stations-fill": {"fill-color": DARK_THEME_BG_COLOR},
             "stations-outline": {"line-color": "#e2e8f0"},
