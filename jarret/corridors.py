@@ -1213,15 +1213,13 @@ CENTRELINE_OFFSET_MAX_SLOTS = 1.5
 # Corridor length (in standard Route Slots; ~1,560 m at z14) at which the centering penalty
 # equals one continuing route's straight-through jog weight, keeping long low-route roads centered.
 CENTRELINE_OFFSET_REF_LENGTH_SLOTS = 200.0
-# Minimum Corridor length (in standard Route Slots; ~31 m at street, ~55 m at urban) required
-# before a Corridor may shift off its road centreline; prevents short stubs from alternating.
-CENTRELINE_OFFSET_MIN_LENGTH_SLOTS = 4.0
 # Tangent dot-product ceiling for moderate bends (cos(120 deg) = -0.5, i.e. up to 60 deg deflection)
 # where centreline-offset discontinuities between connected Corridors are penalized.
 CENTRELINE_OFFSET_BEND_MAX_DOT = -0.5
 # Per-route penalty weight on |s1*delta1 + s2*delta2| across moderate bends (32-60 deg) so the LP
-# does not dump jogs into shallow curves or Y-merges.
-CENTRELINE_OFFSET_BEND_CONTINUITY_WEIGHT = 0.5
+# does not dump jogs into shallow curves or Y-merges (equal to straight jog weight so moving a jog
+# from a straight junction onto a bend is never profitable).
+CENTRELINE_OFFSET_BEND_CONTINUITY_WEIGHT = 1.0
 # Distance from a configured station (in standard Route Slots, with a metre floor) within which
 # Corridors are pinned to centreline_offset = 0 so station approaches do not pull apart or skew.
 CENTRELINE_OFFSET_STATION_PIN_SLOTS = 5.0
@@ -1233,7 +1231,12 @@ _HALF_WIDTH_FACTOR = 0.5
 
 
 def _station_pinned_edges(graph, config: LayoutConfig, station_catalog) -> set[CanonicalEdge]:
-    """Return Corridor edges ending near any configured station so station approaches stay centered."""
+    """Return Corridor edges ending near hub, terminus, or rail+bus interchange stations.
+
+    Simple mid-corridor through-stops whose incident Corridors all carry the station's own routes
+    shift rigidly with their trunk, whereas hub/terminus/interchange stations where distinct
+    connecting corridors converge must stay centered so approaches do not skew or pull apart.
+    """
     if station_catalog is None or not getattr(station_catalog, "stations", ()):
         return set()
     pin_radius = max(
@@ -1241,21 +1244,36 @@ def _station_pinned_edges(graph, config: LayoutConfig, station_catalog) -> set[C
         CENTRELINE_OFFSET_STATION_PIN_SLOTS * config.standard_slot,
     )
     pin_radius_sq = pin_radius * pin_radius
-    station_coords = [(float(st.x), float(st.y)) for st in station_catalog.stations]
-    pinned: set[CanonicalEdge] = set()
+    corridor_entries: list[tuple[CanonicalEdge, tuple[float, float], tuple[float, float], set[str]]] = []
     for edge in graph.edges:
         ed = graph.edges[edge]
         if ed["junction"] or not ed.get("offsets"):
             continue
         coords = ed["geom"].coords
-        end_pts = (coords[0], coords[-1])
-        for ex, ey in end_pts:
-            if any(
-                (ex - sx) * (ex - sx) + (ey - sy) * (ey - sy) <= pin_radius_sq
-                for sx, sy in station_coords
+        corridor_entries.append(
+            (fullEdge(edge[0]), (coords[0][0], coords[0][1]), (coords[-1][0], coords[-1][1]), set(ed["offsets"]))
+        )
+
+    pinned: set[CanonicalEdge] = set()
+    for st in station_catalog.stations:
+        sx, sy = float(st.x), float(st.y)
+        st_routes = set(getattr(st, "station_routes", ()))
+        near: list[tuple[CanonicalEdge, set[str]]] = []
+        for fe, p0, p1, routes in corridor_entries:
+            if (
+                (p0[0] - sx) * (p0[0] - sx) + (p0[1] - sy) * (p0[1] - sy) <= pin_radius_sq
+                or (p1[0] - sx) * (p1[0] - sx) + (p1[1] - sy) * (p1[1] - sy) <= pin_radius_sq
             ):
-                pinned.add(fullEdge(edge[0]))
-                break
+                near.append((fe, routes))
+        if not near:
+            continue
+        is_interchange = (
+            getattr(st, "is_hub", False)
+            or getattr(st, "is_terminus", False)
+            or (bool(st_routes) and any(routes.isdisjoint(st_routes) for _, routes in near))
+        )
+        if is_interchange:
+            pinned.update(fe for fe, _ in near)
     return pinned
 
 
@@ -1291,7 +1309,6 @@ def _solve_centreline_offsets(
         return {}
     edge_idx = {e: i for i, e in enumerate(edges)}
     pinned_set = set(pinned_edges) if pinned_edges else set()
-    min_shift_len = CENTRELINE_OFFSET_MIN_LENGTH_SLOTS * slot
 
     # (i1, i2, s1, s2, const_jog, weight)
     jog_terms: list[tuple[int, int, float, float, float, float]] = []
@@ -1351,7 +1368,7 @@ def _solve_centreline_offsets(
     for i, e in enumerate(edges):
         edge_len = float(graph.edges[e]["geom"].length)
         c[n_e + i] = edge_len / ref_len_m
-        if e in pinned_set or edge_len < min_shift_len:
+        if e in pinned_set:
             bounds.append((0.0, 0.0))
         else:
             bounds.append((-max_off, max_off))
