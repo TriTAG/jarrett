@@ -49,6 +49,12 @@ _MIN_MIDDAY_TRIPS = 2
 _SPLIT_STREET_MAX_DIST_M = 1000.0
 _SPLIT_STREET_OPPOSITE_DOT = -0.5
 
+# A coarse Corridor is two-way for a route only if the lesser direction's overlap is at
+# least this share of the greater one's, so junction spillovers don't count.
+_TWO_WAY_MIN_OVERLAP_SHARE = 0.5
+# Longest one-way end of an otherwise two-way route that is its terminus, not a loop.
+_TERMINUS_TAIL_MAX_M = 200.0
+
 # Minimum share of a stretch's length that must meet a higher level to upgrade it.
 _DRIFT_MIN_LENGTH_SHARE = 0.10
 
@@ -697,6 +703,66 @@ def _find_split_street_partners(
     return partners
 
 
+def _pool_split_street_trips(
+    route_id: str,
+    group_trips: Mapping[tuple[str, CanonicalEdge], Mapping[DirectionGroupKey, set[str]]],
+    level_trips: Mapping[tuple[str, CanonicalEdge], Mapping[DirectionGroupKey, set[str]]],
+    partners: Mapping[CanonicalEdge, CanonicalEdge],
+) -> dict[tuple[str, CanonicalEdge], Mapping[DirectionGroupKey, set[str]]]:
+    """Add each split-street partner's trips to a Corridor, as if on the same street.
+
+    Without this, the two sides of a one-way loop each look as if half the route's
+    trips leave there, so the loop would be a stretch of its own.
+    """
+    pooled = dict(group_trips)
+    for ce, partner in partners.items():
+        ((_dir_id, own_ori),) = level_trips[(route_id, ce)]
+        merged = dict(group_trips[(route_id, ce)])
+        for (dir_id, _ori), trip_ids in level_trips[(route_id, partner)].items():
+            key = (dir_id, -own_ori)
+            merged[key] = merged.get(key, _EMPTY_TRIP_SET) | trip_ids
+        pooled[(route_id, ce)] = merged
+    return pooled
+
+
+def _fill_terminus_tails(
+    route_id: str,
+    node_adj: Mapping[int, Sequence[CanonicalEdge]],
+    edge_lengths: Mapping[CanonicalEdge, float],
+    orientations: dict[tuple[CanonicalEdge, str], frozenset[int]],
+) -> None:
+    """Treat a short one-way dead end of a two-way route as two-way.
+
+    A route often arrives at and leaves its terminus by slightly different ways.
+    """
+
+    def _one_way(ce: CanonicalEdge) -> bool:
+        return len(orientations.get((ce, route_id), ())) == 1
+
+    tails: list[CanonicalEdge] = []
+    for node, incident in node_adj.items():
+        if len(incident) != 1 or not _one_way(incident[0]):
+            continue
+        ce = incident[0]
+        chain: list[CanonicalEdge] = []
+        length = 0.0
+        while True:
+            chain.append(ce)
+            length += edge_lengths[ce]
+            if length > _TERMINUS_TAIL_MAX_M:
+                break
+            node = ce[1] if ce[0] == node else ce[0]
+            onward = [other for other in node_adj[node] if other != ce]
+            if any(not _one_way(other) for other in onward):
+                tails.extend(chain)
+                break
+            if len(onward) != 1:
+                break
+            ce = onward[0]
+    for ce in tails:
+        orientations[(ce, route_id)] = frozenset((-1, 1))
+
+
 def _window_slice(sorted_times: Sequence[float], window: TimeWindow) -> Sequence[float]:
     lo = bisect.bisect_left(sorted_times, window.start_s)
     hi = bisect.bisect_left(sorted_times, window.end_s)
@@ -1147,12 +1213,16 @@ def classify_service_levels(
     node_adjs = {
         route_id: _build_node_adjacency(edges) for route_id, edges in route_edges.items()
     }
+    for route_id, adj in node_adjs.items():
+        _fill_terminus_tails(route_id, adj, edge_lengths, corridor_orientations)
     stretches_by_route = {
         route_id: _group_stretches(
             route_id,
             edges,
             node_adjs[route_id],
-            group_trips,
+            _pool_split_street_trips(
+                route_id, group_trips, level_trips, split_partners[route_id]
+            ),
             classification_cfg.level_change_share,
         )
         for route_id, edges in route_edges.items()
@@ -2100,13 +2170,16 @@ def carry_one_way_corridors_to_band(
         if ce_band in seen_ce:
             continue
         seen_ce.add(ce_band)
-        route_oris: dict[str, set[int]] = {}
+        route_overlaps: dict[str, dict[int, float]] = {}
         for src in band_bt.provenance.fine_sources(ce_band):
             for route_id, oris in orientations_by_fine_edge.get(src.fine_edge, ()):
-                bucket = route_oris.setdefault(route_id, set())
+                overlaps = route_overlaps.setdefault(route_id, {})
                 for ori in oris:
-                    bucket.add(ori * src.orientation)
-        for route_id, oris in route_oris.items():
-            if len(oris) == 1:
+                    band_ori = ori * src.orientation
+                    overlaps[band_ori] = overlaps.get(band_ori, 0.0) + src.overlap_m
+        for route_id, overlaps in route_overlaps.items():
+            lesser = min(overlaps.values()) if len(overlaps) > 1 else 0.0
+            greater = max(overlaps.values())
+            if len(overlaps) == 1 or lesser < _TWO_WAY_MIN_OVERLAP_SHARE * greater:
                 one_way.add((ce_band, route_id))
     return frozenset(one_way)

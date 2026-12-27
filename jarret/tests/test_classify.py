@@ -2116,3 +2116,88 @@ def test_carry_one_way_corridors_merges_couplet_and_keeps_one_way_loop():
     assert carry_one_way_corridors_to_band(res, coarse_bt, ["r1"]) == frozenset(
         {(ce_loop, "r1")}
     )
+
+
+def test_carry_one_way_corridors_ignores_junction_spillover():
+    from jarret.classify import ServiceLevelResult, carry_one_way_corridors_to_band
+    from jarret.multiscale import BandTopology, ProvenanceMap, ProvenanceTarget
+
+    fe_one_way, fe_two_way = (0, 1, 0), (1, 2, 0)
+    ce = (10, 11, 0)
+    res = ServiceLevelResult(
+        resolved_levels=(),
+        level_rank={},
+        auto_level_name=None,
+        discovered_headway=None,
+        route_levels={},
+        corridor_levels={},
+        route_level_lengths_m={},
+        corridor_orientations={
+            (fe_one_way, "r1"): frozenset({1}),
+            (fe_two_way, "r1"): frozenset({-1, 1}),
+        },
+    )
+    graph = nx.MultiDiGraph()
+    graph.add_edge(10, 11, key=0)
+
+    def one_way(two_way_overlap_m: float):
+        prov = ProvenanceMap(
+            {
+                fe_one_way: [ProvenanceTarget(ce, orientation=1, overlap_m=600.0)],
+                fe_two_way: [
+                    ProvenanceTarget(ce, orientation=1, overlap_m=two_way_overlap_m)
+                ],
+            }
+        )
+        bt = BandTopology(band_name="city", graph=graph, paths={}, provenance=prov)
+        return carry_one_way_corridors_to_band(res, bt, ["r1"])
+
+    # A few metres of a two-way street at the junction don't widen the whole Corridor.
+    assert one_way(8.0) == frozenset({(ce, "r1")})
+    # A long two-way share does.
+    assert one_way(700.0) == frozenset()
+
+
+def test_fill_terminus_tails_leaves_loops_and_long_ends_one_way():
+    from jarret.classify import _fill_terminus_tails
+
+    trunk, tail = (0, 1, 0), (1, 2, 0)
+    loop_a, loop_b, loop_c = (0, 3, 0), (3, 4, 0), (0, 4, 0)
+    edges = [trunk, tail, loop_a, loop_b, loop_c]
+    adj: dict = {}
+    for ce in edges:
+        adj.setdefault(ce[0], []).append(ce)
+        adj.setdefault(ce[1], []).append(ce)
+
+    def fill(tail_m: float):
+        oris = {(ce, "r1"): frozenset({1}) for ce in edges}
+        oris[(trunk, "r1")] = frozenset({-1, 1})
+        _fill_terminus_tails("r1", adj, {ce: tail_m for ce in edges}, oris)
+        return {ce for ce in edges if len(oris[(ce, "r1")]) == 1}
+
+    assert fill(100.0) == {loop_a, loop_b, loop_c}
+    assert fill(500.0) == {tail, loop_a, loop_b, loop_c}
+
+
+def test_one_way_loop_stays_in_its_trunk_stretch():
+    from jarret.classify import _group_stretches, _pool_split_street_trips
+
+    # Trunk 0-1, then out along 1-2 and back along 1-3 (2-3 closes the loop).
+    trunk, out, across, back = (0, 1, 0), (1, 2, 0), (2, 3, 0), (1, 3, 0)
+    edges = {trunk, out, across, back}
+    outbound, inbound = {"a", "b"}, {"c", "d"}
+    trips = {
+        ("r1", trunk): {(0, 1): outbound, (1, -1): inbound},
+        ("r1", out): {(0, 1): outbound},
+        ("r1", across): {(0, 1): outbound},
+        ("r1", back): {(1, -1): inbound},
+    }
+    adj: dict = {}
+    for ce in sorted(edges):
+        adj.setdefault(ce[0], []).append(ce)
+        adj.setdefault(ce[1], []).append(ce)
+
+    pooled = _pool_split_street_trips("r1", trips, trips, {out: back, back: out})
+    stretches = _group_stretches("r1", edges, adj, pooled, 0.10)
+
+    assert any({trunk, out, back} <= set(s) for s in stretches)
