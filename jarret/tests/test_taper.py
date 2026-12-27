@@ -331,14 +331,23 @@ def test_short_thin_stretch_shortens_both_tapers_proportionally():
     ]
     result = apply_width_tapers(items, cfg)
     tapers = sorted([i for i in result if i.taper], key=lambda it: it.geometry.coords[0][0])
-    assert len(tapers) == 2 * TAPER_PIECE_COUNT
+    # Breakpoint sweep coalesces the two abutting narrowest pieces at x = 130 m into one.
+    assert len(tapers) == 2 * TAPER_PIECE_COUNT - 1
+    assert sum(i.geometry.length for i in tapers) == pytest.approx(thin_len, abs=1e-3)
+    assert tapers[0].geometry.coords[0][0] == pytest.approx(100.0, abs=1e-3)
+    assert tapers[-1].geometry.coords[-1][0] == pytest.approx(100.0 + thin_len, abs=1e-3)
+    for prev_t, next_t in zip(tapers[:-1], tapers[1:]):
+        assert prev_t.geometry.coords[-1][0] == pytest.approx(
+            next_t.geometry.coords[0][0], abs=1e-3
+        )
+    mid_idx = TAPER_PIECE_COUNT - 1
     left = tapers[:TAPER_PIECE_COUNT]
-    right = tapers[TAPER_PIECE_COUNT:]
-    assert sum(i.geometry.length for i in left) == pytest.approx(0.5 * thin_len, abs=1e-3)
-    assert sum(i.geometry.length for i in right) == pytest.approx(0.5 * thin_len, abs=1e-3)
-    # Left tapers down, right tapers back up, meeting at x = 130 m without overlap.
-    assert left[-1].geometry.coords[-1][0] == pytest.approx(100.0 + 0.5 * thin_len, abs=1e-3)
-    assert right[0].geometry.coords[0][0] == pytest.approx(100.0 + 0.5 * thin_len, abs=1e-3)
+    right = tapers[mid_idx:]
+    mid_piece = tapers[mid_idx]
+    mid_x = 100.0 + 0.5 * thin_len
+    assert 0.5 * (mid_piece.geometry.coords[0][0] + mid_piece.geometry.coords[-1][0]) == pytest.approx(
+        mid_x, abs=1e-3
+    )
     assert all(a.stroke_width > b.stroke_width for a, b in zip(left[:-1], left[1:]))
     assert all(a.stroke_width < b.stroke_width for a, b in zip(right[:-1], right[1:]))
 
