@@ -1468,6 +1468,11 @@ ALONG_ROUTE_CONN_FLOOR_M = 250.0
 ALONG_ROUTE_CONN_SLOTS = 7.0
 ALONG_ROUTE_CURVE_TIP_FLOOR_M = 80.0
 ALONG_ROUTE_CURVE_TIP_SLOTS = 3.0
+# Maximum distance (in base cap radii) from a station's GTFS point for a Junction Curve-only
+# crossing to anchor an along-route station marker. Rejects distant folded/trimmed junction
+# crossings (e.g. route 201 crossing route 301 141.5 m north of University Of Waterloo in city)
+# while preserving crossings that lie within the marker's own cap radius.
+ALONG_ROUTE_MAX_JUNC_CROSSING_CAPS = 1.0
 
 
 def _build_along_route_station(
@@ -1521,22 +1526,47 @@ def _build_along_route_station(
         gtfs_connecting &= drawn_routes
     connecting_bus = gtfs_connecting - sroutes
 
-    crossings_s = []
-    hit_routes = set(sroutes)
+    s_cpt = float(r_line.project(cpt))
+    max_junc_crossing_dist = ALONG_ROUTE_MAX_JUNC_CROSSING_CAPS * float(base_cap_radius)
+    r_line_bounds = r_line.bounds
+
+    # Prefer Route Stroke intersections over Junction Curve intersections, and reject
+    # Junction Curve-only crossing points far from the GTFS stop (e.g. trimmed loops).
+    stroke_crossings_by_route: dict[str, list[float]] = {}
+    junc_crossings_by_route: dict[str, list[float]] = {}
     for item in line_items:
         r = item.route
         if r not in connecting_bus:
             continue
         ls = item.geometry
+        if not _bounds_overlap(ls.bounds, r_line_bounds):
+            continue
         if ls.distance(cpt) > scale_dist or not ls.intersects(r_line):
             continue
         inter = ls.intersection(r_line)
         if inter.geom_type == "Point":
-            crossings_s.append(float(r_line.project(inter)))
-            hit_routes.add(r)
+            inter_pts = (inter,)
         elif inter.geom_type == "MultiPoint":
-            for p in inter.geoms:
-                crossings_s.append(float(r_line.project(p)))
+            inter_pts = tuple(inter.geoms)
+        else:
+            continue
+        if isinstance(item, RouteStroke):
+            bucket = stroke_crossings_by_route.setdefault(r, [])
+            for p in inter_pts:
+                bucket.append(float(r_line.project(p)))
+        else:
+            for p in inter_pts:
+                if float(p.distance(cpt)) <= max_junc_crossing_dist:
+                    junc_crossings_by_route.setdefault(r, []).append(
+                        float(r_line.project(p))
+                    )
+
+    crossings_s = []
+    hit_routes = set(sroutes)
+    for r in sorted(connecting_bus):
+        route_crossings = stroke_crossings_by_route.get(r) or junc_crossings_by_route.get(r)
+        if route_crossings:
+            crossings_s.extend(route_crossings)
             hit_routes.add(r)
 
     dangling_tips = []
@@ -1703,7 +1733,19 @@ def _build_along_route_station(
             item.geometry = new_geom
 
     if not crossings_s:
-        return None, set()
+        cpt_poly = r_line.interpolate(s_cpt).buffer(base_cap_radius, quad_segs=16)
+        cpt_bounds = cpt_poly.bounds
+        touched_bus = {
+            item.route
+            for item in line_items
+            if item.route in connecting_bus
+            and _bounds_overlap(item.geometry.bounds, cpt_bounds)
+            and item.geometry.intersects(cpt_poly)
+        }
+        if not touched_bus:
+            return None, set()
+        crossings_s.append(s_cpt)
+        hit_routes.update(touched_bus)
 
     s_min, s_max = min(crossings_s), max(crossings_s)
     if s_max - s_min < 1e-3:
@@ -1718,6 +1760,15 @@ def _build_along_route_station(
         t_mid = _tangent_at_dist(r_line, 0.5 * (s_min + s_max))
         corridor_angle_deg = _corridor_angle_deg(t_mid)
         pill_half_len_m = 0.5 * float(spine.length) + float(base_cap_radius)
+
+    poly_bounds = poly.bounds
+    hit_routes.update(
+        item.route
+        for item in line_items
+        if item.route in connecting_bus
+        and _bounds_overlap(item.geometry.bounds, poly_bounds)
+        and item.geometry.intersects(poly)
+    )
 
     removed_indices = set()
     best_trim_by_route = {}

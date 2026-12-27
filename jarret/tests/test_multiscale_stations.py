@@ -1395,3 +1395,112 @@ def test_build_scene_merges_overlapping_unfolded_corridor_station_pills():
     assert merged.marker_kind == "pill"
     assert merged.polygon.geom_type == "Polygon"
 
+
+def test_along_route_station_ignores_distant_junction_crossing_and_anchors_at_cpt():
+    """A distant JunctionCurve-only crossing must not pull an along_route station off cpt."""
+    from shapely.geometry import Point
+
+    from ..scene import JunctionCurve, RouteStroke, _build_along_route_station
+
+    # Route 301 runs north-south along x=0.
+    stroke_301 = RouteStroke(
+        route="301",
+        geometry=LineString([(0.0, -200.0), (0.0, 250.0)]),
+        stroke_color="#006BB7",
+        stroke_width=4.5,
+    )
+    # Route 201's RouteStroke stops ~40 m short of 301 (inside base_cap_radius=76 m),
+    # while its JunctionCurve crosses 301 ~140 m north of cpt=(0, 0).
+    stroke_201 = RouteStroke(
+        route="201",
+        geometry=LineString([(40.0, -10.0), (40.0, 120.0)]),
+        stroke_color="#DC2626",
+        stroke_width=3.0,
+    )
+    junc_201 = JunctionCurve(
+        route="201",
+        geometry=LineString([(40.0, 120.0), (-20.0, 140.0)]),
+        stroke_color="#DC2626",
+        stroke_width=3.0,
+    )
+
+    e_301 = (0, 1, 0)
+    e_201 = (2, 3, 0)
+    g = nx.Graph()
+    g.add_node((0, e_301), order=[])
+    g.add_node((1, e_301), order=[])
+    g.add_node((2, e_201), order=[])
+    g.add_node((3, e_201), order=[])
+    g.add_edge((0, e_301), (1, e_301), junction=False, sequence=["301"], geom=stroke_301.geometry)
+    g.add_edge((2, e_201), (3, e_201), junction=False, sequence=["201"], geom=stroke_201.geometry)
+
+    catalog = StationCatalog(
+        stations=(
+            StationRecord(
+                name="University Of Waterloo Station",
+                stop_ids=["6004", "6120"],
+                station_routes=["301"],
+                x=5.0,
+                y=0.0,
+            ),
+        ),
+        _stops_by_key={"university of waterloo station": ((5.0, 0.0, ("301", "201")),)},
+    )
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=13.87)
+    base_cap_radius = 76.0
+
+    # Case 1: Only distant JunctionCurve crosses r_line -> anchor circle at s_cpt=(0, 0), keep both routes.
+    marker_far, removed_far = _build_along_route_station(
+        g,
+        catalog.stations[0],
+        Point(5.0, 0.0),
+        {"301"},
+        base_cap_radius=base_cap_radius,
+        station_catalog=catalog,
+        seg_geoms={(e_301, "301"): stroke_301.geometry},
+        line_items=[stroke_301, stroke_201, junc_201],
+        config=cfg,
+        drawn_routes={"301", "201"},
+    )
+    assert marker_far is not None
+    assert removed_far == set()
+    assert marker_far.marker_kind == "circle"
+    assert abs(marker_far.polygon.centroid.x) < 1.0
+    assert abs(marker_far.polygon.centroid.y) < 1.0
+    assert marker_far.routes == ["201", "301"]
+
+    # Case 2: Nearby RouteStroke crossings on routes 9 and 13 build a spanning pill preferring RouteStroke.
+    stroke_9 = RouteStroke(
+        route="9",
+        geometry=LineString([(-50.0, 40.0), (50.0, 40.0)]),
+        stroke_color="#009900",
+        stroke_width=3.0,
+    )
+    stroke_13 = RouteStroke(
+        route="13",
+        geometry=LineString([(-50.0, -20.0), (50.0, -20.0)]),
+        stroke_color="#FF8800",
+        stroke_width=3.0,
+    )
+    catalog_pill = StationCatalog(
+        stations=catalog.stations,
+        _stops_by_key={"university of waterloo station": ((5.0, 0.0, ("301", "201", "9", "13")),)},
+    )
+    marker_pill, _ = _build_along_route_station(
+        g,
+        catalog_pill.stations[0],
+        Point(5.0, 0.0),
+        {"301"},
+        base_cap_radius=base_cap_radius,
+        station_catalog=catalog_pill,
+        seg_geoms={(e_301, "301"): stroke_301.geometry},
+        line_items=[stroke_301, stroke_201, junc_201, stroke_9, stroke_13],
+        config=cfg,
+        drawn_routes={"301", "201", "9", "13"},
+    )
+    assert marker_pill is not None
+    assert marker_pill.marker_kind == "pill"
+    assert marker_pill.routes == ["13", "201", "301", "9"]
+    assert abs(marker_pill.polygon.centroid.y - 10.0) < 1.0
+
+
