@@ -4,17 +4,15 @@ from __future__ import annotations
 import math
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from functools import lru_cache
-from itertools import combinations, count, product
+from itertools import combinations, product
 from typing import TYPE_CHECKING
 
 import networkx as nx
 import numpy as np
-from cbcbox import cbc_bin_path
-from pulp import COIN_CMD, LpProblem, lpSum
-from pulp import value as lpvalue
-from scipy.optimize import linprog
+import shapely
+from scipy.optimize import Bounds, LinearConstraint, linprog, milp
 from scipy.sparse import csc_matrix
+from shapely import STRtree, box
 from shapely.geometry import LineString, Point
 
 from .config import ServiceLevelConfig, StationMarkerStyle, StyleConfig
@@ -157,19 +155,31 @@ def _get_fine_edge_routes(
 
 def _longitudinal_projected_length(fine_geom: LineString, coarse_geom: LineString) -> float:
     """Return longitudinal projected length ``sum(seg_len * |dot(dir_fine, dir_coarse)|)``."""
-    coords = list(fine_geom.coords)
-    proj = 0.0
-    for (x0, y0), (x1, y1) in zip(coords[:-1], coords[1:]):
-        dx = float(x1 - x0)
-        dy = float(y1 - y0)
-        seg_len = math.hypot(dx, dy)
-        if seg_len <= 1e-9:
-            continue
-        mid = Point(0.5 * (x0 + x1), 0.5 * (y0 + y1))
-        t_c = _tangent_at_dist(coarse_geom, float(coarse_geom.project(mid)))
-        dot = (dx / seg_len) * float(t_c[0]) + (dy / seg_len) * float(t_c[1])
-        proj += seg_len * abs(dot)
-    return proj
+    coords = np.asarray(fine_geom.coords, dtype=float)
+    if len(coords) < 2:
+        return 0.0
+    deltas = coords[1:] - coords[:-1]
+    seg_lens = np.hypot(deltas[:, 0], deltas[:, 1])
+    valid = seg_lens > 1e-9
+    if not np.any(valid):
+        return 0.0
+    deltas = deltas[valid]
+    seg_lens = seg_lens[valid]
+    mids = 0.5 * (coords[:-1][valid] + coords[1:][valid])
+    c_len = float(coarse_geom.length)
+    eps = min(2.0, c_len * 0.1)
+    s_vals = shapely.line_locate_point(coarse_geom, shapely.points(mids))
+    d0 = np.maximum(0.0, s_vals - eps)
+    d1 = np.minimum(c_len, s_vals + eps)
+    p0 = shapely.get_coordinates(shapely.line_interpolate_point(coarse_geom, d0))
+    p1 = shapely.get_coordinates(shapely.line_interpolate_point(coarse_geom, d1))
+    tv = p1 - p0
+    tn = np.hypot(tv[:, 0], tv[:, 1])
+    span_ok = (d1 - d0 >= 1e-6) & (tn > 1e-9)
+    tx = np.where(span_ok, tv[:, 0] / np.where(span_ok, tn, 1.0), 1.0)
+    ty = np.where(span_ok, tv[:, 1] / np.where(span_ok, tn, 1.0), 0.0)
+    dots = (deltas[:, 0] / seg_lens) * tx + (deltas[:, 1] / seg_lens) * ty
+    return float(np.sum(seg_lens * np.abs(dots)))
 
 
 def _chain_fine_sources(
@@ -790,23 +800,101 @@ def _contract_degree2_chains(graph, edge_routes):
     return chains, edge_to_chain, end_is_start
 
 
-@lru_cache(maxsize=1)
-def _cbc_path():
-    """Return the CBC executable bundled by ``pulp[cbc]`` (PuLP 3.x does not locate it itself)."""
-    return cbc_bin_path()
+class _MilpModel:
+    """Lightweight sparse MILP builder solved in-process via SciPy HiGHS."""
+
+    def __init__(self) -> None:
+        self._n_vars = 0
+        self._obj: list[float] = []
+        self._integrality: list[int] = []
+        self._var_lb: list[float] = []
+        self._var_ub: list[float] = []
+        self._rows: list[int] = []
+        self._cols: list[int] = []
+        self._vals: list[float] = []
+        self._con_ub: list[float] = []
+        self.obj_const: float = 0.0
+        self.has_objective: bool = False
+
+    def add_var(
+        self, lb: float = 0.0, ub: float = 1.0, *, binary: bool = False
+    ) -> int:
+        idx = self._n_vars
+        self._n_vars += 1
+        self._obj.append(0.0)
+        self._integrality.append(1 if binary else 0)
+        self._var_lb.append(lb)
+        self._var_ub.append(ub)
+        return idx
+
+    def add_obj(self, var: int, coeff: float) -> None:
+        self._obj[var] += coeff
+        self.has_objective = True
+
+    def add_obj_const(self, val: float) -> None:
+        self.obj_const += val
+        self.has_objective = True
+
+    def add_le(self, terms: Sequence[tuple[int, float]], rhs: float) -> None:
+        row = len(self._con_ub)
+        self._con_ub.append(rhs)
+        for col, val in terms:
+            self._rows.append(row)
+            self._cols.append(col)
+            self._vals.append(val)
+
+    def solve(self, time_limit: float) -> tuple[np.ndarray | None, float | None]:
+        if self._n_vars == 0 or not self.has_objective:
+            return None, None
+        c = np.asarray(self._obj, dtype=float)
+        integrality = np.asarray(self._integrality, dtype=np.int8)
+        bounds = Bounds(
+            lb=np.asarray(self._var_lb, dtype=float),
+            ub=np.asarray(self._var_ub, dtype=float),
+        )
+        n_cons = len(self._con_ub)
+        if n_cons > 0:
+            matrix = csc_matrix(
+                (
+                    np.asarray(self._vals, dtype=float),
+                    (
+                        np.asarray(self._rows, dtype=np.int32),
+                        np.asarray(self._cols, dtype=np.int32),
+                    ),
+                ),
+                shape=(n_cons, self._n_vars),
+            )
+            constraints = LinearConstraint(
+                matrix,
+                lb=np.full(n_cons, -np.inf, dtype=float),
+                ub=np.asarray(self._con_ub, dtype=float),
+            )
+        else:
+            constraints = ()
+        res = milp(
+            c=c,
+            integrality=integrality,
+            bounds=bounds,
+            constraints=constraints,
+            options={"time_limit": float(time_limit)},
+        )
+        if res.x is None:
+            return None, None
+        obj = float(res.fun) + self.obj_const if res.fun is not None else None
+        return res.x, obj
 
 
-def _add_lop_chain_vars(problem, cid, routes):
+def _add_lop_chain_vars(model: _MilpModel, routes):
     """Create pairwise binary LOP ordering variables and 3-cycle transitivity constraints."""
     p_map = {}
-    for (i1, r1), (i2, r2) in combinations(enumerate(routes), 2):
-        p_map[r1, r2] = problem.add_variable(f"p_{cid}_{i1}_{i2}", cat="Binary")
+    for r1, r2 in combinations(routes, 2):
+        p_map[r1, r2] = model.add_var(0.0, 1.0, binary=True)
     for a, b, c in combinations(routes, 3):
         p_ab = p_map[a, b]
         p_bc = p_map[b, c]
         p_ac = p_map[a, c]
-        problem += p_ab + p_bc - p_ac <= 1, ""
-        problem += p_ac - p_ab - p_bc <= 0, ""
+        model.add_le(((p_ab, 1.0), (p_bc, 1.0), (p_ac, -1.0)), 1.0)
+        model.add_le(((p_ac, 1.0), (p_ab, -1.0), (p_bc, -1.0)), 0.0)
     return p_map
 
 
@@ -923,18 +1011,14 @@ def sort_routes(
                     comp_graph.add_edge(cid, other_cid)
 
     total_obj = 0.0
-    for comp_idx, comp in enumerate(
-        sorted(nx.connected_components(comp_graph), key=len, reverse=True)
-    ):
-        problem = LpProblem(f"route_crossings_{comp_idx}")
-        problem += 0, "Minimize crossings"
-        crossings = []
-        pre_vars = {}
+    for comp in sorted(nx.connected_components(comp_graph), key=len, reverse=True):
+        model = _MilpModel()
+        pre_vars: dict[int, dict[tuple[str, str], int]] = {}
 
         for cid in comp:
             ch = chains[cid]
             if not ch.is_cycle:
-                pre_vars[cid] = _add_lop_chain_vars(problem, cid, ch.routes)
+                pre_vars[cid] = _add_lop_chain_vars(model, ch.routes)
                 if active_priors is not None:
                     p_edge = pre_vars[cid]
                     for (r1, r2), (p_ref, w_eff) in active_priors.for_chain(cid).items():
@@ -946,18 +1030,21 @@ def sort_routes(
                         var = p_edge.get((r1, r2))
                         if var is None:
                             continue
-                        crossings.append(w_eff * (1 - var) if p_ref == 1 else w_eff * var)
+                        if p_ref == 1:
+                            model.add_obj_const(w_eff)
+                            model.add_obj(var, -w_eff)
+                        else:
+                            model.add_obj(var, w_eff)
 
-        c_ctr = count()
-        loop_flips: dict[tuple, list] = {}
-        node_ind = {}
+        loop_flips: dict[tuple, list[tuple[float, float, int]]] = {}
+        node_ind: dict[object, int] = {}
 
         def _get_node_ind(nid):
             y = node_ind.get(nid)
             if y is None:
-                y = problem.add_variable(f"yn_{len(node_ind)}", 0, 1, cat="Continuous")
+                y = model.add_var(0.0, 1.0, binary=False)
                 node_ind[nid] = y
-                crossings.append(ILP_NODE_CROSSING_PENALTY * y)
+                model.add_obj(y, ILP_NODE_CROSSING_PENALTY)
             return y
 
         for cid in comp:
@@ -1038,31 +1125,37 @@ def sort_routes(
                             )
                         )
                         w_pair = (w_junc - ILP_CO_SPLIT_CROSSING_DISCOUNT) if co_split else w_junc
-                        pa = p_edge[r1_a, r2_a] if r1_a < r2_a else 1 - p_edge[r2_a, r1_a]
-                        pb = p_other[r1_b, r2_b] if r1_b < r2_b else 1 - p_other[r2_b, r1_b]
-                        y = _get_node_ind(nid)
-                        c = problem.add_variable(f"c_{next(c_ctr)}", 0, 1, cat="Continuous")
-                        if end_start == oth_start:
-                            problem += pa + pb - 1 <= c, ""
-                            problem += 1 - pa - pb <= c, ""
+                        if r1_a < r2_a:
+                            va, sa, ca = p_edge[r1_a, r2_a], 1.0, 0.0
                         else:
-                            problem += pa - pb <= c, ""
-                            problem += pb - pa <= c, ""
-                        problem += c <= y, ""
+                            va, sa, ca = p_edge[r2_a, r1_a], -1.0, 1.0
+                        if r1_b < r2_b:
+                            vb, sb, cb = p_other[r1_b, r2_b], 1.0, 0.0
+                        else:
+                            vb, sb, cb = p_other[r2_b, r1_b], -1.0, 1.0
+                        y = _get_node_ind(nid)
+                        c = model.add_var(0.0, 1.0, binary=False)
+                        if end_start == oth_start:
+                            model.add_le(((va, sa), (vb, sb), (c, -1.0)), 1.0 - ca - cb)
+                            model.add_le(((va, -sa), (vb, -sb), (c, -1.0)), ca + cb - 1.0)
+                        else:
+                            model.add_le(((va, sa), (vb, -sb), (c, -1.0)), cb - ca)
+                            model.add_le(((va, -sa), (vb, sb), (c, -1.0)), ca - cb)
+                        model.add_le(((c, 1.0), (y, -1.0)), 0.0)
                         pair = tuple(sorted((r1_a, r2_a)))
                         loop_fork = shared_loops.get((end, other, pair)) or shared_loops.get(
                             (other, end, pair)
                         )
                         if loop_fork is None:
-                            crossings.append(w_pair * c)
+                            model.add_obj(c, w_pair)
                         else:
                             # Bound c from above too, so it is exactly 1 on a flip and 0 otherwise.
                             if end_start == oth_start:
-                                problem += c <= 1 - pa + pb, ""
-                                problem += c <= 1 + pa - pb, ""
+                                model.add_le(((c, 1.0), (va, sa), (vb, -sb)), 1.0 - ca + cb)
+                                model.add_le(((c, 1.0), (va, -sa), (vb, sb)), 1.0 + ca - cb)
                             else:
-                                problem += c <= pa + pb, ""
-                                problem += c <= 2 - pa - pb, ""
+                                model.add_le(((c, 1.0), (va, -sa), (vb, -sb)), ca + cb)
+                                model.add_le(((c, 1.0), (va, sa), (vb, sb)), 2.0 - ca - cb)
                             straightness = max(0.0, -float(np.dot(d_end, arm_dirs[other])))
                             loop_flips.setdefault(loop_fork, []).append((w_pair, straightness, c))
 
@@ -1072,34 +1165,62 @@ def sort_routes(
                         and (len(rset) > len(j_pairs) or len(other_rset) > len(j_pairs))
                     ):
                         other_routes = chains[other_cid].routes
-                        pos_a = {
-                            r: lpSum(
-                                p_edge[x, r] if x < r else 1 - p_edge[r, x]
-                                for x in ch.routes
-                                if x != r
-                            )
-                            for r in {rA for rA, _ in j_pairs}
-                        }
-                        pos_b = {
-                            r: lpSum(
-                                p_other[x, r] if x < r else 1 - p_other[r, x]
-                                for x in other_routes
-                                if x != r
-                            )
-                            for r in {rB for _, rB in j_pairs}
-                        }
+                        pos_a: dict[str, tuple[dict[int, float], float]] = {}
+                        for r in {rA for rA, _ in j_pairs}:
+                            terms: dict[int, float] = {}
+                            const = 0.0
+                            for x in ch.routes:
+                                if x == r:
+                                    continue
+                                if x < r:
+                                    v = p_edge[x, r]
+                                    terms[v] = terms.get(v, 0.0) + 1.0
+                                else:
+                                    v = p_edge[r, x]
+                                    terms[v] = terms.get(v, 0.0) - 1.0
+                                    const += 1.0
+                            pos_a[r] = (terms, const)
+                        pos_b: dict[str, tuple[dict[int, float], float]] = {}
+                        for r in {rB for _, rB in j_pairs}:
+                            terms = {}
+                            const = 0.0
+                            for x in other_routes:
+                                if x == r:
+                                    continue
+                                if x < r:
+                                    v = p_other[x, r]
+                                    terms[v] = terms.get(v, 0.0) + 1.0
+                                else:
+                                    v = p_other[r, x]
+                                    terms[v] = terms.get(v, 0.0) - 1.0
+                                    const += 1.0
+                            pos_b[r] = (terms, const)
+                        b_sign = 1.0 if end_start == oth_start else -1.0
                         for (r1_a, r1_b), (r2_a, r2_b) in combinations(j_pairs, 2):
                             if r1_a == r2_a or r1_b == r2_b:
                                 continue
-                            da = pos_a[r2_a] - pos_a[r1_a]
-                            db = pos_b[r2_b] - pos_b[r1_b]
-                            diff = (da + db) if end_start == oth_start else (da - db)
-                            g_var = problem.add_variable(
-                                f"g_{next(c_ctr)}", 0, None, cat="Continuous"
+                            t_a2, c_a2 = pos_a[r2_a]
+                            t_a1, c_a1 = pos_a[r1_a]
+                            t_b2, c_b2 = pos_b[r2_b]
+                            t_b1, c_b1 = pos_b[r1_b]
+                            diff_terms: dict[int, float] = {}
+                            for v, coeff in t_a2.items():
+                                diff_terms[v] = diff_terms.get(v, 0.0) + coeff
+                            for v, coeff in t_a1.items():
+                                diff_terms[v] = diff_terms.get(v, 0.0) - coeff
+                            for v, coeff in t_b2.items():
+                                diff_terms[v] = diff_terms.get(v, 0.0) + b_sign * coeff
+                            for v, coeff in t_b1.items():
+                                diff_terms[v] = diff_terms.get(v, 0.0) - b_sign * coeff
+                            diff_const = (c_a2 - c_a1) + b_sign * (c_b2 - c_b1)
+                            g_var = model.add_var(0.0, np.inf, binary=False)
+                            pos_list = [(v, coeff) for v, coeff in diff_terms.items() if coeff != 0.0]
+                            model.add_le(pos_list + [(g_var, -1.0)], -diff_const)
+                            model.add_le(
+                                [(v, -coeff) for v, coeff in pos_list] + [(g_var, -1.0)],
+                                diff_const,
                             )
-                            problem += diff <= g_var, ""
-                            problem += -diff <= g_var, ""
-                            crossings.append(ILP_DEG2_GAP_ALIGNMENT_WEIGHT * g_var)
+                            model.add_obj(g_var, ILP_DEG2_GAP_ALIGNMENT_WEIGHT)
 
                 idx_map = {o: i for i, o in enumerate(order)}
                 arm_nbr_indices = {}
@@ -1149,47 +1270,48 @@ def sort_routes(
                             reverse = not reverse
                         else:
                             p = p_edge[r1, r2]
-                        expr = (1 - p) if reverse else p
-                        crossings.append(expr * w_branch)
-                        if not already_crosses:
-                            y = _get_node_ind(nid)
-                            problem += expr <= y, ""
+                        if reverse:
+                            model.add_obj_const(w_branch)
+                            model.add_obj(p, -w_branch)
+                            if not already_crosses:
+                                y = _get_node_ind(nid)
+                                model.add_le(((p, -1.0), (y, -1.0)), -1.0)
+                        else:
+                            model.add_obj(p, w_branch)
+                            if not already_crosses:
+                                y = _get_node_ind(nid)
+                                model.add_le(((p, 1.0), (y, -1.0)), 0.0)
 
         # Two routes sharing both sides of a loop must cross once where it opens, either between the
         # branches (woven) or on the trunk, with one route inside the other all the way around
         # (concentric, i.e. the order flips onto exactly one branch). Only a second flip is an
         # avoidable crossing; between the other two, prefer concentric.
         for flips in loop_flips.values():
-            n_flips = lpSum(c for _, _, c in flips)
-            extra = problem.add_variable(f"lx_{next(c_ctr)}", 0, None, cat="Continuous")
-            woven = problem.add_variable(f"lw_{next(c_ctr)}", 0, None, cat="Continuous")
-            problem += n_flips - 1 <= extra, ""
-            problem += 1 - n_flips <= woven, ""
-            crossings.append(min(w for w, _, _ in flips) * extra)
+            extra = model.add_var(0.0, np.inf, binary=False)
+            woven = model.add_var(0.0, np.inf, binary=False)
+            model.add_le([(c, 1.0) for _, _, c in flips] + [(extra, -1.0)], 1.0)
+            model.add_le([(c, -1.0) for _, _, c in flips] + [(woven, -1.0)], -1.0)
+            model.add_obj(extra, min(w for w, _, _ in flips))
             # Put the flip on whichever branch turns more.
             least_straight = min(straightness for _, straightness, _ in flips)
-            crossings.extend(
-                ILP_LOOP_STRAIGHT_FLIP_WEIGHT * (straightness - least_straight) * c
-                for _, straightness, c in flips
-                if straightness > least_straight
-            )
-            crossings.append(ILP_WOVEN_LOOP_WEIGHT * woven)
+            for _, straightness, c in flips:
+                if straightness > least_straight:
+                    model.add_obj(
+                        c, ILP_LOOP_STRAIGHT_FLIP_WEIGHT * (straightness - least_straight)
+                    )
+            model.add_obj(woven, ILP_WOVEN_LOOP_WEIGHT)
 
-        if crossings:
-            problem.setObjective(lpSum(crossings))
-            problem.solve(COIN_CMD(path=_cbc_path(), msg=False, timeLimit=time_limit))
-            obj = lpvalue(problem.objective)
-            if obj is not None:
-                total_obj += obj
+        sol_x, obj = model.solve(time_limit)
+        if obj is not None:
+            total_obj += obj
 
         for cid in comp:
             ch = chains[cid]
             routes = ch.routes
-            if cid in pre_vars and crossings:
+            if cid in pre_vars and model.has_objective:
                 pos = {r: 0.0 for r in routes}
                 for (r1, r2), var in pre_vars[cid].items():
-                    v = var.value()
-                    val = 1.0 if v is None else float(v)
+                    val = 1.0 if sol_x is None else float(sol_x[var])
                     pos[r2] += val
                     pos[r1] += 1.0 - val
                 chain_seq = [r for _, r in sorted((pos[r], r) for r in routes)]
@@ -1642,15 +1764,29 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
     }
     bounds = {fe: graph.edges[fe]["geom"].bounds for fe in non_junc}
     extra_gap = PARALLEL_CORRIDOR_EXTRA_GAP_SLOTS * slot_w
+    wide_geoms = [graph.edges[fe]["geom"] for fe in non_junc]
+    wide_tree = STRtree(wide_geoms) if wide_geoms else None
+    max_reach = max((_corridor_max_reach(graph.edges[fe]) for fe in non_junc), default=0.0)
 
     crowders = {}
     for e_small in non_junc:
         d_small = graph.edges[e_small]
         w_small = d_small["width"]
         g_small = d_small["geom"]
-        if unsplit_len[e_small] < min_corridor_len:
+        if unsplit_len[e_small] < min_corridor_len or wide_tree is None:
             continue
         bs = bounds[e_small]
+        query_clear = max_reach + _corridor_max_reach(d_small) + extra_gap
+        cand_indices = wide_tree.query(
+            box(
+                bs[0] - query_clear,
+                bs[1] - query_clear,
+                bs[2] + query_clear,
+                bs[3] + query_clear,
+            )
+        )
+        if len(cand_indices) == 0:
+            continue
         nodes_s = {e_small[0][0], e_small[1][0]}
         short_near_s = set(nodes_s)
         near_nodes_s = set(nodes_s)
@@ -1658,7 +1794,8 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
             short_near_s.update(short_adj.get(u, ()))
             near_nodes_s.update(topo_adj.get(u, ()))
         seq_s = set(d_small.get("sequence", ()))
-        for e_wide in non_junc:
+        for cand_i in sorted(int(ci) for ci in cand_indices):
+            e_wide = non_junc[cand_i]
             if e_wide == e_small:
                 continue
             d_wide = graph.edges[e_wide]
@@ -1697,60 +1834,97 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
         g_small = graph.edges[e_small]["geom"]
         pts = _densify_coords(list(g_small.coords), max_seg=densify_seg)
         n = len(pts)
-        cum_s = [0.0]
-        for a, b in zip(pts[:-1], pts[1:]):
-            cum_s.append(cum_s[-1] + float(np.linalg.norm(b - a)))
-        total_len = cum_s[-1]
+        pts_arr = np.asarray(pts, dtype=float)
+        seg_deltas = np.diff(pts_arr, axis=0)
+        seg_lens = np.hypot(seg_deltas[:, 0], seg_deltas[:, 1])
+        cum_s = np.empty(n, dtype=float)
+        cum_s[0] = 0.0
+        cum_s[1:] = np.cumsum(seg_lens)
+        total_len = float(cum_s[-1])
         start_fixed = e_small[0][0] not in movable_nodes
         end_fixed = e_small[1][0] not in movable_nodes
         new_pts = [p.copy() for p in pts]
         displaced = [False] * n
-        for i, p in enumerate(pts):
-            if i == 0 and start_fixed:
-                continue
-            if i == n - 1 and end_fixed:
-                continue
-            taper = 1.0
-            if start_fixed:
-                taper = min(taper, min(1.0, cum_s[i] / taper_len))
-            if end_fixed:
-                taper = min(taper, min(1.0, (total_len - cum_s[i]) / taper_len))
-            if taper <= 1e-3:
-                continue
-            if i == 0:
-                t_s = pts[1] - pts[0]
-            elif i == n - 1:
-                t_s = pts[-1] - pts[-2]
-            else:
-                t_s = pts[i + 1] - pts[i - 1]
-            tn = float(np.linalg.norm(t_s))
-            t_s = t_s / tn if tn > 1e-9 else np.array([1.0, 0.0])
 
-            best_push = None
-            best_mag = 0.0
+        tapers = np.ones(n, dtype=float)
+        if start_fixed:
+            tapers = np.minimum(tapers, np.minimum(1.0, cum_s / taper_len))
+        if end_fixed:
+            tapers = np.minimum(tapers, np.minimum(1.0, (total_len - cum_s) / taper_len))
+        active_mask = tapers > 1e-3
+        if start_fixed:
+            active_mask[0] = False
+        if end_fixed:
+            active_mask[n - 1] = False
+
+        if np.any(active_mask):
+            tangents = np.empty((n, 2), dtype=float)
+            if n >= 2:
+                tangents[0] = pts_arr[1] - pts_arr[0]
+                tangents[-1] = pts_arr[-1] - pts_arr[-2]
+                if n > 2:
+                    tangents[1:-1] = pts_arr[2:] - pts_arr[:-2]
+            else:
+                tangents[:] = [1.0, 0.0]
+            tn = np.hypot(tangents[:, 0], tangents[:, 1])
+            ok_t = tn > 1e-9
+            tangents[ok_t] /= tn[ok_t, None]
+            tangents[~ok_t] = [1.0, 0.0]
+
+            best_mags = np.zeros(n, dtype=float)
+            best_pushes: list[np.ndarray | None] = [None] * n
             d_small = graph.edges[e_small]
+
             for e_wide, max_clear in wide_list:
                 d_wide = graph.edges[e_wide]
                 g_wide = d_wide["geom"]
-                s_q = g_wide.project(Point(p))
-                q = np.array(g_wide.interpolate(s_q).coords[0])
-                vec = p - q
-                dist = float(np.linalg.norm(vec))
-                if dist >= max_clear or dist < 1e-3:
-                    continue
-                t_w = _tangent_at_dist(g_wide, s_q)
-                if abs(float(np.dot(t_s, t_w))) < PARALLEL_CORRIDOR_MIN_ALIGNMENT_DOT:
-                    continue
-                req_clear = (
-                    _corridor_side_reach(d_wide, t_w, vec)
-                    + _corridor_side_reach(d_small, t_s, -vec)
-                    + extra_gap
+                bw = bounds[e_wide]
+                in_box = (
+                    active_mask
+                    & (pts_arr[:, 0] >= bw[0] - max_clear)
+                    & (pts_arr[:, 0] <= bw[2] + max_clear)
+                    & (pts_arr[:, 1] >= bw[1] - max_clear)
+                    & (pts_arr[:, 1] <= bw[3] + max_clear)
                 )
-                need = req_clear - dist
-                if need > best_mag:
-                    best_mag = need
-                    best_push = (vec / dist) * need
-            if best_push is not None:
+                cand_idx = np.flatnonzero(in_box)
+                if len(cand_idx) == 0:
+                    continue
+                cand_xy = pts_arr[cand_idx]
+                s_qs = shapely.line_locate_point(g_wide, shapely.points(cand_xy))
+                q_xy = shapely.get_coordinates(shapely.line_interpolate_point(g_wide, s_qs))
+                vecs = cand_xy - q_xy
+                dists = np.hypot(vecs[:, 0], vecs[:, 1])
+                near_mask = (dists < max_clear) & (dists >= 1e-3)
+                near_pos = np.flatnonzero(near_mask)
+                for k in near_pos:
+                    i = int(cand_idx[k])
+                    dist = float(dists[k])
+                    if max_clear - dist <= best_mags[i]:
+                        continue
+                    t_w = _tangent_at_dist(g_wide, float(s_qs[k]))
+                    t_s = tangents[i]
+                    if (
+                        abs(float(t_s[0] * t_w[0] + t_s[1] * t_w[1]))
+                        < PARALLEL_CORRIDOR_MIN_ALIGNMENT_DOT
+                    ):
+                        continue
+                    vec = vecs[k]
+                    req_clear = (
+                        _corridor_side_reach(d_wide, t_w, vec)
+                        + _corridor_side_reach(d_small, t_s, -vec)
+                        + extra_gap
+                    )
+                    need = req_clear - dist
+                    if need > best_mags[i]:
+                        best_mags[i] = need
+                        best_pushes[i] = (vec / dist) * need
+
+            for i in np.flatnonzero(best_mags > 0.0):
+                i = int(i)
+                best_push = best_pushes[i]
+                best_mag = float(best_mags[i])
+                if best_push is None:
+                    continue
                 if i == 0:
                     u = e_small[0][0]
                     prev = node_pushes.get(u)
@@ -1762,7 +1936,7 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
                     if prev is None or best_mag > float(np.linalg.norm(prev)):
                         node_pushes[u] = best_push
                 else:
-                    new_pts[i] = p + best_push * taper
+                    new_pts[i] = pts[i] + best_push * float(tapers[i])
                     displaced[i] = True
 
         if any(displaced) or e_small[0][0] in node_pushes or e_small[1][0] in node_pushes:
