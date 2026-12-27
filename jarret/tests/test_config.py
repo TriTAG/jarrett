@@ -1060,7 +1060,10 @@ def test_classification_overrides_parsing_validation_and_circularity():
         parse_config(
             {"classification_overrides": [{"groups": [], "service_level": "frequent"}]}
         )
-    with pytest.raises(ConfigError, match="at least one of 'service_level' or 'max_headway'"):
+    with pytest.raises(
+        ConfigError,
+        match="at least one of 'service_level', 'max_headway', or 'stopping_pattern'",
+    ):
         parse_config({"classification_overrides": [{"groups": ["all"]}]})
     with pytest.raises(ConfigError, match="non-empty table"):
         parse_config({"classification_overrides": [{"groups": ["all"], "max_headway": {}}]})
@@ -1151,3 +1154,211 @@ def test_classification_overrides_parsing_validation_and_circularity():
     assert len(record) == 1
     assert "classification.enabled = false" in str(record[0].message)
     assert disabled.classification_overrides == ()
+
+
+def test_stopping_patterns_config_defaults_custom_and_validation():
+    default_cfg = parse_config({})
+    sp = default_cfg.stopping_patterns
+    assert sp.detect is True
+    assert sp.min_spacing_m == pytest.approx(550.0)
+    assert sp.min_passed_stops == 5
+    assert sp.min_passed_share == pytest.approx(0.35)
+    assert sp.intercity_gap_m == pytest.approx(3000.0)
+    assert sp.intercity_share == pytest.approx(0.5)
+
+    custom_cfg = parse_config(
+        {
+            "stopping_patterns": {
+                "detect": False,
+                "min_spacing_m": 600.0,
+                "min_passed_stops": 6,
+                "min_passed_share": 0.4,
+                "intercity_gap_m": 2500.0,
+                "intercity_share": 0.6,
+            }
+        }
+    )
+    csp = custom_cfg.stopping_patterns
+    assert csp.detect is False
+    assert csp.min_spacing_m == pytest.approx(600.0)
+    assert csp.min_passed_stops == 6
+    assert csp.min_passed_share == pytest.approx(0.4)
+    assert csp.intercity_gap_m == pytest.approx(2500.0)
+    assert csp.intercity_share == pytest.approx(0.6)
+
+    with pytest.raises(ConfigError, match="Unknown key"):
+        parse_config({"stopping_patterns": {"bogus": 1}})
+    with pytest.raises(ConfigError, match="boolean"):
+        parse_config({"stopping_patterns": {"detect": "yes"}})
+    with pytest.raises(ConfigError, match="non-negative"):
+        parse_config({"stopping_patterns": {"min_spacing_m": -1.0}})
+    with pytest.raises(ConfigError, match="integer"):
+        parse_config({"stopping_patterns": {"min_passed_stops": 5.5}})
+    with pytest.raises(ConfigError, match="non-negative"):
+        parse_config({"stopping_patterns": {"min_passed_stops": -1}})
+    with pytest.raises(ConfigError, match=r"\[0, 1\]"):
+        parse_config({"stopping_patterns": {"min_passed_share": 1.1}})
+    with pytest.raises(ConfigError, match="non-negative"):
+        parse_config({"stopping_patterns": {"intercity_gap_m": -10}})
+    with pytest.raises(ConfigError, match=r"\[0, 1\]"):
+        parse_config({"stopping_patterns": {"intercity_share": 1.5}})
+
+
+def test_route_group_stopping_patterns_and_override_validation():
+    cfg = parse_config(
+        {
+            "route_groups": {
+                "express": {"stopping_patterns": ["limited-stop-express"]},
+                "fast": {"stopping_patterns": ["limited-stop-express", "inter-city"]},
+                "go": {"agencies": ["GO"]},
+            },
+            "classification_overrides": [
+                {"groups": ["go"], "stopping_pattern": "inter-city"},
+            ],
+        }
+    )
+    assert cfg.route_groups["express"].stopping_patterns == ("limited-stop-express",)
+    assert cfg.route_groups["fast"].stopping_patterns == (
+        "limited-stop-express",
+        "inter-city",
+    )
+    assert cfg.classification_overrides[0].stopping_pattern == "inter-city"
+
+    with pytest.raises(ConfigError, match="non-empty list"):
+        parse_config({"route_groups": {"express": {"stopping_patterns": []}}})
+    with pytest.raises(ConfigError, match="Unknown Stopping Pattern 'rapid'"):
+        parse_config({"route_groups": {"express": {"stopping_patterns": ["rapid"]}}})
+    with pytest.raises(ConfigError, match="Unknown Stopping Pattern 'rapid'"):
+        parse_config(
+            {
+                "classification_overrides": [
+                    {"groups": ["all"], "stopping_pattern": "rapid"}
+                ]
+            }
+        )
+    with pytest.raises(ConfigError, match="non-empty"):
+        parse_config(
+            {
+                "classification_overrides": [
+                    {"groups": ["all"], "stopping_pattern": "  "}
+                ]
+            }
+        )
+
+    # AC 5: override groups depending on EITHER service_levels OR stopping_patterns
+    # (directly or transitively) fail whichever override field is set.
+    dep_configs = (
+        {"dep": {"service_levels": ["frequent"]}},
+        {"dep": {"stopping_patterns": ["limited-stop-express"]}},
+        {
+            "sp": {"stopping_patterns": ["inter-city"]},
+            "ion": {"routes": ["301"]},
+            "dep": {"any_of": ["ion", "sp"]},
+        },
+        {
+            "sp": {"stopping_patterns": ["limited-stop-express"]},
+            "ion": {"routes": ["301"]},
+            "dep": {"all_of": ["ion", "sp"]},
+        },
+        {
+            "sp": {"stopping_patterns": ["conventional"]},
+            "dep": {"none_of": ["sp"]},
+        },
+    )
+    override_payloads = (
+        {"service_level": "all-day"},
+        {"max_headway": {"frequent": 20}},
+        {"stopping_pattern": "inter-city"},
+    )
+    for groups_cfg in dep_configs:
+        for payload in override_payloads:
+            with pytest.raises(
+                ConfigError,
+                match="cannot depend on Service Level or Stopping Pattern",
+            ):
+                parse_config(
+                    {
+                        "route_groups": groups_cfg,
+                        "classification_overrides": [
+                            {"groups": ["dep"], **payload}
+                        ],
+                    }
+                )
+
+
+def test_stopping_patterns_work_when_classification_disabled():
+    # Pure stopping_pattern overrides & stopping_patterns Route Groups emit NO warning.
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        cfg = parse_config(
+            {
+                "classification": {"enabled": False},
+                "route_groups": {
+                    "go": {"agencies": ["GO"]},
+                    "express": {"stopping_patterns": ["limited-stop-express"]},
+                },
+                "classification_overrides": [
+                    {"groups": ["go"], "stopping_pattern": "inter-city"},
+                ],
+            }
+        )
+    assert caught == []
+    assert cfg.route_groups["express"].stopping_patterns == ("limited-stop-express",)
+    assert len(cfg.classification_overrides) == 1
+    assert cfg.classification_overrides[0].stopping_pattern == "inter-city"
+    assert cfg.classification_overrides[0].service_level is None
+    assert cfg.classification_overrides[0].max_headway == {}
+
+    # Mixed override with service_level + stopping_pattern emits one warning,
+    # strips service_level/max_headway, and preserves stopping_pattern.
+    with pytest.warns(UserWarning) as record:
+        mixed = parse_config(
+            {
+                "classification": {"enabled": False},
+                "route_groups": {"go": {"agencies": ["GO"]}},
+                "classification_overrides": [
+                    {
+                        "groups": ["go"],
+                        "service_level": "nonexistent",
+                        "max_headway": {"bogus": 10},
+                        "stopping_pattern": "inter-city",
+                    },
+                    {"groups": ["missing"], "service_level": "nope"},
+                ],
+            }
+        )
+    assert len(record) == 1
+    assert len(mixed.classification_overrides) == 1
+    assert mixed.classification_overrides[0].groups == ("go",)
+    assert mixed.classification_overrides[0].stopping_pattern == "inter-city"
+    assert mixed.classification_overrides[0].service_level is None
+    assert mixed.classification_overrides[0].max_headway == {}
+
+    # Invalid stopping_pattern is still rejected when classification.enabled = false.
+    with pytest.raises(ConfigError, match="Unknown Stopping Pattern 'bogus'"):
+        parse_config(
+            {
+                "classification": {"enabled": False},
+                "classification_overrides": [
+                    {"groups": ["all"], "stopping_pattern": "bogus"}
+                ],
+            }
+        )
+
+    # Dependency on stopping_patterns in an override is still rejected when classification.enabled = false.
+    with pytest.raises(
+        ConfigError, match="cannot depend on Service Level or Stopping Pattern"
+    ):
+        parse_config(
+            {
+                "classification": {"enabled": False},
+                "route_groups": {
+                    "express": {"stopping_patterns": ["limited-stop-express"]}
+                },
+                "classification_overrides": [
+                    {"groups": ["express"], "stopping_pattern": "inter-city"}
+                ],
+            }
+        )

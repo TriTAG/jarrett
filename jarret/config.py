@@ -66,6 +66,21 @@ _DEFAULT_LEVEL_CHANGE_SHARE = 0.10
 _DEFAULT_MIN_STRETCH_M = 300.0
 _MIN_DASH_ELEMENTS = 2
 
+# Valid Stopping Pattern names (from issue #100 / GLOSSARY.md).
+STOPPING_PATTERNS: tuple[str, ...] = (
+    "conventional",
+    "limited-stop-express",
+    "inter-city",
+)
+_STOPPING_PATTERN_SET = frozenset(STOPPING_PATTERNS)
+
+# Default Stopping Pattern detection parameters (from issue #100 / Decision #24).
+_DEFAULT_STOPPING_MIN_SPACING_M = 550.0
+_DEFAULT_STOPPING_MIN_PASSED_STOPS = 5
+_DEFAULT_STOPPING_MIN_PASSED_SHARE = 0.35
+_DEFAULT_STOPPING_INTERCITY_GAP_M = 3000.0
+_DEFAULT_STOPPING_INTERCITY_SHARE = 0.5
+
 # Default Service Level definitions and visual styling (widths in px, fade in [0, 1]).
 AUTO_HEADWAY = "auto"
 BUILTIN_TIME_LEVELS: tuple[str, ...] = ("all-day", "peak-only", "infrequent")
@@ -544,12 +559,25 @@ class ClassificationConfig:
 
 
 @dataclass(frozen=True)
+class StoppingPatternsConfig:
+    """Settings controlling schedule- and topology-based Stopping Pattern detection."""
+
+    detect: bool = True
+    min_spacing_m: float = _DEFAULT_STOPPING_MIN_SPACING_M
+    min_passed_stops: int = _DEFAULT_STOPPING_MIN_PASSED_STOPS
+    min_passed_share: float = _DEFAULT_STOPPING_MIN_PASSED_SHARE
+    intercity_gap_m: float = _DEFAULT_STOPPING_INTERCITY_GAP_M
+    intercity_share: float = _DEFAULT_STOPPING_INTERCITY_SHARE
+
+
+@dataclass(frozen=True)
 class ClassificationOverrideConfig:
-    """Manual Service Level or per-group headway override for static Route Groups."""
+    """Manual Service Level, Stopping Pattern, or per-group headway override for static Route Groups."""
 
     groups: tuple[str, ...]
     service_level: str | None = None
     max_headway: Mapping[str, float] = field(default_factory=dict)
+    stopping_pattern: str | None = None
 
 
 @dataclass(frozen=True)
@@ -725,6 +753,9 @@ class JarrettConfig:
     cache: CacheConfig = field(default_factory=CacheConfig)
     route_groups: Mapping[str, RouteGroupConfig] = field(default_factory=dict)
     classification: ClassificationConfig = field(default_factory=ClassificationConfig)
+    stopping_patterns: StoppingPatternsConfig = field(
+        default_factory=StoppingPatternsConfig
+    )
     classification_overrides: tuple[ClassificationOverrideConfig, ...] = ()
     service_levels: tuple[ServiceLevelConfig, ...] = DEFAULT_SERVICE_LEVELS
     topology: TopologyConfig = field(default_factory=TopologyConfig)
@@ -1826,17 +1857,77 @@ def _validate_consumer_group_refs(
             _check_group_refs(band.stations.route_weights, known, f"bands[{band.name!r}].stations.route_weights")
 
 
+def _parse_stopping_patterns(raw: Mapping[str, object]) -> StoppingPatternsConfig:
+    _check_keys(
+        raw,
+        {
+            "detect",
+            "min_spacing_m",
+            "min_passed_stops",
+            "min_passed_share",
+            "intercity_gap_m",
+            "intercity_share",
+        },
+        "[stopping_patterns]",
+    )
+    min_spacing_m = _expect_nonneg_float(
+        raw.get("min_spacing_m", _DEFAULT_STOPPING_MIN_SPACING_M),
+        "stopping_patterns.min_spacing_m",
+    )
+    min_passed_stops = _expect_int(
+        raw.get("min_passed_stops", _DEFAULT_STOPPING_MIN_PASSED_STOPS),
+        "stopping_patterns.min_passed_stops",
+    )
+    if min_passed_stops < 0:
+        raise ConfigError(
+            f"stopping_patterns.min_passed_stops must be non-negative, got {min_passed_stops!r}"
+        )
+    min_passed_share = _expect_nonneg_float(
+        raw.get("min_passed_share", _DEFAULT_STOPPING_MIN_PASSED_SHARE),
+        "stopping_patterns.min_passed_share",
+    )
+    if min_passed_share > 1:
+        raise ConfigError(
+            f"stopping_patterns.min_passed_share must be in [0, 1], got {min_passed_share!r}"
+        )
+    intercity_gap_m = _expect_nonneg_float(
+        raw.get("intercity_gap_m", _DEFAULT_STOPPING_INTERCITY_GAP_M),
+        "stopping_patterns.intercity_gap_m",
+    )
+    intercity_share = _expect_nonneg_float(
+        raw.get("intercity_share", _DEFAULT_STOPPING_INTERCITY_SHARE),
+        "stopping_patterns.intercity_share",
+    )
+    if intercity_share > 1:
+        raise ConfigError(
+            f"stopping_patterns.intercity_share must be in [0, 1], got {intercity_share!r}"
+        )
+    return StoppingPatternsConfig(
+        detect=_expect_bool(raw.get("detect", True), "stopping_patterns.detect"),
+        min_spacing_m=min_spacing_m,
+        min_passed_stops=min_passed_stops,
+        min_passed_share=min_passed_share,
+        intercity_gap_m=intercity_gap_m,
+        intercity_share=intercity_share,
+    )
+
+
 def _parse_classification_overrides(
     raw: object,
+    *,
+    keep_only_stopping_pattern: bool = False,
 ) -> tuple[ClassificationOverrideConfig, ...]:
     if not isinstance(raw, list):
         raise ConfigError("Expected a list of tables for [[classification_overrides]]")
 
-    allowed = {"groups", "service_level", "max_headway"}
+    allowed = {"groups", "service_level", "max_headway", "stopping_pattern"}
     overrides: list[ClassificationOverrideConfig] = []
     for idx, entry in enumerate(raw):
         sec = f"classification_overrides[{idx}]"
         table = _expect_table(entry, sec)
+        if keep_only_stopping_pattern and "stopping_pattern" not in table:
+            if "service_level" in table or "max_headway" in table:
+                continue
         _check_keys(table, allowed, sec)
         if "groups" not in table:
             raise ConfigError(f"{sec} must specify 'groups'")
@@ -1845,7 +1936,7 @@ def _parse_classification_overrides(
             raise ConfigError(f"{sec}.groups must be a non-empty list of Route Group names")
 
         service_level: str | None = None
-        if "service_level" in table:
+        if not keep_only_stopping_pattern and "service_level" in table:
             service_level = _expect_str(
                 table["service_level"], f"{sec}.service_level"
             ).strip()
@@ -1853,16 +1944,25 @@ def _parse_classification_overrides(
                 raise ConfigError(f"{sec}.service_level must be non-empty")
 
         max_headway: dict[str, float] = {}
-        if "max_headway" in table:
+        if not keep_only_stopping_pattern and "max_headway" in table:
             max_headway = _expect_positive_float_dict(
                 table["max_headway"], f"{sec}.max_headway"
             )
             if not max_headway:
                 raise ConfigError(f"{sec}.max_headway must be a non-empty table")
 
-        if service_level is None and not max_headway:
+        stopping_pattern: str | None = None
+        if "stopping_pattern" in table:
+            stopping_pattern = _expect_str(
+                table["stopping_pattern"], f"{sec}.stopping_pattern"
+            ).strip()
+            if not stopping_pattern:
+                raise ConfigError(f"{sec}.stopping_pattern must be non-empty")
+
+        if service_level is None and not max_headway and stopping_pattern is None:
             raise ConfigError(
-                f"{sec} must set at least one of 'service_level' or 'max_headway'"
+                f"{sec} must set at least one of 'service_level', 'max_headway', "
+                "or 'stopping_pattern'"
             )
 
         overrides.append(
@@ -1870,6 +1970,7 @@ def _parse_classification_overrides(
                 groups=groups,
                 service_level=service_level,
                 max_headway=max_headway,
+                stopping_pattern=stopping_pattern,
             )
         )
     return tuple(overrides)
@@ -1889,6 +1990,8 @@ def _validate_classification_overrides(
     overrides: Sequence[ClassificationOverrideConfig],
     route_groups: Mapping[str, RouteGroupConfig],
     service_levels: Sequence[ServiceLevelConfig],
+    *,
+    check_service_levels: bool = True,
 ) -> None:
     known_groups = {ALL_ROUTES_GROUP, *route_groups.keys()}
     known_levels = {lvl.name for lvl in service_levels}
@@ -1904,20 +2007,33 @@ def _validate_classification_overrides(
                 f"{sec}.groups cannot depend on Service Level or Stopping Pattern "
                 f"(directly or through other Route Groups); found dependency on {dep_list}"
             )
-        if override.service_level is not None and override.service_level not in known_levels:
+        if (
+            override.stopping_pattern is not None
+            and override.stopping_pattern not in _STOPPING_PATTERN_SET
+        ):
+            valid = ", ".join(repr(p) for p in STOPPING_PATTERNS)
             raise ConfigError(
-                f"Unknown Service Level {override.service_level!r} in {sec}.service_level"
+                f"Unknown Stopping Pattern {override.stopping_pattern!r} in "
+                f"{sec}.stopping_pattern; expected one of {valid}"
             )
-        for lvl_name in override.max_headway:
-            if lvl_name not in known_levels:
+        if check_service_levels:
+            if (
+                override.service_level is not None
+                and override.service_level not in known_levels
+            ):
                 raise ConfigError(
-                    f"Unknown Service Level {lvl_name!r} in {sec}.max_headway"
+                    f"Unknown Service Level {override.service_level!r} in {sec}.service_level"
                 )
-            if lvl_name not in headway_levels:
-                raise ConfigError(
-                    f"{sec}.max_headway.{lvl_name} is not allowed because "
-                    f"{lvl_name!r} is not a headway Service Level"
-                )
+            for lvl_name in override.max_headway:
+                if lvl_name not in known_levels:
+                    raise ConfigError(
+                        f"Unknown Service Level {lvl_name!r} in {sec}.max_headway"
+                    )
+                if lvl_name not in headway_levels:
+                    raise ConfigError(
+                        f"{sec}.max_headway.{lvl_name} is not allowed because "
+                        f"{lvl_name!r} is not a headway Service Level"
+                    )
 
 
 def _raw_bands_have_level_widths(raw_bands: object) -> bool:
@@ -1944,6 +2060,7 @@ def parse_config(
             "cache",
             "route_groups",
             "classification",
+            "stopping_patterns",
             "classification_overrides",
             "service_levels",
             "topology",
@@ -1960,8 +2077,19 @@ def parse_config(
     route_groups = _parse_route_groups(
         _expect_table(data.get("route_groups", {}), "[route_groups]")
     )
+    for group_name, group in route_groups.items():
+        for pattern_name in group.stopping_patterns:
+            if pattern_name not in _STOPPING_PATTERN_SET:
+                valid = ", ".join(repr(p) for p in STOPPING_PATTERNS)
+                raise ConfigError(
+                    f"Unknown Stopping Pattern {pattern_name!r} in "
+                    f"route_groups.{group_name}.stopping_patterns; expected one of {valid}"
+                )
     classification = _parse_classification(
         _expect_table(data.get("classification", {}), "[classification]")
+    )
+    stopping_patterns = _parse_stopping_patterns(
+        _expect_table(data.get("stopping_patterns", {}), "[stopping_patterns]")
     )
     has_service_levels = "service_levels" in data
     has_band_level_widths = "bands" in data and _raw_bands_have_level_widths(data["bands"])
@@ -1983,7 +2111,20 @@ def parse_config(
                 stacklevel=2,
             )
         service_levels = DEFAULT_SERVICE_LEVELS
-        classification_overrides: tuple[ClassificationOverrideConfig, ...] = ()
+        classification_overrides = (
+            _parse_classification_overrides(
+                data["classification_overrides"],
+                keep_only_stopping_pattern=True,
+            )
+            if "classification_overrides" in data
+            else ()
+        )
+        _validate_classification_overrides(
+            classification_overrides,
+            route_groups,
+            service_levels,
+            check_service_levels=False,
+        )
         bands = (
             _parse_bands(data["bands"], ignore_level_widths=True)
             if "bands" in data
@@ -2035,6 +2176,7 @@ def parse_config(
         cache=cache,
         route_groups=route_groups,
         classification=classification,
+        stopping_patterns=stopping_patterns,
         classification_overrides=classification_overrides,
         service_levels=service_levels,
         topology=topology,
