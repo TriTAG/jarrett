@@ -254,7 +254,11 @@ def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
         assert solid["filter"] == [
             "all",
             ["==", ["get", "band"], band_name],
-            ["!", ["in", ["coalesce", ["get", "service_level"], ""], ["literal", ["peak-only"]]]],
+            [
+                "any",
+                ["==", ["get", "taper"], True],
+                ["!", ["in", ["coalesce", ["get", "service_level"], ""], ["literal", ["peak-only"]]]],
+            ],
         ]
         assert dashed["layout"] == {
             "line-cap": "butt",
@@ -270,6 +274,7 @@ def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
             "all",
             ["==", ["get", "band"], band_name],
             ["==", ["get", "service_level"], "peak-only"],
+            ["!=", ["get", "taper"], True],
         ]
         assert dashed["minzoom"] == solid["minzoom"]
         assert outlines_by_band[band_name]["filter"] == ["==", ["get", "band"], band_name]
@@ -652,11 +657,15 @@ def test_overlay_dashed_layers_respect_custom_levels_and_classification_disabled
         "all",
         ["==", ["get", "band"], "urban"],
         [
-            "!",
+            "any",
+            ["==", ["get", "taper"], True],
             [
-                "in",
-                ["coalesce", ["get", "service_level"], ""],
-                ["literal", ["express-rush", "peak-only"]],
+                "!",
+                [
+                    "in",
+                    ["coalesce", ["get", "service_level"], ""],
+                    ["literal", ["express-rush", "peak-only"]],
+                ],
             ],
         ],
     ]

@@ -376,6 +376,7 @@ class RouteStroke:
     agency: str | None = None
     stroke_color_dark: str | None = None
     sort_key: float = 0.0
+    taper: bool = False
 
 
 @dataclass
@@ -395,6 +396,7 @@ class JunctionCurve:
     agency: str | None = None
     stroke_color_dark: str | None = None
     sort_key: float = 0.0
+    taper: bool = False
 
 
 def _natural_route_label_key(label: str) -> tuple[int, int, str]:
@@ -491,7 +493,10 @@ def apply_service_level_fades(
     items: Sequence[RouteStroke | JunctionCurve],
     service_levels: Sequence[ServiceLevelConfig] | None,
 ) -> None:
-    """Fade each stroke/curve toward light and dark backgrounds when its Service Level fades."""
+    """Fade each stroke/curve toward light and dark backgrounds when its Service Level fades.
+
+    Taper pieces are kept solid and unfaded so fade begins where the taper ends.
+    """
     level_fades = (
         {lvl.name: float(lvl.fade) for lvl in service_levels if lvl.fade > 0.0}
         if service_levels
@@ -502,6 +507,9 @@ def apply_service_level_fades(
             item.stroke_color_dark = None
         return
     for item in items:
+        if item.taper:
+            item.stroke_color_dark = None
+            continue
         fade = (
             level_fades.get(item.service_level, 0.0)
             if item.service_level is not None
@@ -584,6 +592,8 @@ class MapScene:
                 props["stroke_dark"] = stroke.stroke_color_dark
             if stroke.agency is not None:
                 props["agency"] = stroke.agency
+            if stroke.taper:
+                props["taper"] = True
             line_entries.append(
                 (
                     float(stroke.sort_key),
@@ -620,6 +630,8 @@ class MapScene:
                 props["stroke_dark"] = curve.stroke_color_dark
             if curve.agency is not None:
                 props["agency"] = curve.agency
+            if curve.taper:
+                props["taper"] = True
             line_entries.append(
                 (
                     float(curve.sort_key),

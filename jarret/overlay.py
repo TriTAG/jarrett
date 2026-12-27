@@ -208,11 +208,15 @@ def _build_band_layers(
                 "all",
                 band_filter,
                 [
-                    "!",
+                    "any",
+                    ["==", ["get", "taper"], True],
                     [
-                        "in",
-                        ["coalesce", ["get", "service_level"], ""],
-                        ["literal", list(dashed_names)],
+                        "!",
+                        [
+                            "in",
+                            ["coalesce", ["get", "service_level"], ""],
+                            ["literal", list(dashed_names)],
+                        ],
                     ],
                 ],
             ]
@@ -227,6 +231,7 @@ def _build_band_layers(
         )
 
         # Emit dashed layers before the solid route layer so solid lines stay unbroken at crossings.
+        # Taper pieces remain solid so dashes begin where the taper ends.
         for lvl in dashed_levels:
             assert lvl.dash is not None
             route_layers.append(
@@ -240,6 +245,7 @@ def _build_band_layers(
                             "all",
                             list(band_filter),
                             ["==", ["get", "service_level"], lvl.name],
+                            ["!=", ["get", "taper"], True],
                         ],
                         "layout": {
                             "line-cap": "butt",
