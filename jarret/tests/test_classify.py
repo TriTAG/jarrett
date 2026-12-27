@@ -1306,9 +1306,9 @@ def test_short_level_split_piece_not_trimmed_or_collapsed_and_separates_parallel
     )
     assert 300.0 < PARALLEL_CORRIDOR_MIN_LENGTH_SLOTS * cfg.standard_slot < 2000.0
 
-    # 1. Trimming & collapse protection on a 300 m split piece with a sharp 90-degree turn at node 0.
+    # 1. Trimming & collapse behavior on a 300 m split piece at a 90-degree turn at node 0.
     g_trim = _edge_graph(
-        {0: (0.0, 0.0), 1: (0.0, 1000.0), 2: (300.0, 0.0), 3: (2000.0, 0.0)},
+        {0: (0.0, 0.0), 1: (0.0, 2000.0), 2: (300.0, 0.0), 3: (2000.0, 0.0)},
         [(1, 0, 0), (0, 2, 0), (2, 3, 0)],
     )
     g_trim.nodes[2]["level_split"] = True
@@ -1322,7 +1322,9 @@ def test_short_level_split_piece_not_trimmed_or_collapsed_and_separates_parallel
             tg.graph.edges[e]["offsets"] = {"r1": 0.0}
             tg.graph.edges[e]["width"] = cfg.standard_slot
             tg.graph.edges[e]["trim"] = 0.0
-    # Force huge radius so unsplit trimA + trimB > 300 m.
+    # 1a. A level change close to a junction (piece shorter than required junction trim)
+    # collapses cleanly so the junction gets its full trim instead of doubling back,
+    # and clears level_split on the reconnected non-split endpoint.
     big_cfg = LayoutConfig.from_style(
         StyleConfig(min_radius=20.0),
         {"r1": {"route_color": "FF0000"}},
@@ -1330,12 +1332,43 @@ def test_short_level_split_piece_not_trimmed_or_collapsed_and_separates_parallel
         reference_zoom=10.0,
     )
     ek_piece = (0, 2, 0)
-    assert calc_edge_trim(tg.graph, (2, ek_piece), tg.graph.edges[(0, ek_piece), (2, ek_piece)], big_cfg) == 0.0
+    ek_rest = (2, 3, 0)
+    assert (
+        calc_edge_trim(
+            tg.graph, (2, ek_piece), tg.graph.edges[(0, ek_piece), (2, ek_piece)], big_cfg
+        )
+        == 0.0
+    )
     run_trim_collapses(tg.graph, big_cfg)
-    collapse_crowded_branch_stubs(tg.graph, big_cfg)
-    assert tg.graph.has_edge((0, ek_piece), (2, ek_piece))
-    assert tg.graph.nodes[(2, ek_piece)]["trim"] == 0.0
-    assert tg.graph.nodes[(0, ek_piece)]["trim"] <= 300.0
+    assert not tg.graph.has_edge((0, ek_piece), (2, ek_piece))
+    assert tg.graph.has_edge((2, ek_rest), (3, ek_rest))
+    assert not tg.graph.nodes[(2, ek_rest)].get("level_split")
+    assert tg.graph.nodes[(2, ek_rest)]["trim"] > 300.0
+
+    # 1b. A surviving straight split piece (where trimA + trimB <= length) is kept
+    # intact by run_trim_collapses and collapse_crowded_branch_stubs.
+    g_survive = _edge_graph(
+        {0: (0.0, 0.0), 1: (0.0, 1000.0), 2: (300.0, 0.0), 3: (2000.0, 0.0)},
+        [(1, 0, 0), (0, 2, 0), (2, 3, 0)],
+    )
+    g_survive.nodes[2]["level_split"] = True
+    tg_survive = TransitGraph(g_survive, {"s1": [(1, 0, 0), (0, 2, 0), (2, 3, 0)]}, sched)
+    for e in tg_survive.graph.edges:
+        if not tg_survive.graph.edges[e]["junction"]:
+            tg_survive.graph.edges[e]["sequence"] = ["r1"]
+            tg_survive.graph.edges[e]["offsets"] = {"r1": 0.0}
+            tg_survive.graph.edges[e]["width"] = cfg.standard_slot
+            tg_survive.graph.edges[e]["trim"] = 0.0
+    small_cfg = LayoutConfig.from_style(
+        StyleConfig(min_radius=0.5),
+        {"r1": {"route_color": "FF0000"}},
+        latitude=43.45,
+        reference_zoom=10.0,
+    )
+    run_trim_collapses(tg_survive.graph, small_cfg)
+    collapse_crowded_branch_stubs(tg_survive.graph, small_cfg)
+    assert tg_survive.graph.has_edge((0, ek_piece), (2, ek_piece))
+    assert tg_survive.graph.nodes[(2, ek_piece)]["trim"] == 0.0
 
     # 2. Parallel separation uses unsplit corridor length (2000 m), pushing the 300 m piece away.
     g_par = _edge_graph(
@@ -1376,7 +1409,137 @@ def test_short_level_split_piece_not_trimmed_or_collapsed_and_separates_parallel
     assert piece_geom.coords[-1][1] < -1.0
 
 
-def test_separate_linked_parallel_blocks_ignores_level_split_links():
+def test_curved_mid_corridor_split_computes_bend_trim_without_reversal():
+    from jarret.config import StyleConfig
+    from jarret.corridors import LayoutConfig
+    from jarret.graph import TransitGraph
+    from jarret.trimming import calc_edge_trim
+
+    cfg = LayoutConfig.from_style(
+        StyleConfig(min_radius=5.0),
+        {
+            "r1": {"route_color": "FF0000"},
+            "r2": {"route_color": "00FF00"},
+            "r3": {"route_color": "0000FF"},
+        },
+        latitude=43.45,
+        reference_zoom=12.0,
+    )
+    # 45-degree mid-corridor bend with a level_split node carrying a 3-route bundle.
+    nodes = {0: (0.0, 0.0), 1: (1000.0, 0.0), 2: (1707.1, 707.1)}
+    g = _edge_graph(nodes, [(0, 1, 0), (1, 2, 0)])
+    g.nodes[1]["level_split"] = True
+    tg = TransitGraph(
+        g,
+        {
+            "s1": [(0, 1, 0), (1, 2, 0)],
+            "s2": [(0, 1, 0), (1, 2, 0)],
+            "s3": [(0, 1, 0), (1, 2, 0)],
+        },
+        SimpleNamespace(
+            trips=pd.DataFrame(
+                [
+                    {"trip_id": "t1", "route_id": "r1", "shape_id": "s1"},
+                    {"trip_id": "t2", "route_id": "r2", "shape_id": "s2"},
+                    {"trip_id": "t3", "route_id": "r3", "shape_id": "s3"},
+                ]
+            )
+        ),
+    )
+    slot = cfg.standard_slot
+    for e in tg.graph.edges:
+        if tg.graph.edges[e]["junction"]:
+            continue
+        tg.graph.edges[e]["sequence"] = ["r1", "r2", "r3"]
+        tg.graph.edges[e]["offsets"] = {"r1": -slot, "r2": 0.0, "r3": slot}
+        tg.graph.edges[e]["width"] = 3.0 * slot
+    e_in = ((0, (0, 1, 0)), (1, (0, 1, 0)))
+    e_out = ((1, (1, 2, 0)), (2, (1, 2, 0)))
+    trim_in = calc_edge_trim(tg.graph, (1, (0, 1, 0)), tg.graph.edges[e_in], cfg)
+    trim_out = calc_edge_trim(tg.graph, (1, (1, 2, 0)), tg.graph.edges[e_out], cfg)
+    # 45-degree bend setback is positive (not zeroed out) and matches on both sides.
+    assert trim_in > 0.5 * slot
+    assert trim_out > 0.5 * slot
+    assert trim_in == pytest.approx(trim_out, rel=1e-3)
+
+
+def test_carry_service_levels_prunes_noop_splits_and_boundary_spillovers():
+    from jarret.classify import carry_service_levels_to_band
+    from jarret.multiscale import BandTopology, ProvenanceMap, ProvenanceTarget
+
+    # 1. No-op split pruning: two fine edges with different levels exist on ce, but
+    # a third dominant parallel edge gives BOTH sides the same voted level ("all-day").
+    fine_noop = _edge_graph(
+        {
+            0: (0.0, 0.0),
+            1: (500.0, 0.0),
+            2: (1000.0, 0.0),
+            3: (0.0, 10.0),
+            4: (1000.0, 10.0),
+        },
+        [(0, 1, 0), (1, 2, 0), (3, 4, 0)],
+    )
+    ce = canonical_edge(10, 20, 0)
+    coarse_g = _edge_graph({10: (0.0, 0.0), 20: (1000.0, 0.0)}, [(10, 20, 0)])
+    prov_noop = ProvenanceMap(
+        {
+            canonical_edge(0, 1, 0): [ProvenanceTarget(ce, 1, 100.0)],
+            canonical_edge(1, 2, 0): [ProvenanceTarget(ce, 1, 100.0)],
+            canonical_edge(3, 4, 0): [ProvenanceTarget(ce, 1, 1000.0)],
+        }
+    )
+    bt_noop = BandTopology("city", coarse_g, {"s": [(10, 20, 0)]}, prov_noop)
+    res_noop = _make_service_level_result(
+        {
+            (canonical_edge(0, 1, 0), "r1"): "frequent",
+            (canonical_edge(1, 2, 0), "r1"): "all-day",
+            (canonical_edge(3, 4, 0), "r1"): "all-day",
+        },
+        {"r1": "all-day"},
+    )
+    out_noop, out_levels = carry_service_levels_to_band(fine_noop, res_noop, bt_noop, ["r1"])
+    assert not any(d.get("level_split") for _, d in out_noop.graph.nodes(data=True))
+    assert out_levels[(ce, "r1")] == "all-day"
+
+    # 2. Boundary spillover: fe_spill spans 10 m on ce and 500 m on adjacent ce_next (2% on ce).
+    # Must NOT create a spurious near-end split on ce.
+    fine_spill = _edge_graph(
+        {0: (0.0, 0.0), 1: (990.0, 0.0), 2: (1500.0, 0.0)},
+        [(0, 1, 0), (1, 2, 0)],
+    )
+    coarse_spill = _edge_graph(
+        {10: (0.0, 0.0), 20: (1000.0, 0.0), 30: (1500.0, 0.0)},
+        [(10, 20, 0), (20, 30, 0)],
+    )
+    ce_next = canonical_edge(20, 30, 0)
+    prov_spill = ProvenanceMap(
+        {
+            canonical_edge(0, 1, 0): [ProvenanceTarget(ce, 1, 990.0)],
+            canonical_edge(1, 2, 0): [
+                ProvenanceTarget(ce, 1, 10.0),
+                ProvenanceTarget(ce_next, 1, 500.0),
+            ],
+        }
+    )
+    bt_spill = BandTopology(
+        "city", coarse_spill, {"s": [(10, 20, 0), (20, 30, 0)]}, prov_spill
+    )
+    res_spill = _make_service_level_result(
+        {
+            (canonical_edge(0, 1, 0), "r1"): "frequent",
+            (canonical_edge(1, 2, 0), "r1"): "all-day",
+        },
+        {"r1": "frequent"},
+    )
+    out_spill, spill_levels = carry_service_levels_to_band(
+        fine_spill, res_spill, bt_spill, ["r1"]
+    )
+    assert not any(d.get("level_split") for _, d in out_spill.graph.nodes(data=True))
+    assert spill_levels[(ce, "r1")] == "frequent"
+    assert spill_levels[(ce_next, "r1")] == "all-day"
+
+
+def test_separate_linked_parallel_blocks_with_level_split_cross_street():
     from jarret.config import StyleConfig
     from jarret.corridors import LayoutConfig, separate_linked_parallel_blocks
     from jarret.graph import TransitGraph
@@ -1387,42 +1550,61 @@ def test_separate_linked_parallel_blocks_ignores_level_split_links():
         latitude=43.45,
         reference_zoom=10.0,
     )
-    # Two parallel 300 m blocks at x=0..300 separated by a 50 m vertical edge at x=150
-    # whose endpoint is a level_split node: must NOT be treated as a cross-street link.
-    nodes = {
-        0: (0.0, 0.0),
-        1: (150.0, 0.0),
-        2: (300.0, 0.0),
-        10: (0.0, 50.0),
-        11: (150.0, 50.0),
-        12: (300.0, 50.0),
-    }
-    edges = [(0, 1, 0), (1, 2, 0), (10, 11, 0), (11, 12, 0), (1, 11, 0)]
-    g = _edge_graph(nodes, edges)
-    g.nodes[1]["level_split"] = True
-    tg = TransitGraph(
-        g,
-        {"s1": [(0, 1, 0), (1, 2, 0)], "s2": [(10, 11, 0), (11, 12, 0)]},
-        SimpleNamespace(
-            trips=pd.DataFrame(
-                [
-                    {"trip_id": "t1", "route_id": "r1", "shape_id": "s1"},
-                    {"trip_id": "t2", "route_id": "r2", "shape_id": "s2"},
-                ]
-            )
-        ),
-    )
-    for e in tg.graph.edges:
-        if tg.graph.edges[e]["junction"]:
-            continue
-        is_top = "r2" in tg.graph.edges[e]["routes"]
-        tg.graph.edges[e]["sequence"] = ["r2"] if is_top else ["r1"]
-        tg.graph.edges[e]["width"] = cfg.standard_slot
-    separate_linked_parallel_blocks(tg.graph, cfg)
-    geom_bottom = tg.graph.edges[(0, (0, 1, 0)), (1, (0, 1, 0))]["geom"]
-    geom_top = tg.graph.edges[(10, (10, 11, 0)), (11, (10, 11, 0))]["geom"]
-    assert geom_bottom.coords[0][1] == pytest.approx(0.0)
-    assert geom_top.coords[0][1] == pytest.approx(50.0)
+
+    def _run(split_link: bool):
+        nodes = {
+            0: (0.0, 0.0),
+            1: (300.0, 0.0),
+            2: (600.0, 0.0),
+            10: (0.0, 50.0),
+            11: (300.0, 50.0),
+            12: (600.0, 50.0),
+        }
+        edges = [(0, 1, 0), (1, 2, 0), (10, 11, 0), (11, 12, 0)]
+        if split_link:
+            nodes[20] = (300.0, 25.0)
+            edges.extend([(1, 20, 0), (20, 11, 0)])
+        else:
+            edges.append((1, 11, 0))
+        g = _edge_graph(nodes, edges)
+        if split_link:
+            g.nodes[20]["level_split"] = True
+        tg = TransitGraph(
+            g,
+            {"s1": [(0, 1, 0), (1, 2, 0)], "s2": [(10, 11, 0), (11, 12, 0)]},
+            SimpleNamespace(
+                trips=pd.DataFrame(
+                    [
+                        {"trip_id": "t1", "route_id": "r1", "shape_id": "s1"},
+                        {"trip_id": "t2", "route_id": "r2", "shape_id": "s2"},
+                    ]
+                )
+            ),
+        )
+        for e in tg.graph.edges:
+            if tg.graph.edges[e]["junction"]:
+                continue
+            is_top = "r2" in tg.graph.edges[e]["routes"]
+            tg.graph.edges[e]["sequence"] = ["r2"] if is_top else ["r1"]
+            tg.graph.edges[e]["width"] = cfg.standard_slot
+        separate_linked_parallel_blocks(tg.graph, cfg)
+        y_bot = tg.graph.edges[(0, (0, 1, 0)), (1, (0, 1, 0))]["geom"].coords[0][1]
+        y_top = tg.graph.edges[(10, (10, 11, 0)), (11, (10, 11, 0))]["geom"].coords[0][1]
+        y_mid = (
+            tg.graph.edges[(1, (1, 20, 0)), (20, (1, 20, 0))]["geom"].coords[-1][1]
+            if split_link
+            else None
+        )
+        return y_bot, y_top, y_mid
+
+    bot_u, top_u, _ = _run(split_link=False)
+    bot_s, top_s, mid_s = _run(split_link=True)
+    # Blocks must actually separate identically whether or not the cross street is split.
+    assert bot_u < -1.0
+    assert top_u > 51.0
+    assert bot_s == pytest.approx(bot_u)
+    assert top_s == pytest.approx(top_u)
+    assert mid_s == pytest.approx(0.5 * (bot_s + top_s))
 
 
 def test_couplet_stations_still_merge_across_split_corridor():
