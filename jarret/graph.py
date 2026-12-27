@@ -8,10 +8,22 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 
-from .gtfs import get_trip_start_times, resolve_route_ids
+from .gtfs import OFF_DAY_TRIP_COL, get_trip_start_times, resolve_route_ids
 from .util import edgeKey, firstNode, fullEdge, getDirection
 
 logger = logging.getLogger(__name__)
+
+
+def _off_day_trip_ids(trips_df: pd.DataFrame) -> frozenset[str]:
+    """Return trip_ids loaded from a day other than ``service_date``.
+
+    Read directly from the DataFrame rather than ``itertuples()`` because Python
+    namedtuples rename field names starting with an underscore.
+    """
+    if OFF_DAY_TRIP_COL not in trips_df.columns:
+        return frozenset()
+    mask = trips_df[OFF_DAY_TRIP_COL].fillna(False).astype(bool)
+    return frozenset(trips_df.loc[mask, "trip_id"].astype(str))
 
 
 def interline_key(nodeA, rA, nodeB, rB):
@@ -278,8 +290,11 @@ class TransitGraph():
         # Collect cross-route block transitions and their handoff locations.
         if start_times is None:
             start_times = get_trip_start_times(self.schedule)
+        off_day_ids = _off_day_trip_ids(self.schedule.trips)
         blocks = {}
         for trip in self.schedule.trips.itertuples(index=False):
+            if str(trip.trip_id) in off_day_ids:
+                continue
             if pd.isna(trip.block_id) or str(trip.block_id).strip() == '':
                 continue
             blocks.setdefault(str(trip.block_id), []).append(trip)
@@ -597,8 +612,11 @@ class TransitGraph():
             return
         if start_times is None:
             start_times = get_trip_start_times(self.schedule)
+        off_day_ids = _off_day_trip_ids(self.schedule.trips)
         blocks = {}
         for trip in self.schedule.trips.itertuples(index=False):
+            if str(trip.trip_id) in off_day_ids:
+                continue
             if pd.isna(trip.block_id) or str(trip.block_id).strip() == '':
                 continue
             bid = str(trip.block_id)

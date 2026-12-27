@@ -7,7 +7,7 @@ import math
 import statistics
 import warnings
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -876,6 +876,7 @@ def _run_classification_pass(
     classification_cfg: ClassificationConfig,
     manual_route_levels: Mapping[str, str] | None = None,
     route_max_headways: Mapping[str, Mapping[str, float]] | None = None,
+    default_route_levels: Mapping[str, str] | None = None,
 ) -> tuple[
     dict[str, str],
     dict[tuple[CanonicalEdge, str], str],
@@ -887,17 +888,20 @@ def _run_classification_pass(
     route_level_lengths_m: dict[str, dict[str, float]] = {}
     manual_routes: set[str] = set()
     manual_map = manual_route_levels if manual_route_levels is not None else {}
+    default_map = default_route_levels if default_route_levels is not None else {}
     headway_map = route_max_headways if route_max_headways is not None else {}
 
     for route_id in sorted(route_edges):
         edges = route_edges[route_id]
         if not edges:
             continue
-        if route_id in manual_map:
-            forced = manual_map[route_id]
+        if route_id in manual_map or route_id in default_map:
+            is_manual = route_id in manual_map
+            forced = manual_map[route_id] if is_manual else default_map[route_id]
             if forced not in level_rank:
+                kind = "manual" if is_manual else "default"
                 raise ValueError(
-                    f"Unknown manual Service Level {forced!r} for route {route_id!r}"
+                    f"Unknown {kind} Service Level {forced!r} for route {route_id!r}"
                 )
             for ce in edges:
                 corridor_levels[(ce, route_id)] = forced
@@ -905,7 +909,8 @@ def _run_classification_pass(
             route_level_lengths_m[route_id] = {
                 forced: sum(edge_lengths[ce] for ce in edges)
             }
-            manual_routes.add(route_id)
+            if is_manual:
+                manual_routes.add(route_id)
             continue
 
         route_levels_cfg = levels
@@ -1002,6 +1007,8 @@ def classify_service_levels(
     *,
     manual_route_levels: Mapping[str, str] | None = None,
     route_max_headways: Mapping[str, Mapping[str, float]] | None = None,
+    default_route_levels: Mapping[str, str] | None = None,
+    discovery_exclude_routes: Collection[str] | None = None,
 ) -> ServiceLevelResult:
     """Classify every route and finest Corridor according to *schedule* and *service_levels*."""
     levels_tuple = tuple(service_levels)
@@ -1067,6 +1074,7 @@ def classify_service_levels(
             classification_cfg,
             manual_route_levels=manual_route_levels,
             route_max_headways=route_max_headways,
+            default_route_levels=default_route_levels,
         )
         return ServiceLevelResult(
             resolved_levels=levels_tuple,
@@ -1084,6 +1092,11 @@ def classify_service_levels(
     all_day_rank = level_rank["all-day"]
     candidates = _discovery_candidates(
         levels_tuple, auto_idx, classification_cfg.discovery_headways
+    )
+    excluded_for_discovery = (
+        frozenset(discovery_exclude_routes)
+        if discovery_exclude_routes is not None
+        else frozenset()
     )
 
     chosen_h = candidates[-1]
@@ -1114,8 +1127,16 @@ def classify_service_levels(
             classification_cfg,
         )
         r_levels = output[0]
-        n_meeting = sum(1 for name in r_levels.values() if level_rank[name] <= auto_rank)
-        n_all_day = sum(1 for name in r_levels.values() if level_rank[name] <= all_day_rank)
+        n_meeting = sum(
+            1
+            for rid, name in r_levels.items()
+            if rid not in excluded_for_discovery and level_rank[name] <= auto_rank
+        )
+        n_all_day = sum(
+            1
+            for rid, name in r_levels.items()
+            if rid not in excluded_for_discovery and level_rank[name] <= all_day_rank
+        )
         chosen_h = cand
         chosen_levels = trial_levels
         chosen_output = output
@@ -1136,7 +1157,7 @@ def classify_service_levels(
         )
 
     assert chosen_output is not None
-    if manual_route_levels or route_max_headways:
+    if manual_route_levels or route_max_headways or default_route_levels:
         chosen_output = _run_classification_pass(
             route_edges,
             level_times,
@@ -1150,6 +1171,7 @@ def classify_service_levels(
             classification_cfg,
             manual_route_levels=manual_route_levels,
             route_max_headways=route_max_headways,
+            default_route_levels=default_route_levels,
         )
     route_levels, corridor_levels, route_level_lengths_m, manual_routes = chosen_output
     return ServiceLevelResult(
@@ -1177,14 +1199,17 @@ def _route_display_name(
 
 
 def _route_sort_key(label: str) -> tuple[int, int, str]:
-    if label.isdigit():
-        return (0, int(label), label)
+    number = label.split(" (", 1)[0]
+    if number.isdigit():
+        return (0, int(number), label)
     return (1, 0, label)
 
 
 def format_service_level_report(
     result: ServiceLevelResult,
     route_metadata: Mapping[str, Mapping[str, object]] | None = None,
+    *,
+    hidden_routes=None,
 ) -> str:
     """Format a human-readable Service Level summary report."""
     meta = route_metadata if route_metadata is not None else {}
@@ -1238,5 +1263,31 @@ def format_service_level_report(
         lines.append("")
         lines.append("Routes changing Service Level along their length:")
         lines.extend(text for _, text in multi_level_rows)
+
+    if hidden_routes is not None:
+        if hidden_routes.has_hidden:
+            lines.append("")
+            lines.append("Hidden routes:")
+            if hidden_routes.other_weekday:
+                joined = ", ".join(hidden_routes.other_weekday)
+                lines.append(
+                    f"  daytime on another weekday only ({len(hidden_routes.other_weekday)}): {joined}"
+                )
+            if hidden_routes.late_night_only:
+                joined = ", ".join(hidden_routes.late_night_only)
+                lines.append(
+                    f"  late-night-only ({len(hidden_routes.late_night_only)}): {joined}"
+                )
+            if hidden_routes.weekend_only:
+                joined = ", ".join(hidden_routes.weekend_only)
+                lines.append(
+                    f"  weekend-only ({len(hidden_routes.weekend_only)}): {joined}"
+                )
+        if hidden_routes.restored_days:
+            lines.append("")
+            lines.append("Restored from another day:")
+            for label in sorted(hidden_routes.restored_days, key=_route_sort_key):
+                day = hidden_routes.restored_days[label]
+                lines.append(f"  {label} ({day.strftime('%a')} {day.isoformat()})")
 
     return "\n".join(lines)
