@@ -50,6 +50,9 @@ _HALF_WIDTH_FACTOR = 0.5
 # Fraction of pairwise required centerline spacing below which a straight dangling-tip snap
 # searches the station pill boundary for a better-separated landing point.
 STATION_SNAP_CLEARANCE_FRAC = 0.85
+# Dot product of two outward stroke tangents below which they face each other nearly head-on
+# (within ~32 deg), so the curve joining them is a lane shift rather than a turn.
+OPPOSED_APPROACH_MAX_DOT = -0.85
 # Endpoint coincidence tolerance for matching touching strokes/junctions (~1 m at z14).
 STATION_ENDPOINT_TOL_SLOTS = 0.08
 # Minimum extension inside a station pill boundary when snapping dangling tips (~2 m at z14).
@@ -1572,6 +1575,45 @@ def _adjacent_terminating_bus_lines(
     return hits
 
 
+def _straight_boundary_hit(p_out, d_in, poly, ray_len: float, max_reach: float):
+    """Return where a straight ray from *p_out* along *d_in* first meets *poly*'s boundary."""
+    inter = LineString([p_out, p_out + ray_len * d_in]).intersection(poly.boundary)
+    if inter.geom_type == "Point" and not inter.is_empty:
+        hit_pts = [np.array([inter.x, inter.y], dtype=float)]
+    elif inter.geom_type == "MultiPoint":
+        hit_pts = [np.array([p.x, p.y], dtype=float) for p in inter.geoms]
+    else:
+        return None
+    p_hit = min(hit_pts, key=lambda q: float(np.linalg.norm(q - p_out)))
+    return p_hit if float(np.linalg.norm(p_hit - p_out)) <= max_reach else None
+
+
+def _stroke_pts_by_route(line_items) -> dict[str, list[list[np.ndarray]]]:
+    """Group the points of every Route Stroke by route."""
+    strokes_by_route: dict[str, list[list[np.ndarray]]] = {}
+    for item in line_items:
+        if isinstance(item, RouteStroke):
+            pts = _line_pts(item)
+            if len(pts) >= 2:
+                strokes_by_route.setdefault(item.route, []).append(pts)
+    return strokes_by_route
+
+
+def _attached_stroke_dir(route_strokes, p_end, endpoint_tol: float):
+    """Return the outward direction of the stroke tip nearest *p_end*, if one touches it."""
+    d_in = None
+    best_d = endpoint_tol
+    for s_pts in route_strokes:
+        for end_i, sp in ((0, s_pts[0]), (-1, s_pts[-1])):
+            d_end = float(np.linalg.norm(sp - p_end))
+            if d_end <= best_d:
+                cand_dir = _outward_tip_dir(s_pts, end_i)
+                if cand_dir is not None:
+                    best_d = d_end
+                    d_in = cand_dir
+    return d_in
+
+
 def _straighten_station_junction_approaches(
     line_items,
     stations: list[StationMarker],
@@ -1596,42 +1638,15 @@ def _straighten_station_junction_approaches(
     ray_margin = 30.0 if slot_width is None else STATION_APPROACH_RAY_MARGIN_SLOTS * slot_width
     hit_margin = 10.0 if slot_width is None else STATION_TIP_MATCH_TOL_SLOTS * slot_width
 
-    strokes_by_route: dict[str, list[list[np.ndarray]]] = {}
-    for item in line_items:
-        if isinstance(item, RouteStroke):
-            pts = _line_pts(item)
-            if len(pts) >= 2:
-                strokes_by_route.setdefault(item.route, []).append(pts)
+    strokes_by_route = _stroke_pts_by_route(line_items)
 
     def _attached_dir(route: str, p_end: np.ndarray):
-        d_in = None
-        best_d = endpoint_tol
-        for s_pts in strokes_by_route.get(route, ()):
-            for end_i, sp in ((0, s_pts[0]), (-1, s_pts[-1])):
-                d_end = float(np.linalg.norm(sp - p_end))
-                if d_end <= best_d:
-                    cand_dir = _outward_tip_dir(s_pts, end_i)
-                    if cand_dir is not None:
-                        best_d = d_end
-                        d_in = cand_dir
-        return d_in
+        return _attached_stroke_dir(strokes_by_route.get(route, ()), p_end, endpoint_tol)
 
     def _ray_hit_boundary(p_out: np.ndarray, d_in: np.ndarray, poly, d_poly: float):
-        ray = LineString([p_out, p_out + (d_poly + ray_margin) * d_in])
-        if not ray.intersects(poly.boundary):
-            return None
-        inter = ray.intersection(poly.boundary)
-        hit_pts = []
-        if inter.geom_type == "Point":
-            hit_pts = [np.array([inter.x, inter.y], dtype=float)]
-        elif inter.geom_type == "MultiPoint":
-            hit_pts = [np.array([p.x, p.y], dtype=float) for p in inter.geoms]
-        if not hit_pts:
-            return None
-        p_hit = min(hit_pts, key=lambda q: float(np.linalg.norm(q - p_out)))
-        if float(np.linalg.norm(p_hit - p_out)) > max_gap + hit_margin:
-            return None
-        return p_hit
+        return _straight_boundary_hit(
+            p_out, d_in, poly, d_poly + ray_margin, max_gap + hit_margin
+        )
 
     def _approach_is_clear(item, p_out: np.ndarray, p_hit: np.ndarray, poly):
         approach_ls = LineString(
@@ -1692,7 +1707,7 @@ def _straighten_station_junction_approaches(
                 if dir0 is None or dir1 is None:
                     continue
                 # Only straighten colinear opposite-facing lane-shift S-curves, not turns.
-                if float(np.dot(dir0, dir1)) > -0.85:
+                if float(np.dot(dir0, dir1)) > OPPOSED_APPROACH_MAX_DOT:
                     continue
                 hit0 = _ray_hit_boundary(p0, dir0, poly, d0)
                 hit1 = _ray_hit_boundary(p1, dir1, poly, d1)
@@ -1709,6 +1724,129 @@ def _straighten_station_junction_approaches(
 
 # Backwards-compatible alias for tests/callers importing the earlier name.
 _straighten_station_interline_approaches = _straighten_station_junction_approaches
+
+
+def _nearest_dangling_tip(by_route, route, poly, max_gap: float, endpoint_tol: float):
+    """Return ``(dist, pos, idx, pts, end_i, tip)`` for *route*'s loose end nearest *poly*."""
+    best = None
+    for pos_i, (idx, pts, _) in enumerate(by_route.get(route, ())):
+        for end_i, p_tip in ((0, pts[0]), (-1, pts[-1])):
+            if poly.contains(Point(p_tip)):
+                continue
+            # A branch tip joining its route midway may still extend into the pill, so
+            # only endpoint joins count as attached here.
+            is_dangling, other_hits = _dangling_tip_other_hits(
+                by_route, route, idx, p_tip, endpoint_tol=endpoint_tol
+            )
+            # Never pull an interline handoff endpoint into a station pill.
+            if not is_dangling or other_hits:
+                continue
+            d_poly = float(poly.distance(Point(p_tip)))
+            if 0.0 < d_poly <= max_gap and (best is None or d_poly < best[0]):
+                best = (d_poly, pos_i, idx, pts, end_i, p_tip)
+    return best
+
+
+def _pill_chord_midpoint(p, direction, poly):
+    """Return the middle of the chord that the line through *p* along *direction* cuts in *poly*."""
+    reach = poly.length + float(poly.distance(Point(p)))
+    chord = LineString([p - reach * direction, p + reach * direction]).intersection(poly)
+    if chord.geom_type != "LineString" or chord.is_empty:
+        return None
+    mid = chord.interpolate(_HALF_WIDTH_FACTOR, normalized=True)
+    return np.array([mid.x, mid.y], dtype=float)
+
+
+def _hide_blocking_lane_shifts(
+    line_items,
+    stations,
+    gtfs_connecting_by_station,
+    config: LayoutConfig,
+    max_gap: float,
+):
+    """Move a through route's lane shift inside the pill where it blocks routes ending there.
+
+    A route running through a station may change lanes in the gap before the pill. If other
+    routes end across that gap, the shift cuts off their straight approaches and squeezes them
+    all into what is left of the pill. Running the through route straight in and shifting it
+    along the middle of the opaque pill lets every route keep its own lane.
+    """
+    slot_w = config.standard_slot
+    endpoint_tol = STATION_ENDPOINT_TOL_SLOTS * slot_w
+    max_reach = max_gap + STATION_TIP_MATCH_TOL_SLOTS * slot_w
+    by_route = {}
+    for idx, item in enumerate(line_items):
+        pts = _line_pts(item)
+        if len(pts) >= 2:
+            by_route.setdefault(item.route, []).append((idx, pts, item.geometry))
+    strokes_by_route = _stroke_pts_by_route(line_items)
+
+    for st in stations:
+        poly = st.polygon
+        # Straight approaches wanted by the routes that stop short of this station.
+        approaches = []
+        for r in sorted(gtfs_connecting_by_station.get(st.name, set()) | set(st.station_routes)):
+            if any(ls.intersects(poly) for _, _, ls in by_route.get(r, ())):
+                continue
+            tip = _nearest_dangling_tip(by_route, r, poly, max_gap, endpoint_tol)
+            if tip is None:
+                continue
+            _, _, idx, pts, end_i, p_tip = tip
+            d_out = _outward_tip_dir(pts, end_i)
+            if d_out is None:
+                continue
+            p_hit = _straight_boundary_hit(p_tip, d_out, poly, max_reach, max_reach)
+            if p_hit is not None:
+                approaches.append((LineString([p_tip, p_hit]), line_items[idx].stroke_width))
+        if not approaches:
+            continue
+
+        def _blocks(geom, width):
+            visible = geom.difference(poly)
+            return any(
+                visible.distance(approach)
+                < STATION_SNAP_CLEARANCE_FRAC
+                * (_HALF_WIDTH_FACTOR * (width + other_width) + config.spacing)
+                * config.pixel_size
+                for approach, other_width in approaches
+            )
+
+        for item in line_items:
+            if not isinstance(item, JunctionCurve) or item.interline is not None:
+                continue
+            if not item.geometry.intersects(poly):
+                continue
+            pts = _line_pts(item)
+            if len(pts) < 2 or poly.contains(Point(pts[0])) == poly.contains(Point(pts[-1])):
+                continue
+            if not _blocks(item.geometry, item.stroke_width):
+                continue
+            starts_inside = poly.contains(Point(pts[0]))
+            p_in, p_out = (pts[0], pts[-1]) if starts_inside else (pts[-1], pts[0])
+            route_strokes = strokes_by_route.get(item.route, ())
+            d_near = _attached_stroke_dir(route_strokes, p_out, endpoint_tol)
+            d_far = _attached_stroke_dir(route_strokes, p_in, endpoint_tol)
+            # Only a lane shift can hide inside the pill, not a turn.
+            if (
+                d_near is None
+                or d_far is None
+                or float(np.dot(d_near, d_far)) > OPPOSED_APPROACH_MAX_DOT
+                or _straight_boundary_hit(p_out, d_near, poly, max_reach, max_reach) is None
+            ):
+                continue
+            mid_near = _pill_chord_midpoint(p_out, d_near, poly)
+            mid_far = _pill_chord_midpoint(p_in, d_far, poly)
+            if mid_near is None or mid_far is None:
+                continue
+            new_pts = [p_out, mid_near, mid_far]
+            # The far stroke usually reaches past the middle already; doubling back along it
+            # would only draw it twice.
+            if float(np.dot(mid_far - p_in, d_far)) > 0.0:
+                new_pts.append(p_in)
+            new_ls = LineString([(float(p[0]), float(p[1])) for p in new_pts])
+            if _blocks(new_ls, item.stroke_width):
+                continue
+            item.geometry = new_ls if not starts_inside else LineString(new_ls.coords[::-1])
 
 
 def _snap_station_dangling_tips(
@@ -1749,24 +1887,7 @@ def _snap_station_dangling_tips(
             if not segs or any(ls.intersects(poly) for _, _, ls in segs):
                 continue
 
-            best = None
-            for pos_i, (idx, pts, ls) in enumerate(segs):
-                for end_i, p_tip in ((0, pts[0]), (-1, pts[-1])):
-                    if poly.contains(Point(p_tip)):
-                        continue
-                    # A branch tip joining its route midway may still extend into the pill, so
-                    # only endpoint joins count as attached here.
-                    is_dangling, other_hits = _dangling_tip_other_hits(
-                        by_route, r, idx, p_tip, endpoint_tol=endpoint_tol
-                    )
-                    # Never pull an interline handoff endpoint into a station pill.
-                    if not is_dangling or other_hits:
-                        continue
-                    d_poly = float(poly.distance(Point(p_tip)))
-                    if 0.0 < d_poly <= max_snap_gap:
-                        if best is None or d_poly < best[0]:
-                            best = (d_poly, pos_i, idx, pts, end_i, p_tip)
-
+            best = _nearest_dangling_tip(by_route, r, poly, max_snap_gap, endpoint_tol)
             if best is None:
                 continue
 
@@ -1821,23 +1942,11 @@ def _snap_station_dangling_tips(
                 ray_len = float(poly.distance(Point(p_tip))) + max(
                     2.0 * cap_radius, ray_margin_floor
                 )
-                ray = LineString([p_tip, p_tip + ray_len * d_out])
-                if ray.intersects(poly.boundary):
-                    inter = ray.intersection(poly.boundary)
-                    hit_pts = []
-                    if inter.geom_type == "Point":
-                        hit_pts = [np.array([inter.x, inter.y], dtype=float)]
-                    elif inter.geom_type == "MultiPoint":
-                        hit_pts = [
-                            np.array([p.x, p.y], dtype=float) for p in inter.geoms
-                        ]
-                    if hit_pts:
-                        p_hit = min(
-                            hit_pts,
-                            key=lambda q: float(np.linalg.norm(q - p_tip)),
-                        )
-                        if float(np.linalg.norm(p_hit - p_tip)) <= max_snap_gap + hit_margin:
-                            ext_pts, chord = _build_snap_ext(p_hit, straight_dir=d_out)
+                p_hit = _straight_boundary_hit(
+                    p_tip, d_out, poly, ray_len, max_snap_gap + hit_margin
+                )
+                if p_hit is not None:
+                    ext_pts, chord = _build_snap_ext(p_hit, straight_dir=d_out)
 
             if ext_pts is None:
                 edge_geom = nearest_points(poly.boundary, Point(p_tip))[0]
@@ -1863,8 +1972,10 @@ def _snap_station_dangling_tips(
             if ext_vis.is_empty:
                 ext_vis = ext_ls
             n_cross = sum(1 for og, _ in other_geoms if ext_vis.crosses(og))
+            # Score each shortfall as a share of the clearance that pair needs, so covering a
+            # narrow route is as bad as covering a wide one.
             init_deficits = [
-                max(0.0, req - ext_vis.distance(og)) for og, req in other_geoms
+                max(0.0, 1.0 - ext_vis.distance(og) / req) for og, req in other_geoms
             ]
             needs_search = n_cross > 0 or any(
                 ext_vis.distance(og) < STATION_SNAP_CLEARANCE_FRAC * req
@@ -1903,7 +2014,7 @@ def _snap_station_dangling_tips(
                             cand_vis = cand_ls
                         cand_cross = sum(1 for og, _ in other_geoms if cand_vis.crosses(og))
                         cand_deficits = [
-                            max(0.0, req - cand_vis.distance(og))
+                            max(0.0, 1.0 - cand_vis.distance(og) / req)
                             for og, req in other_geoms
                         ]
                         cand_score = (
@@ -3337,6 +3448,13 @@ def build_scene(
         )
         _straighten_station_junction_approaches(
             line_items, station_markers, max_gap=overshoot_dist, slot_width=total_thickness
+        )
+        _hide_blocking_lane_shifts(
+            line_items,
+            station_markers,
+            gtfs_connecting_by_station,
+            config,
+            max_gap=overshoot_dist,
         )
         _snap_station_dangling_tips(
             line_items,

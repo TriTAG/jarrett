@@ -15,6 +15,7 @@ from pathlib import Path
 import network_topology as nt
 from shapely.geometry import LineString, Point
 
+from .audit import audit_geojson_data
 from .classify import (
     carry_service_levels_to_band,
     classify_service_levels,
@@ -349,6 +350,14 @@ def parse_args(argv=None):
         help="Remove cached fine_*.pickle and band_*.pickle files from the topology cache directory.",
     )
     parser.add_argument(
+        "--audit-stations",
+        action="store_true",
+        help=(
+            "Lay out every Zoom Band, list routes that overlap where they enter a station, "
+            "and exit with status 1 if there are any. Needs no --output."
+        ),
+    )
+    parser.add_argument(
         "--debug-dir",
         default=None,
         help="Optional directory for writing intermediate debug GeoJSON/pickle files.",
@@ -408,6 +417,7 @@ def resolve_runtime_config(
     clean_only = (
         args.clean_cache
         and args.output is None
+        and not args.audit_stations
         and not args.full_run
         and not args.recompute_bands
     )
@@ -422,7 +432,7 @@ def resolve_runtime_config(
 def _select_layout_bands(
     cfg: JarrettConfig,
     *,
-    want_pmtiles: bool,
+    all_bands: bool,
     geojson_band_name: str,
     cascade_direction: str = "fine_to_coarse",
 ):
@@ -441,7 +451,7 @@ def _select_layout_bands(
         key=lambda rb: (rb.band.reference_zoom, rb.band.min_zoom, rb.band.max_zoom),
         reverse=reverse,
     )
-    if want_pmtiles:
+    if all_bands:
         return ordered
     for idx, rb in enumerate(ordered):
         if rb.band.name == geojson_band_name:
@@ -465,14 +475,17 @@ def main(
         print(f"Configuration error: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
 
+    # Without an explicit --output, a station audit only reports and leaves the configured files.
+    audit_only = args.audit_stations and args.output is None
     has_output = cfg.output.pmtiles is not None or cfg.output.geojson is not None
     clean_only = (
         args.clean_cache
         and args.output is None
+        and not args.audit_stations
         and not args.full_run
         and not args.recompute_bands
     )
-    if not clean_only and not has_output:
+    if not clean_only and not has_output and not audit_only:
         print(
             "Configuration error: No output configured; pass --output <path>.pmtiles "
             "or <path>.geojson, or set [output].pmtiles / [output].geojson.",
@@ -486,8 +499,9 @@ def main(
         if clean_only:
             return
 
-    want_pmtiles = cfg.output.pmtiles is not None
-    want_geojson = cfg.output.geojson is not None
+    want_pmtiles = cfg.output.pmtiles is not None and not audit_only
+    want_geojson = cfg.output.geojson is not None and not audit_only
+    all_bands = want_pmtiles or args.audit_stations
     if want_pmtiles and not want_geojson and args.band is not None:
         print(
             "Warning: --band only selects the single-band GeoJSON target; "
@@ -502,12 +516,12 @@ def main(
     geojson_band_name = args.band if args.band is not None else cfg.bands[-1].name
     resolved_bands = (
         [cfg.resolve_band(b) for b in cfg.bands]
-        if want_pmtiles
+        if all_bands
         else [cfg.resolve_band(geojson_band_name)]
     )
     layout_bands = _select_layout_bands(
         cfg,
-        want_pmtiles=want_pmtiles,
+        all_bands=all_bands,
         geojson_band_name=geojson_band_name,
         cascade_direction=cascade_direction,
     )
@@ -918,6 +932,30 @@ def main(
         finally:
             if tmp_path is not None and tmp_path.exists():
                 tmp_path.unlink()
+
+    if args.audit_stations and not _report_station_approaches(scenes_by_band):
+        raise SystemExit(1)
+
+
+def _report_station_approaches(scenes_by_band) -> bool:
+    """Print crammed station approaches for every band; return True when there are none."""
+    clean = True
+    for band_name, scene in scenes_by_band.items():
+        report = audit_geojson_data(scene.to_geojson())
+        found = sorted(
+            reason
+            for anomaly in report["anomalies"]
+            for reason in anomaly["reasons"]
+            if reason.startswith("crammed_station_approach")
+        )
+        clean = clean and not found
+        print(
+            f"Station audit, {band_name}: {len(scene.stations)} stations, "
+            f"{len(found)} crammed approaches"
+        )
+        for reason in found:
+            print(f"  {reason}")
+    return clean
 
 
 def _routes_in_paths(schedule, paths, allowed_routes) -> set[str]:

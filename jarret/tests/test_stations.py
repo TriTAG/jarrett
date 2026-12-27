@@ -2836,3 +2836,99 @@ def test_snap_station_dangling_tip_uses_pairwise_width_clearance():
     # Must steer south so its pill-boundary entry clears the wide route's real half-width.
     entry_y = min(c[1] for c in vis8.coords)
     assert abs(4807820.0 - entry_y) > 0.5 * (9.0 + 6.0) * px
+
+
+def _blocked_station_items(px, *, with_terminating_routes=True):
+    """Through route "14" shifts from the top lane to the bottom one in the gap beside a pill.
+
+    Mirrors Conestoga Station in the GRT street band, where 31, 29 and 7 end across that gap.
+    """
+    from ..scene import JunctionCurve, RouteStroke, StationMarker
+
+    x0, y0 = 545000.0, 4807800.0
+
+    def _ls(*pts):
+        return LineString([(x0 + x, y0 + y) for x, y in pts])
+
+    routes = ["14", "31", "29", "7"] if with_terminating_routes else ["14"]
+    station = StationMarker(
+        name="Conestoga Station",
+        polygon=_ls((0.0, -26.0), (0.0, 26.0)).buffer(10.0),
+        stop_ids=["s1"],
+        station_routes=["14"],
+        routes=["14"],
+    )
+    items = [
+        RouteStroke("14", _ls((-80.0, -26.0), (5.0, -26.0)), "#000000", 2.5),
+        RouteStroke("14", _ls((60.0, 20.0), (120.0, 20.0)), "#000000", 2.5),
+        JunctionCurve("14", _ls((60.0, 20.0), (40.0, 18.0), (20.0, -20.0), (5.0, -26.0)), "#000000", 2.5),
+    ]
+    if with_terminating_routes:
+        for route, y in (("31", 12.0), ("29", 4.0), ("7", -6.0)):
+            items.append(RouteStroke(route, _ls((60.0, y), (120.0, y)), "#000000", 3.5))
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=px)
+    return items, station, set(routes), cfg
+
+
+def test_lane_shift_moves_inside_pill_when_it_blocks_routes_ending_there():
+    from ..scene import _hide_blocking_lane_shifts, _snap_station_dangling_tips
+
+    items, station, wanted, cfg = _blocked_station_items(px=1.7)
+    connecting = {station.name: wanted}
+    _hide_blocking_lane_shifts(items, [station], connecting, cfg, max_gap=66.0)
+    _snap_station_dangling_tips(items, [station], connecting, cfg, max_snap_gap=66.0)
+
+    entries = {}
+    for item in items[2:]:
+        visible = item.geometry.difference(station.polygon)
+        assert visible.geom_type == "LineString"
+        ys = [c[1] - 4807800.0 for c in visible.coords]
+        # Every route runs straight in, keeping the lane it already had.
+        assert max(ys) - min(ys) < 0.01
+        entries[item.route] = ys[0]
+    assert entries == pytest.approx({"14": 20.0, "31": 12.0, "29": 4.0, "7": -6.0})
+    # The shift still joins both halves of the through route, well inside the pill.
+    shift = items[2].geometry
+    assert shift.distance(items[0].geometry) < 0.01
+    assert shift.distance(items[1].geometry) < 0.01
+
+
+def test_lane_shift_stays_visible_when_no_route_needs_the_space():
+    from ..scene import _hide_blocking_lane_shifts
+
+    items, station, wanted, cfg = _blocked_station_items(px=1.7, with_terminating_routes=False)
+    before = items[2].geometry
+    _hide_blocking_lane_shifts(items, [station], {station.name: wanted}, cfg, max_gap=66.0)
+    assert items[2].geometry.equals(before)
+
+
+def test_snap_shares_a_tight_gap_by_what_each_neighbour_needs():
+    """A route squeezed between a wide and a narrow neighbour must not land on the narrow one."""
+    from ..scene import RouteStroke, StationMarker, _snap_station_dangling_tips
+
+    x0, y0 = 545000.0, 4807800.0
+    station = StationMarker(
+        name="Tight",
+        polygon=LineString([(x0, y0 - 20.0), (x0, y0 + 20.0)]).buffer(10.0),
+        stop_ids=["s1"],
+        station_routes=["A"],
+        routes=["wide", "narrow"],
+    )
+
+    def _converging(route, side, width):
+        """Return a stroke that closes in on the pill's middle from *side* (1 or -1)."""
+        ends = [(x0, y0 + side), (x0 + 80.0, y0 + 60.0 * side)]
+        return RouteStroke(route, LineString(ends), "#000000", width)
+
+    wide, narrow = _converging("wide", 1, 30.0), _converging("narrow", -1, 1.0)
+    loose = RouteStroke("A", LineString([(x0 + 45.0, y0), (x0 + 75.0, y0)]), "#000000", 3.0)
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=1.0)
+    _snap_station_dangling_tips([wide, narrow, loose], [station], {}, cfg, max_snap_gap=60.0)
+
+    visible = loose.geometry.difference(station.polygon)
+    share = {
+        other.route: visible.distance(other.geometry.difference(station.polygon))
+        / (0.5 * (3.0 + other.stroke_width) + 1.0)
+        for other in (wide, narrow)
+    }
+    assert min(share.values()) >= 0.6, share
