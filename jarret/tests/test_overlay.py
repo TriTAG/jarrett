@@ -147,8 +147,10 @@ def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
         assert layout["symbol-sort-key"] == ["get", "sort_key"]
         assert layout["icon-image"] == "jarrett-shield-pill"
         assert layout["icon-text-fit"] == "both"
-        assert layout["icon-rotation-alignment"] == "viewport"
-        assert layout["text-rotation-alignment"] == "viewport"
+        assert layout["icon-rotation-alignment"] == "map"
+        assert layout["icon-keep-upright"] is True
+        assert layout["text-rotation-alignment"] == "map"
+        assert layout["text-keep-upright"] is True
         assert layout["icon-allow-overlap"] is False
         assert layout["text-allow-overlap"] is False
         assert layout["text-field"] == ["get", "label"]
@@ -574,3 +576,25 @@ def test_overlay_single_zoom_band_omits_degenerate_text_size_interpolate():
     shifted_band = BandConfig(name="shifted", min_zoom=13, max_zoom=13, reference_zoom=14.0)
     shifted = build_label_anchor_offset_expression(shifted_band, 11.0, is_top=False)
     assert _anchor_offsets(shifted, "circle", 23.0)["bottom"] == pytest.approx((0.0, -1.0), abs=1e-3)
+
+
+@pytest.mark.parametrize(("rotate", "alignment"), [(True, "map"), (False, "viewport")])
+def test_route_shield_rotate_setting(rotate, alignment):
+    cfg = parse_config(
+        {
+            "bands": [{"name": "urban", "min_zoom": 13, "max_zoom": 17, "reference_zoom": 14}],
+            "style": {"route_shield": {"rotate": rotate}},
+        }
+    )
+    spec = build_overlay_spec(cfg, [cfg.resolve_band("urban")], [], (-80.5, 43.4, -80.4, 43.5))
+    shields = [
+        layer
+        for layer in spec["layers"]["over_labels"]
+        if layer["metadata"]["jarrett:kind"] == "shields"
+    ]
+    assert shields
+    for layer in shields:
+        layout = layer["layout"]
+        assert layout["icon-rotation-alignment"] == alignment
+        assert layout["text-rotation-alignment"] == alignment
+        assert layout["icon-keep-upright"] is rotate
