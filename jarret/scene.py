@@ -83,8 +83,9 @@ DEFAULT_STATION_SNAP_DIST_M = 500.0
 # Fixed physical walking-transfer radius for GTFS connecting-stop lookup (never scaled with zoom).
 GTFS_CONNECTING_STOP_RADIUS_M = 250.0
 
-# Theme canvas colours used when fading Service Level strokes (kept in sync with overlay.py).
-LIGHT_THEME_BG_COLOR = "#ffffff"
+# Theme canvas colours used when fading Service Level strokes.
+# #f4f4f1 is the light canvas background from issue #100 / the prototype; DARK_THEME_BG_COLOR is shared with overlay.py.
+LIGHT_THEME_BG_COLOR = "#f4f4f1"
 DARK_THEME_BG_COLOR = "#0f172a"
 _HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
 _HEX_BASE = 16

@@ -2298,16 +2298,18 @@ def test_build_scene_carries_stopping_pattern_on_strokes_and_junctions():
 def test_fade_hex_color_blends_in_srgb():
     from ..scene import DARK_THEME_BG_COLOR, LIGHT_THEME_BG_COLOR, fade_hex_color
 
-    assert LIGHT_THEME_BG_COLOR == "#ffffff"
+    assert LIGHT_THEME_BG_COLOR == "#f4f4f1"
     assert DARK_THEME_BG_COLOR == "#0f172a"
     # fade == 0 leaves colour unchanged (lowercased with leading #).
     assert fade_hex_color("#00857C", LIGHT_THEME_BG_COLOR, 0.0) == "#00857c"
     # fade == 1 reaches exact background colour.
-    assert fade_hex_color("#6b7280", LIGHT_THEME_BG_COLOR, 1.0) == "#ffffff"
+    assert fade_hex_color("#6b7280", LIGHT_THEME_BG_COLOR, 1.0) == "#f4f4f1"
     assert fade_hex_color("#6b7280", DARK_THEME_BG_COLOR, 1.0) == "#0f172a"
-    # 0.4 fade of #6b7280 (107, 114, 128) toward #ffffff (255, 255, 255)
-    # -> round(0.6*107 + 0.4*255)=166 (a6), round(0.6*114 + 0.4*255)=170 (aa), round(0.6*128 + 0.4*255)=179 (b3)
-    assert fade_hex_color("#6b7280", LIGHT_THEME_BG_COLOR, 0.4) == "#a6aab3"
+    # 0.4 fade of #6b7280 (107, 114, 128) toward #f4f4f1 (244, 244, 241)
+    # -> round(0.6*107 + 0.4*244)=162 (a2), round(0.6*114 + 0.4*244)=166 (a6), round(0.6*128 + 0.4*241)=173 (ad)
+    assert fade_hex_color("#6b7280", LIGHT_THEME_BG_COLOR, 0.4) == "#a2a6ad"
+    # 0.4 fade of #00857c (0, 133, 124) toward #f4f4f1 (244, 244, 241) -> #62b1ab (GRT route 62).
+    assert fade_hex_color("#00857c", LIGHT_THEME_BG_COLOR, 0.4) == "#62b1ab"
     # 0.4 fade of #6b7280 (107, 114, 128) toward #0f172a (15, 23, 42)
     # -> round(0.6*107 + 0.4*15)=70 (46), round(0.6*114 + 0.4*23)=78 (4e), round(0.6*128 + 0.4*42)=94 (5e)
     assert fade_hex_color("#6b7280", DARK_THEME_BG_COLOR, 0.4) == "#464e5e"
