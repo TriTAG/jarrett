@@ -1,6 +1,7 @@
 import copy
 import logging
 import math
+import time
 from collections.abc import Collection
 from itertools import combinations, cycle
 
@@ -9,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from .gtfs import OFF_DAY_TRIP_COL, get_trip_start_times, resolve_route_ids
+from .log import format_duration
 from .util import edgeKey, firstNode, fullEdge, getDirection
 
 logger = logging.getLogger(__name__)
@@ -128,10 +130,20 @@ class TransitGraph():
             else frozenset(str(r) for r in allowed_routes)
         )
         self._edge_trip_counts: dict[tuple[tuple, str], int] = {}
-        print('build graph')
+        t0 = time.perf_counter()
         self._buildGraph(graph)
-        print('map trips to graph')
+        logger.debug(
+            "Built half-edge graph (%d edges) (%s)",
+            self.graph.number_of_edges(),
+            format_duration(time.perf_counter() - t0),
+        )
+        t1 = time.perf_counter()
         self._mapTripsToGraph(paths)
+        logger.debug(
+            "Mapped %d shapes to graph (%s)",
+            len(paths),
+            format_duration(time.perf_counter() - t1),
+        )
 
     def clone_graph(self):
         """Return an independent deep copy of the internal half-edge graph."""

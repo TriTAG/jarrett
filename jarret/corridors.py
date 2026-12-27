@@ -1,8 +1,9 @@
 """Corridor layout: route ordering (ILP), transverse offsets, and parallel corridor separation."""
 from __future__ import annotations
 
+import logging
 import math
-import sys
+import time
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import combinations, product
@@ -18,6 +19,7 @@ from shapely.geometry import LineString, Point
 
 from .config import ServiceLevelConfig, StationMarkerStyle, StyleConfig
 from .graph import junction_route_pairs
+from .log import format_duration
 from .route_groups import ResolvedRouteGroups
 from .topology import CanonicalEdge, _build_shape_to_routes, canonical_edge
 from .util import firstNode, fullEdge, getDirection, tangents_at_dists
@@ -25,6 +27,8 @@ from .util import tangent_at_dist as _tangent_at_dist
 
 if TYPE_CHECKING:
     from .multiscale import ProvenanceMap
+
+logger = logging.getLogger(__name__)
 
 
 # Web Mercator equatorial scale for MapLibre 512 px tiles: 40,075,016.686 m / 512 px.
@@ -871,9 +875,10 @@ class _MilpModel:
         )
         if res.status != 0:
             fallback = "the default route order" if res.x is None else "the best order found"
-            print(
-                f"Warning: route-order solver did not finish ({res.message}); using {fallback}.",
-                file=sys.stderr,
+            logger.warning(
+                "Route-order solver did not finish (%s); using %s.",
+                res.message,
+                fallback,
             )
         if res.x is None:
             return None, None
@@ -1007,6 +1012,7 @@ def sort_routes(
                 if len(j_pairs) >= 2:
                     comp_graph.add_edge(cid, other_cid)
 
+    t_solve = time.perf_counter()
     total_obj = 0.0
     for comp in sorted(nx.connected_components(comp_graph), key=len, reverse=True):
         model = _MilpModel()
@@ -1321,7 +1327,11 @@ def sort_routes(
                 current_edge["width"] = current_edge.get("width", 0.0) + sum(
                     config.corridor_route_total_thickness(orig_e, r) for r in seq
                 )
-    print("total crossings objective:", total_obj)
+    logger.debug(
+        "Route-order MILP solved: total crossings objective = %.4g (%s)",
+        total_obj,
+        format_duration(time.perf_counter() - t_solve),
+    )
     return total_obj
 
 

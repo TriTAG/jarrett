@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import pickle
 import sys
 import tempfile
+import time
 import warnings
 from dataclasses import replace
 from pathlib import Path
@@ -55,6 +57,14 @@ from .gtfs import (
     parse_service_date,
     require_weekday_service_date,
 )
+from .log import (
+    LOG_LEVEL_CHOICES,
+    band_log_context,
+    configure_logging,
+    format_duration,
+    log_stage,
+    resolve_log_level,
+)
 from .multiscale import (
     TopologyCache,
     build_coarse_band_topologies,
@@ -81,6 +91,8 @@ from .topology import pruneShapeEndDefects, removeReplayedSections
 from .transitmap import SimpleMap, prepare_band_station_catalog
 from .util import utm_projector_for_lon, utm_projector_for_schedule
 
+logger = logging.getLogger("jarret.jarrett")
+
 
 def getScheduleAndShapes(
     feeds,
@@ -98,7 +110,7 @@ def getScheduleAndShapes(
     filterResultOut: list[WeekFilterResult] | None = None,
 ):
     """Load GTFS feeds, project shapes to UTM, and extract terminals and roundabouts."""
-    print("Loading GTFS...")
+    logger.debug("Loading %d GTFS feed(s)...", len(feeds))
     if (
         classificationConfig is not None
         and classificationConfig.enabled
@@ -146,7 +158,7 @@ def getScheduleAndShapes(
     terminals = []
 
     raw_shapes = get_shape_points(schedule)
-    print("Calculating {} shapes...".format(len(raw_shapes)))
+    logger.debug("Projecting %d GTFS shapes to UTM...", len(raw_shapes))
     for shape_id, shape_pts in raw_shapes.items():
         if len(shape_pts) < 2:
             continue
@@ -161,7 +173,7 @@ def getScheduleAndShapes(
     roundabouts = []
     rb_filter = roundaboutFilter if roundaboutFilter is not None else RoundaboutFilter()
     if roadsPath and Path(roadsPath).exists():
-        print("Processing roundabouts...")
+        logger.debug("Extracting roundabouts from %s...", roadsPath)
         with open(roadsPath, encoding="utf-8") as fp:
             roads = json.load(fp)
         for road in roads["features"]:
@@ -200,7 +212,7 @@ def getTopologyAndRoutes(
     if debugFolder and utm is None:
         raise ValueError("utm projector is required when debugFolder is set")
 
-    print("Calculating topology...")
+    logger.info("Calculating topology...")
     ls = list(routeLines.values()) + supplementaryLines
     G = nt.getNetworkTopology(
         ls,
@@ -239,7 +251,7 @@ def getTopologyAndRoutes(
             json.dump(data, fp)
 
     selectedRoutes = routeLines
-    print("Calculating paths...")
+    logger.info("Calculating paths...")
     paths = nt.getMatchedRoutes(selectedRoutes, G, increment=increment, scope=scope)
 
     if debugFolder:
@@ -362,6 +374,25 @@ def parse_args(argv=None):
         default=None,
         help="Optional directory for writing intermediate debug GeoJSON/pickle files.",
     )
+    log_group = parser.add_mutually_exclusive_group()
+    log_group.add_argument(
+        "--log-level",
+        choices=LOG_LEVEL_CHOICES,
+        default=None,
+        help="Logging verbosity (overrides JARRETT_LOG_LEVEL; default: info).",
+    )
+    log_group.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Enable verbose debug logging (equivalent to --log-level debug).",
+    )
+    log_group.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress progress logs and summary reports (equivalent to --log-level warning).",
+    )
     return parser.parse_args(argv)
 
 
@@ -468,7 +499,20 @@ def main(
     w_geo: float = DEFAULT_GEO_TIEBREAK_WEIGHT,
 ):
     """Run the GTFS -> multi-scale Road Topology -> SimpleMap PMTiles and/or GeoJSON pipeline."""
+    t_run = time.perf_counter()
     args = parse_args(argv)
+    try:
+        log_level = resolve_log_level(
+            args.log_level,
+            verbose=args.verbose,
+            quiet=args.quiet,
+        )
+    except ValueError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+    configure_logging(log_level)
+    quiet_mode = log_level > logging.INFO
+
     try:
         cfg = resolve_runtime_config(args)
     except ConfigError as exc:
@@ -495,7 +539,11 @@ def main(
 
     if args.clean_cache:
         removed = TopologyCache(cfg.cache.topology_dir).clean()
-        print(f"Removed {removed} cached topology file(s) from {cfg.cache.topology_dir}.")
+        logger.info(
+            "Removed %d cached topology file(s) from %s.",
+            removed,
+            cfg.cache.topology_dir,
+        )
         if clean_only:
             return
 
@@ -503,10 +551,9 @@ def main(
     want_geojson = cfg.output.geojson is not None and not audit_only
     all_bands = want_pmtiles or args.audit_stations
     if want_pmtiles and not want_geojson and args.band is not None:
-        print(
-            "Warning: --band only selects the single-band GeoJSON target; "
-            "packaging all configured Zoom Bands into PMTiles.",
-            file=sys.stderr,
+        logger.warning(
+            "--band only selects the single-band GeoJSON target; "
+            "packaging all configured Zoom Bands into PMTiles."
         )
 
     if not cfg.bands:
@@ -526,6 +573,7 @@ def main(
         cascade_direction=cascade_direction,
     )
     output_band_names = {rb.band.name for rb in resolved_bands}
+    total_steps = _PIPELINE_STEPS_AUDIT_ONLY if audit_only else _PIPELINE_STEPS_WITH_OUTPUT
 
     effective_service_date = (
         cfg.inputs.service_date
@@ -537,20 +585,27 @@ def main(
     try:
         if cfg.classification.enabled and not using_default_date:
             require_weekday_service_date(effective_service_date)
-        schedule, linestrings, _, roundabouts = getScheduleAndShapes(
-            feeds=cfg.inputs.feeds,
-            roadsPath=cfg.inputs.roads,
-            roundaboutFilter=cfg.inputs.roundabouts,
-            cacheDir=cfg.cache.gtfs_dir,
-            refresh=args.refresh,
-            downloadTimeout=cfg.inputs.download_timeout,
-            serviceDate=effective_service_date,
-            fallbackToNearestWeekday=using_default_date,
-            classificationConfig=cfg.classification,
-            routeGroups=cfg.route_groups,
-            classificationOverrides=cfg.classification_overrides,
-            filterResultOut=filter_results,
-        )
+        with log_stage(
+            logger,
+            f"[1/{total_steps}] Loading GTFS feeds ({len(cfg.inputs.feeds)} source(s))...",
+        ) as gtfs_stage:
+            schedule, linestrings, _, roundabouts = getScheduleAndShapes(
+                feeds=cfg.inputs.feeds,
+                roadsPath=cfg.inputs.roads,
+                roundaboutFilter=cfg.inputs.roundabouts,
+                cacheDir=cfg.cache.gtfs_dir,
+                refresh=args.refresh,
+                downloadTimeout=cfg.inputs.download_timeout,
+                serviceDate=effective_service_date,
+                fallbackToNearestWeekday=using_default_date,
+                classificationConfig=cfg.classification,
+                routeGroups=cfg.route_groups,
+                classificationOverrides=cfg.classification_overrides,
+                filterResultOut=filter_results,
+            )
+            gtfs_stage.detail = (
+                f"Loaded {len(linestrings)} shapes, {len(roundabouts)} roundabouts"
+            )
     except ServiceDateError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
@@ -598,6 +653,7 @@ def main(
         if cascade_direction == "coarse_to_fine"
         else tuple(rb.band.name for rb in layout_bands)
     )
+    logger.info("[2/%d] Preparing fine topology...", total_steps)
     fine_bt, fine_hash, finest_band = build_fine_topology(
         cfg,
         union_routes=possible_union_routes,
@@ -612,56 +668,64 @@ def main(
     utm = utm_projector_for_lon((bounds[0] + bounds[2]) / 2.0, latitude)
     classify_cache: dict[str, object] = {}
     service_level_result = None
-    if cfg.classification.enabled:
-        manual_route_levels, route_max_headways = resolve_classification_overrides(
+    with log_stage(
+        logger,
+        f"[3/{total_steps}] Classifying service levels and stopping patterns...",
+    ) as classify_stage:
+        if cfg.classification.enabled:
+            manual_route_levels, route_max_headways = resolve_classification_overrides(
+                cfg.classification_overrides, partial_groups
+            )
+            if filter_res is not None and filter_res.propagated_manual_levels:
+                manual_route_levels = {
+                    **manual_route_levels,
+                    **filter_res.propagated_manual_levels,
+                }
+            service_level_result = classify_service_levels(
+                schedule,
+                fine_bt.graph,
+                fine_bt.paths,
+                utm,
+                cfg.classification,
+                cfg.service_levels,
+                manual_route_levels=manual_route_levels,
+                route_max_headways=route_max_headways,
+                default_route_levels=(
+                    filter_res.default_route_levels if filter_res is not None else None
+                ),
+                discovery_exclude_routes=(
+                    filter_res.discovery_exclude_routes if filter_res is not None else None
+                ),
+                shared_cache=classify_cache,
+            )
+            if not quiet_mode:
+                print(
+                    format_service_level_report(
+                        service_level_result,
+                        route_meta,
+                        hidden_routes=(
+                            filter_res.hidden_routes if filter_res is not None else None
+                        ),
+                    )
+                )
+        manual_stopping_patterns = resolve_stopping_pattern_overrides(
             cfg.classification_overrides, partial_groups
         )
-        if filter_res is not None and filter_res.propagated_manual_levels:
-            manual_route_levels = {
-                **manual_route_levels,
-                **filter_res.propagated_manual_levels,
-            }
-        service_level_result = classify_service_levels(
+        stopping_pattern_result = detect_stopping_patterns(
             schedule,
             fine_bt.graph,
             fine_bt.paths,
             utm,
-            cfg.classification,
-            cfg.service_levels,
-            manual_route_levels=manual_route_levels,
-            route_max_headways=route_max_headways,
-            default_route_levels=(
-                filter_res.default_route_levels if filter_res is not None else None
-            ),
-            discovery_exclude_routes=(
-                filter_res.discovery_exclude_routes if filter_res is not None else None
-            ),
+            cfg.stopping_patterns,
+            route_metadata=route_meta,
+            manual_stopping_patterns=manual_stopping_patterns,
             shared_cache=classify_cache,
         )
-        print(
-            format_service_level_report(
-                service_level_result,
-                route_meta,
-                hidden_routes=(
-                    filter_res.hidden_routes if filter_res is not None else None
-                ),
-            )
-        )
-    manual_stopping_patterns = resolve_stopping_pattern_overrides(
-        cfg.classification_overrides, partial_groups
-    )
-    stopping_pattern_result = detect_stopping_patterns(
-        schedule,
-        fine_bt.graph,
-        fine_bt.paths,
-        utm,
-        cfg.stopping_patterns,
-        route_metadata=route_meta,
-        manual_stopping_patterns=manual_stopping_patterns,
-        shared_cache=classify_cache,
-    )
-    if cfg.stopping_patterns.detect or stopping_pattern_result.manual_routes:
-        print(format_stopping_pattern_report(stopping_pattern_result, route_meta))
+        if not quiet_mode and (
+            cfg.stopping_patterns.detect or stopping_pattern_result.manual_routes
+        ):
+            print(format_stopping_pattern_report(stopping_pattern_result, route_meta))
+        classify_stage.detail = "Classification complete"
     route_groups = ResolvedRouteGroups.from_metadata(
         cfg.route_groups,
         route_meta,
@@ -675,6 +739,7 @@ def main(
     for nesting_warning in route_groups.check_nesting_warnings(cfg.bands):
         warnings.warn(nesting_warning, UserWarning, stacklevel=2)
 
+    logger.info("[4/%d] Preparing band topologies...", total_steps)
     band_bts = build_coarse_band_topologies(
         cfg,
         fine_topology=fine_bt,
@@ -782,7 +847,8 @@ def main(
     label_sides: dict[str, str] = {}
     all_allowed_routes: set[str] = set()
     prev_band_survivors: tuple[str, ...] | None = None
-    for resolved_band in layout_bands:
+    logger.info("[5/%d] Laying out %d Zoom Band(s)...", total_steps, len(layout_bands))
+    for band_idx, resolved_band in enumerate(layout_bands, start=1):
         band = resolved_band.band
         band_bt = band_bts.get(band.name, fine_bt)
         allowed_routes = route_groups.members(band.routes)
@@ -802,140 +868,181 @@ def main(
         )
         if band.name in output_band_names:
             all_allowed_routes.update(allowed_routes)
-        TG = TransitGraph(
-            band_bt.graph,
-            band_bt.paths,
-            schedule,
-            manual_interlines=cfg.graph.manual_interlines,
-            allowed_routes=allowed_routes,
-        )
-        order_priors = OrderingPriors(
-            fine_orders=prior_fine_orders,
-            fine_graph=fine_bt.graph,
-            provenance=band_bt.provenance,
-            fine_edge_routes=fine_edge_routes,
-            w_consistency=w_consistency,
-            w_geo=w_geo,
-        )
-        M = SimpleMap(
-            TG,
-            style=resolved_band.style,
-            stations=resolved_band.stations,
-            reference_zoom=band.reference_zoom,
-            route_groups=route_groups,
-            band_name=band.name,
-            labels=band.labels,
-            shields=band.shields,
-            order_priors=order_priors,
-            station_catalog=base_catalog,
-            provenance=band_bt.provenance,
-            fine_graph=fine_bt.graph,
-            coarse_graph=band_bt.graph,
-            fine_paths=fine_bt.paths,
-            prev_band_survivors=band_prev,
-            manual_station_override=manual_override,
-            route_weights=resolved_band.stations.route_weights,
-            map_routes=map_routes,
-            corridor_service_levels=band_corridor_levels,
-            route_service_levels=(
-                service_level_result.route_levels
-                if service_level_result is not None
-                else None
-            ),
-            service_level_rank=(
-                service_level_result.level_rank
-                if service_level_result is not None
-                else None
-            ),
-            route_stopping_patterns=stopping_pattern_result.route_patterns,
-            service_levels=(
-                service_level_result.resolved_levels
-                if service_level_result is not None
-                else None
-            ),
-            stop_dots=cfg.stop_dots_enabled(band),
-        )
-        M.record_fine_orders(prior_fine_orders)
-        if cascade_direction != "coarse_to_fine":
-            prev_band_survivors = M.surviving_station_names
-        if band.name in output_band_names:
-            scene = M.build_scene(preferred_label_sides=label_sides)
-            label_sides.update((label.raw_name, label.side) for label in scene.labels)
-            scenes_by_band[band.name] = scene
-
-    if want_pmtiles:
-        dashed_levels = dashed_service_level_names(
-            service_level_result.resolved_levels
-            if service_level_result is not None
-            else None,
-            classification_enabled=cfg.classification.enabled,
-        )
-        tile_zooms = compute_band_tile_zooms(cfg.bands, cfg.output.max_tile_zoom)
-        artifacts = [
-            BandArtifact(
-                band=rb.band,
-                scene=scenes_by_band[rb.band.name],
-                tile_min_zoom=tile_min,
-                tile_max_zoom=tile_max,
-                dashed_service_levels=dashed_levels,
+        with band_log_context(band.name):
+            t_band = time.perf_counter()
+            logger.info(
+                "(%d/%d) z%g, %d routes...",
+                band_idx,
+                len(layout_bands),
+                band.reference_zoom,
+                len(allowed_routes),
             )
-            for rb, (tile_min, tile_max) in zip(resolved_bands, tile_zooms)
-        ]
-        _, route_colors = resolve_route_styles(
-            route_meta,
-            cfg.style,
-            route_groups=route_groups,
-            service_levels=(
-                service_level_result.resolved_levels
-                if service_level_result is not None
-                else None
-            ),
-            route_service_levels=(
-                service_level_result.route_levels
-                if service_level_result is not None
-                else None
-            ),
-        )
-        route_catalog = build_route_catalog(
-            route_meta, route_colors, allowed_routes=all_allowed_routes
-        )
-        band_metadata = build_band_metadata(cfg.bands, cfg.output.max_tile_zoom)
-        metadata = ArchiveMetadata(
-            bands=band_metadata,
-            routes=route_catalog,
-            bounds=bounds,
-        )
-        active_packager = (
-            packager
-            if packager is not None
-            else TippecanoePackager(detail=cfg.output.packager.detail)
-        )
-        active_packager.package(artifacts, Path(cfg.output.pmtiles), metadata)
-        overlay_path = default_overlay_path(cfg.output.pmtiles, cfg.output.overlay)
-        overlay_spec = build_overlay_spec(cfg, resolved_bands, route_catalog, bounds)
-        write_overlay_spec(overlay_spec, overlay_path)
+            TG = TransitGraph(
+                band_bt.graph,
+                band_bt.paths,
+                schedule,
+                manual_interlines=cfg.graph.manual_interlines,
+                allowed_routes=allowed_routes,
+            )
+            order_priors = OrderingPriors(
+                fine_orders=prior_fine_orders,
+                fine_graph=fine_bt.graph,
+                provenance=band_bt.provenance,
+                fine_edge_routes=fine_edge_routes,
+                w_consistency=w_consistency,
+                w_geo=w_geo,
+            )
+            M = SimpleMap(
+                TG,
+                style=resolved_band.style,
+                stations=resolved_band.stations,
+                reference_zoom=band.reference_zoom,
+                route_groups=route_groups,
+                band_name=band.name,
+                labels=band.labels,
+                shields=band.shields,
+                order_priors=order_priors,
+                station_catalog=base_catalog,
+                provenance=band_bt.provenance,
+                fine_graph=fine_bt.graph,
+                coarse_graph=band_bt.graph,
+                fine_paths=fine_bt.paths,
+                prev_band_survivors=band_prev,
+                manual_station_override=manual_override,
+                route_weights=resolved_band.stations.route_weights,
+                map_routes=map_routes,
+                corridor_service_levels=band_corridor_levels,
+                route_service_levels=(
+                    service_level_result.route_levels
+                    if service_level_result is not None
+                    else None
+                ),
+                service_level_rank=(
+                    service_level_result.level_rank
+                    if service_level_result is not None
+                    else None
+                ),
+                route_stopping_patterns=stopping_pattern_result.route_patterns,
+                service_levels=(
+                    service_level_result.resolved_levels
+                    if service_level_result is not None
+                    else None
+                ),
+                stop_dots=cfg.stop_dots_enabled(band),
+            )
+            M.record_fine_orders(prior_fine_orders)
+            if cascade_direction != "coarse_to_fine":
+                prev_band_survivors = M.surviving_station_names
+            if band.name in output_band_names:
+                scene = M.build_scene(preferred_label_sides=label_sides)
+                label_sides.update((label.raw_name, label.side) for label in scene.labels)
+                scenes_by_band[band.name] = scene
+            m_graph = getattr(M, "graph", None)
+            corridor_count = (
+                sum(1 for e in m_graph.edges if not m_graph.edges[e].get("junction"))
+                if m_graph is not None
+                else 0
+            )
+            station_cat = getattr(M, "station_catalog", None)
+            station_count = (
+                len(station_cat.stations)
+                if station_cat is not None
+                else len(getattr(M, "surviving_station_names", None) or ())
+            )
+            logger.info(
+                "(%d/%d) Done: %d corridors, %d stations (%s)",
+                band_idx,
+                len(layout_bands),
+                corridor_count,
+                station_count,
+                format_duration(time.perf_counter() - t_band),
+            )
 
-    if want_geojson:
-        geojson_path = Path(cfg.output.geojson)
-        geojson_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = scenes_by_band[geojson_band_name].to_geojson()
-        tmp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=geojson_path.parent,
-                prefix=f".{geojson_path.stem}.",
-                suffix=".tmp.geojson",
-                delete=False,
-            ) as fp:
-                tmp_path = Path(fp.name)
-                json.dump(payload, fp)
-            os.replace(tmp_path, geojson_path)
-            tmp_path = None
-        finally:
-            if tmp_path is not None and tmp_path.exists():
-                tmp_path.unlink()
+    if want_pmtiles or want_geojson:
+        with log_stage(
+            logger,
+            f"[6/{total_steps}] Writing output...",
+        ) as out_stage:
+            written: list[str] = []
+            if want_pmtiles:
+                dashed_levels = dashed_service_level_names(
+                    service_level_result.resolved_levels
+                    if service_level_result is not None
+                    else None,
+                    classification_enabled=cfg.classification.enabled,
+                )
+                tile_zooms = compute_band_tile_zooms(cfg.bands, cfg.output.max_tile_zoom)
+                artifacts = [
+                    BandArtifact(
+                        band=rb.band,
+                        scene=scenes_by_band[rb.band.name],
+                        tile_min_zoom=tile_min,
+                        tile_max_zoom=tile_max,
+                        dashed_service_levels=dashed_levels,
+                    )
+                    for rb, (tile_min, tile_max) in zip(resolved_bands, tile_zooms)
+                ]
+                _, route_colors = resolve_route_styles(
+                    route_meta,
+                    cfg.style,
+                    route_groups=route_groups,
+                    service_levels=(
+                        service_level_result.resolved_levels
+                        if service_level_result is not None
+                        else None
+                    ),
+                    route_service_levels=(
+                        service_level_result.route_levels
+                        if service_level_result is not None
+                        else None
+                    ),
+                )
+                route_catalog = build_route_catalog(
+                    route_meta, route_colors, allowed_routes=all_allowed_routes
+                )
+                band_metadata = build_band_metadata(cfg.bands, cfg.output.max_tile_zoom)
+                metadata = ArchiveMetadata(
+                    bands=band_metadata,
+                    routes=route_catalog,
+                    bounds=bounds,
+                )
+                active_packager = (
+                    packager
+                    if packager is not None
+                    else TippecanoePackager(detail=cfg.output.packager.detail)
+                )
+                active_packager.package(artifacts, Path(cfg.output.pmtiles), metadata)
+                overlay_path = default_overlay_path(cfg.output.pmtiles, cfg.output.overlay)
+                overlay_spec = build_overlay_spec(cfg, resolved_bands, route_catalog, bounds)
+                write_overlay_spec(overlay_spec, overlay_path)
+                written.extend([str(cfg.output.pmtiles), str(overlay_path)])
+
+            if want_geojson:
+                geojson_path = Path(cfg.output.geojson)
+                geojson_path.parent.mkdir(parents=True, exist_ok=True)
+                payload = scenes_by_band[geojson_band_name].to_geojson()
+                tmp_path: Path | None = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="w",
+                        encoding="utf-8",
+                        dir=geojson_path.parent,
+                        prefix=f".{geojson_path.stem}.",
+                        suffix=".tmp.geojson",
+                        delete=False,
+                    ) as fp:
+                        tmp_path = Path(fp.name)
+                        json.dump(payload, fp)
+                    os.replace(tmp_path, geojson_path)
+                    tmp_path = None
+                finally:
+                    if tmp_path is not None and tmp_path.exists():
+                        tmp_path.unlink()
+                written.append(str(geojson_path))
+
+            out_stage.detail = f"Wrote {', '.join(written)}"
+
+    logger.info("Finished in %s", format_duration(time.perf_counter() - t_run))
 
     if args.audit_stations and not _report_station_approaches(scenes_by_band):
         raise SystemExit(1)
@@ -977,6 +1084,8 @@ def _routes_in_paths(schedule, paths, allowed_routes) -> set[str]:
     return found
 
 
+_PIPELINE_STEPS_AUDIT_ONLY = 5
+_PIPELINE_STEPS_WITH_OUTPUT = 6
 _DEBUG_STROKE_OPACITY = 0.25
 
 

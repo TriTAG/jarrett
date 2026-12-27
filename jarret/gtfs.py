@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import logging
 import math
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
@@ -16,6 +17,8 @@ import pandas as pd
 import requests
 
 from .config import ClassificationConfig, parse_service_date
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_CACHE_DIR = Path(".gtfs_cache")
 # Python weekday() numbering: Monday=0 .. Friday=4; Saturday=5, Sunday=6.
@@ -362,7 +365,7 @@ def _resolve_target_and_shared_fallback(
     target = parse_service_date(service_date)
     if fallback_to_nearest_weekday:
         target = _typical_weekday([feed for _, feed in raw_feeds], target) or target
-        print(f"Using default GTFS service date {target.isoformat()}")
+        logger.info("Using default GTFS service date %s", target.isoformat())
     shared_cand: datetime.date | None = None
     if fallback_to_nearest_weekday and len(raw_feeds) > 1:
         cal_feeds: list[tuple[int, str, gk.Feed, list[datetime.date], set[str]]] = []

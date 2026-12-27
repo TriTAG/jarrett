@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import pickle
 import re
 import tempfile
+import time
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +23,7 @@ from shapely.geometry import LineString, Point
 
 from .config import BandConfig, JarrettConfig, ResolvedTopologyConfig
 from .corridors import pixel_size_for_zoom
+from .log import band_log_context, format_duration
 from .topology import (
     CanonicalEdge,
     EdgeLineage,
@@ -29,6 +32,8 @@ from .topology import (
     directed_orientation,
     normalize_topology,
 )
+
+logger = logging.getLogger(__name__)
 
 TOPOLOGY_CACHE_VERSION = 6
 _BAND_SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
@@ -620,13 +625,31 @@ def build_fine_topology(
     fine_hash = compute_fine_hash(union_clean, union_raw, roundabouts, fine_topo_m, route_union)
 
     cache = TopologyCache(cache_dir if cache_dir is not None else cfg.cache.topology_dir)
+    t_fine = time.perf_counter()
     cached_fine = None if recompute_all else cache.load_fine(fine_hash)
     if cached_fine is not None:
         G_fine, paths_fine = cached_fine
+        logger.debug("Fine topology cache key: %s", fine_hash)
+        logger.info(
+            "  Fine topology (%s): loaded from cache, %d edges (%s)",
+            finest_band.name,
+            G_fine.number_of_edges(),
+            format_duration(time.perf_counter() - t_fine),
+        )
     elif not union_clean:
         G_fine, paths_fine = nx.MultiDiGraph(), {}
         cache.save_fine(fine_hash, G_fine, paths_fine)
+        logger.info(
+            "  Fine topology (%s): no active shapes (%s)",
+            finest_band.name,
+            format_duration(time.perf_counter() - t_fine),
+        )
     else:
+        logger.info(
+            "  Fine topology (%s): computing from %d shapes...",
+            finest_band.name,
+            len(union_clean),
+        )
         terminals = [
             Point(xy)
             for xy in sorted(
@@ -638,6 +661,7 @@ def build_fine_topology(
             )
         ]
         topo_input = [union_clean[sid] for sid in sorted(union_clean)] + list(roundabouts)
+        t_step = time.perf_counter()
         G_fine_raw = nt.getNetworkTopology(
             topo_input,
             thickness=fine_topo_m.thickness,
@@ -647,12 +671,24 @@ def build_fine_topology(
             mergeGap=fine_topo_m.merge_gap,
             carriagewayGap=fine_topo_m.carriageway_gap,
         )
+        logger.debug(
+            "Computed raw fine network topology (%d edges) (%s)",
+            G_fine_raw.number_of_edges(),
+            format_duration(time.perf_counter() - t_step),
+        )
+        t_step = time.perf_counter()
         paths_fine_raw = nt.getMatchedRoutes(
             union_clean,
             G_fine_raw,
             increment=fine_topo_m.increment,
             scope=fine_topo_m.base_scope,
         )
+        logger.debug(
+            "Matched %d shapes to fine topology (%s)",
+            len(paths_fine_raw),
+            format_duration(time.perf_counter() - t_step),
+        )
+        t_step = time.perf_counter()
         G_fine, paths_fine = normalize_topology(
             G_fine_raw,
             paths_fine_raw,
@@ -663,7 +699,18 @@ def build_fine_topology(
             pixel_size=fine_px,
             track_lineage=False,
         )
+        logger.debug(
+            "Normalized fine topology (%d edges) (%s)",
+            G_fine.number_of_edges(),
+            format_duration(time.perf_counter() - t_step),
+        )
         cache.save_fine(fine_hash, G_fine, paths_fine)
+        logger.info(
+            "  Fine topology (%s): built %d edges (%s)",
+            finest_band.name,
+            G_fine.number_of_edges(),
+            format_duration(time.perf_counter() - t_fine),
+        )
 
     fine_topology = BandTopology(
         band_name=finest_band.name,
@@ -735,23 +782,41 @@ def build_coarse_band_topologies(
         o_px = pixel_size_for_zoom(latitude, owner.reference_zoom)
         o_topo_m = o_resolved.topology.resolve_metres(o_px)
         o_hash = compute_band_hash(fine_hash, o_topo_m, o_routes, band_pixel_size=o_px)
-        cached_band = (
-            None if (recompute_all or recompute_bands) else cache.load_band(owner.name, o_hash)
-        )
-        if cached_band is not None:
-            G_b, paths_b, prov_b = cached_band
-        else:
-            G_b, paths_b, prov_b = _derive_coarse_band(
-                owner.name,
-                G_fine,
-                paths_fine,
-                o_shape_ids,
-                roundabouts,
-                o_topo_m,
-                o_px,
-                schedule,
+        with band_log_context(owner.name):
+            t_band = time.perf_counter()
+            cached_band = (
+                None if (recompute_all or recompute_bands) else cache.load_band(owner.name, o_hash)
             )
-            cache.save_band(owner.name, o_hash, G_b, paths_b, prov_b)
+            if cached_band is not None:
+                G_b, paths_b, prov_b = cached_band
+                logger.debug("Coarse topology cache key: %s", o_hash)
+                logger.info(
+                    "Loaded coarse topology from cache, %d edges (%s)",
+                    G_b.number_of_edges(),
+                    format_duration(time.perf_counter() - t_band),
+                )
+            else:
+                logger.info(
+                    "Deriving coarse topology from '%s' (%d shapes)...",
+                    finest_band.name,
+                    len(o_shape_ids),
+                )
+                G_b, paths_b, prov_b = _derive_coarse_band(
+                    owner.name,
+                    G_fine,
+                    paths_fine,
+                    o_shape_ids,
+                    roundabouts,
+                    o_topo_m,
+                    o_px,
+                    schedule,
+                )
+                cache.save_band(owner.name, o_hash, G_b, paths_b, prov_b)
+                logger.info(
+                    "Derived coarse topology, %d edges (%s)",
+                    G_b.number_of_edges(),
+                    format_duration(time.perf_counter() - t_band),
+                )
         owner_topologies[owner.name] = (G_b, paths_b, prov_b)
 
     band_topologies: dict[str, BandTopology] = {}
