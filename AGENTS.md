@@ -21,7 +21,7 @@ After making changes that affect map generation, geometry, overlay specs, viewer
    ```bash
    .venv/bin/python -m jarret.jarrett --output grt.pmtiles
    ```
-3. Audit `test.geojson` (scale-aware via `jarrett.pixel_size` metadata, or override with `--reference-zoom`) and verify no new severe anomalies (`self_intersect`, `tortuous`, `sharp_bend`, `endpoint_reversal`, `asymmetric_y_radius`, `unshifted_station_interline`) were introduced:
+3. Audit `test.geojson` (scale-aware via `jarrett.pixel_size` metadata, or override with `--reference-zoom`) and verify no new severe anomalies (`self_intersect`, `tortuous`, `sharp_bend`, `endpoint_reversal`, `asymmetric_y_radius`, `unshifted_station_interline`, `crammed_station_approach`) were introduced:
    ```bash
    .venv/bin/python -m jarret.audit test.geojson
    ```

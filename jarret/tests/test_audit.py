@@ -596,3 +596,110 @@ def test_audit_shrinks_thresholds_below_z14_and_caps_unshifted_interline_distanc
     )
     assert coarse_report["counts"]["unshifted_station_interline"] == 0
 
+
+def test_audit_detects_crammed_and_skewed_station_approaches():
+    """Parallel overlapping non-interlining routes at a pill are severe; skewed crossings are informational."""
+    from shapely.geometry import LineString
+
+    from ..util import utm_projector_for_lon
+
+    utm = utm_projector_for_lon(-80.44)
+
+    def _ll(pts):
+        return [list(utm(x, y, inverse=True)) for x, y in pts]
+
+    # Vertical pill centered at (545000, 4807820), half-width 15 m, straight section y=4807760..4807880.
+    pill_poly = LineString([(545000.0, 4807760.0), (545000.0, 4807880.0)]).buffer(15.0)
+    pill_feat = {
+        "type": "Feature",
+        "properties": {"station": True, "name": "Fairway Station", "routes": ["1", "23", "301", "302", "8"]},
+        "geometry": {"type": "Polygon", "coordinates": [_ll(list(pill_poly.exterior.coords))]},
+    }
+    px = 3.5
+
+    def _line(route, pts, sw=3.5, *, interline=None):
+        props = {"kind": "stroke", "route": route, "stroke-width": sw}
+        if interline:
+            props["interline"] = interline
+        return {
+            "type": "Feature",
+            "properties": props,
+            "geometry": {"type": "LineString", "coordinates": _ll(pts)},
+        }
+
+    # 1. Clean perpendicular spaced routes on west side -> zero anomalies.
+    clean_west = [
+        _line("10", [(544920.0, 4807790.0), (545000.0, 4807790.0)], sw=6.0),
+        _line("12", [(544920.0, 4807815.0), (545000.0, 4807815.0)], sw=6.0),
+    ]
+    clean_rep = audit_geojson_data(
+        {
+            "type": "FeatureCollection",
+            "jarrett": {"pixel_size": px},
+            "features": [pill_feat, *clean_west],
+        }
+    )
+    assert clean_rep["counts"]["crammed_station_approach"] == 0
+    assert clean_rep["counts"]["skewed_station_approach"] == 0
+    assert clean_rep["severe_count"] == 0
+
+    # 2. Crammed parallel routes on east side (1 and 23 exit 1 m apart with combined half-widths 12.25 m).
+    crammed_east = [
+        _line("1", [(545000.0, 4807820.0), (545090.0, 4807820.0)], sw=3.5),
+        _line("23", [(545000.0, 4807821.0), (545090.0, 4807810.0)], sw=3.5),
+    ]
+    crammed_rep = audit_geojson_data(
+        {
+            "type": "FeatureCollection",
+            "jarrett": {"pixel_size": px},
+            "features": [pill_feat, *crammed_east],
+        }
+    )
+    assert crammed_rep["counts"]["crammed_station_approach"] == 1
+    assert crammed_rep["severe_count"] == 1
+    assert any(
+        r.startswith("crammed_station_approach(1,23 ") for r in crammed_rep["anomalies"][0]["reasons"]
+    )
+
+    # 3. Same geometry at 20x finer pixel size (0.175 m/px -> combined half-widths 0.61 m,
+    #    boundary gap ~0.83 m >= 0.7 * 0.61 m) is NOT crammed (verifies scale-awareness).
+    fine_rep = audit_geojson_data(
+        {
+            "type": "FeatureCollection",
+            "jarrett": {"pixel_size": px * 0.05},
+            "features": [pill_feat, *crammed_east],
+        }
+    )
+    assert fine_rep["counts"]["crammed_station_approach"] == 0
+
+    # 4. Interlining pair sharing an endpoint is excluded; angled crossing (> 32 deg apart) is excluded.
+    interline_pair = [
+        _line("301", [(545000.0, 4807840.0), (545090.0, 4807840.0)], sw=9.0, interline="301<->302"),
+        _line("302", [(545000.0, 4807841.0), (545090.0, 4807841.0)], sw=9.0, interline="301<->302"),
+    ]
+    il_rep = audit_geojson_data(
+        {
+            "type": "FeatureCollection",
+            "jarrett": {"pixel_size": px},
+            "features": [pill_feat, *interline_pair],
+        }
+    )
+    assert il_rep["counts"]["crammed_station_approach"] == 0
+
+    crossing_pair = [
+        _line("8", [(545000.0, 4807820.0), (545090.0, 4807820.0)], sw=6.0),
+        # 55 deg diagonal Route Stroke crossing the pill's flat edge -> skewed info, NOT crammed.
+        _line("206", [(545000.0, 4807822.0), (545050.0, 4807893.0)], sw=3.5),
+    ]
+    cross_rep = audit_geojson_data(
+        {
+            "type": "FeatureCollection",
+            "jarrett": {"pixel_size": px},
+            "features": [pill_feat, *crossing_pair],
+        }
+    )
+    assert cross_rep["counts"]["crammed_station_approach"] == 0
+    assert cross_rep["counts"]["skewed_station_approach"] == 1
+    assert cross_rep["severe_count"] == 0
+
+
