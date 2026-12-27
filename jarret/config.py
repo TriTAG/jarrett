@@ -18,6 +18,7 @@ from .route_groups import (
     RouteGroupConfig,
     group_classification_dependencies,
     validate_route_groups,
+    validate_route_pattern,
 )
 
 DEFAULT_CONFIG_FILENAME = "jarrett.toml"
@@ -1282,7 +1283,10 @@ def _parse_route_order(value: object, name: str) -> str | tuple[str, ...]:
             )
         return cleaned
     if isinstance(value, list) and all(isinstance(v, str) for v in value):
-        return tuple(v.strip() for v in value)
+        entries = tuple(v.strip() for v in value)
+        for entry in entries:
+            validate_route_pattern(entry, name)
+        return entries
     valid = ", ".join(repr(v) for v in sorted(_VALID_ROUTE_ORDER_MODES))
     raise ConfigError(
         f"Expected {valid}, or a list of route IDs/short names for {name}"

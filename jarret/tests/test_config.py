@@ -1403,3 +1403,5 @@ def test_parse_route_order_modes_and_validation():
         parse_config({"style": {"route_order": "alphabetical"}})
     with pytest.raises(ConfigError, match="route_order"):
         parse_config({"style": {"route_order": [301, 7]}})
+    with pytest.raises(ConfigError, match="numeric range"):
+        parse_config({"style": {"route_order": ["299-200"]}})

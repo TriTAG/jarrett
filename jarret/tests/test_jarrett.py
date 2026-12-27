@@ -2514,3 +2514,47 @@ def test_assign_route_sort_keys_modes_and_geojson_order():
         service_level_rank=ranks,
     )
     assert keys_custom == {"r22": 2.0, "r301": 1.0, "r7": 0.0}
+
+
+def test_assign_route_sort_keys_custom_order_accepts_numeric_ranges():
+    from ..scene import RouteStroke, assign_route_sort_keys
+
+    line = LineString([(0.0, 0.0), (100.0, 0.0)])
+    items = [
+        RouteStroke(route=rid, geometry=line, stroke_color="#000000", stroke_width=3.0)
+        for rid in ("r7", "r201", "r205")
+    ]
+    meta = {rid: {"route_short_name": rid[1:]} for rid in ("r7", "r201", "r205")}
+
+    keys = assign_route_sort_keys(items, ["200-299", "7"], route_metadata=meta)
+
+    assert keys == {"r201": 2.0, "r205": 1.0, "r7": 0.0}
+
+
+def test_main_warns_about_route_order_entries_matching_no_route(tmp_path, monkeypatch):
+    from ..jarrett import main
+
+    _stub_pipeline_io(monkeypatch, tmp_path)
+    cfg_path = tmp_path / "jarrett.toml"
+    cfg_path.write_text(
+        f"""
+[inputs]
+feeds = ["local.zip"]
+
+[output]
+geojson = "{(tmp_path / 'out.geojson').as_posix()}"
+
+[cache]
+topology_dir = "{(tmp_path / 'cache').as_posix()}"
+
+[style]
+route_order = ["999", "r7", "300-399", "500-599"]
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.warns(UserWarning, match="route_order") as caught:
+        main(["--config", str(cfg_path)])
+
+    message = next(str(w.message) for w in caught if "route_order" in str(w.message))
+    assert message.endswith("loaded feeds: '999', '500-599'")

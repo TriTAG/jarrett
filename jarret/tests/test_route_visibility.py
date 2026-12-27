@@ -704,6 +704,10 @@ topology_dir = "{(tmp_path / 'cache_default').as_posix()}"
 [route_groups.explicit_hidden]
 routes = ["91", "90", "95", "2"]
 
+# Hidden routes are still in the feed, so listing them must not warn.
+[style]
+route_order = ["91", "95", "555"]
+
 [[bands]]
 name = "urban"
 min_zoom = 13
@@ -713,7 +717,10 @@ routes = ["all"]
 """,
         encoding="utf-8",
     )
-    main(["--config", str(cfg_default)])
+    with pytest.warns(UserWarning, match="route_order") as caught:
+        main(["--config", str(cfg_default)])
+    order_warning = next(str(w.message) for w in caught if "route_order" in str(w.message))
+    assert order_warning.endswith("loaded feeds: '555'")
     out_text = capsys.readouterr().out
     assert "late-night-only (2): 90, 91" in out_text
     assert "weekend-only (1): 95" in out_text

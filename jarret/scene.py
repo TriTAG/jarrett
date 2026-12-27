@@ -31,6 +31,7 @@ from .junctions import (
     split_polyline_midpoint,
 )
 from .labels import StationLabel, build_station_labels
+from .route_groups import match_route_pattern, route_identifiers
 from .shields import RouteShield, build_route_shields
 from .stations import StationCatalog, StationRecord
 from .topology import CanonicalEdge, canonical_edge
@@ -405,8 +406,8 @@ def assign_route_sort_keys(
     Higher values draw on top in MapLibre ``line-sort-key``. Under ``"frequent_first"``,
     more frequent Service Levels (lower ``service_level_rank``) receive higher keys;
     ``"least_frequent_first"`` reverses that order; a custom sequence places listed routes
-    on top in listed order (matching ``route_id`` or ``route_short_name``), followed by
-    unlisted routes in ``"frequent_first"`` order.
+    on top in listed order (matching ``route_id``, ``route_short_name``, or a numeric
+    range such as ``"200-299"``), followed by unlisted routes in ``"frequent_first"`` order.
     """
     max_width_by_route: dict[str, float] = {}
     for item in items:
@@ -449,19 +450,18 @@ def assign_route_sort_keys(
                 "or a sequence of route IDs/short names"
             )
     else:
-        custom_index: dict[str, int] = {}
-        for idx, entry in enumerate(route_order):
-            custom_index.setdefault(str(entry), idx)
-        unlisted_rank = len(custom_index)
+        unlisted_rank = len(route_order)
 
         def _custom_key(rid: str) -> tuple[int, int, float, tuple[int, int, str], str]:
-            short = _short_name(rid)
-            if rid in custom_index:
-                c_rank = custom_index[rid]
-            elif short and short in custom_index:
-                c_rank = custom_index[short]
-            else:
-                c_rank = unlisted_rank
+            idents = route_identifiers(rid, meta.get(rid, {}))
+            c_rank = next(
+                (
+                    idx
+                    for idx, entry in enumerate(route_order)
+                    if any(match_route_pattern(ident, entry) for ident in idents)
+                ),
+                unlisted_rank,
+            )
             freq_k = _frequent_key(rid)
             return (c_rank, *freq_k)
 

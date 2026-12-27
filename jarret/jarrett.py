@@ -74,7 +74,7 @@ from .packager import (
     compute_band_tile_zooms,
     dashed_service_level_names,
 )
-from .route_groups import ResolvedRouteGroups
+from .route_groups import ResolvedRouteGroups, unmatched_route_patterns
 from .stations import StationCatalog
 from .topology import pruneShapeEndDefects, removeReplayedSections
 from .transitmap import SimpleMap, prepare_band_station_catalog
@@ -127,7 +127,7 @@ def getScheduleAndShapes(
             manual_route_levels=manual_route_levels,
         )
         if filterResultOut is not None:
-            filterResultOut.append(filter_res)
+            filterResultOut.append(replace(filter_res, all_route_metadata=week_meta))
         schedule = filter_res.schedule
     else:
         schedule = load_feeds(
@@ -546,6 +546,18 @@ def main(
         linestrings = {k: v for k, v in linestrings.items() if k not in excluded}
 
     route_meta = get_route_metadata(schedule)
+    if not isinstance(cfg.style.route_order, str):
+        unmatched = unmatched_route_patterns(
+            cfg.style.route_order,
+            filter_res.all_route_metadata if filter_res is not None else route_meta,
+        )
+        if unmatched:
+            warnings.warn(
+                "style.route_order entries match no route in the loaded feeds: "
+                + ", ".join(repr(entry) for entry in unmatched),
+                UserWarning,
+                stacklevel=2,
+            )
     partial_groups = ResolvedRouteGroups.partial_from_metadata(
         cfg.route_groups, route_meta
     )
