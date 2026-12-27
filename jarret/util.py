@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import pyproj
 
@@ -48,16 +50,29 @@ def fullEdge(A):
 
 def getDirection(line, fromStart=True):
     """Unit vector in direction of line at start or end."""
-    coords = list(line.coords)
-    if not fromStart:
-        coords = list(reversed(coords))
-    p0 = np.array(coords[0], dtype=float)
-    for pt in coords[1:]:
-        diff = np.array(pt, dtype=float) - p0
-        norm = np.linalg.norm(diff)
-        if norm > 1e-12:
-            return p0, np.squeeze(diff / norm)
-    return p0, np.array([1.0, 0.0])
+    coords = line.coords
+    n = len(coords)
+    if fromStart:
+        c0 = coords[0]
+        x0, y0 = float(c0[0]), float(c0[1])
+        for i in range(1, n):
+            ci = coords[i]
+            dx = float(ci[0]) - x0
+            dy = float(ci[1]) - y0
+            norm = math.hypot(dx, dy)
+            if norm > 1e-12:
+                return np.array([x0, y0], dtype=float), np.array([dx / norm, dy / norm], dtype=float)
+    else:
+        c0 = coords[n - 1]
+        x0, y0 = float(c0[0]), float(c0[1])
+        for i in range(n - 2, -1, -1):
+            ci = coords[i]
+            dx = float(ci[0]) - x0
+            dy = float(ci[1]) - y0
+            norm = math.hypot(dx, dy)
+            if norm > 1e-12:
+                return np.array([x0, y0], dtype=float), np.array([dx / norm, dy / norm], dtype=float)
+    return np.array([x0, y0], dtype=float), np.array([1.0, 0.0], dtype=float)
 
     # if distance == line.length:
     #     n1 = 1. - 1e-6
@@ -82,25 +97,28 @@ def cubic_bezier_points(p0, p1, p2, p3, steps=10):
     p1 = np.asarray(p1, dtype=float)
     p2 = np.asarray(p2, dtype=float)
     p3 = np.asarray(p3, dtype=float)
-    ts = np.linspace(0.0, 1.0, steps + 1)
-    return [
-        ((1.0 - t) ** 3) * p0
-        + 3.0 * ((1.0 - t) ** 2) * t * p1
-        + 3.0 * (1.0 - t) * (t ** 2) * p2
-        + (t ** 3) * p3
-        for t in ts
-    ]
+    ts = np.linspace(0.0, 1.0, steps + 1)[:, None]
+    omt = 1.0 - ts
+    pts = (
+        (omt ** 3) * p0
+        + 3.0 * (omt ** 2) * ts * p1
+        + 3.0 * omt * (ts ** 2) * p2
+        + (ts ** 3) * p3
+    )
+    return list(pts)
 
 
 def tangent_at_dist(geom, dist):
     """Return unit tangent vector of *geom* at arc-length *dist*."""
-    eps = min(2.0, geom.length * 0.1)
+    geom_len = geom.length
+    eps = min(2.0, geom_len * 0.1)
     d0 = max(0.0, dist - eps)
-    d1 = min(geom.length, dist + eps)
+    d1 = min(geom_len, dist + eps)
     if d1 - d0 < 1e-6:
         return np.array([1.0, 0.0])
-    p0 = np.array(geom.interpolate(d0).coords[0])
-    p1 = np.array(geom.interpolate(d1).coords[0])
-    v = p1 - p0
-    n = float(np.linalg.norm(v))
-    return v / n if n > 1e-9 else np.array([1.0, 0.0])
+    p0 = geom.interpolate(d0)
+    p1 = geom.interpolate(d1)
+    dx = p1.x - p0.x
+    dy = p1.y - p0.y
+    n = math.hypot(dx, dy)
+    return np.array([dx / n, dy / n], dtype=float) if n > 1e-9 else np.array([1.0, 0.0])
