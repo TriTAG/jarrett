@@ -256,7 +256,11 @@ def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
             ["==", ["get", "band"], band_name],
             ["!", ["in", ["coalesce", ["get", "service_level"], ""], ["literal", ["peak-only"]]]],
         ]
-        assert dashed["layout"] == {"line-cap": "butt", "line-join": "round"}
+        assert dashed["layout"] == {
+            "line-cap": "butt",
+            "line-join": "round",
+            "line-sort-key": ["coalesce", ["get", "sort_key"], 0],
+        }
         assert dashed["paint"]["line-dasharray"] == [2.6, 1.4]
         assert dashed["paint"]["line-width"] == solid["paint"]["line-width"]
         assert dashed["paint"]["line-color"] == ["get", "stroke"]
@@ -657,6 +661,16 @@ def test_overlay_dashed_layers_respect_custom_levels_and_classification_disabled
         ],
     ]
     assert custom_routes["jarrett-routes-urban-express-rush"]["layout"]["line-cap"] == "butt"
+    assert custom_routes["jarrett-routes-urban-express-rush"]["layout"]["line-sort-key"] == [
+        "coalesce",
+        ["get", "sort_key"],
+        0,
+    ]
+    assert custom_routes["jarrett-routes-urban"]["layout"]["line-sort-key"] == [
+        "coalesce",
+        ["get", "sort_key"],
+        0,
+    ]
     assert custom_routes["jarrett-routes-urban-express-rush"]["paint"]["line-dasharray"] == [
         4.0,
         2.0,
