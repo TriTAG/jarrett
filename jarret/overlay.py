@@ -244,6 +244,7 @@ def _build_band_layers(
                         "layout": {
                             "line-cap": "butt",
                             "line-join": "round",
+                            "line-sort-key": ["coalesce", ["get", "sort_key"], 0],
                         },
                         "paint": {
                             "line-color": ["get", "stroke"],
@@ -269,6 +270,7 @@ def _build_band_layers(
                     "layout": {
                         "line-cap": "round",
                         "line-join": "round",
+                        "line-sort-key": ["coalesce", ["get", "sort_key"], 0],
                     },
                     "paint": {
                         "line-color": ["get", "stroke"],

@@ -81,6 +81,8 @@ class WeekFilterResult:
     default_route_levels: Mapping[str, str] = field(default_factory=dict)
     discovery_exclude_routes: frozenset[str] = field(default_factory=frozenset)
     propagated_manual_levels: Mapping[str, str] = field(default_factory=dict)
+    # Metadata for every route in the week's feeds, including the hidden ones.
+    all_route_metadata: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
 
 
 def week_dates_for(service_date: datetime.date) -> tuple[datetime.date, ...]:

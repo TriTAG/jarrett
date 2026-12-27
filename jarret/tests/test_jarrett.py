@@ -2438,3 +2438,123 @@ def test_build_scene_fades_per_stretch_and_keeps_shields_unfaded_and_continuous(
     assert len(scene.shields) == 1
     assert scene.shields[0].color == "#0055aa"
     assert scene.shields[0].geometry.length > 400.0
+
+
+def test_assign_route_sort_keys_modes_and_geojson_order():
+    from shapely.geometry import LineString
+
+    from ..scene import JunctionCurve, MapScene, RouteStroke, assign_route_sort_keys
+    from ..util import utm_projector_for_lon
+
+    def _make_items():
+        line = LineString([(540000.0, 4810000.0), (540100.0, 4810000.0)])
+        return [
+            RouteStroke(route="r22", geometry=line, stroke_color="#00857c", stroke_width=3.5, service_level="all-day"),
+            JunctionCurve(route="r7", geometry=line, stroke_color="#c8102e", stroke_width=6.0, service_level="frequent"),
+            RouteStroke(route="r7", geometry=line, stroke_color="#c8102e", stroke_width=6.0, service_level="frequent"),
+            JunctionCurve(route="r22", geometry=line, stroke_color="#00857c", stroke_width=3.5, service_level="frequent"),
+            RouteStroke(route="r301", geometry=line, stroke_color="#0055aa", stroke_width=9.0, service_level="frequent"),
+        ]
+
+    meta = {
+        "r301": {"route_short_name": "301"},
+        "r7": {"route_short_name": "7"},
+        "r22": {"route_short_name": "22"},
+    }
+    levels = {"r301": "frequent", "r7": "frequent", "r22": "all-day"}
+    ranks = {"frequent": 0, "all-day": 1}
+
+    # Default: frequent_first -> r301 (thicker frequent) > r7 (frequent) > r22 (all-day).
+    items = _make_items()
+    keys = assign_route_sort_keys(
+        items,
+        "frequent_first",
+        route_metadata=meta,
+        route_service_levels=levels,
+        service_level_rank=ranks,
+    )
+    assert keys == {"r301": 2.0, "r7": 1.0, "r22": 0.0}
+    # Every stroke and junction of a route shares that route's unique sort_key
+    # (even when one segment has a different corridor service_level).
+    assert len({item.sort_key for item in items if item.route == "r22"}) == 1
+    assert len({item.sort_key for item in items if item.route == "r7"}) == 1
+
+    # GeoJSON emits line features sorted bottom-to-top (ascending sort_key).
+    utm = utm_projector_for_lon(-80.5, 43.45)
+    scene = MapScene(
+        strokes=[i for i in items if isinstance(i, RouteStroke)],
+        junctions=[i for i in items if isinstance(i, JunctionCurve)],
+        stations=[],
+        utm=utm,
+    )
+    gj = scene.to_geojson()
+    line_routes = [f["properties"]["route"] for f in gj["features"]]
+    line_keys = [f["properties"]["sort_key"] for f in gj["features"]]
+    assert line_routes == ["r22", "r22", "r7", "r7", "r301"]
+    assert line_keys == [0.0, 0.0, 1.0, 1.0, 2.0]
+
+    # least_frequent_first reverses the order.
+    items_rev = _make_items()
+    keys_rev = assign_route_sort_keys(
+        items_rev,
+        "least_frequent_first",
+        route_metadata=meta,
+        route_service_levels=levels,
+        service_level_rank=ranks,
+    )
+    assert keys_rev == {"r22": 2.0, "r7": 1.0, "r301": 0.0}
+
+    # Custom order puts listed routes on top in listed order, matching short name or id.
+    items_custom = _make_items()
+    keys_custom = assign_route_sort_keys(
+        items_custom,
+        ["22", "r301"],
+        route_metadata=meta,
+        route_service_levels=levels,
+        service_level_rank=ranks,
+    )
+    assert keys_custom == {"r22": 2.0, "r301": 1.0, "r7": 0.0}
+
+
+def test_assign_route_sort_keys_custom_order_accepts_numeric_ranges():
+    from ..scene import RouteStroke, assign_route_sort_keys
+
+    line = LineString([(0.0, 0.0), (100.0, 0.0)])
+    items = [
+        RouteStroke(route=rid, geometry=line, stroke_color="#000000", stroke_width=3.0)
+        for rid in ("r7", "r201", "r205")
+    ]
+    meta = {rid: {"route_short_name": rid[1:]} for rid in ("r7", "r201", "r205")}
+
+    keys = assign_route_sort_keys(items, ["200-299", "7"], route_metadata=meta)
+
+    assert keys == {"r201": 2.0, "r205": 1.0, "r7": 0.0}
+
+
+def test_main_warns_about_route_order_entries_matching_no_route(tmp_path, monkeypatch):
+    from ..jarrett import main
+
+    _stub_pipeline_io(monkeypatch, tmp_path)
+    cfg_path = tmp_path / "jarrett.toml"
+    cfg_path.write_text(
+        f"""
+[inputs]
+feeds = ["local.zip"]
+
+[output]
+geojson = "{(tmp_path / 'out.geojson').as_posix()}"
+
+[cache]
+topology_dir = "{(tmp_path / 'cache').as_posix()}"
+
+[style]
+route_order = ["999", "r7", "300-399", "500-599"]
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.warns(UserWarning, match="route_order") as caught:
+        main(["--config", str(cfg_path)])
+
+    message = next(str(w.message) for w in caught if "route_order" in str(w.message))
+    assert message.endswith("loaded feeds: '999', '500-599'")

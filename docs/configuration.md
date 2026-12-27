@@ -302,6 +302,7 @@ Controls **Station Catalog** discovery, marker shapes, stop-name normalization, 
 | `min_radius` | `float` | `3.0` | Minimum circular-arc turning radius in **px at Reference Zoom** (non-negative). |
 | `max_angle` | `float` | `20.0` | Angle threshold in degrees below which a junction uses a gentle Bézier transition (must be positive). |
 | `fallback_color` | `str` | `"666666"` | 6-digit hex color (with or without `#`) used when GTFS omits `route_color` and no rule sets `color` (when `classification.enabled = false`, or for a route without a classified **Service Level**). |
+| `route_order` | `str` or `list[str]` | `"frequent_first"` | Per-route draw order (top to bottom) so each route keeps one rank and routes do not interleave where they cross. Accepts `"frequent_first"` (most frequent **Service Levels** on top), `"least_frequent_first"` (least frequent on top), or a custom list of `route_id` / `route_short_name` values or inclusive numeric ranges such as `"200-299"` (listed routes on top in listed order, unlisted routes below in `"frequent_first"` order). Entries that match no route in the feeds emit a `UserWarning`. Dashed stretches always draw below solid ones, so this order applies among lines of the same kind. |
 
 ### `[style.station_marker]`
 

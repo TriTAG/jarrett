@@ -18,6 +18,7 @@ from .route_groups import (
     RouteGroupConfig,
     group_classification_dependencies,
     validate_route_groups,
+    validate_route_pattern,
 )
 
 DEFAULT_CONFIG_FILENAME = "jarrett.toml"
@@ -30,6 +31,12 @@ DEFAULT_CONNECTING_BUS_SUFFIX_PATTERN = (
 )
 # Default MapLibre symbol-spacing (px) between repeated Route Shields along a line.
 DEFAULT_SHIELD_SPACING_PX = 800.0
+# Valid named presets for [style].route_order (custom ordering uses a list of route IDs/short names).
+ROUTE_ORDER_FREQUENT_FIRST = "frequent_first"
+ROUTE_ORDER_LEAST_FREQUENT_FIRST = "least_frequent_first"
+_VALID_ROUTE_ORDER_MODES = frozenset(
+    {ROUTE_ORDER_FREQUENT_FIRST, ROUTE_ORDER_LEAST_FREQUENT_FIRST}
+)
 _HEX_COLOR_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _VALID_LABEL_MODES = frozenset({"all", "priority", "none"})
@@ -650,6 +657,7 @@ class StyleConfig:
     route_shield: RouteShieldStyle = field(default_factory=RouteShieldStyle)
     route_rules: tuple[RouteStyleRule, ...] = ()
     level_widths: Mapping[str, float] = field(default_factory=dict)
+    route_order: str | tuple[str, ...] = ROUTE_ORDER_FREQUENT_FIRST
 
 
 @dataclass(frozen=True)
@@ -1265,6 +1273,26 @@ def _parse_route_rule(raw: object, idx: int) -> RouteStyleRule:
     )
 
 
+def _parse_route_order(value: object, name: str) -> str | tuple[str, ...]:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if cleaned not in _VALID_ROUTE_ORDER_MODES:
+            valid = ", ".join(repr(v) for v in sorted(_VALID_ROUTE_ORDER_MODES))
+            raise ConfigError(
+                f"Invalid {name} {value!r}; expected {valid}, or a list of route IDs/short names"
+            )
+        return cleaned
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        entries = tuple(v.strip() for v in value)
+        for entry in entries:
+            validate_route_pattern(entry, name)
+        return entries
+    valid = ", ".join(repr(v) for v in sorted(_VALID_ROUTE_ORDER_MODES))
+    raise ConfigError(
+        f"Expected {valid}, or a list of route IDs/short names for {name}"
+    )
+
+
 def _parse_style(raw: Mapping[str, object]) -> StyleConfig:
     if "zoom" in raw:
         raw_zoom = raw["zoom"]
@@ -1283,6 +1311,7 @@ def _parse_style(raw: Mapping[str, object]) -> StyleConfig:
             "min_radius",
             "max_angle",
             "fallback_color",
+            "route_order",
             "station_marker",
             "station_label",
             "route_shield",
@@ -1309,6 +1338,11 @@ def _parse_style(raw: Mapping[str, object]) -> StyleConfig:
     if not isinstance(rules_raw, list):
         raise ConfigError("Expected a list of tables for [[style.route_rules]]")
     route_rules = tuple(_parse_route_rule(r, i) for i, r in enumerate(rules_raw))
+    route_order = (
+        _parse_route_order(raw["route_order"], "style.route_order")
+        if "route_order" in raw
+        else ROUTE_ORDER_FREQUENT_FIRST
+    )
     return StyleConfig(
         thickness=_expect_positive_float(raw.get("thickness", 3.0), "style.thickness"),
         spacing=_expect_nonneg_float(raw.get("spacing", 1.0), "style.spacing"),
@@ -1319,6 +1353,7 @@ def _parse_style(raw: Mapping[str, object]) -> StyleConfig:
         station_label=station_label,
         route_shield=route_shield,
         route_rules=route_rules,
+        route_order=route_order,
     )
 
 

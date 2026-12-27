@@ -289,6 +289,7 @@ def test_serialize_scene_layers_emits_scalar_mvt_properties():
         "stroke": "#0055aa",
         "stroke-width": 3.0,
         "stroke-opacity": 1.0,
+        "sort_key": 0.0,
         "junction": False,
         "angles": "",
     }

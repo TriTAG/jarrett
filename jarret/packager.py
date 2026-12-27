@@ -213,6 +213,7 @@ def _common_route_props(
     route_service_level: str | None,
     stopping_pattern: str | None,
     agency: str | None,
+    sort_key: float = 0.0,
 ) -> dict[str, object]:
     props: dict[str, object] = {
         "band": band_name,
@@ -220,6 +221,7 @@ def _common_route_props(
         "stroke": stroke_color,
         "stroke-width": float(stroke_width),
         "stroke-opacity": float(stroke_opacity),
+        "sort_key": float(sort_key),
     }
     if stroke_color_dark is not None:
         props["stroke_dark"] = stroke_color_dark
@@ -250,6 +252,7 @@ def _serialize_single_route_item(
         route_service_level=item.route_service_level,
         stopping_pattern=item.stopping_pattern,
         agency=item.agency,
+        sort_key=item.sort_key,
     )
     if isinstance(item, JunctionCurve):
         props["kind"] = "junction"
@@ -333,12 +336,19 @@ def _serialize_routes(
                     route_service_level=sample.route_service_level,
                     stopping_pattern=sample.stopping_pattern,
                     agency=sample.agency,
+                    sort_key=sample.sort_key,
                 )
                 props["kind"] = "stroke"
                 props["junction"] = False
                 props["angles"] = ""
                 features.append(_route_line_feature(scene, chain.coords, props))
 
+    features.sort(
+        key=lambda feat: (
+            float(feat["properties"].get("sort_key", 0.0)),
+            1 if feat["properties"].get("kind") == "junction" else 0,
+        )
+    )
     return features
 
 

@@ -56,6 +56,22 @@ def match_route_pattern(identifier: str, pattern: str) -> bool:
     return False
 
 
+def unmatched_route_patterns(
+    patterns: Sequence[str], route_metadata: Mapping[str, Mapping[str, object]]
+) -> tuple[str, ...]:
+    """Return the *patterns* that match no route in *route_metadata*, in the given order."""
+    identifiers = {
+        ident
+        for rid, info in route_metadata.items()
+        for ident in route_identifiers(str(rid), info)
+    }
+    return tuple(
+        pattern
+        for pattern in patterns
+        if not any(match_route_pattern(ident, pattern) for ident in identifiers)
+    )
+
+
 @dataclass(frozen=True)
 class RouteGroupConfig:
     """Declarative definition of a named Route Group.
@@ -172,7 +188,7 @@ def group_classification_dependencies(
     return frozenset(result)
 
 
-def _route_identifiers(route_id: str, info: Mapping[str, object]) -> tuple[str, ...]:
+def route_identifiers(route_id: str, info: Mapping[str, object]) -> tuple[str, ...]:
     idents: list[str] = []
     short_name = info.get("route_short_name")
     if short_name is not None:
@@ -205,7 +221,7 @@ def _build_route_index(
 ) -> dict[str, tuple[tuple[str, ...], int | None, tuple[str, ...]]]:
     return {
         str(rid): (
-            _route_identifiers(str(rid), info),
+            route_identifiers(str(rid), info),
             _route_type_int(info),
             _route_agencies(info),
         )

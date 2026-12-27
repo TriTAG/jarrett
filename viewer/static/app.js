@@ -703,7 +703,11 @@
               source: "jarrett",
               "source-layer": "routes",
               filter,
-              layout: { "line-cap": "round", "line-join": "round" },
+              layout: {
+                "line-cap": "round",
+                "line-join": "round",
+                "line-sort-key": ["coalesce", ["get", "sort_key"], 0],
+              },
               paint: {
                 "line-color": ["coalesce", ["get", "stroke"], "#2563eb"],
                 "line-width": lineWidth,
@@ -773,7 +777,11 @@
           type: "line",
           source: "jarrett",
           "source-layer": "routes",
-          layout: { "line-cap": "round", "line-join": "round" },
+          layout: {
+            "line-cap": "round",
+            "line-join": "round",
+            "line-sort-key": ["coalesce", ["get", "sort_key"], 0],
+          },
           paint: {
             "line-color": ["coalesce", ["get", "stroke"], "#2563eb"],
             "line-width": ["coalesce", ["get", "stroke-width"], 3],
@@ -865,7 +873,11 @@
             id: "jarrett-routes-geojson",
             type: "line",
             source: "jarrett",
-            layout: { "line-cap": "round", "line-join": "round" },
+            layout: {
+              "line-cap": "round",
+              "line-join": "round",
+              "line-sort-key": ["coalesce", ["get", "sort_key"], 0],
+            },
             paint: {
               "line-color": ["coalesce", ["get", "stroke"], "#2563eb"],
               "line-width": ["coalesce", ["get", "stroke-width"], 3],
