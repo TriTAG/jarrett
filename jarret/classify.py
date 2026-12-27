@@ -50,9 +50,12 @@ _SPLIT_STREET_MAX_DIST_M = 1000.0
 _SPLIT_STREET_OPPOSITE_DOT = -0.5
 
 # A coarse Corridor is two-way for a route only if the lesser direction's overlap is at
-# least this share of the greater one's, so junction spillovers don't count.
+# least this share of the greater one's, so junction spillovers don't count. Two-way
+# fine streets count towards both, so they must be about half the length or more.
+# Set from GRT (PR 151): spillovers reached 30%, true two-way Corridors over 50%.
 _TWO_WAY_MIN_OVERLAP_SHARE = 0.5
 # Longest one-way end of an otherwise two-way route that is its terminus, not a loop.
+# Set from GRT (PR 151): the ends at University of Waterloo are 60 to 100 m.
 _TERMINUS_TAIL_MAX_M = 200.0
 
 # Minimum share of a stretch's length that must meet a higher level to upgrade it.
@@ -753,7 +756,7 @@ def _fill_terminus_tails(
                 break
             node = ce[1] if ce[0] == node else ce[0]
             onward = [other for other in node_adj[node] if other != ce]
-            if any(not _one_way(other) for other in onward):
+            if any(len(orientations.get((other, route_id), ())) == 2 for other in onward):
                 tails.extend(chain)
                 break
             if len(onward) != 1:
@@ -886,7 +889,15 @@ def _group_stretches(
     node_adj: Mapping[int, Sequence[CanonicalEdge]],
     group_trips: Mapping[tuple[str, CanonicalEdge], Mapping[DirectionGroupKey, set[str]]],
     level_change_share: float,
+    pooled_trips: Mapping[tuple[str, CanonicalEdge], Mapping[DirectionGroupKey, set[str]]]
+    | None = None,
 ) -> list[list[CanonicalEdge]]:
+    """Group a route's Corridors into stretches.
+
+    Neighbours join if their own trips match, or if their *pooled_trips* do: pooling
+    joins a loop to its trunk without detaching a one-way link across the loop.
+    """
+    trip_views = [group_trips] if pooled_trips is None else [group_trips, pooled_trips]
     parent = {ce: ce for ce in edges}
 
     def find(ce: CanonicalEdge) -> CanonicalEdge:
@@ -905,12 +916,19 @@ def _group_stretches(
         for i in range(n_inc):
             ce1 = incident[i]
             sign1 = 1 if ce1[1] == node else -1
-            t1 = group_trips.get((route_id, ce1), {})
             for j in range(i + 1, n_inc):
                 ce2 = incident[j]
                 sign2 = 1 if ce2[0] == node else -1
-                t2 = group_trips.get((route_id, ce2), {})
-                if _edges_share_stretch(t1, sign1, t2, sign2, level_change_share):
+                if any(
+                    _edges_share_stretch(
+                        trips.get((route_id, ce1), {}),
+                        sign1,
+                        trips.get((route_id, ce2), {}),
+                        sign2,
+                        level_change_share,
+                    )
+                    for trips in trip_views
+                ):
                     union(ce1, ce2)
 
     components: dict[CanonicalEdge, list[CanonicalEdge]] = {}
@@ -1220,10 +1238,11 @@ def classify_service_levels(
             route_id,
             edges,
             node_adjs[route_id],
+            group_trips,
+            classification_cfg.level_change_share,
             _pool_split_street_trips(
                 route_id, group_trips, level_trips, split_partners[route_id]
             ),
-            classification_cfg.level_change_share,
         )
         for route_id, edges in route_edges.items()
     }

@@ -2159,15 +2159,12 @@ def test_carry_one_way_corridors_ignores_junction_spillover():
 
 
 def test_fill_terminus_tails_leaves_loops_and_long_ends_one_way():
-    from jarret.classify import _fill_terminus_tails
+    from jarret.classify import _build_node_adjacency, _fill_terminus_tails
 
     trunk, tail = (0, 1, 0), (1, 2, 0)
     loop_a, loop_b, loop_c = (0, 3, 0), (3, 4, 0), (0, 4, 0)
     edges = [trunk, tail, loop_a, loop_b, loop_c]
-    adj: dict = {}
-    for ce in edges:
-        adj.setdefault(ce[0], []).append(ce)
-        adj.setdefault(ce[1], []).append(ce)
+    adj = _build_node_adjacency(set(edges))
 
     def fill(tail_m: float):
         oris = {(ce, "r1"): frozenset({1}) for ce in edges}
@@ -2180,7 +2177,11 @@ def test_fill_terminus_tails_leaves_loops_and_long_ends_one_way():
 
 
 def test_one_way_loop_stays_in_its_trunk_stretch():
-    from jarret.classify import _group_stretches, _pool_split_street_trips
+    from jarret.classify import (
+        _build_node_adjacency,
+        _group_stretches,
+        _pool_split_street_trips,
+    )
 
     # Trunk 0-1, then out along 1-2 and back along 1-3 (2-3 closes the loop).
     trunk, out, across, back = (0, 1, 0), (1, 2, 0), (2, 3, 0), (1, 3, 0)
@@ -2192,12 +2193,9 @@ def test_one_way_loop_stays_in_its_trunk_stretch():
         ("r1", across): {(0, 1): outbound},
         ("r1", back): {(1, -1): inbound},
     }
-    adj: dict = {}
-    for ce in sorted(edges):
-        adj.setdefault(ce[0], []).append(ce)
-        adj.setdefault(ce[1], []).append(ce)
+    adj = _build_node_adjacency(edges)
 
     pooled = _pool_split_street_trips("r1", trips, trips, {out: back, back: out})
-    stretches = _group_stretches("r1", edges, adj, pooled, 0.10)
+    stretches = _group_stretches("r1", edges, adj, trips, 0.10, pooled)
 
-    assert any({trunk, out, back} <= set(s) for s in stretches)
+    assert [set(s) for s in stretches] == [edges]
