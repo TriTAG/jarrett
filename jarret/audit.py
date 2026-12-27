@@ -61,8 +61,12 @@ AUDIT_PILL_ASPECT_RATIO = 1.3
 # Minimum cosine between two exiting route tangents (~32 deg) to treat them as parallel approaches.
 # Outward tangents on opposite sides of a marker point away from each other, so never qualify.
 AUDIT_PARALLEL_APPROACH_MIN_DOT = 0.85
-# Fraction of combined stroke half-widths below which parallel same-side routes visually merge.
+# Fraction of combined stroke half-widths below which parallel same-side routes at a Station
+# Marker boundary are flagged crammed.
 AUDIT_CRAMMED_HALF_WIDTH_FRAC = 0.85
+# Fraction of combined stroke half-widths used when buffering approaches in the wider
+# AUDIT_APPROACH_REACH_PX zone to detect routes piled on top of each other outside the marker.
+AUDIT_MERGED_HALF_WIDTH_FRAC = 0.7
 # How far outside a Station Marker (in layout px) an approach is checked for merged routes.
 AUDIT_APPROACH_REACH_PX = 24.0
 # Length, in combined stroke half-widths, two approaches may overlap before they count as merged.
@@ -380,7 +384,7 @@ def _merged_approach_pairs(
         if frozenset((ra, rb)) in interlined:
             continue
         half_widths_m = AUDIT_HALF_WIDTH_FACTOR * (width_m[ra] + width_m[rb])
-        near_b = approaches[rb].buffer(AUDIT_CRAMMED_HALF_WIDTH_FRAC * half_widths_m)
+        near_b = approaches[rb].buffer(AUDIT_MERGED_HALF_WIDTH_FRAC * half_widths_m)
         merged_m = _longest_part(approaches[ra].intersection(near_b))
         if merged_m > AUDIT_MERGED_APPROACH_HALF_WIDTHS * half_widths_m:
             merged.append((ra, rb, merged_m, half_widths_m, first_idx[ra]))
