@@ -601,7 +601,7 @@ class TippecanoePackager:
                         f"--output={part_path}",
                         *layer_args,
                     ]
-                    logger.debug(
+                    logger.info(
                         "Running tippecanoe for band '%s' (z%d-%d, buffer=%d)",
                         artifact.band.name,
                         artifact.tile_min_zoom,
@@ -629,7 +629,7 @@ class TippecanoePackager:
                     f"--output={tmp_joined}",
                     *(str(p) for p in part_paths),
                 ]
-                logger.debug(
+                logger.info(
                     "Running tile-join for %d part archive(s) -> %s",
                     len(part_paths),
                     out_path,

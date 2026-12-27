@@ -125,6 +125,11 @@ You can invoke the generator as `jarrett` or `python -m jarret.jarrett`.
 | `--recompute-bands` | Reuse cached `G_fine` while recomputing derived coarser band topologies. |
 | `--clean-cache` | Remove cached `fine_*.pickle` and `band_*.pickle` files from `cache.topology_dir`. |
 | `--debug-dir DIR` | Write intermediate base topology and matched-path GeoJSON/pickle files to `DIR`. |
+| `--log-level LEVEL` | Progress log verbosity on stderr: `debug`, `info` (default), `warning` or `error`. Overrides the `JARRETT_LOG_LEVEL` environment variable. |
+| `-v`, `--verbose` | Same as `--log-level debug`. |
+| `-q`, `--quiet` | Same as `--log-level warning`; also suppresses the Service Level and Stopping Pattern reports. |
+
+Only one of `--log-level`, `-v` and `-q` can be given.
 
 ---
 
