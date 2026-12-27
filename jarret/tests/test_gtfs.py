@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import logging
 
 import gtfs_kit as gk
 import pandas as pd
@@ -369,7 +370,7 @@ def test_load_feeds_shared_fallback_date_for_overlapping_feeds(tmp_path):
     assert set(combined.trips["trip_id"]) == {"ta", "tb"}
 
 
-def test_load_feeds_default_date_skips_holidays_and_reduced_service(tmp_path, capsys):
+def test_load_feeds_default_date_skips_holidays_and_reduced_service(tmp_path, caplog):
     # Thu Dec 24 - Fri Jan 1 runs reduced service (one trip, none on Dec 25); regular service has three.
     feed = _make_sample_feed(route_id="r", trip_id="t_hol", shape_id="s", stop_id="st", service_id="hol")
     feed.trips = pd.concat(
@@ -393,9 +394,10 @@ def test_load_feeds_default_date_skips_holidays_and_reduced_service(tmp_path, ca
     path = tmp_path / "feed.zip"
     feed.to_file(path)
 
-    default = load_feeds([path], service_date="2026-12-24", fallback_to_nearest_weekday=True)
+    with caplog.at_level(logging.INFO, logger="jarret.gtfs"):
+        default = load_feeds([path], service_date="2026-12-24", fallback_to_nearest_weekday=True)
     assert set(default.trips["trip_id"]) == {"t0", "t1", "t2"}
-    assert "2027-01-04" in capsys.readouterr().out
+    assert "2027-01-04" in caplog.text
 
     # An explicit date is used exactly as given.
     explicit = load_feeds([path], service_date="2026-12-24")
