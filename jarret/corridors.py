@@ -1123,51 +1123,92 @@ PARALLEL_CORRIDOR_SIMPLIFY_SLOTS = 0.5
 _LEVEL_SPLIT_CHAIN_DEGREE = 2
 
 
-def _unsplit_corridor_lengths(
+def _unsplit_corridor_chains(
     graph,
     non_junc_edges,
-) -> tuple[dict[object, float], set[object]]:
-    """Return full unsplit Corridor length per edge across degree-2 ``level_split`` nodes."""
+) -> tuple[list[tuple[list[object], list[object], list[bool], list[float], float]], dict[object, float]]:
+    """Group non-junction edges into ordered chains across degree-2 ``level_split`` nodes.
+
+    Returns ``(chains, unsplit_len)`` where each chain is
+    ``(chain_edges, chain_nodes, chain_dirs, cum_s, total_len)``.
+    """
     topo_node_edges: dict[object, list[object]] = {}
     for fe in non_junc_edges:
         u, v = fe[0][0], fe[1][0]
         topo_node_edges.setdefault(u, []).append(fe)
         topo_node_edges.setdefault(v, []).append(fe)
 
-    level_split_topo_nodes = {
-        fe[side][0]
+    degree2_splits = {
+        u
         for fe in non_junc_edges
         for side in (0, 1)
         if graph.nodes[fe[side]].get("level_split")
-    }
-    degree2_splits = {
-        u
-        for u in level_split_topo_nodes
+        for u in (fe[side][0],)
         if len(topo_node_edges.get(u, ())) == _LEVEL_SPLIT_CHAIN_DEGREE
     }
 
+    visited: set[object] = set()
+    chains: list[tuple[list[object], list[object], list[bool], list[float], float]] = []
     unsplit_len: dict[object, float] = {}
+
     for start in non_junc_edges:
-        if start in unsplit_len:
+        if start in visited:
             continue
-        chain = [start]
-        seen = {start}
-        stack = [start]
-        while stack:
-            cur = stack.pop()
-            for side in (0, 1):
-                node = cur[side][0]
-                if node not in degree2_splits:
-                    continue
-                for nbr in topo_node_edges[node]:
-                    if nbr not in seen:
-                        seen.add(nbr)
-                        chain.append(nbr)
-                        stack.append(nbr)
-        total_len = sum(float(graph.edges[fe]["geom"].length) for fe in chain)
-        for fe in chain:
+        # Walk back to an outer (non-degree-2-split) endpoint, or stop if cyclic.
+        head_node = start[0][0]
+        head_edge = start
+        walked_back: set[object] = {start}
+        while head_node in degree2_splits:
+            candidates = [
+                e for e in topo_node_edges[head_node] if e not in walked_back
+            ]
+            if not candidates:
+                break
+            prev_edge = candidates[0]
+            walked_back.add(prev_edge)
+            head_edge = prev_edge
+            head_node = (
+                prev_edge[0][0] if prev_edge[1][0] == head_node else prev_edge[1][0]
+            )
+
+        # Walk forward along the chain from head_node through head_edge.
+        chain_edges: list[object] = []
+        chain_nodes: list[object] = [head_node]
+        chain_dirs: list[bool] = []
+        cum_s: list[float] = [0.0]
+        cur_node = head_node
+        cur_edge = head_edge
+        while cur_edge is not None and cur_edge not in visited:
+            visited.add(cur_edge)
+            chain_edges.append(cur_edge)
+            fwd = cur_edge[0][0] == cur_node
+            chain_dirs.append(fwd)
+            next_node = cur_edge[1][0] if fwd else cur_edge[0][0]
+            chain_nodes.append(next_node)
+            cum_s.append(cum_s[-1] + float(graph.edges[cur_edge]["geom"].length))
+            cur_node = next_node
+            if cur_node not in degree2_splits:
+                break
+            next_candidates = [
+                e for e in topo_node_edges[cur_node] if e not in visited
+            ]
+            cur_edge = next_candidates[0] if next_candidates else None
+
+        total_len = cum_s[-1]
+        for fe in chain_edges:
             unsplit_len[fe] = total_len
-    return unsplit_len, level_split_topo_nodes
+        chains.append((chain_edges, chain_nodes, chain_dirs, cum_s, total_len))
+
+    return chains, unsplit_len
+
+
+def _unsplit_corridor_lengths(
+    graph,
+    non_junc_edges,
+) -> dict[object, float]:
+    """Return full unsplit Corridor length per edge across degree-2 ``level_split`` nodes."""
+    _, unsplit_len = _unsplit_corridor_chains(graph, non_junc_edges)
+    return unsplit_len
 
 
 def separate_parallel_corridors(graph, config: LayoutConfig):
@@ -1184,7 +1225,7 @@ def separate_parallel_corridors(graph, config: LayoutConfig):
         for edge in graph.edges
         if not graph.edges[edge]["junction"] and graph.edges[edge].get("width", 0.0) > 0.0
     ]
-    unsplit_len, _ = _unsplit_corridor_lengths(graph, all_non_junc)
+    unsplit_len = _unsplit_corridor_lengths(graph, all_non_junc)
 
     non_junc = []
     topo_node_edges = {}
@@ -1439,24 +1480,38 @@ def _outgoing_dir(geom, from_start):
     return d / norm if norm > 1e-9 else None
 
 
-def _blend_edge_ends(geom, push_start, push_end, blend_len, max_seg):
-    """Displace the ends of *geom*, fading each push to zero within *blend_len*."""
+def _blend_chain_piece(
+    geom,
+    push_start,
+    push_end,
+    blend_len,
+    max_seg,
+    *,
+    s_start: float,
+    s_end: float,
+    chain_len: float,
+    forward: bool,
+):
+    """Displace a piece of a chain identically to blending the full unsplit chain."""
     pts = _densify_coords(list(geom.coords), max_seg=max_seg)
-    cum_s = [0.0]
+    local_s = [0.0]
     for a, b in zip(pts[:-1], pts[1:]):
-        cum_s.append(cum_s[-1] + float(np.linalg.norm(b - a)))
-    total_len = cum_s[-1]
-    reach = max(min(blend_len, total_len), 1e-9)
-    return LineString(
-        [
+        local_s.append(local_s[-1] + float(np.linalg.norm(b - a)))
+    piece_len = max(local_s[-1], 1e-9)
+    span = s_end - s_start
+    reach = max(min(blend_len, chain_len), 1e-9)
+    out = []
+    for p, ls in zip(pts, local_s):
+        frac = ls / piece_len
+        s = s_start + frac * span if forward else s_end - frac * span
+        out.append(
             tuple(
                 p
                 + push_start * max(0.0, 1.0 - s / reach)
-                + push_end * max(0.0, 1.0 - (total_len - s) / reach)
+                + push_end * max(0.0, 1.0 - (chain_len - s) / reach)
             )
-            for p, s in zip(pts, cum_s)
-        ]
-    )
+        )
+    return LineString(out)
 
 
 def separate_linked_parallel_blocks(graph, config: LayoutConfig):
@@ -1477,7 +1532,7 @@ def separate_linked_parallel_blocks(graph, config: LayoutConfig):
         for edge in graph.edges
         if not graph.edges[edge]["junction"] and graph.edges[edge].get("width", 0.0) > 0.0
     ]
-    unsplit_len, level_split_topo_nodes = _unsplit_corridor_lengths(graph, edges)
+    chains, unsplit_len = _unsplit_corridor_chains(graph, edges)
     incident = {}
     node_xy = {}
     for fe in edges:
@@ -1486,14 +1541,14 @@ def separate_linked_parallel_blocks(graph, config: LayoutConfig):
             incident.setdefault(fe[side][0], []).append((fe, side))
             node_xy[fe[side][0]] = np.array(coord, dtype=float)
 
-    def _group(block, link):
-        """Nodes that move with *block*: those reachable over short edges other than *link*."""
+    def _group(block, excluded_edges):
+        """Nodes that move with *block*: those reachable over short edges outside *excluded_edges*."""
         group = {block[0][0], block[1][0]}
         stack = list(group)
         while stack:
             for fe, side in incident[stack.pop()]:
                 other = fe[1 - side][0]
-                if fe == link or other in group or unsplit_len[fe] >= max_block_len:
+                if fe in excluded_edges or other in group or unsplit_len[fe] >= max_block_len:
                     continue
                 group.add(other)
                 stack.append(other)
@@ -1502,10 +1557,9 @@ def separate_linked_parallel_blocks(graph, config: LayoutConfig):
         return group if extent <= max_group_extent else None
 
     node_push = {}
-    for link in edges:
-        u, v = link[0][0], link[1][0]
-        if u in level_split_topo_nodes or v in level_split_topo_nodes:
-            continue
+    for chain_edges, chain_nodes, _, _, _ in chains:
+        u, v = chain_nodes[0], chain_nodes[-1]
+        chain_set = set(chain_edges)
         link_vec = node_xy[v] - node_xy[u]
         link_len = float(np.linalg.norm(link_vec))
         if u == v or link_len < 1e-3:
@@ -1513,7 +1567,7 @@ def separate_linked_parallel_blocks(graph, config: LayoutConfig):
         link_dir = link_vec / link_len
         best = None
         for (block_u, side_u), (block_v, side_v) in product(incident[u], incident[v]):
-            if link in (block_u, block_v) or block_u == block_v:
+            if block_u in chain_set or block_v in chain_set or block_u == block_v:
                 continue
             du, dv = graph.edges[block_u], graph.edges[block_v]
             if any(
@@ -1537,7 +1591,7 @@ def separate_linked_parallel_blocks(graph, config: LayoutConfig):
         if best is None:
             continue
         need, block_u, block_v, width_u, width_v = best
-        group_u, group_v = _group(block_u, link), _group(block_v, link)
+        group_u, group_v = _group(block_u, chain_set), _group(block_v, chain_set)
         if group_u is None or group_v is None or group_u & group_v:
             continue
         if (group_u | group_v) & node_push.keys():
@@ -1548,19 +1602,29 @@ def separate_linked_parallel_blocks(graph, config: LayoutConfig):
         node_push.update((n, (1.0 - share_u) * need * link_dir) for n in group_v)
 
     still = np.zeros(2)
-    for fe in edges:
-        push_a, push_b = node_push.get(fe[0][0]), node_push.get(fe[1][0])
-        if push_a is None and push_b is None:
+    max_seg = PARALLEL_CORRIDOR_DENSIFY_STEP_SLOTS * slot_w
+    simplify_tol = config.standard_slot * PARALLEL_CORRIDOR_SIMPLIFY_SLOTS
+    for chain_edges, chain_nodes, chain_dirs, cum_s, total_len in chains:
+        push_u = node_push.get(chain_nodes[0])
+        push_v = node_push.get(chain_nodes[-1])
+        if push_u is None and push_v is None:
             continue
-        geom = graph.edges[fe]["geom"]
-        short = unsplit_len[fe] < max_block_len
-        graph.edges[fe]["geom"] = _blend_edge_ends(
-            geom,
-            still if push_a is None else push_a,
-            still if push_b is None else push_b,
-            geom.length if short else LINKED_BLOCK_BLEND_SLOTS * slot_w,
-            PARALLEL_CORRIDOR_DENSIFY_STEP_SLOTS * slot_w,
-        ).simplify(config.standard_slot * PARALLEL_CORRIDOR_SIMPLIFY_SLOTS)
+        pu = still if push_u is None else push_u
+        pv = still if push_v is None else push_v
+        blend_len = total_len if total_len < max_block_len else LINKED_BLOCK_BLEND_SLOTS * slot_w
+        for idx, (fe, fwd) in enumerate(zip(chain_edges, chain_dirs)):
+            geom = graph.edges[fe]["geom"]
+            graph.edges[fe]["geom"] = _blend_chain_piece(
+                geom,
+                pu,
+                pv,
+                blend_len,
+                max_seg,
+                s_start=cum_s[idx],
+                s_end=cum_s[idx + 1],
+                chain_len=total_len,
+                forward=fwd,
+            ).simplify(simplify_tol)
 
 
 def layout_corridors(
