@@ -2805,3 +2805,34 @@ def test_head_to_head_interline_hub_centers_pill_even_when_stop_sits_near_one_ar
     assert set(st.routes) == {"10", "28", "301", "7", "27", "23", "1", "8", "302", "206"}
     assert st.polygon.centroid.x == pytest.approx(545243.2, abs=2.0)
     _assert_station_approaches_aligned(scene, "Fairway Station", max_angle_deg=5.0, min_entry_spacing=12.0)
+
+
+def test_snap_station_dangling_tip_uses_pairwise_width_clearance():
+    """Snapping a medium route beside a wide route enforces pairwise half-width + spacing clearance, not standard_slot."""
+    from ..scene import RouteStroke, StationMarker, _snap_station_dangling_tips
+
+    px = 3.467
+    poly = LineString([(545000.0, 4807760.0), (545000.0, 4807880.0)]).buffer(16.0)
+    st = StationMarker(
+        name="Fairway Station",
+        polygon=poly,
+        stop_ids=["s1"],
+        station_routes=["302"],
+        routes=["302"],
+        stroke_color="#1e293b",
+        stroke_width=2.0,
+        stroke_opacity=1.0,
+        fill_color="#ffffff",
+        fill_opacity=1.0,
+    )
+    # Wide route 302 (9.0 px = 31.2 m) enters straight along y = 4807820.
+    # Medium route 8 (6.0 px = 20.8 m) stops 18 m south of 302 (clear of standard_slot=13.9 m,
+    # but overlapping 302 since combined half-widths + spacing = 8.5 px = 29.5 m!).
+    s302 = RouteStroke("302", LineString([(545000.0, 4807820.0), (545100.0, 4807820.0)]), "#006bb7", 9.0)
+    s8 = RouteStroke("8", LineString([(545060.0, 4807802.0), (545100.0, 4807802.0)]), "#cc2222", 6.0)
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=px)
+    _snap_station_dangling_tips([s302, s8], [st], {"Fairway Station": {"8"}}, cfg, max_snap_gap=80.0)
+    vis8 = s8.geometry.difference(poly)
+    # Must steer south so its pill-boundary entry clears the wide route's real half-width.
+    entry_y = min(c[1] for c in vis8.coords)
+    assert abs(4807820.0 - entry_y) > 0.5 * (9.0 + 6.0) * px
