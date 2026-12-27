@@ -2136,3 +2136,43 @@ def test_long_corridor_between_offset_shifts_does_not_collapse():
     strokes_205 = [st for st in scene.strokes if st.route == "205"]
     assert len(juncs_205) == 2
     assert len(strokes_205) == 3
+
+
+def test_simplify_corridors_for_ordering_matches_unsplit_chain():
+    """Simplifying across a degree-2 level_split node preserves the unsplit chain geometry."""
+    import pytest
+
+    from ..transitmap import _simplify_corridors_for_ordering
+
+    e_a = (1, 2, 0)
+    e_b = (2, 3, 0)
+    fe_a = ((1, e_a), (2, e_a))
+    fe_b = ((2, e_b), (3, e_b))
+    n_a, n_b = (2, e_a), (2, e_b)
+
+    g = nx.Graph()
+    g.add_edge(
+        *fe_a,
+        junction=False,
+        geom=LineString([(0.0, 0.0), (50.0, 2.0)]),
+        routes={"A": [("t1", 1)], "B": [("t2", 1)]},
+    )
+    g.add_edge(
+        *fe_b,
+        junction=False,
+        geom=LineString([(50.0, 2.0), (100.0, 0.0)]),
+        routes={"A": [("t1", 1)], "B": [("t2", 1)]},
+    )
+    g.add_edge(n_a, n_b, junction=True, routes={"A": [("t1", 1)], "B": [("t2", 1)]})
+    for n in (*fe_a, *fe_b):
+        g.nodes[n]["order"] = []
+    g.nodes[n_a]["order"] = [n_b]
+    g.nodes[n_b]["order"] = [n_a]
+    g.nodes[n_a]["level_split"] = True
+    g.nodes[n_b]["level_split"] = True
+
+    _simplify_corridors_for_ordering(g, simplify_tol=5.0)
+    # The 2 m lateral bump at the split point lies within tol=5.0 of the straight chord,
+    # so both sub-edges must now lie squarely on y = 0.0 with zero kink.
+    assert g.edges[fe_a]["geom"].coords[-1][1] == pytest.approx(0.0)
+    assert g.edges[fe_b]["geom"].coords[0][1] == pytest.approx(0.0)

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import combinations, count, product
@@ -15,7 +15,7 @@ from pulp import COIN_CMD, LpProblem, lpSum
 from pulp import value as lpvalue
 from shapely.geometry import LineString, Point
 
-from .config import StationMarkerStyle, StyleConfig
+from .config import ServiceLevelConfig, StationMarkerStyle, StyleConfig
 from .graph import junction_route_pairs
 from .route_groups import ResolvedRouteGroups
 from .topology import CanonicalEdge, _build_shape_to_routes, canonical_edge
@@ -367,41 +367,124 @@ def compute_ordering_priors(
     )
 
 
-def resolve_route_styles(
+def _resolve_level_styles(
+    service_levels: Sequence[ServiceLevelConfig],
+    style: StyleConfig,
+) -> tuple[dict[str, float], dict[str, str], float | None]:
+    """Return ``(level_widths, level_colors, all_day_width)`` with band overrides applied."""
+    level_widths = {
+        lvl.name: float(style.level_widths.get(lvl.name, lvl.width))
+        for lvl in service_levels
+    }
+    level_colors = {lvl.name: lvl.color for lvl in service_levels}
+    all_day_level = next((lvl for lvl in service_levels if lvl.kind == "all-day"), None)
+    if all_day_level is None:
+        all_day_level = next((lvl for lvl in service_levels if lvl.name == "all-day"), None)
+    all_day_width = level_widths[all_day_level.name] if all_day_level is not None else None
+    return level_widths, level_colors, all_day_width
+
+
+def _resolve_route_rule_effects(
     route_metadata: Mapping[str, Mapping[str, object]],
     style: StyleConfig,
-    *,
-    route_groups: ResolvedRouteGroups | None = None,
-) -> tuple[dict[str, float], dict[str, str]]:
-    """Evaluate cascading Route Style Rules for every route in *route_metadata*.
-
-    Returns ``(route_widths, route_colors)`` keyed by ``route_id`` (colors without leading ``#``).
-    Rules are applied in order on top of base defaults (last-match-wins per property).
-    """
+    route_groups: ResolvedRouteGroups | None,
+) -> tuple[dict[str, tuple[str, float]], dict[str, str]]:
+    """Evaluate ordered Route Style Rules into ``(width_rules, rule_colors)`` (last match wins)."""
     groups = (
         ResolvedRouteGroups.from_metadata({}, route_metadata)
         if route_groups is None
         else route_groups
     )
-    rule_members = [(rule, groups.members(rule.groups)) for rule in style.route_rules]
+    width_rules: dict[str, tuple[str, float]] = {}
+    rule_colors: dict[str, str] = {}
+    for rule in style.route_rules:
+        members = groups.members(rule.groups)
+        for route_id in members:
+            if rule.width is not None:
+                width_rules[route_id] = ("replace", float(rule.width))
+            elif rule.width_multiplier is not None:
+                width_rules[route_id] = ("scale", float(rule.width_multiplier))
+            if rule.color is not None:
+                rule_colors[route_id] = rule.color
+    return width_rules, rule_colors
+
+
+def _apply_width_rule(base_width: float, rule_effect: tuple[str, float] | None) -> float:
+    if rule_effect is None:
+        return base_width
+    mode, value = rule_effect
+    if mode == "replace":
+        return value
+    return base_width * value
+
+
+def resolve_route_styles(
+    route_metadata: Mapping[str, Mapping[str, object]],
+    style: StyleConfig,
+    *,
+    route_groups: ResolvedRouteGroups | None = None,
+    service_levels: Sequence[ServiceLevelConfig] | None = None,
+    route_service_levels: Mapping[str, str] | None = None,
+) -> tuple[dict[str, float], dict[str, str]]:
+    """Evaluate Service Level defaults and cascading Route Style Rules for every route.
+
+    Returns ``(route_widths, route_colors)`` keyed by ``route_id`` (colors without leading ``#``).
+    Rules are applied in order on top of base defaults (last-match-wins per property).
+    When *service_levels* and *route_service_levels* are provided, each route's base width
+    and fallback colour come from its overall Service Level (with ``style.level_widths``
+    overrides applied), and ``style.thickness`` does not apply. Colour precedence is:
+    Route Style Rule > non-blank GTFS ``route_color`` > overall Service Level colour >
+    ``style.fallback_color``.
+    """
+    classification_active = (
+        service_levels is not None and route_service_levels is not None
+    )
+    level_widths: dict[str, float] = {}
+    level_colors: dict[str, str] = {}
+    all_day_width: float | None = None
+    if classification_active:
+        assert service_levels is not None
+        level_widths, level_colors, all_day_width = _resolve_level_styles(
+            service_levels, style
+        )
+    default_base_width = (
+        all_day_width if all_day_width is not None else float(style.thickness)
+    )
+    width_rules, rule_colors = _resolve_route_rule_effects(
+        route_metadata, style, route_groups
+    )
 
     widths: dict[str, float] = {}
     colors: dict[str, str] = {}
     for route_id, info in route_metadata.items():
-        width = float(style.thickness)
-        gtfs_color = info.get("route_color")
-        color = str(gtfs_color) if gtfs_color else style.fallback_color
+        if classification_active:
+            assert route_service_levels is not None
+            lvl_name = route_service_levels.get(route_id)
+            base_width = (
+                level_widths[lvl_name]
+                if lvl_name is not None and lvl_name in level_widths
+                else default_base_width
+            )
+        else:
+            lvl_name = None
+            base_width = float(style.thickness)
+        widths[route_id] = _apply_width_rule(base_width, width_rules.get(route_id))
 
-        for rule, members in rule_members:
-            if route_id in members:
-                if rule.width is not None:
-                    width = float(rule.width)
-                elif rule.width_multiplier is not None:
-                    width = float(style.thickness) * float(rule.width_multiplier)
-                if rule.color is not None:
-                    color = rule.color
-
-        widths[route_id] = width
+        if route_id in rule_colors:
+            color = rule_colors[route_id]
+        else:
+            gtfs_color = info.get("route_color")
+            gtfs_color_str = str(gtfs_color).strip() if gtfs_color is not None else ""
+            if gtfs_color_str:
+                color = gtfs_color_str
+            elif (
+                classification_active
+                and lvl_name is not None
+                and lvl_name in level_colors
+            ):
+                color = level_colors[lvl_name]
+            else:
+                color = style.fallback_color
         colors[route_id] = color
     return widths, colors
 
@@ -468,14 +551,57 @@ class LayoutConfig:
         *,
         reference_zoom: float = DEFAULT_REFERENCE_ZOOM,
         route_groups: ResolvedRouteGroups | None = None,
+        service_levels: Sequence[ServiceLevelConfig] | None = None,
+        route_service_levels: Mapping[str, str] | None = None,
+        corridor_service_levels: Mapping[tuple[object, str], str] | None = None,
     ) -> "LayoutConfig":
         """Resolve *style* and *route_metadata* into ground-metre layout parameters."""
         pixel_size = pixel_size_for_zoom(latitude, reference_zoom)
-        route_widths, route_colors = resolve_route_styles(
-            route_metadata, style, route_groups=route_groups
+        classification_active = service_levels is not None and (
+            route_service_levels is not None or corridor_service_levels is not None
         )
+        eff_route_levels = (
+            route_service_levels
+            if route_service_levels is not None
+            else ({} if classification_active else None)
+        )
+        route_widths, route_colors = resolve_route_styles(
+            route_metadata,
+            style,
+            route_groups=route_groups,
+            service_levels=service_levels if classification_active else None,
+            route_service_levels=eff_route_levels,
+        )
+        standard_thickness: float | None = None
+        thickness = style.thickness
+        corridor_route_widths: dict[tuple[object, str], float] = {}
+        if classification_active:
+            assert service_levels is not None
+            level_widths, _, all_day_width = _resolve_level_styles(
+                service_levels, style
+            )
+            default_base_width = (
+                all_day_width if all_day_width is not None else float(style.thickness)
+            )
+            if all_day_width is not None:
+                standard_thickness = all_day_width
+                thickness = all_day_width
+            if corridor_service_levels is not None:
+                width_rules, _ = _resolve_route_rule_effects(
+                    route_metadata, style, route_groups
+                )
+                for (ce, route_id), lvl_name in corridor_service_levels.items():
+                    r_key = str(route_id)
+                    base_w = (
+                        level_widths[lvl_name]
+                        if lvl_name in level_widths
+                        else route_widths.get(r_key, default_base_width)
+                    )
+                    corridor_route_widths[(corridor_edge_key(ce), r_key)] = (
+                        _apply_width_rule(base_w, width_rules.get(r_key))
+                    )
         return cls(
-            thickness=style.thickness,
+            thickness=thickness,
             spacing=style.spacing,
             pixel_size=pixel_size,
             min_radius=style.min_radius * pixel_size,
@@ -484,6 +610,8 @@ class LayoutConfig:
             route_colors=route_colors,
             fallback_color=style.fallback_color,
             station_marker=style.station_marker,
+            standard_thickness=standard_thickness,
+            corridor_route_widths=corridor_route_widths,
         )
 
     @property

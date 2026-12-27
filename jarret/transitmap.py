@@ -2,13 +2,22 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from typing import TYPE_CHECKING
 
-from .config import DEFAULT_STATION_DIR_PATTERN, StationsConfig, StyleConfig
+from shapely.geometry import LineString, Point
+from shapely.ops import substring
+
+from .config import (
+    DEFAULT_STATION_DIR_PATTERN,
+    ServiceLevelConfig,
+    StationsConfig,
+    StyleConfig,
+)
 from .corridors import (
     LayoutConfig,
     OrderingPriors,
+    _unsplit_corridor_chains,
     extract_corridor_orders,
     layout_corridors,
     record_fine_orders,
@@ -31,6 +40,71 @@ from .util import utm_projector_for_schedule as make_utm_projector
 
 if TYPE_CHECKING:
     from .multiscale import ProvenanceMap
+
+
+# Fraction of the pre-classification Route Slot used as the Douglas-Peucker tolerance
+# before sort_routes(), matching legacy SimpleMap.__init__ behaviour so Service Level
+# widths do not shift tangent directions fed into the ILP.
+_ORDERING_SIMPLIFY_SLOT_FACTOR = 0.5
+# Minimum non-empty segment length (metres) when re-slicing a simplified unsplit chain.
+_MIN_RESLICED_LEN_M = 1e-6
+
+
+def _simplify_corridors_for_ordering(graph, simplify_tol: float) -> None:
+    """Simplify Corridor polylines before ordering, keeping degree-2 level_split chains smooth."""
+    non_junc = []
+    seen = set()
+    for edge in graph.edges:
+        if graph.edges[edge]["junction"]:
+            continue
+        fe = edge if edge[0] <= edge[1] else (edge[1], edge[0])
+        if fe not in seen:
+            seen.add(fe)
+            non_junc.append(fe)
+    chains, _ = _unsplit_corridor_chains(graph, non_junc)
+    for chain_edges, _, chain_dirs, _, _ in chains:
+        if len(chain_edges) == 1:
+            fe = chain_edges[0]
+            graph.edges[fe]["geom"] = graph.edges[fe]["geom"].simplify(simplify_tol)
+            continue
+        full_coords: list[tuple[float, float]] = []
+        split_pts: list[Point] = []
+        for idx, (fe, fwd) in enumerate(zip(chain_edges, chain_dirs)):
+            pts = list(graph.edges[fe]["geom"].coords)
+            if not fwd:
+                pts.reverse()
+            if idx == 0:
+                full_coords.extend(pts)
+            else:
+                full_coords.extend(pts[1:])
+            if idx < len(chain_edges) - 1:
+                split_pts.append(Point(pts[-1]))
+        simp_ls = LineString(full_coords).simplify(simplify_tol)
+        cuts = [0.0]
+        total_len = float(simp_ls.length)
+        for pt in split_pts:
+            cuts.append(max(cuts[-1], min(total_len, float(simp_ls.project(pt)))))
+        cuts.append(total_len)
+        sliced: list[LineString] = []
+        valid = True
+        for i, fwd in enumerate(chain_dirs):
+            s0, s1 = cuts[i], cuts[i + 1]
+            if s1 - s0 <= _MIN_RESLICED_LEN_M:
+                valid = False
+                break
+            piece = substring(simp_ls, s0, s1)
+            if not isinstance(piece, LineString) or len(piece.coords) < 2:
+                valid = False
+                break
+            if not fwd:
+                piece = LineString(list(reversed(piece.coords)))
+            sliced.append(piece)
+        if valid:
+            for fe, piece in zip(chain_edges, sliced):
+                graph.edges[fe]["geom"] = piece
+        else:
+            for fe in chain_edges:
+                graph.edges[fe]["geom"] = graph.edges[fe]["geom"].simplify(simplify_tol)
 
 
 def prepare_band_station_catalog(
@@ -117,12 +191,14 @@ class SimpleMap():
                  corridor_service_levels: Mapping[tuple[CanonicalEdge, str], str] | None = None,
                  route_service_levels: Mapping[str, str] | None = None,
                  service_level_rank: Mapping[str, int] | None = None,
-                 route_stopping_patterns: Mapping[str, str] | None = None):
+                 route_stopping_patterns: Mapping[str, str] | None = None,
+                 service_levels: Sequence[ServiceLevelConfig] | None = None):
         self.graph = transitGraph.clone_graph()
         self.corridor_service_levels = corridor_service_levels
         self.route_service_levels = route_service_levels
         self.service_level_rank = service_level_rank
         self.route_stopping_patterns = route_stopping_patterns
+        self.service_levels = service_levels
         self.schedule = transitGraph.schedule
         if style is None:
             style = StyleConfig(
@@ -157,6 +233,9 @@ class SimpleMap():
             latitude,
             reference_zoom=self.reference_zoom,
             route_groups=route_groups,
+            service_levels=service_levels,
+            route_service_levels=route_service_levels,
+            corridor_service_levels=corridor_service_levels,
         )
         if stations is None:
             stations = StationsConfig(
@@ -257,7 +336,15 @@ class SimpleMap():
             if not self.graph.edges[edge]['junction']:
                 self.graph.edges[edge]['sequence'] = []
                 self.graph.edges[edge]['width'] = 0
-                self.graph.edges[edge]['geom'] = self.graph.edges[edge]['geom'].simplify(self.config.standard_slot / 2.)
+        # Simplify using the pre-classification Route Slot so Service Level widths do not
+        # alter tangent directions fed into sort_routes() (preserving route order parity
+        # with classification off for the same set of routes).
+        ordering_slot = (
+            self.style.thickness + self.config.spacing
+        ) * self.config.pixel_size
+        _simplify_corridors_for_ordering(
+            self.graph, ordering_slot * _ORDERING_SIMPLIFY_SLOT_FACTOR
+        )
         if self.station_catalog.stations and self.alongRouteStations:
             effective_along = set(self.alongRouteStations)
             for st in self.station_catalog.stations:
