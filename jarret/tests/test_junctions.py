@@ -1492,3 +1492,65 @@ def test_straight_level_split_equal_width_swap_shares_slope():
     expected_half = 0.5 * STRAIGHT_WIDTH_STEP_SLOPE_SLOTS * cfg.standard_slot
     assert trim_a == pytest.approx(expected_half)
     assert trim_b == pytest.approx(expected_half)
+
+
+def test_build_junction_points_flattens_sub_pixel_bend_to_chord():
+    """Shallow, short bends whose curve deviates negligibly from the chord collapse to 2 points.
+
+    Prevents tippecanoe integer-grid quantization from turning sub-grid-unit Bezier samples
+    into 90-degree staircases that render as tiny box-like artifacts along straight corridors.
+    """
+    from ..junctions import build_junction_points
+
+    ang_a = math.radians(63.9)
+    ang_b = math.radians(65.3)
+    d_a = np.array([-math.cos(ang_a), -math.sin(ang_a)])
+    d_b = np.array([math.cos(ang_b), math.sin(ang_b)])
+    chord_len = 0.9
+    ang_mid = 0.5 * (ang_a + ang_b)
+    pt_a = np.array([0.0, 0.0])
+    pt_b = np.array([chord_len * math.cos(ang_mid), chord_len * math.sin(ang_mid)])
+    slot_width = 7.8
+
+    pts, used_fallback = build_junction_points(
+        pt_a,
+        d_a,
+        pt_b,
+        d_b,
+        radius=5.0,
+        right=False,
+        angle=math.pi - (ang_b - ang_a),
+        max_angle=math.radians(20.0),
+        slot_width=slot_width,
+    )
+    assert pts is not None
+    assert len(pts) == 2
+    assert np.allclose(pts[0], pt_a)
+    assert np.allclose(pts[1], pt_b)
+    assert used_fallback is True
+
+
+def test_build_junction_points_preserves_visible_bezier_bend():
+    """Bends with visible lateral deviation keep their multi-point Bezier curve."""
+    from ..junctions import build_junction_points
+
+    d_a = np.array([0.0, -1.0])
+    d_b = np.array([0.0, 1.0])
+    pt_a = np.array([0.0, 0.0])
+    pt_b = np.array([10.0, 20.0])
+    slot_width = 7.8
+
+    pts, used_fallback = build_junction_points(
+        pt_a,
+        d_a,
+        pt_b,
+        d_b,
+        radius=5.0,
+        right=True,
+        angle=math.pi,
+        max_angle=math.radians(20.0),
+        slot_width=slot_width,
+    )
+    assert pts is not None
+    assert len(pts) > 2
+    assert used_fallback is True
