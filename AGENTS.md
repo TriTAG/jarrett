@@ -25,6 +25,10 @@ After making changes that affect map generation, geometry, overlay specs, viewer
    ```bash
    .venv/bin/python -m jarret.audit test.geojson
    ```
+4. Check station approaches in **every** Zoom Band (`test.geojson` holds only the finest one). This writes no files, and exits with status 1 if routes overlap where they enter a station:
+   ```bash
+   .venv/bin/python -m jarret.jarrett --audit-stations
+   ```
 
 ## Agent skills
 

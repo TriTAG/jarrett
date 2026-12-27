@@ -96,6 +96,14 @@ jarrett-audit test.geojson
 
 `jarrett-audit` reads `jarrett.pixel_size` from the GeoJSON metadata automatically (override with `--reference-zoom Z`), ignores Route Shields and Point labels during line-geometry checks, and accepts `--top N` or `--json`.
 
+A GeoJSON file holds a single Zoom Band. To check the station approaches in every band at once, without writing any files:
+
+```bash
+jarrett --audit-stations
+```
+
+It lists the routes that overlap where they enter a station and exits with status 1 if there are any.
+
 ---
 
 ## CLI Reference

@@ -212,6 +212,68 @@ def _stub_pipeline_io(monkeypatch, tmp_path):
     return topo_calls
 
 
+def test_main_audit_stations_checks_every_band_and_fails_on_crammed_approaches(
+    tmp_path, monkeypatch, capsys
+):
+    from .. import jarrett
+    from ..jarrett import main
+
+    _stub_pipeline_io(monkeypatch, tmp_path)
+    cfg_path = tmp_path / "jarrett.toml"
+    pmtiles_path = tmp_path / "out" / "map.pmtiles"
+    geojson_path = tmp_path / "out" / "map.geojson"
+    cache_dir = tmp_path / "cache"
+    cfg_path.write_text(
+        f"""
+[inputs]
+feeds = ["local.zip"]
+
+[output]
+pmtiles = "{pmtiles_path.as_posix()}"
+geojson = "{geojson_path.as_posix()}"
+max_tile_zoom = 14
+
+[cache]
+topology_dir = "{cache_dir.as_posix()}"
+
+[route_groups.rail]
+route_types = [0]
+
+[[bands]]
+name = "city"
+min_zoom = 11
+max_zoom = 13
+reference_zoom = 12
+routes = ["rail"]
+
+[[bands]]
+name = "urban"
+min_zoom = 13
+max_zoom = 17
+reference_zoom = 14
+routes = ["all"]
+""",
+        encoding="utf-8",
+    )
+
+    # Without --output, the audit covers both bands and leaves the configured files alone.
+    main(["--config", str(cfg_path), "--audit-stations"])
+    out = capsys.readouterr().out
+    assert "Station audit, city:" in out
+    assert "Station audit, urban:" in out
+    assert not pmtiles_path.exists()
+    assert not geojson_path.exists()
+
+    finding = "crammed_station_approach(1,2 0.0m/10.0m at Hub)"
+    monkeypatch.setattr(
+        jarrett, "audit_geojson_data", lambda data: {"anomalies": [{"reasons": (finding,)}]}
+    )
+    with pytest.raises(SystemExit) as exc:
+        main(["--config", str(cfg_path), "--audit-stations"])
+    assert exc.value.code == 1
+    assert finding in capsys.readouterr().out
+
+
 def test_main_supports_pmtiles_only_geojson_only_dual_and_extension_inference(tmp_path, monkeypatch):
     import json
 
