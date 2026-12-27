@@ -226,30 +226,7 @@ def _build_band_layers(
             is_top=is_top,
         )
 
-        route_layers.append(
-            _apply_zoom_bounds(
-                {
-                    "id": f"jarrett-routes-{band.name}",
-                    "type": "line",
-                    "source": SOURCE_ID,
-                    "source-layer": "routes",
-                    "filter": solid_route_filter,
-                    "layout": {
-                        "line-cap": "round",
-                        "line-join": "round",
-                    },
-                    "paint": {
-                        "line-color": ["get", "stroke"],
-                        "line-width": line_width,
-                        "line-opacity": ["get", "stroke-opacity"],
-                    },
-                    "metadata": {"jarrett:kind": "routes", "jarrett:band": band.name},
-                },
-                band.min_zoom,
-                band.max_zoom,
-                is_top,
-            )
-        )
+        # Emit dashed layers before the solid route layer so solid lines stay unbroken at crossings.
         for lvl in dashed_levels:
             assert lvl.dash is not None
             route_layers.append(
@@ -281,6 +258,30 @@ def _build_band_layers(
                     is_top,
                 )
             )
+        route_layers.append(
+            _apply_zoom_bounds(
+                {
+                    "id": f"jarrett-routes-{band.name}",
+                    "type": "line",
+                    "source": SOURCE_ID,
+                    "source-layer": "routes",
+                    "filter": solid_route_filter,
+                    "layout": {
+                        "line-cap": "round",
+                        "line-join": "round",
+                    },
+                    "paint": {
+                        "line-color": ["get", "stroke"],
+                        "line-width": line_width,
+                        "line-opacity": ["get", "stroke-opacity"],
+                    },
+                    "metadata": {"jarrett:kind": "routes", "jarrett:band": band.name},
+                },
+                band.min_zoom,
+                band.max_zoom,
+                is_top,
+            )
+        )
 
         station_layers.append(
             _apply_zoom_bounds(

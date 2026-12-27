@@ -198,6 +198,10 @@ function testThemeOverrides() {
   const overlay = sampleOverlaySpec();
 
   const dark = JarrettOverlay.composeStyle(basemap, overlay, { theme: "dark" });
+  const darkIds = dark.layers.map((l) => l.id);
+  assert.ok(
+    darkIds.indexOf("jarrett-routes-local-peak-only") < darkIds.indexOf("jarrett-routes-local")
+  );
   const darkById = Object.fromEntries(dark.layers.map((l) => [l.id, l]));
   assert.strictEqual(darkById["jarrett-stations-fill-local"].paint["fill-color"], "#0f172a");
   assert.strictEqual(darkById["jarrett-stations-outline-local"].paint["line-color"], "#e2e8f0");
@@ -624,24 +628,6 @@ function testDashedLayersAndDarkThemeRouteColorOverrides() {
   const overlay = sampleOverlaySpec();
   overlay.layers.under_labels = [
     {
-      id: "jarrett-routes-local",
-      type: "line",
-      source: "jarrett",
-      "source-layer": "routes",
-      filter: [
-        "all",
-        ["==", ["get", "band"], "local"],
-        ["!", ["in", ["coalesce", ["get", "service_level"], ""], ["literal", ["peak-only"]]]],
-      ],
-      layout: { "line-cap": "round", "line-join": "round" },
-      paint: {
-        "line-color": ["get", "stroke"],
-        "line-width": ["get", "stroke-width"],
-        "line-opacity": ["get", "stroke-opacity"],
-      },
-      metadata: { "jarrett:kind": "routes", "jarrett:band": "local" },
-    },
-    {
       id: "jarrett-routes-local-peak-only",
       type: "line",
       source: "jarrett",
@@ -660,6 +646,24 @@ function testDashedLayersAndDarkThemeRouteColorOverrides() {
       },
       metadata: { "jarrett:kind": "routes", "jarrett:band": "local" },
     },
+    {
+      id: "jarrett-routes-local",
+      type: "line",
+      source: "jarrett",
+      "source-layer": "routes",
+      filter: [
+        "all",
+        ["==", ["get", "band"], "local"],
+        ["!", ["in", ["coalesce", ["get", "service_level"], ""], ["literal", ["peak-only"]]]],
+      ],
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: {
+        "line-color": ["get", "stroke"],
+        "line-width": ["get", "stroke-width"],
+        "line-opacity": ["get", "stroke-opacity"],
+      },
+      metadata: { "jarrett:kind": "routes", "jarrett:band": "local" },
+    },
   ];
   overlay.theme_overrides.light.routes = { "line-color": ["get", "stroke"] };
   overlay.theme_overrides.dark.routes = {
@@ -667,6 +671,10 @@ function testDashedLayersAndDarkThemeRouteColorOverrides() {
   };
 
   const dark = JarrettOverlay.composeStyle(basemap, overlay, { theme: "dark" });
+  const darkIds = dark.layers.map((l) => l.id);
+  assert.ok(
+    darkIds.indexOf("jarrett-routes-local-peak-only") < darkIds.indexOf("jarrett-routes-local")
+  );
   const darkById = Object.fromEntries(dark.layers.map((l) => [l.id, l]));
   const solidDark = darkById["jarrett-routes-local"];
   const dashedDark = darkById["jarrett-routes-local-peak-only"];
@@ -690,6 +698,10 @@ function testDashedLayersAndDarkThemeRouteColorOverrides() {
   assert.strictEqual(overlay.theme_overrides.dark.routes["line-color"][0], "coalesce");
 
   const light = JarrettOverlay.composeStyle(basemap, overlay, { theme: "light" });
+  const lightIds = light.layers.map((l) => l.id);
+  assert.ok(
+    lightIds.indexOf("jarrett-routes-local-peak-only") < lightIds.indexOf("jarrett-routes-local")
+  );
   const lightById = Object.fromEntries(light.layers.map((l) => [l.id, l]));
   assert.deepStrictEqual(lightById["jarrett-routes-local"].paint["line-color"], ["get", "stroke"]);
   assert.deepStrictEqual(lightById["jarrett-routes-local-peak-only"].paint["line-color"], [

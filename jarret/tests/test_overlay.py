@@ -216,12 +216,12 @@ def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
         *(["stations"] * 6),
     ]
     assert [layer["id"] for layer in under[:6]] == [
-        "jarrett-routes-metro",
         "jarrett-routes-metro-peak-only",
-        "jarrett-routes-city",
+        "jarrett-routes-metro",
         "jarrett-routes-city-peak-only",
-        "jarrett-routes-urban",
+        "jarrett-routes-city",
         "jarrett-routes-urban-peak-only",
+        "jarrett-routes-urban",
     ]
 
     # Non-top bands carry half-open [minzoom, maxzoom); top band omits maxzoom for overzoom.
@@ -640,9 +640,9 @@ def test_overlay_dashed_layers_respect_custom_levels_and_classification_disabled
         if layer["metadata"]["jarrett:kind"] == "routes"
     }
     assert list(custom_routes.keys()) == [
-        "jarrett-routes-urban",
         "jarrett-routes-urban-express-rush",
         "jarrett-routes-urban-peak-only",
+        "jarrett-routes-urban",
     ]
     assert custom_routes["jarrett-routes-urban"]["filter"] == [
         "all",
