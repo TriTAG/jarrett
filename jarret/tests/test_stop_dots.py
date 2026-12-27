@@ -1,0 +1,286 @@
+"""Unit tests for Limited Stop Express Stop Dot generation and GeoJSON export."""
+
+from __future__ import annotations
+
+import pyproj
+import pytest
+from shapely.geometry import LineString, Point, Polygon
+
+from jarret.scene import JunctionCurve, MapScene, RouteStroke, StationMarker
+from jarret.stations import StationCatalog, StationRecord
+from jarret.stop_dots import (
+    STOP_DOT_MERGE_RADIUS_M,
+    StopRecord,
+    build_stop_dots,
+    excluded_stop_ids_for_stations,
+)
+
+_UTM17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+
+
+def _stroke(
+    route: str,
+    coords: list[tuple[float, float]],
+    *,
+    width: float = 6.0,
+    color: str = "#c8102e",
+    color_dark: str | None = None,
+    service_level: str | None = "frequent",
+    stopping_pattern: str | None = "limited-stop-express",
+    agency: str | None = "GRT",
+) -> RouteStroke:
+    return RouteStroke(
+        geometry=LineString(coords),
+        route=route,
+        stroke_width=width,
+        stroke_color=color,
+        stroke_color_dark=color_dark,
+        stroke_opacity=1.0,
+        service_level=service_level,
+        stopping_pattern=stopping_pattern,
+        agency=agency,
+    )
+
+
+def test_only_limited_stop_express_routes_get_dots():
+    items = [
+        _stroke("201", [(0.0, 0.0), (1000.0, 0.0)], stopping_pattern="limited-stop-express"),
+        _stroke("7", [(0.0, 20.0), (1000.0, 20.0)], stopping_pattern="conventional"),
+        _stroke("GO", [(0.0, 40.0), (1000.0, 40.0)], stopping_pattern="inter-city"),
+    ]
+    stops = [
+        StopRecord("s201", "Main / King", 500.0, 5.0, ("201",)),
+        StopRecord("s7", "Main / King", 500.0, 20.0, ("7",)),
+        StopRecord("sgo", "Main / King", 500.0, 40.0, ("GO",)),
+    ]
+    dots = build_stop_dots(
+        items,
+        [],
+        None,
+        stops,
+        {"201": "limited-stop-express", "7": "conventional", "GO": "inter-city"},
+        band_name="street",
+    )
+    assert [d.route for d in dots] == ["201"]
+    assert dots[0].stop_name == "Main / King"
+    assert dots[0].band == "street"
+    assert dots[0].point.x == pytest.approx(500.0)
+    assert dots[0].point.y == pytest.approx(0.0)
+
+
+def test_multiple_express_routes_get_own_dot_and_style():
+    items = [
+        _stroke("201", [(0.0, 0.0), (1000.0, 0.0)], width=6.0, color="#c8102e"),
+        _stroke(
+            "202",
+            [(0.0, 30.0), (1000.0, 30.0)],
+            width=2.5,
+            color="#7a5195",
+            service_level="peak-only",
+        ),
+        _stroke(
+            "203",
+            [(0.0, 60.0), (1000.0, 60.0)],
+            width=1.5,
+            color="#b3b7bc",
+            color_dark="#454c57",
+            service_level="infrequent",
+        ),
+    ]
+    stops = [StopRecord("s1", "University / Weber", 400.0, 15.0, ("201", "202", "203"))]
+    dots = build_stop_dots(
+        items,
+        [],
+        None,
+        stops,
+        {
+            "201": "limited-stop-express",
+            "202": "limited-stop-express",
+            "203": "limited-stop-express",
+        },
+        band_name="street",
+    )
+    by_route = {d.route: d for d in dots}
+    assert set(by_route) == {"201", "202", "203"}
+
+    assert by_route["201"].point.y == pytest.approx(0.0)
+    assert by_route["201"].line_width == 6.0
+    assert by_route["201"].stroke_color == "#c8102e"
+    assert by_route["201"].stroke_color_dark is None
+
+    assert by_route["202"].point.y == pytest.approx(30.0)
+    assert by_route["202"].line_width == 2.5
+    assert by_route["202"].stroke_color == "#7a5195"
+    assert by_route["202"].service_level == "peak-only"
+
+    # Faded infrequent line carries faded stroke in both light and dark themes.
+    assert by_route["203"].point.y == pytest.approx(60.0)
+    assert by_route["203"].line_width == 1.5
+    assert by_route["203"].stroke_color == "#b3b7bc"
+    assert by_route["203"].stroke_color_dark == "#454c57"
+
+
+def test_snaps_to_junction_curve_and_respects_local_width():
+    items = [
+        _stroke("201", [(0.0, 0.0), (400.0, 0.0)], width=6.0, color="#c8102e"),
+        JunctionCurve(
+            geometry=LineString([(400.0, 0.0), (500.0, 50.0)]),
+            route="201",
+            stroke_width=3.5,
+            stroke_color="#00857c",
+            stroke_color_dark=None,
+            stroke_opacity=1.0,
+            angles="turn",
+            service_level="all-day",
+            stopping_pattern="limited-stop-express",
+        ),
+    ]
+    stops = [StopRecord("s_j", "Corner Stop", 460.0, 20.0, ("201",))]
+    dots = build_stop_dots(
+        items, [], None, stops, {"201": "limited-stop-express"}, band_name="street"
+    )
+    assert len(dots) == 1
+    assert dots[0].line_width == 3.5
+    assert dots[0].stroke_color == "#00857c"
+    assert dots[0].point.distance(items[1].geometry) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_opposite_direction_merge_and_radius_cutoff():
+    line = _stroke("201", [(0.0, 0.0), (2000.0, 0.0)])
+    stops = [
+        # Same normalized name within 250 m -> merged into one dot centered at x=500.
+        StopRecord("s_nb", "King / Victoria - Northbound", 420.0, 10.0, ("201",)),
+        StopRecord("s_sb", "King / Victoria - Southbound", 580.0, -10.0, ("201",)),
+        # One-way stop -> still gets a dot.
+        StopRecord("s_ow", "One Way Stop - Eastbound", 900.0, 5.0, ("201",)),
+        # Same normalized name > 250 m apart -> stay separate.
+        StopRecord("s_f1", "Long Street - Northbound", 1200.0, 0.0, ("201",)),
+        StopRecord(
+            "s_f2",
+            "Long Street - Southbound",
+            1200.0 + STOP_DOT_MERGE_RADIUS_M + 10.0,
+            0.0,
+            ("201",),
+        ),
+    ]
+    dots = build_stop_dots(
+        [line], [], None, stops, {"201": "limited-stop-express"}, band_name="street"
+    )
+    assert len(dots) == 4
+    by_name: dict[str, list[float]] = {}
+    for d in dots:
+        by_name.setdefault(d.stop_name, []).append(d.point.x)
+    assert by_name["King / Victoria"] == [pytest.approx(500.0)]
+    assert by_name["One Way Stop"] == [pytest.approx(900.0)]
+    assert sorted(by_name["Long Street"]) == [
+        pytest.approx(1200.0),
+        pytest.approx(1200.0 + STOP_DOT_MERGE_RADIUS_M + 10.0),
+    ]
+
+
+def test_drawn_station_excludes_stops_even_outside_polygon_and_thinned_station_shows_dots():
+    line = _stroke("201", [(0.0, 0.0), (1500.0, 0.0)])
+    drawn_st = StationRecord("Fairway Station", ["ion_fairway"], ["301"], 200.0, 0.0)
+    thinned_st = StationRecord("Mill Station", ["ion_mill"], ["301"], 1000.0, 0.0)
+    # Only drawn_st survives Station Thinning in this band's catalog/markers.
+    catalog = StationCatalog(
+        stations=(drawn_st,),
+        _stops_by_key={"fairway station": ((200.0, 0.0, ("301",)),)},
+        _stop_ids_by_key={
+            "fairway station": (
+                ("ion_fairway", 200.0, 0.0, ("301",)),
+                # 210 m from station center, far outside the tiny 10 m polygon!
+                ("bus_fairway_far", 410.0, 0.0, ("201",)),
+            )
+        },
+        _connecting_stop_ids_by_key={
+            "fairway station": (("bus_fairway_conn", 380.0, 0.0, ("201",), True),)
+        },
+    )
+    drawn_marker = StationMarker(
+        name="Fairway Station",
+        polygon=Polygon([(190, -10), (210, -10), (210, 10), (190, 10)]),
+        stop_ids=["ion_fairway"],
+        station_routes=["301"],
+        routes=["301"],
+    )
+    stops = [
+        StopRecord("ion_fairway", "Fairway Station", 200.0, 0.0, ("201",)),
+        StopRecord("bus_fairway_far", "Fairway Station - Eastbound", 410.0, 0.0, ("201",)),
+        StopRecord("bus_fairway_conn", "Fairway Station (Bus)", 380.0, 0.0, ("201",)),
+        # Thinned station stop: NOT in drawn_stations -> DOES get a dot!
+        StopRecord("bus_mill", "Mill Station", thinned_st.x, thinned_st.y, ("201",)),
+    ]
+    assert excluded_stop_ids_for_stations([drawn_marker], catalog) == {
+        "ion_fairway",
+        "bus_fairway_far",
+        "bus_fairway_conn",
+    }
+    dots = build_stop_dots(
+        [line],
+        [drawn_marker],
+        catalog,
+        stops,
+        {"201": "limited-stop-express"},
+        band_name="street",
+    )
+    assert [d.stop_name for d in dots] == ["Mill Station"]
+    assert dots[0].point.x == pytest.approx(1000.0)
+
+
+def test_map_scene_geojson_serializes_stop_dots():
+    x, y = _UTM17(-80.5, 43.45)
+    scene = MapScene(
+        strokes=[],
+        junctions=[],
+        stations=[],
+        utm=_UTM17,
+        band_name="street",
+        reference_zoom=15.0,
+        pixel_size=1.73,
+    )
+    from jarret.stop_dots import StopDot
+
+    scene.stop_dots = [
+        StopDot(
+            point=Point(x, y),
+            route="201",
+            stop_name="King / University",
+            line_width=6.0,
+            stroke_color="#c8102e",
+            band="street",
+            service_level="frequent",
+            stopping_pattern="limited-stop-express",
+            agency="GRT",
+        ),
+        StopDot(
+            point=Point(x + 50.0, y),
+            route="203",
+            stop_name="Weber / Northfield",
+            line_width=1.5,
+            stroke_color="#b3b7bc",
+            stroke_color_dark="#454c57",
+            band="street",
+            service_level="infrequent",
+            stopping_pattern="limited-stop-express",
+            agency="GRT",
+        ),
+    ]
+    fc = scene.to_geojson()
+    assert len(fc["features"]) == 2
+    f1, f2 = fc["features"]
+    assert f1["geometry"]["type"] == "Point"
+    assert f1["properties"] == {
+        "kind": "stop_dot",
+        "band": "street",
+        "route": "201",
+        "stop_name": "King / University",
+        "line_width": 6.0,
+        "stroke": "#c8102e",
+        "service_level": "frequent",
+        "stopping_pattern": "limited-stop-express",
+        "agency": "GRT",
+    }
+    assert "stroke_dark" not in f1["properties"]
+    assert f2["properties"]["stroke_dark"] == "#454c57"
+    assert f2["properties"]["line_width"] == 1.5

@@ -36,6 +36,7 @@ from .labels import StationLabel, build_station_labels
 from .route_groups import match_route_pattern, route_identifiers
 from .shields import RouteShield, build_route_shields
 from .stations import StationCatalog, StationRecord
+from .stop_dots import StopDot, StopRecord, build_stop_dots
 from .topology import CanonicalEdge, canonical_edge
 from .util import cubic_bezier_points as _cubic_bezier_points
 from .util import (
@@ -938,6 +939,7 @@ class MapScene:
     pixel_size: float | None = None
     shields: list[RouteShield] = field(default_factory=list)
     labels: list[StationLabel] = field(default_factory=list)
+    stop_dots: list[StopDot] = field(default_factory=list)
     shield_rotate: bool = True
 
     def to_geojson(self):
@@ -1059,6 +1061,32 @@ class MapScene:
                         "sort_key": shield.sort_key,
                     },
                     "geometry": {"type": "LineString", "coordinates": coords},
+                }
+            )
+
+        for dot in self.stop_dots:
+            lon, lat = self.utm(dot.point.x, dot.point.y, inverse=True)
+            props: dict[str, object] = {
+                "kind": "stop_dot",
+                "band": dot.band or self.band_name,
+                "route": dot.route,
+                "stop_name": dot.stop_name,
+                "line_width": dot.line_width,
+                "stroke": dot.stroke_color,
+            }
+            if dot.stroke_color_dark is not None:
+                props["stroke_dark"] = dot.stroke_color_dark
+            if dot.service_level is not None:
+                props["service_level"] = dot.service_level
+            if dot.stopping_pattern is not None:
+                props["stopping_pattern"] = dot.stopping_pattern
+            if dot.agency is not None:
+                props["agency"] = dot.agency
+            features.append(
+                {
+                    "type": "Feature",
+                    "properties": props,
+                    "geometry": {"type": "Point", "coordinates": [lon, lat]},
                 }
             )
 
@@ -2775,6 +2803,8 @@ def build_scene(
     route_stopping_patterns: Mapping[str, str] | None = None,
     service_levels: Sequence[ServiceLevelConfig] | None = None,
     route_order: str | Sequence[str] = ROUTE_ORDER_FREQUENT_FIRST,
+    stop_dots_enabled: bool = False,
+    stops: Sequence[StopRecord] | None = None,
 ) -> MapScene:
     """Build a planar (UTM) MapScene from a laid-out graph: strokes, junctions, and stations."""
     strokes: list[RouteStroke] = []
@@ -3871,6 +3901,29 @@ def build_scene(
     )
     final_strokes = [item for item in line_items if isinstance(item, RouteStroke)]
     final_junctions = [item for item in line_items if isinstance(item, JunctionCurve)]
+    stop_dot_snap_dist = (
+        float(max_snap_dist)
+        if max_snap_dist is not None
+        else max(
+            DEFAULT_STATION_SNAP_DIST_M,
+            max(STATION_SEARCH_DIST_FLOOR_M, STATION_SEARCH_DIST_SLOTS * total_thickness),
+        )
+    )
+    stop_dots = (
+        build_stop_dots(
+            line_items,
+            station_markers,
+            station_catalog,
+            stops,
+            route_stopping_patterns,
+            band_name=band_name or "",
+            directional_suffix_pattern=stations_cfg.directional_suffix_pattern,
+            merge_radius_m=GTFS_CONNECTING_STOP_RADIUS_M,
+            max_snap_dist=stop_dot_snap_dist,
+        )
+        if stop_dots_enabled and stops
+        else []
+    )
     shields = (
         build_route_shields(
             final_strokes,
@@ -3906,5 +3959,6 @@ def build_scene(
         band_name=band_name,
         shields=shields,
         labels=labels,
+        stop_dots=stop_dots,
         shield_rotate=shield_style.rotate if shield_style is not None else True,
     )
