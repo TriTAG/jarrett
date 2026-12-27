@@ -54,6 +54,9 @@ _PERCENT_SCALE = 100.0
 # Coarse Corridor splitting thresholds when carrying Service Levels to coarser Zoom Bands.
 # Minimum distance (m) from either end of a coarse Corridor before inserting a split node.
 _SPLIT_END_MARGIN_M = 1.0
+# Minimum share of a multi-target fine edge's total overlap required on a coarse Corridor
+# to trigger a split there, suppressing boundary spillovers from shifted coarse nodes.
+_SPLIT_MIN_OVERLAP_SHARE = 0.2
 # Distance tolerance (m) for merging nearby candidate split positions on the same Corridor.
 _SPLIT_MERGE_TOL_M = 1.0
 # Numerical epsilon (m) separating non-zero interval overlap when apportioning provenance.
@@ -1333,6 +1336,26 @@ def _merge_split_positions(positions: Sequence[float], tol_m: float) -> list[flo
     return merged
 
 
+def _significant_coarse_targets(
+    prov: ProvenanceMap,
+    fe: CanonicalEdge,
+) -> set[CanonicalEdge]:
+    """Return coarse targets where *fe* is not merely a boundary spillover."""
+    targets = prov.coarse_targets(fe)
+    if not targets:
+        return set()
+    by_ce: dict[CanonicalEdge, float] = {}
+    for t in targets:
+        by_ce[t.coarse_edge] = by_ce.get(t.coarse_edge, 0.0) + t.overlap_m
+    if len(by_ce) <= 1:
+        return set(by_ce)
+    total_ov = sum(by_ce.values())
+    if total_ov <= _ZERO_OVERLAP_EPS:
+        return set(by_ce)
+    min_ov = _SPLIT_MIN_OVERLAP_SHARE * total_ov
+    return {ce for ce, ov in by_ce.items() if ov >= min_ov}
+
+
 def _collect_split_positions(
     fine_graph: nx.MultiDiGraph,
     corridor_levels: Mapping[tuple[CanonicalEdge, str], str],
@@ -1351,6 +1374,15 @@ def _collect_split_positions(
         if fe[1] != fe[0]:
             node_map.setdefault(fe[1], []).append((fe, lvl))
 
+    targets_cache: dict[CanonicalEdge, set[CanonicalEdge]] = {}
+
+    def _targets(fe: CanonicalEdge) -> set[CanonicalEdge]:
+        cached = targets_cache.get(fe)
+        if cached is None:
+            cached = _significant_coarse_targets(prov, fe)
+            targets_cache[fe] = cached
+        return cached
+
     raw_splits: dict[CanonicalEdge, list[float]] = {}
     for node_map in by_route_node.values():
         for node, incident in node_map.items():
@@ -1361,14 +1393,14 @@ def _collect_split_positions(
             n_inc = len(incident)
             for i in range(n_inc):
                 fe1, lvl1 = incident[i]
-                targets1 = {t.coarse_edge for t in prov.coarse_targets(fe1)}
+                targets1 = _targets(fe1)
                 if not targets1:
                     continue
                 for j in range(i + 1, n_inc):
                     fe2, lvl2 = incident[j]
                     if lvl1 == lvl2:
                         continue
-                    targets2 = {t.coarse_edge for t in prov.coarse_targets(fe2)}
+                    targets2 = _targets(fe2)
                     for ce in targets1 & targets2:
                         # Splitting a self-loop into two pieces creates identical undirected edge keys.
                         if ce[0] == ce[1]:
