@@ -12,6 +12,7 @@ crossings.lp
 .gtfs_cache/
 .topology_cache/
 *.pmtiles
+*.geojson
 *.overlay.json
 .env
 .env.*

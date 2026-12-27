@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from ..audit import audit_geojson_data, audit_geojson_file
 
@@ -786,19 +785,6 @@ def test_audit_crammed_threshold_catches_conestoga_ratio():
             [(-30, 0), (-30, 60)], [(-30 + gap, 0), (-30 + gap, 60)], px=px, stroke_width=sw
         )
         assert clean["counts"]["crammed_station_approach"] == 0
-
-
-def test_committed_grt_map_has_no_crammed_station_approaches():
-    """The published GRT street map must stay free of routes piling up at stations."""
-    path = Path(__file__).resolve().parents[2] / "test.geojson"
-    report = audit_geojson_file(path)
-    crammed = [
-        reason
-        for anomaly in report["anomalies"]
-        for reason in anomaly["reasons"]
-        if reason.startswith("crammed_station_approach")
-    ]
-    assert crammed == []
 
 
 def test_audit_recognizes_taper_pieces_without_hiding_defects():

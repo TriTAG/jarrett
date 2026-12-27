@@ -15,6 +15,8 @@ Apply these habits by default in geometry, graph, and classification loops so re
 
 ## Updating `test.geojson` and Multi-Zoom Outputs
 
+Generated `*.geojson` maps are ignored by git; do not commit them.
+
 After making changes that affect map generation, geometry, overlay specs, viewer code, or styling:
 
 1. Run the test suite, linter, and (when touching `viewer/` or `overlay.py`) overlay composer checks:
@@ -31,11 +33,11 @@ After making changes that affect map generation, geometry, overlay specs, viewer
    ```bash
    .venv/bin/python -m jarret.jarrett --output grt.pmtiles
    ```
-3. Audit `test.geojson` (scale-aware via `jarrett.pixel_size` metadata, or override with `--reference-zoom`) and verify no new severe anomalies (`self_intersect`, `tortuous`, `sharp_bend`, `endpoint_reversal`, `asymmetric_y_radius`, `unshifted_station_interline`, `crammed_station_approach`) were introduced:
+3. Audit `test.geojson` (scale-aware via `jarrett.pixel_size` metadata, or override with `--reference-zoom`) and verify no new severe anomalies (`self_intersect`, `tortuous`, `sharp_bend`, `endpoint_reversal`, `asymmetric_y_radius`, `unshifted_station_interline`, `crammed_station_approach`) were introduced compared with a build of `main`:
    ```bash
    .venv/bin/python -m jarret.audit test.geojson
    ```
-4. Check station approaches in **every** Zoom Band (`test.geojson` holds only the finest one). This writes no files, and exits with status 1 if routes overlap where they enter a station:
+4. Check station approaches in **every** Zoom Band (`test.geojson` holds only the finest one). This writes no files, and exits with status 1 if routes overlap where they enter a station. CI runs it too, against the archived feeds in `testdata/grt/`:
    ```bash
    .venv/bin/python -m jarret.jarrett --audit-stations
    ```
