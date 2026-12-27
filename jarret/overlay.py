@@ -365,7 +365,8 @@ def _build_band_layers(
                                 padding,
                                 padding * 2.0,
                             ],
-                            "icon-rotation-alignment": "viewport",
+                            "icon-rotation-alignment": "map",
+                            "icon-keep-upright": True,
                             "icon-pitch-alignment": "viewport",
                             "icon-allow-overlap": False,
                             "icon-ignore-placement": False,
@@ -385,7 +386,7 @@ def _build_band_layers(
                                 if int(band.min_zoom) < int(band.max_zoom)
                                 else font_size
                             ),
-                            "text-rotation-alignment": "viewport",
+                            "text-rotation-alignment": "map",
                             "text-pitch-alignment": "viewport",
                             "text-allow-overlap": False,
                             "text-ignore-placement": False,

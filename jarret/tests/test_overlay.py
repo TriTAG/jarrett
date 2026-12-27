@@ -147,8 +147,10 @@ def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
         assert layout["symbol-sort-key"] == ["get", "sort_key"]
         assert layout["icon-image"] == "jarrett-shield-pill"
         assert layout["icon-text-fit"] == "both"
-        assert layout["icon-rotation-alignment"] == "viewport"
-        assert layout["text-rotation-alignment"] == "viewport"
+        assert layout["icon-rotation-alignment"] == "map"
+        assert layout["icon-keep-upright"] is True
+        assert layout["text-rotation-alignment"] == "map"
+        assert layout["text-keep-upright"] is True
         assert layout["icon-allow-overlap"] is False
         assert layout["text-allow-overlap"] is False
         assert layout["text-field"] == ["get", "label"]
