@@ -704,8 +704,9 @@ def main(
             rb_b = cfg.resolve_band(b)
             bt_b = band_bts.get(b.name, fine_bt)
             allowed_b = route_groups.members(b.routes)
+            band_corridor_b = None
             if service_level_result is not None:
-                bt_b, _ = carry_service_levels_to_band(
+                bt_b, band_corridor_b = carry_service_levels_to_band(
                     fine_bt.graph, service_level_result, bt_b, allowed_b
                 )
             manual_b = b.stations.routes is not None or b.stations.extra is not None
@@ -715,6 +716,17 @@ def main(
                 latitude,
                 reference_zoom=b.reference_zoom,
                 route_groups=route_groups,
+                service_levels=(
+                    service_level_result.resolved_levels
+                    if service_level_result is not None
+                    else None
+                ),
+                route_service_levels=(
+                    service_level_result.route_levels
+                    if service_level_result is not None
+                    else None
+                ),
+                corridor_service_levels=band_corridor_b,
             )
             drawn_b = _routes_in_paths(schedule, bt_b.paths, allowed_b)
             survivors_by_band[b.name] = outward_prev
@@ -805,6 +817,11 @@ def main(
                 else None
             ),
             route_stopping_patterns=stopping_pattern_result.route_patterns,
+            service_levels=(
+                service_level_result.resolved_levels
+                if service_level_result is not None
+                else None
+            ),
         )
         M.record_fine_orders(prior_fine_orders)
         if cascade_direction != "coarse_to_fine":
@@ -824,7 +841,19 @@ def main(
             for rb, (tile_min, tile_max) in zip(resolved_bands, tile_zooms)
         ]
         _, route_colors = resolve_route_styles(
-            route_meta, cfg.style, route_groups=route_groups
+            route_meta,
+            cfg.style,
+            route_groups=route_groups,
+            service_levels=(
+                service_level_result.resolved_levels
+                if service_level_result is not None
+                else None
+            ),
+            route_service_levels=(
+                service_level_result.route_levels
+                if service_level_result is not None
+                else None
+            ),
         )
         route_catalog = build_route_catalog(
             route_meta, route_colors, allowed_routes=all_allowed_routes

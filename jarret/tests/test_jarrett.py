@@ -1715,7 +1715,9 @@ routes = ["all"]
         assert "route_service_level" not in p_off
         assert p_off["agency"] == "a1"
         assert p_off["stroke"] == p_on["stroke"]
-        assert p_off["stroke-width"] == p_on["stroke-width"]
+        # Classification on draws peak-only routes at 2.5 px; off uses style.thickness (3.0 px).
+        assert p_on["stroke-width"] == 2.5
+        assert p_off["stroke-width"] == 3.0
         assert p_off["stroke-opacity"] == p_on["stroke-opacity"]
 
 

@@ -102,8 +102,8 @@ strip_patterns = ['\s+Station$']
 
 # Cascading Route Style Rules (evaluated in order; last matching rule wins per property).
 [[style.route_rules]]
-groups = ["rapid"]
-width_multiplier = 2.0
+groups = ["ion"]
+width_multiplier = 1.5
 
 [[bands]]
 name = "regional"

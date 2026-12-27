@@ -297,11 +297,11 @@ Controls **Station Catalog** discovery, marker shapes, stop-name normalization, 
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `thickness` | `float` | `3.0` | Base stroke width in **px at Reference Zoom** (must be positive). |
+| `thickness` | `float` | `3.0` | Base stroke width in **px at Reference Zoom** (must be positive). Applies **only** when `classification.enabled = false`; when classification is enabled, widths come from each **Service Level** (with `bands.style.level_widths` overrides) and the standard **Route Slot** uses the resolved `all-day` width. |
 | `spacing` | `float` | `1.0` | Gap in **px at Reference Zoom** between adjacent **Route Strokes** in a **Corridor** (non-negative). |
 | `min_radius` | `float` | `3.0` | Minimum circular-arc turning radius in **px at Reference Zoom** (non-negative). |
 | `max_angle` | `float` | `20.0` | Angle threshold in degrees below which a junction uses a gentle Bézier transition (must be positive). |
-| `fallback_color` | `str` | `"666666"` | 6-digit hex color (with or without `#`) used when GTFS omits `route_color` and no rule sets `color`. |
+| `fallback_color` | `str` | `"666666"` | 6-digit hex color (with or without `#`) used when GTFS omits `route_color` and no rule sets `color` (when `classification.enabled = false`, or for a route without a classified **Service Level**). |
 
 ### `[style.station_marker]`
 
@@ -341,13 +341,13 @@ Controls **Station Catalog** discovery, marker shapes, stop-name normalization, 
 
 ### `[[style.route_rules]]`
 
-Ordered list of declarative **Route Style Rules** evaluated on top of base defaults (`width = style.thickness`, `color = GTFS route_color or fallback_color`). Last matching rule wins per property.
+Ordered list of declarative **Route Style Rules** evaluated on top of base defaults. Last matching rule wins per property. When `classification.enabled = true`, each route's base width on each **Corridor** comes from that **Corridor**'s **Service Level** (with any `style.level_widths` override) and its colour precedence is: matching rule `color` > non-blank GTFS `route_color` > overall **Service Level** `color` > `style.fallback_color` (so every route keeps one colour along its whole length). When `classification.enabled = false`, base defaults are `width = style.thickness` and `color = GTFS route_color or fallback_color`.
 
 | Key | Type | Required | Description |
 | --- | --- | --- | --- |
 | `groups` | `list[str]` | Yes | Non-empty list of **Route Group** names (or `"all"`). |
-| `width` | `float` | One of `width`, `width_multiplier`, `color` | Explicit stroke width in px at **Reference Zoom** (positive; mutually exclusive with `width_multiplier`). |
-| `width_multiplier` | `float` | One of `width`, `width_multiplier`, `color` | Multiplier on `style.thickness` (positive; mutually exclusive with `width`). |
+| `width` | `float` | One of `width`, `width_multiplier`, `color` | Explicit stroke width in px at **Reference Zoom**, replacing the base width on every **Corridor** (positive; mutually exclusive with `width_multiplier`). |
+| `width_multiplier` | `float` | One of `width`, `width_multiplier`, `color` | Multiplier applied to each **Corridor**'s **Service Level** width (or `style.thickness` when classification is off; positive; mutually exclusive with `width`). |
 | `color` | `str` | One of `width`, `width_multiplier`, `color` | 6-digit hex color override (with or without `#`). |
 
 ---
@@ -395,7 +395,7 @@ topology_from = "urban"
 
 Each `[[bands]]` entry accepts partial overrides inheriting unset keys from the top-level config:
 
-- `[bands.style]`: `thickness`, `spacing`, `min_radius`, `max_angle`, `level_widths` (`{level_name: positive_float}`, validated against resolved **Service Levels** when `classification.enabled = true`), and `[bands.style.station_marker]` (`stroke_color`, `stroke_width`, `stroke_opacity`, `fill_color`, `fill_opacity`).
+- `[bands.style]`: `thickness`, `spacing`, `min_radius`, `max_angle`, `level_widths` (`{level_name: positive_float}`, validated against resolved **Service Levels** when `classification.enabled = true`; overriding `all-day` also updates that band's standard **Route Slot**), and `[bands.style.station_marker]` (`stroke_color`, `stroke_width`, `stroke_opacity`, `fill_color`, `fill_opacity`).
 - `[bands.stations]`: `routes`, `extra`, `circular`, `along_route`, `min_spacing`, `priority`, `route_weights`. Specifying `routes` or `extra` marks a manual station override bypassing outward nesting for that band.
 - `[bands.topology]`: `thickness`/`thickness_m`, `min_inner_perimeter`/`min_inner_perimeter_m`, `turn_threshold`, `scope`/`scope_m`, `merge_gap`/`merge_gap_m`, `increment`/`increment_m`. Mutually exclusive with `topology_from`.
 

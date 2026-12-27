@@ -12,6 +12,12 @@ import pandas as pd
 import pytest
 from shapely.geometry import LineString, Point, box
 
+from ..config import (
+    DEFAULT_SERVICE_LEVELS,
+    RouteStyleRule,
+    ServiceLevelConfig,
+    StyleConfig,
+)
 from ..corridors import (
     LayoutConfig,
     OrderingPriors,
@@ -21,6 +27,7 @@ from ..corridors import (
     extract_corridor_orders,
     find_offsets,
     record_fine_orders,
+    resolve_route_styles,
     separate_linked_parallel_blocks,
     separate_parallel_corridors,
     sort_routes,
@@ -1250,5 +1257,175 @@ def test_shared_split_points_returns_per_route_corridor_fe():
     )
     assert cfg.corridor_route_line_thickness(conn_fe, "conn") == 9.0
     assert cfg.corridor_route_line_thickness(fe_anchor, "conn") == 3.0
+
+
+def test_service_level_widths_rules_and_standard_slot():
+    """Default widths, custom widths, band level_widths overrides, rules, and standard_slot."""
+    from ..config import RouteGroupConfig
+    from ..route_groups import ResolvedRouteGroups
+
+    meta = {
+        "r_freq": {"route_color": None},
+        "r_all": {"route_color": None},
+        "r_peak": {"route_color": None},
+        "r_infreq": {"route_color": None},
+        "r_scaled": {"route_color": None},
+        "r_fixed": {"route_color": None},
+        "r_unlevel": {"route_color": None},
+    }
+    route_levels = {
+        "r_freq": "frequent",
+        "r_all": "all-day",
+        "r_peak": "peak-only",
+        "r_infreq": "infrequent",
+        "r_scaled": "frequent",
+        "r_fixed": "frequent",
+    }
+    e_hi = (1, 2, 0)
+    e_lo = (2, 3, 0)
+    corridor_levels = {
+        (e_hi, "r_freq"): "frequent",
+        (e_lo, "r_freq"): "all-day",
+        (e_hi, "r_scaled"): "frequent",
+        (e_lo, "r_scaled"): "all-day",
+        (e_hi, "r_fixed"): "frequent",
+        (e_lo, "r_fixed"): "all-day",
+    }
+    groups = ResolvedRouteGroups.from_metadata(
+        {
+            "scaled": RouteGroupConfig(routes=("r_scaled",)),
+            "fixed": RouteGroupConfig(routes=("r_fixed",)),
+        },
+        meta,
+    )
+    style = StyleConfig(
+        thickness=99.0,  # Must NOT apply when classification is active.
+        spacing=1.0,
+        route_rules=(
+            RouteStyleRule(groups=("scaled",), width_multiplier=1.5),
+            RouteStyleRule(groups=("fixed",), width=4.0),
+        ),
+    )
+
+    cfg = LayoutConfig.from_style(
+        style,
+        meta,
+        latitude=43.45,
+        reference_zoom=14.0,
+        route_groups=groups,
+        service_levels=DEFAULT_SERVICE_LEVELS,
+        route_service_levels=route_levels,
+        corridor_service_levels=corridor_levels,
+    )
+
+    # Default widths: 6.0, 3.5, 2.5, 1.5; style.thickness=99.0 is ignored.
+    assert cfg.whole_route_line_thickness("r_freq") == 6.0
+    assert cfg.whole_route_line_thickness("r_all") == 3.5
+    assert cfg.whole_route_line_thickness("r_peak") == 2.5
+    assert cfg.whole_route_line_thickness("r_infreq") == 1.5
+    assert cfg.whole_route_line_thickness("r_unlevel") == 3.5
+
+    # Per-Corridor stretch widths & rule modes (scale vs replace).
+    assert cfg.corridor_route_line_thickness(e_hi, "r_freq") == 6.0
+    assert cfg.corridor_route_line_thickness(e_lo, "r_freq") == 3.5
+    assert cfg.corridor_route_line_thickness(e_hi, "r_scaled") == 9.0
+    assert cfg.corridor_route_line_thickness(e_lo, "r_scaled") == 5.25
+    assert cfg.corridor_route_line_thickness(e_hi, "r_fixed") == 4.0
+    assert cfg.corridor_route_line_thickness(e_lo, "r_fixed") == 4.0
+
+    # Standard slot comes from resolved All-day width (3.5 + 1.0) * pixel_size.
+    assert cfg.standard_thickness == 3.5
+    assert cfg.standard_slot == pytest.approx((3.5 + 1.0) * cfg.pixel_size)
+
+    # Band level_widths override updates both route widths and standard_slot.
+    band_style = StyleConfig(
+        thickness=99.0,
+        spacing=1.5,
+        level_widths={"frequent": 7.5, "all-day": 4.25},
+        route_rules=(RouteStyleRule(groups=("scaled",), width_multiplier=2.0),),
+    )
+    band_cfg = LayoutConfig.from_style(
+        band_style,
+        meta,
+        latitude=43.45,
+        reference_zoom=14.0,
+        route_groups=groups,
+        service_levels=DEFAULT_SERVICE_LEVELS,
+        route_service_levels=route_levels,
+        corridor_service_levels=corridor_levels,
+    )
+    assert band_cfg.corridor_route_line_thickness(e_hi, "r_freq") == 7.5
+    assert band_cfg.corridor_route_line_thickness(e_lo, "r_freq") == 4.25
+    assert band_cfg.corridor_route_line_thickness(e_hi, "r_scaled") == 15.0
+    assert band_cfg.corridor_route_line_thickness(e_lo, "r_scaled") == 8.5
+    assert band_cfg.standard_thickness == 4.25
+    assert band_cfg.standard_slot == pytest.approx((4.25 + 1.5) * band_cfg.pixel_size)
+
+    # Custom [[service_levels]] width is honoured directly.
+    custom_levels = (
+        ServiceLevelConfig(name="express-tier", kind="headway", max_headway=10.0, width=8.0, color="112233"),
+        ServiceLevelConfig(name="all-day", kind="all-day", max_gap=180.0, width=4.0, color="445566"),
+    )
+    custom_cfg = LayoutConfig.from_style(
+        StyleConfig(thickness=99.0, spacing=1.0),
+        {"r1": {}},
+        latitude=43.45,
+        service_levels=custom_levels,
+        route_service_levels={"r1": "express-tier"},
+    )
+    assert custom_cfg.whole_route_line_thickness("r1") == 8.0
+    assert custom_cfg.route_color("r1") == "112233"
+    assert custom_cfg.standard_thickness == 4.0
+
+    # When classification is off, style.thickness applies and standard_thickness stays unset.
+    off_cfg = LayoutConfig.from_style(style, meta, latitude=43.45, route_groups=groups)
+    assert off_cfg.whole_route_line_thickness("r_freq") == 99.0
+    assert off_cfg.standard_thickness is None
+    assert off_cfg.standard_slot == pytest.approx((99.0 + 1.0) * off_cfg.pixel_size)
+
+
+def test_route_color_precedence_and_single_color_per_route():
+    """Rule color > non-blank GTFS color > overall Service Level color > fallback (off/no level)."""
+    from ..config import RouteGroupConfig
+    from ..route_groups import ResolvedRouteGroups
+
+    meta = {
+        "rule_wins": {"route_color": "00ff00"},
+        "gtfs_wins": {"route_color": "0000ff"},
+        "blank_gtfs": {"route_color": "   "},
+        "none_gtfs": {"route_color": None},
+        "no_level": {"route_color": ""},
+    }
+    groups = ResolvedRouteGroups.from_metadata(
+        {"ruled": RouteGroupConfig(routes=("rule_wins",))}, meta
+    )
+    style = StyleConfig(
+        fallback_color="abcdef",
+        route_rules=(
+            RouteStyleRule(groups=("ruled",), color="111111"),
+            RouteStyleRule(groups=("ruled",), color="ff0000"),  # Last match wins.
+        ),
+    )
+    levels = {"rule_wins": "frequent", "gtfs_wins": "frequent", "blank_gtfs": "frequent", "none_gtfs": "all-day"}
+
+    _, colors_on = resolve_route_styles(
+        meta, style, route_groups=groups, service_levels=DEFAULT_SERVICE_LEVELS, route_service_levels=levels
+    )
+    assert colors_on == {
+        "rule_wins": "ff0000",
+        "gtfs_wins": "0000ff",
+        "blank_gtfs": "c8102e",  # Overall Frequent colour (even on thinner All-day branches).
+        "none_gtfs": "00857c",   # Overall All-day colour.
+        "no_level": "abcdef",    # No level -> fallback_color.
+    }
+
+    _, colors_off = resolve_route_styles(meta, style, route_groups=groups)
+    assert colors_off == {
+        "rule_wins": "ff0000",
+        "gtfs_wins": "0000ff",
+        "blank_gtfs": "abcdef",
+        "none_gtfs": "abcdef",
+        "no_level": "abcdef",
+    }
 
 

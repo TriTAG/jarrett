@@ -75,7 +75,7 @@ strip_patterns = ['\s+GO(?:/UP)?$']
 # Emphasize rail lines (GTFS route_type = 2: GO Trains & UP Express) over bus routes.
 [[style.route_rules]]
 groups = ["rail"]
-width_multiplier = 2.0
+width_multiplier = 1.5
 
 [[bands]]
 name = "region"

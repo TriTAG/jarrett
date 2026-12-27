@@ -117,6 +117,141 @@ def test_resolve_reversal_trims_synchronizes_parallel_unequal_trims():
     assert abs(g.nodes[a1]["trim"] - g.nodes[b1]["trim"]) < 5.0
 
 
+def test_resolve_reversal_trims_preserves_edge_with_terminating_routes():
+    # Regression for Hwy 407 Bus Terminal (Metrolinx street 43.7847, -79.5227):
+    # route "30" enters stub (1, 2) from west/north and terminates at node 2, while
+    # route "40" continues onto east. Deep trims leave no room to push node (2, e_stub)
+    # further back, so resolve_reversal_trims must not collapse the stub and orphan "30".
+    e_stub = (1, 2, 0)
+    e_west = (1, 3, 0)
+    e_north = (1, 4, 0)
+    e_east = (2, 5, 0)
+
+    n_stub_1, n_stub_2 = (1, e_stub), (2, e_stub)
+    n_west_1, n_west_3 = (1, e_west), (3, e_west)
+    n_north_1, n_north_4 = (1, e_north), (4, e_north)
+    n_east_2, n_east_5 = (2, e_east), (5, e_east)
+
+    g = nx.Graph()
+    g.add_node(n_stub_1, trim=38.0, order=[n_west_1, n_north_1])
+    g.add_node(n_stub_2, trim=3.0, order=[n_east_2])
+    g.add_node(n_west_1, trim=20.0, order=[n_stub_1])
+    g.add_node(n_west_3, trim=0.0, order=[])
+    g.add_node(n_north_1, trim=15.0, order=[n_stub_1])
+    g.add_node(n_north_4, trim=0.0, order=[])
+    g.add_node(n_east_2, trim=45.0, order=[n_stub_2])
+    g.add_node(n_east_5, trim=0.0, order=[])
+
+    g.add_edge(
+        n_stub_1,
+        n_stub_2,
+        junction=False,
+        geom=LineString([(0.0, 0.0), (43.0, 0.0)]),
+        routes={"30": [("t30w", 1), ("t30n", -1)], "40": [("t40", 1)]},
+        offsets={"30": -4.0, "40": 4.0},
+        sequence=["30", "40"],
+        width=16.0,
+    )
+    g.add_edge(
+        n_west_1,
+        n_west_3,
+        junction=False,
+        geom=LineString([(0.0, 0.0), (-200.0, 0.0)]),
+        routes={"30": [("t30w", 1)], "40": [("t40", 1)]},
+        offsets={"30": -4.0, "40": 4.0},
+        sequence=["30", "40"],
+        width=16.0,
+    )
+    g.add_edge(
+        n_north_1,
+        n_north_4,
+        junction=False,
+        geom=LineString([(0.0, 0.0), (0.0, 200.0)]),
+        routes={"30": [("t30n", -1)]},
+        offsets={"30": 0.0},
+        sequence=["30"],
+        width=8.0,
+    )
+    g.add_edge(
+        n_east_2,
+        n_east_5,
+        junction=False,
+        geom=LineString([(43.0, 0.0), (-20.0, 40.0)]),
+        routes={"40": [("t40", 1)]},
+        offsets={"40": 0.0},
+        sequence=["40"],
+        width=8.0,
+    )
+    g.add_edge(
+        n_west_1, n_stub_1, junction=True, routes={"30": [("t30w", 1)], "40": [("t40", 1)]}
+    )
+    g.add_edge(n_north_1, n_stub_1, junction=True, routes={"30": [("t30n", -1)]})
+    g.add_edge(n_stub_2, n_east_2, junction=True, routes={"40": [("t40", 1)]})
+
+    resolve_reversal_trims(g, LayoutConfig())
+
+    assert (n_stub_1, n_stub_2) in g.edges
+    assert (n_west_1, n_stub_1) in g.edges
+    assert (n_north_1, n_stub_1) in g.edges
+    assert "30" in g.edges[n_west_1, n_stub_1]["routes"]
+    assert "30" in g.edges[n_north_1, n_stub_1]["routes"]
+
+
+def test_resolve_reversal_trims_preserves_level_split_edge():
+    e_stub = (1, 2, 0)
+    e_west = (1, 3, 0)
+    e_east = (2, 4, 0)
+
+    n_stub_1, n_stub_2 = (1, e_stub), (2, e_stub)
+    n_west_1, n_west_3 = (1, e_west), (3, e_west)
+    n_east_2, n_east_4 = (2, e_east), (4, e_east)
+
+    g = nx.Graph()
+    g.add_node(n_stub_1, trim=38.0, order=[n_west_1])
+    g.add_node(n_stub_2, trim=3.0, order=[n_east_2], level_split=True)
+    g.add_node(n_west_1, trim=20.0, order=[n_stub_1])
+    g.add_node(n_west_3, trim=0.0, order=[])
+    g.add_node(n_east_2, trim=45.0, order=[n_stub_2])
+    g.add_node(n_east_4, trim=0.0, order=[])
+
+    g.add_edge(
+        n_stub_1,
+        n_stub_2,
+        junction=False,
+        geom=LineString([(0.0, 0.0), (43.0, 0.0)]),
+        routes={"40": [("t40", 1)]},
+        offsets={"40": 0.0},
+        sequence=["40"],
+        width=8.0,
+    )
+    g.add_edge(
+        n_west_1,
+        n_west_3,
+        junction=False,
+        geom=LineString([(0.0, 0.0), (-200.0, 0.0)]),
+        routes={"40": [("t40", 1)]},
+        offsets={"40": 0.0},
+        sequence=["40"],
+        width=8.0,
+    )
+    g.add_edge(
+        n_east_2,
+        n_east_4,
+        junction=False,
+        geom=LineString([(43.0, 0.0), (-20.0, 40.0)]),
+        routes={"40": [("t40", 1)]},
+        offsets={"40": 0.0},
+        sequence=["40"],
+        width=8.0,
+    )
+    g.add_edge(n_west_1, n_stub_1, junction=True, routes={"40": [("t40", 1)]})
+    g.add_edge(n_stub_2, n_east_2, junction=True, routes={"40": [("t40", 1)]})
+
+    resolve_reversal_trims(g, LayoutConfig())
+
+    assert (n_stub_1, n_stub_2) in g.edges
+
+
 def test_calc_edge_trim_accounts_for_shifted_endpoint_after_collapse():
     # Edge 2 already starts 30 m north of y=0, so edge 1 should not over-trim as if both met at (0,0).
     e1 = (1, 2, 0)
@@ -2136,3 +2271,43 @@ def test_long_corridor_between_offset_shifts_does_not_collapse():
     strokes_205 = [st for st in scene.strokes if st.route == "205"]
     assert len(juncs_205) == 2
     assert len(strokes_205) == 3
+
+
+def test_simplify_corridors_for_ordering_matches_unsplit_chain():
+    """Simplifying across a degree-2 level_split node preserves the unsplit chain geometry."""
+    import pytest
+
+    from ..transitmap import _simplify_corridors_for_ordering
+
+    e_a = (1, 2, 0)
+    e_b = (2, 3, 0)
+    fe_a = ((1, e_a), (2, e_a))
+    fe_b = ((2, e_b), (3, e_b))
+    n_a, n_b = (2, e_a), (2, e_b)
+
+    g = nx.Graph()
+    g.add_edge(
+        *fe_a,
+        junction=False,
+        geom=LineString([(0.0, 0.0), (50.0, 2.0)]),
+        routes={"A": [("t1", 1)], "B": [("t2", 1)]},
+    )
+    g.add_edge(
+        *fe_b,
+        junction=False,
+        geom=LineString([(50.0, 2.0), (100.0, 0.0)]),
+        routes={"A": [("t1", 1)], "B": [("t2", 1)]},
+    )
+    g.add_edge(n_a, n_b, junction=True, routes={"A": [("t1", 1)], "B": [("t2", 1)]})
+    for n in (*fe_a, *fe_b):
+        g.nodes[n]["order"] = []
+    g.nodes[n_a]["order"] = [n_b]
+    g.nodes[n_b]["order"] = [n_a]
+    g.nodes[n_a]["level_split"] = True
+    g.nodes[n_b]["level_split"] = True
+
+    _simplify_corridors_for_ordering(g, simplify_tol=5.0)
+    # The 2 m lateral bump at the split point lies within tol=5.0 of the straight chord,
+    # so both sub-edges must now lie squarely on y = 0.0 with zero kink.
+    assert g.edges[fe_a]["geom"].coords[-1][1] == pytest.approx(0.0)
+    assert g.edges[fe_b]["geom"].coords[0][1] == pytest.approx(0.0)

@@ -21,6 +21,8 @@ from ..junctions import (
 )
 from ..scene import _hub_extent_line
 from ..trimming import (
+    STRAIGHT_WIDTH_STEP_SLOPE_RATIO,
+    STRAIGHT_WIDTH_STEP_SLOPE_SLOTS,
     calc_edge_trim,
     resolve_corner_overshoots,
     resolve_pinched_corners,
@@ -1350,3 +1352,143 @@ def test_branch_stub_that_clears_its_sibling_is_kept():
     g, cfg = _fork_with_short_branch_stub(bend=(20.0, -200.0), far=(421.0, -492.0))
     trim_and_collapse_edges(g, cfg)
     assert any(node[0] == 3 for node in g.nodes)
+
+
+def test_straight_level_split_sets_back_thinner_side_as_clean_slope():
+    """Straight degree-2 width step keeps the thicker side at the joint and slopes the thinner side."""
+    from ..audit import audit_geojson_data
+    from ..corridors import find_offsets
+    from ..scene import build_scene
+    from ..util import utm_projector_for_lon
+
+    e_thick = (1, 2, 0)
+    e_thin = (2, 3, 0)
+    fe_thick = ((1, e_thick), (2, e_thick))
+    fe_thin = ((2, e_thin), (3, e_thin))
+    n_thick = (2, e_thick)
+    n_thin = (2, e_thin)
+
+    g = nx.Graph()
+    g.add_edge(
+        *fe_thick,
+        junction=False,
+        geom=LineString([(0.0, 0.0), (200.0, 0.0)]),
+        routes={"51": [("t1", 1)], "other": [("t2", 1)]},
+        sequence=["51", "other"],
+    )
+    g.add_edge(
+        *fe_thin,
+        junction=False,
+        geom=LineString([(200.0, 0.0), (400.0, 0.0)]),
+        routes={"51": [("t1", 1)], "other": [("t2", 1)]},
+        sequence=["51", "other"],
+    )
+    g.add_edge(n_thick, n_thin, junction=True, routes={"51": [("t1", 1)], "other": [("t2", 1)]})
+    for n in (*fe_thick, *fe_thin):
+        g.nodes[n]["order"] = []
+        g.nodes[n]["trim"] = 0.0
+    g.nodes[n_thick]["order"] = [n_thin]
+    g.nodes[n_thin]["order"] = [n_thick]
+    g.nodes[n_thick]["level_split"] = True
+    g.nodes[n_thin]["level_split"] = True
+
+    cfg = LayoutConfig(
+        thickness=3.5,
+        standard_thickness=3.5,
+        spacing=1.0,
+        pixel_size=2.0,
+        min_radius=5.8,
+        route_widths={"51": 6.0, "other": 3.5},
+        route_colors={"51": "c8102e", "other": "00857c"},
+        corridor_route_widths={
+            (e_thick, "51"): 6.0,
+            (e_thin, "51"): 3.5,
+            (e_thick, "other"): 3.5,
+            (e_thin, "other"): 3.5,
+        },
+    )
+    for fe in (fe_thick, fe_thin):
+        g.edges[fe]["width"] = sum(
+            cfg.corridor_route_total_thickness(fe, r) for r in g.edges[fe]["sequence"]
+        )
+    find_offsets(g, cfg)
+
+    trim_thick = calc_edge_trim(g, n_thick, g.edges[fe_thick], cfg)
+    trim_thin = calc_edge_trim(g, n_thin, g.edges[fe_thin], cfg)
+    expected_slope = max(
+        STRAIGHT_WIDTH_STEP_SLOPE_SLOTS * cfg.standard_slot,
+        STRAIGHT_WIDTH_STEP_SLOPE_RATIO * 1.25 * cfg.pixel_size,
+    )
+    assert trim_thick == 0.0
+    assert trim_thin == pytest.approx(expected_slope)
+
+    trim_and_collapse_edges(g, cfg)
+    scene = build_scene(g, cfg, utm_projector_for_lon(-80.5, 43.45))
+    audit = audit_geojson_data(scene.to_geojson(), pixel_size=cfg.pixel_size)
+    assert audit["counts"]["sharp_bend"] == 0
+    assert audit["counts"]["endpoint_reversal"] == 0
+    assert audit["counts"]["zero_chord_loop"] == 0
+    assert audit["counts"]["self_intersect"] == 0
+    # Route 51 keeps one colour across both stretches while changing width from 6.0 to 3.5.
+    r51_strokes = [s for s in scene.strokes if s.route == "51"]
+    assert {s.stroke_width for s in r51_strokes} == {6.0, 3.5}
+    assert {s.stroke_color for s in r51_strokes} == {"#c8102e"}
+    # Neighbouring route stays 3.5 px and slopes smoothly across the setback.
+    other_juncs = [j for j in scene.junctions if j.route == "other"]
+    assert len(other_juncs) == 1
+    assert other_juncs[0].geometry.length >= expected_slope
+
+
+def test_straight_level_split_equal_width_swap_shares_slope():
+    """When two routes swap widths so total Corridor width is equal, both sides share the slope."""
+    from ..corridors import find_offsets
+
+    e_a = (1, 2, 0)
+    e_b = (2, 3, 0)
+    fe_a = ((1, e_a), (2, e_a))
+    fe_b = ((2, e_b), (3, e_b))
+    n_a, n_b = (2, e_a), (2, e_b)
+
+    g = nx.Graph()
+    for fe in (fe_a, fe_b):
+        coords = [(0.0, 0.0), (200.0, 0.0)] if fe == fe_a else [(200.0, 0.0), (400.0, 0.0)]
+        g.add_edge(
+            *fe,
+            junction=False,
+            geom=LineString(coords),
+            routes={"A": [("t1", 1)], "B": [("t2", 1)]},
+            sequence=["A", "B"],
+        )
+    g.add_edge(n_a, n_b, junction=True, routes={"A": [("t1", 1)], "B": [("t2", 1)]})
+    for n in (*fe_a, *fe_b):
+        g.nodes[n]["order"] = []
+        g.nodes[n]["trim"] = 0.0
+    g.nodes[n_a]["order"] = [n_b]
+    g.nodes[n_b]["order"] = [n_a]
+    g.nodes[n_a]["level_split"] = True
+    g.nodes[n_b]["level_split"] = True
+
+    cfg = LayoutConfig(
+        thickness=3.5,
+        standard_thickness=3.5,
+        spacing=1.0,
+        pixel_size=2.0,
+        min_radius=5.8,
+        corridor_route_widths={
+            (e_a, "A"): 6.0,
+            (e_a, "B"): 3.5,
+            (e_b, "A"): 3.5,
+            (e_b, "B"): 6.0,
+        },
+    )
+    for fe in (fe_a, fe_b):
+        g.edges[fe]["width"] = sum(
+            cfg.corridor_route_total_thickness(fe, r) for r in g.edges[fe]["sequence"]
+        )
+    find_offsets(g, cfg)
+
+    trim_a = calc_edge_trim(g, n_a, g.edges[fe_a], cfg)
+    trim_b = calc_edge_trim(g, n_b, g.edges[fe_b], cfg)
+    expected_half = 0.5 * STRAIGHT_WIDTH_STEP_SLOPE_SLOTS * cfg.standard_slot
+    assert trim_a == pytest.approx(expected_half)
+    assert trim_b == pytest.approx(expected_half)
