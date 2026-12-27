@@ -2010,3 +2010,57 @@ def test_detect_stopping_patterns_ignores_route_absent_from_fine_topology():
         sched, g, fine_paths, _IdentityUTM(), StoppingPatternsConfig(), route_metadata=meta
     )
     assert res.route_patterns == {"expr": "conventional"}
+
+
+def test_detect_stopping_patterns_treats_twin_stops_within_60m_as_served():
+    # Twin bays 20 m away from stops served by 'local_b' must count as served (not passed),
+    # while genuinely skipped stops > 60 m away still count as passed.
+    base_xs = [600.0 * i for i in range(9)]  # 0..4800 m (spacing = 600 m >= 550 m)
+    twin_xs = [x + 20.0 for x in base_xs[1:-1]]  # 7 twin bays 20 m past served stops
+    skipped_xs = [300.0, 900.0]  # 2 genuinely skipped stops (> 60 m away)
+    stop_xs = base_xs + twin_xs + skipped_xs
+    local_a_idxs = list(range(len(base_xs)))
+    # local_a serves 0..8 plus the 7 twin bays and the 2 skipped stops.
+    local_a_stops = [0, 16, 9, 17, 10, 11, 12, 13, 14, 15, 8]
+    local_b_stops = local_a_idxs  # serves 0..8 (600 m spacing)
+    sched, g, fine_paths, meta = _make_corridor_fixture(
+        stop_xs,
+        4800.0,
+        [
+            ("local_a", 3, local_a_stops, False),
+            ("local_b", 3, local_b_stops, False),
+        ],
+    )
+    # Without the 60 m radius, local_b would appear to pass 7 twin bays + 2 real skips = 9 stops.
+    # With it, only the 2 skipped stops (> 60 m away) count as passed (2/9 = 22% < 35%).
+    res = detect_stopping_patterns(
+        sched,
+        g,
+        fine_paths,
+        _IdentityUTM(),
+        StoppingPatternsConfig(min_spacing_m=550.0, min_passed_stops=5, min_passed_share=0.35),
+        route_metadata=meta,
+    )
+    assert res.route_patterns["local_b"] == "conventional"
+
+    # With min_passed_stops=2 and min_passed_share=0.20, the 2 genuinely skipped stops qualify.
+    res_relaxed = detect_stopping_patterns(
+        sched,
+        g,
+        fine_paths,
+        _IdentityUTM(),
+        StoppingPatternsConfig(min_spacing_m=550.0, min_passed_stops=2, min_passed_share=0.20),
+        route_metadata=meta,
+    )
+    assert res_relaxed.route_patterns["local_b"] == "limited-stop-express"
+
+    # With min_passed_stops=3, only 2 real skips exist (twin bays do NOT push it to 9).
+    res_three = detect_stopping_patterns(
+        sched,
+        g,
+        fine_paths,
+        _IdentityUTM(),
+        StoppingPatternsConfig(min_spacing_m=550.0, min_passed_stops=3, min_passed_share=0.20),
+        route_metadata=meta,
+    )
+    assert res_three.route_patterns["local_b"] == "conventional"

@@ -67,6 +67,10 @@ _STOPPING_REPORT_ORDER: tuple[str, ...] = (
     _CONVENTIONAL_PATTERN,
 )
 
+# Maximum Euclidean distance (m) from a stop served by a trip within which a
+# parallel route's nearby bay or platform still counts as served rather than passed.
+_STOP_SERVED_RADIUS_M = 60.0
+
 # Coarse Corridor splitting thresholds when carrying Service Levels to coarser Zoom Bands.
 # Minimum distance (m) from either end of a coarse Corridor before inserting a split node.
 _SPLIT_END_MARGIN_M = 1.0
@@ -1390,6 +1394,12 @@ def detect_stopping_patterns(
             s_first = valid[0][1]
             s_last = valid[-1][1]
             served_in_trip = {sid for sid, _ in valid}
+            served_xy = [
+                (stop_points[sid].x, stop_points[sid].y)
+                for sid in served_in_trip
+                if sid in stop_points
+            ]
+            served_r_sq = _STOP_SERVED_RADIUS_M * _STOP_SERVED_RADIUS_M
             for eidx, (ce, ori, _length) in enumerate(info.edges):
                 e0 = info.cum_s[eidx]
                 e1 = info.cum_s[eidx + 1]
@@ -1402,14 +1412,25 @@ def detect_stopping_patterns(
                 for sid, serving_routes in smap.items():
                     if not (serving_routes - {route_id}):
                         continue
+                    cand_pt = stop_points[sid]
                     pos_key = (info.shape_id, eidx, sid)
                     s_pos = stop_pos_cache.get(pos_key)
                     if s_pos is None:
-                        s_pos = e0 + float(geom.project(stop_points[sid]))
+                        s_pos = e0 + float(geom.project(cand_pt))
                         stop_pos_cache[pos_key] = s_pos
                     if s_pos <= s_first + _DIST_EPS_M or s_pos >= s_last - _DIST_EPS_M:
                         continue
-                    if sid in served_in_trip:
+                    is_served = sid in served_in_trip
+                    if not is_served:
+                        cx = cand_pt.x
+                        cy = cand_pt.y
+                        for sx, sy in served_xy:
+                            dx = cx - sx
+                            dy = cy - sy
+                            if dx * dx + dy * dy <= served_r_sq:
+                                is_served = True
+                                break
+                    if is_served:
                         served_shared.add(sid)
                     else:
                         passed_stops.add(sid)
