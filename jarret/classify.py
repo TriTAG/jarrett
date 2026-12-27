@@ -1386,8 +1386,108 @@ def _collect_split_positions(
     }
 
 
+def _apportion_fine_edge_overlaps(
+    fe_lo: float,
+    fe_hi: float,
+    bounds: Sequence[float],
+    overlap_m: float,
+) -> list[tuple[int, float]]:
+    """Apportion *overlap_m* across piece intervals defined by *bounds*."""
+    n_pieces = len(bounds) - 1
+    overlaps = [
+        max(0.0, min(fe_hi, bounds[j + 1]) - max(fe_lo, bounds[j]))
+        for j in range(n_pieces)
+    ]
+    total_ov = sum(overlaps)
+    if total_ov > _ZERO_OVERLAP_EPS:
+        return [
+            (j, overlap_m * (ov_j / total_ov))
+            for j, ov_j in enumerate(overlaps)
+            if ov_j > _ZERO_OVERLAP_EPS
+        ]
+    mid_s = _MIDPOINT_FACTOR * (fe_lo + fe_hi)
+    chosen_j = n_pieces - 1
+    for j in range(n_pieces):
+        if mid_s <= bounds[j + 1]:
+            chosen_j = j
+            break
+    return [(chosen_j, overlap_m)]
+
+
+def _vote_dominant_levels(
+    overlap_by_route_level: Mapping[str, Mapping[str, float]],
+    level_rank: Mapping[str, int],
+) -> dict[str, str]:
+    """Pick each route's dominant Service Level by overlap, tie-breaking to higher rank."""
+    return {
+        route_id: min(
+            lvl_overlaps,
+            key=lambda name: (-lvl_overlaps[name], level_rank[name]),
+        )
+        for route_id, lvl_overlaps in overlap_by_route_level.items()
+    }
+
+
+def _prune_noop_splits(
+    fine_geoms: Mapping[CanonicalEdge, LineString],
+    prov: ProvenanceMap,
+    split_positions: Mapping[CanonicalEdge, list[float]],
+    coarse_geoms: Mapping[CanonicalEdge, LineString],
+    allowed_by_fine_edge: Mapping[CanonicalEdge, Sequence[tuple[str, str]]],
+    level_rank: Mapping[str, int],
+) -> dict[CanonicalEdge, list[float]]:
+    """Iteratively drop candidate split positions whose voted levels match on both sides."""
+    pruned: dict[CanonicalEdge, list[float]] = {}
+    for ce, splits in split_positions.items():
+        cg = coarse_geoms[ce]
+        cg_len = float(cg.length)
+        fine_spans: list[tuple[CanonicalEdge, float, float, float]] = []
+        for src in prov.fine_sources(ce):
+            fg = fine_geoms.get(src.fine_edge)
+            if fg is None or src.fine_edge not in allowed_by_fine_edge:
+                continue
+            proj_dists = [float(cg.project(Point(coord))) for coord in fg.coords]
+            fine_spans.append(
+                (src.fine_edge, min(proj_dists), max(proj_dists), src.overlap_m)
+            )
+
+        cur_splits = list(splits)
+        while cur_splits:
+            bounds = [0.0, *cur_splits, cg_len]
+            n_pieces = len(bounds) - 1
+            piece_overlaps: list[dict[str, dict[str, float]]] = [
+                {} for _ in range(n_pieces)
+            ]
+            for fe, fe_lo, fe_hi, ov_m in fine_spans:
+                route_lvls = allowed_by_fine_edge[fe]
+                for piece_idx, piece_ov in _apportion_fine_edge_overlaps(
+                    fe_lo, fe_hi, bounds, ov_m
+                ):
+                    bucket = piece_overlaps[piece_idx]
+                    for route_id, lvl in route_lvls:
+                        rmap = bucket.setdefault(route_id, {})
+                        rmap[lvl] = rmap.get(lvl, 0.0) + piece_ov
+            piece_levels = [
+                _vote_dominant_levels(bucket, level_rank) for bucket in piece_overlaps
+            ]
+            keep = [
+                s
+                for idx, s in enumerate(cur_splits)
+                if any(
+                    piece_levels[idx][r] != piece_levels[idx + 1][r]
+                    for r in piece_levels[idx].keys() & piece_levels[idx + 1].keys()
+                )
+            ]
+            if len(keep) == len(cur_splits):
+                break
+            cur_splits = keep
+        if cur_splits:
+            pruned[ce] = cur_splits
+    return pruned
+
+
 def _split_band_topology(
-    fine_graph: nx.MultiDiGraph,
+    fine_geoms: Mapping[CanonicalEdge, LineString],
     band_bt: BandTopology,
     split_positions: Mapping[CanonicalEdge, list[float]],
     coarse_geoms: Mapping[CanonicalEdge, LineString],
@@ -1477,7 +1577,6 @@ def _split_band_topology(
         if changed:
             new_paths[sid] = updated
 
-    fine_geoms = _canonical_graph_geoms(fine_graph)
     new_fine_to_coarse: dict[CanonicalEdge, list[ProvenanceTarget]] = {}
     for fe, targets in prov.fine_to_coarse.items():
         new_targets: list[ProvenanceTarget] = []
@@ -1492,39 +1591,15 @@ def _split_band_topology(
                 new_targets.append(target)
                 continue
             proj_dists = [float(cg.project(Point(coord))) for coord in fg.coords]
-            fe_lo = min(proj_dists)
-            fe_hi = max(proj_dists)
-            n_pieces = len(chain_nodes) - 1
-            overlaps = [
-                max(0.0, min(fe_hi, bounds[j + 1]) - max(fe_lo, bounds[j]))
-                for j in range(n_pieces)
-            ]
-            total_ov = sum(overlaps)
-            if total_ov > _ZERO_OVERLAP_EPS:
-                for j, ov_j in enumerate(overlaps):
-                    if ov_j <= _ZERO_OVERLAP_EPS:
-                        continue
-                    n_a, n_b = chain_nodes[j], chain_nodes[j + 1]
-                    new_targets.append(
-                        ProvenanceTarget(
-                            coarse_edge=canonical_edge(n_a, n_b, 0),
-                            orientation=directed_orientation(n_a, n_b) * target.orientation,
-                            overlap_m=target.overlap_m * (ov_j / total_ov),
-                        )
-                    )
-            else:
-                mid_s = _MIDPOINT_FACTOR * (fe_lo + fe_hi)
-                chosen_j = n_pieces - 1
-                for j in range(n_pieces):
-                    if mid_s <= bounds[j + 1]:
-                        chosen_j = j
-                        break
-                n_a, n_b = chain_nodes[chosen_j], chain_nodes[chosen_j + 1]
+            for j, piece_ov in _apportion_fine_edge_overlaps(
+                min(proj_dists), max(proj_dists), bounds, target.overlap_m
+            ):
+                n_a, n_b = chain_nodes[j], chain_nodes[j + 1]
                 new_targets.append(
                     ProvenanceTarget(
                         coarse_edge=canonical_edge(n_a, n_b, 0),
                         orientation=directed_orientation(n_a, n_b) * target.orientation,
-                        overlap_m=target.overlap_m,
+                        overlap_m=piece_ov,
                     )
                 )
         if new_targets:
@@ -1554,27 +1629,40 @@ def carry_service_levels_to_band(
         return band_bt, result.corridor_levels
 
     allowed_set = {str(r) for r in allowed_routes}
+    allowed_by_fine_edge: dict[CanonicalEdge, list[tuple[str, str]]] = {}
+    for (fe, route_id), lvl in result.corridor_levels.items():
+        r_key = str(route_id)
+        if r_key in allowed_set:
+            allowed_by_fine_edge.setdefault(fe, []).append((r_key, lvl))
+
     coarse_geoms = _canonical_graph_geoms(band_bt.graph)
-    split_positions = _collect_split_positions(
+    raw_splits = _collect_split_positions(
         fine_graph,
         result.corridor_levels,
         band_bt.provenance,
         coarse_geoms,
         allowed_set,
     )
+    fine_geoms = _canonical_graph_geoms(fine_graph) if raw_splits else {}
+    split_positions = (
+        _prune_noop_splits(
+            fine_geoms,
+            band_bt.provenance,
+            raw_splits,
+            coarse_geoms,
+            allowed_by_fine_edge,
+            result.level_rank,
+        )
+        if raw_splits
+        else {}
+    )
     updated_bt = (
-        _split_band_topology(fine_graph, band_bt, split_positions, coarse_geoms)
+        _split_band_topology(fine_geoms, band_bt, split_positions, coarse_geoms)
         if split_positions
         else band_bt
     )
     new_prov = updated_bt.provenance
     assert new_prov is not None
-
-    allowed_by_fine_edge: dict[CanonicalEdge, list[tuple[str, str]]] = {}
-    for (fe, route_id), lvl in result.corridor_levels.items():
-        r_key = str(route_id)
-        if r_key in allowed_set:
-            allowed_by_fine_edge.setdefault(fe, []).append((r_key, lvl))
 
     band_corridor_levels: dict[tuple[CanonicalEdge, str], str] = {}
     seen_ce: set[CanonicalEdge] = set()
@@ -1588,11 +1676,9 @@ def carry_service_levels_to_band(
             for route_id, lvl in allowed_by_fine_edge.get(src.fine_edge, ()):
                 route_map = overlap_by_route_level.setdefault(route_id, {})
                 route_map[lvl] = route_map.get(lvl, 0.0) + src.overlap_m
-        for route_id, lvl_overlaps in overlap_by_route_level.items():
-            best_lvl = min(
-                lvl_overlaps,
-                key=lambda name: (-lvl_overlaps[name], result.level_rank[name]),
-            )
+        for route_id, best_lvl in _vote_dominant_levels(
+            overlap_by_route_level, result.level_rank
+        ).items():
             band_corridor_levels[(ce_band, route_id)] = best_lvl
 
     return updated_bt, band_corridor_levels
