@@ -39,12 +39,16 @@ from .graph import TransitGraph
 from .gtfs import (
     DEFAULT_CACHE_DIR,
     ServiceDateError,
+    WeekFilterResult,
+    filter_schedule_for_week,
     get_route_metadata,
     get_shape_points,
     get_stop_bounding_box,
     load_feeds,
+    load_feeds_for_week,
     next_weekday,
     parse_service_date,
+    require_weekday_service_date,
 )
 from .multiscale import (
     TopologyCache,
@@ -81,18 +85,55 @@ def getScheduleAndShapes(
     downloadTimeout=60,
     serviceDate=None,
     fallbackToNearestWeekday=False,
+    *,
+    classificationConfig=None,
+    routeGroups=None,
+    classificationOverrides=(),
+    filterResultOut: list[WeekFilterResult] | None = None,
 ):
     """Load GTFS feeds, project shapes to UTM, and extract terminals and roundabouts."""
     print("Loading GTFS...")
-    schedule = load_feeds(
-        feeds,
-        dist_units="m",
-        cache_dir=cacheDir,
-        refresh=refresh,
-        timeout=downloadTimeout,
-        service_date=serviceDate,
-        fallback_to_nearest_weekday=fallbackToNearestWeekday,
-    )
+    if (
+        classificationConfig is not None
+        and classificationConfig.enabled
+        and serviceDate is not None
+    ):
+        week_schedule, week_info = load_feeds_for_week(
+            feeds,
+            service_date=serviceDate,
+            dist_units="m",
+            cache_dir=cacheDir,
+            refresh=refresh,
+            timeout=downloadTimeout,
+            fallback_to_nearest_weekday=fallbackToNearestWeekday,
+        )
+        week_meta = get_route_metadata(week_schedule)
+        pre_partial = ResolvedRouteGroups.partial_from_metadata(
+            routeGroups if routeGroups is not None else {},
+            week_meta,
+        )
+        manual_route_levels, _ = resolve_classification_overrides(
+            classificationOverrides, pre_partial
+        )
+        filter_res = filter_schedule_for_week(
+            week_schedule,
+            week_info,
+            classificationConfig,
+            manual_route_levels=manual_route_levels,
+        )
+        if filterResultOut is not None:
+            filterResultOut.append(filter_res)
+        schedule = filter_res.schedule
+    else:
+        schedule = load_feeds(
+            feeds,
+            dist_units="m",
+            cache_dir=cacheDir,
+            refresh=refresh,
+            timeout=downloadTimeout,
+            service_date=serviceDate,
+            fallback_to_nearest_weekday=fallbackToNearestWeekday,
+        )
     utm = utm_projector_for_schedule(schedule)
 
     linestrings = {}
@@ -473,7 +514,10 @@ def main(
         else next_weekday().isoformat()
     )
     using_default_date = cfg.inputs.service_date is None
+    filter_results: list[WeekFilterResult] = []
     try:
+        if cfg.classification.enabled and not using_default_date:
+            require_weekday_service_date(effective_service_date)
         schedule, linestrings, _, roundabouts = getScheduleAndShapes(
             feeds=cfg.inputs.feeds,
             roadsPath=cfg.inputs.roads,
@@ -483,10 +527,15 @@ def main(
             downloadTimeout=cfg.inputs.download_timeout,
             serviceDate=effective_service_date,
             fallbackToNearestWeekday=using_default_date,
+            classificationConfig=cfg.classification,
+            routeGroups=cfg.route_groups,
+            classificationOverrides=cfg.classification_overrides,
+            filterResultOut=filter_results,
         )
     except ServiceDateError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
+    filter_res = filter_results[0] if filter_results else None
     if cfg.inputs.exclude_shapes:
         excluded = set(cfg.inputs.exclude_shapes)
         linestrings = {k: v for k, v in linestrings.items() if k not in excluded}
@@ -535,6 +584,11 @@ def main(
         manual_route_levels, route_max_headways = resolve_classification_overrides(
             cfg.classification_overrides, partial_groups
         )
+        if filter_res is not None and filter_res.propagated_manual_levels:
+            manual_route_levels = {
+                **manual_route_levels,
+                **filter_res.propagated_manual_levels,
+            }
         service_level_result = classify_service_levels(
             schedule,
             fine_bt.graph,
@@ -544,8 +598,22 @@ def main(
             cfg.service_levels,
             manual_route_levels=manual_route_levels,
             route_max_headways=route_max_headways,
+            default_route_levels=(
+                filter_res.default_route_levels if filter_res is not None else None
+            ),
+            discovery_exclude_routes=(
+                filter_res.discovery_exclude_routes if filter_res is not None else None
+            ),
         )
-        print(format_service_level_report(service_level_result, route_meta))
+        print(
+            format_service_level_report(
+                service_level_result,
+                route_meta,
+                hidden_routes=(
+                    filter_res.hidden_routes if filter_res is not None else None
+                ),
+            )
+        )
     route_groups = ResolvedRouteGroups.from_metadata(
         cfg.route_groups,
         route_meta,
