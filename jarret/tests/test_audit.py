@@ -767,6 +767,27 @@ def test_audit_ignores_routes_that_only_cross_beside_a_marker():
     assert report["counts"]["crammed_station_approach"] == 0
 
 
+def test_audit_crammed_threshold_catches_conestoga_ratio():
+    """Two parallel 3.5 px routes at 4.99 m (0.823 * hw) fail; 0.94 * hw and 1.133 * hw pass."""
+    px = 1.734
+    sw = 3.5
+    hw = 0.5 * (sw + sw) * px  # ~6.069 m
+
+    # 4.99 m (~0.823 * hw) must be flagged under the 0.85 threshold.
+    crammed = _audit_two_routes_at_pill(
+        [(-30, 0), (-30, 60)], [(-30 + 4.99, 0), (-30 + 4.99, 60)], px=px, stroke_width=sw
+    )
+    assert crammed["counts"]["crammed_station_approach"] == 1
+
+    # 0.94 * hw and 1.133 * hw must pass.
+    for frac in (0.94, 1.133):
+        gap = frac * hw
+        clean = _audit_two_routes_at_pill(
+            [(-30, 0), (-30, 60)], [(-30 + gap, 0), (-30 + gap, 60)], px=px, stroke_width=sw
+        )
+        assert clean["counts"]["crammed_station_approach"] == 0
+
+
 def test_committed_grt_map_has_no_crammed_station_approaches():
     """The published GRT street map must stay free of routes piling up at stations."""
     path = Path(__file__).resolve().parents[2] / "test.geojson"
