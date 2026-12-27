@@ -8,22 +8,24 @@ import os
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 
-from .config import BandConfig, JarrettConfig, OverlayConfig, ResolvedBandConfig
+from .config import JarrettConfig, OverlayConfig, ResolvedBandConfig
+from .labels import LABEL_GAP_PX
 from .packager import build_band_metadata
 
-_ANCHOR_ORDERS: dict[str, tuple[str, ...]] = {
-    # EW corridor routes run left-right; pill spans N-S so N/S ("bottom"/"top") clear Route Strokes first.
-    "ew": ("bottom", "top", "bottom-left", "bottom-right", "top-left", "top-right", "left", "right"),
-    # NS corridor routes run up-down; pill spans E-W so E/W ("left"/"right") clear Route Strokes first.
-    "ns": ("left", "right", "top-left", "bottom-left", "top-right", "bottom-right", "bottom", "top"),
-    # NE corridor routes run SW-NE; pill spans NW-SE so NW/SE ("bottom-right"/"top-left") come first.
-    "ne": ("bottom-right", "top-left", "bottom", "top", "right", "left", "top-right", "bottom-left"),
-    # NW corridor routes run NW-SE; pill spans NE-SW so NE/SW ("bottom-left"/"top-right") come first.
-    "nw": ("bottom-left", "top-right", "bottom", "top", "left", "right", "bottom-right", "top-left"),
-    "circle": ("bottom", "top", "left", "right", "bottom-left", "bottom-right", "top-left", "top-right"),
+# Anchors MapLibre may try for a label on each side of its Station Marker. The label's point is
+# already on that edge of the marker, so every one of these keeps the text off the marker.
+_SIDE_ANCHORS: dict[str, tuple[str, ...]] = {
+    "n": ("bottom", "bottom-left", "bottom-right"),
+    "s": ("top", "top-left", "top-right"),
+    "e": ("left", "bottom-left", "top-left"),
+    "w": ("right", "bottom-right", "top-right"),
+    "ne": ("bottom-left", "bottom", "left"),
+    "nw": ("bottom-right", "bottom", "right"),
+    "se": ("top-left", "top", "left"),
+    "sw": ("top-right", "top", "right"),
 }
-_DEFAULT_ANCHOR_CLASS = "circle"
-# Unit (x, y) direction, in MapLibre's +y-down ems, that moves each anchor off the Station Marker.
+_DEFAULT_LABEL_SIDE = "n"
+# Unit (x, y) direction, in MapLibre's +y-down ems, that moves each anchor off its point.
 # Diagonal anchors use 1/sqrt(2) components so every anchor sits at the same radial distance.
 _DIAG = math.sqrt(0.5)
 _ANCHOR_DIRECTIONS: dict[str, tuple[float, float]] = {
@@ -36,18 +38,8 @@ _ANCHOR_DIRECTIONS: dict[str, tuple[float, float]] = {
     "top-left": (_DIAG, _DIAG),
     "top-right": (-_DIAG, _DIAG),
 }
-# Minimum radial label clearance (px) at Reference Zoom.
-_LABEL_MIN_BASE_PX = 6.0
-# Trim 1 px from clearance_px's 4 px padding so labels track ~3 px off the Station Marker at Reference Zoom.
-_LABEL_CLEARANCE_TRIM_PX = 1.0
-# Fallback clearance_px when a label feature omits clearance_px (matches minimum pill + padding).
-_LABEL_FALLBACK_CLEARANCE_PX = 12.0
-# Upper clearance_px interpolation stop (px); far beyond any real Station Marker, so offsets stay linear.
-_LABEL_MAX_CLEARANCE_PX = 1024.0
 # Decimal rounding precision for emitted anchor offsets (ems).
 _OFFSET_DECIMALS = 4
-# Match viewer/static/app.js GEOJSON_LABEL_MAX_ZOOM so top-band overzoomed labels track markers.
-_OVERZOOM_LABEL_MAX_ZOOM = 18
 # Web Mercator tile scale doubles per zoom level (2^(z - reference_zoom)).
 _ZOOM_SCALE_BASE = 2
 # Top-band widths stop growing here (mirrors viewer/static/app.js WIDTH_GROWTH_MAX_ZOOM).
@@ -166,10 +158,10 @@ def _apply_zoom_bounds(layer: dict[str, object], min_zoom: int, max_zoom: int, i
     return layer
 
 
-def _anchor_offset_collection(anchor_class: str, radius_em: float) -> list[object]:
-    """Return a literal ``[anchor, [x, y], ...]`` collection placing every anchor *radius_em* away."""
+def _anchor_offset_collection(side: str, radius_em: float) -> list[object]:
+    """Return a literal ``[anchor, [x, y], ...]`` collection placing *side*'s anchors *radius_em* away."""
     pairs: list[object] = []
-    for anchor in _ANCHOR_ORDERS[anchor_class]:
+    for anchor in _SIDE_ANCHORS[side]:
         dx, dy = _ANCHOR_DIRECTIONS[anchor]
         pairs += [
             anchor,
@@ -178,83 +170,24 @@ def _anchor_offset_collection(anchor_class: str, radius_em: float) -> list[objec
     return ["literal", pairs]
 
 
-def build_label_anchor_offset_expression(
-    band: BandConfig,
-    font_size: float,
-    *,
-    is_top: bool,
-    max_tile_zoom: int | None = None,
-) -> list[object]:
-    """Return a ``text-variable-anchor-offset`` expression (in ems) for *band*.
+def build_label_anchor_offset_expression(font_size: float) -> list[object]:
+    """Return a ``text-variable-anchor-offset`` expression (in ems) picked by ``label_side``.
 
-    Selects the anchor order by ``anchor_class`` inside one expression, so a single layer can hold
-    every label and ``symbol-sort-key`` ranks stations across anchor classes. Offsets are linear in
-    ``clearance_px`` and scale base-2 with zoom up to ``end_z`` (``max(band.max_zoom, max_tile_zoom,
-    _OVERZOOM_LABEL_MAX_ZOOM)`` on the top band), divided by the active font size. MapLibre evaluates
-    this layout property once per integer tile zoom.
+    The gap is a fixed number of pixels. A label's point is on its Station Marker's edge, so the
+    map itself keeps the label clear as the marker grows. Nothing here depends on zoom, which
+    matters because MapLibre only re-evaluates this property at whole zoom levels.
     """
-    min_z = int(band.min_zoom)
-    max_z = int(band.max_zoom)
-    ref_z = float(band.reference_zoom)
-    end_z = (
-        max(
-            max_z,
-            int(max_tile_zoom) if max_tile_zoom is not None else _OVERZOOM_LABEL_MAX_ZOOM,
-            _OVERZOOM_LABEL_MAX_ZOOM,
-        )
-        if is_top
-        else max_z
-    )
-    full_font = round(float(font_size), _SIZE_DECIMALS)
-    min_font = (
-        round(float(font_size) * _LABEL_MIN_ZOOM_FONT_SCALE, _SIZE_DECIMALS)
-        if min_z < max_z
-        else full_font
-    )
-
-    def _offset_at(z: int, active_font: float) -> list[object]:
-        em_per_px = float(_ZOOM_SCALE_BASE) ** (float(z) - ref_z) / active_font
-
-        def _for_class(anchor_class: str) -> list[object]:
-            return [
-                "interpolate",
-                ["linear"],
-                ["coalesce", ["get", "clearance_px"], _LABEL_FALLBACK_CLEARANCE_PX],
-                _LABEL_MIN_BASE_PX + _LABEL_CLEARANCE_TRIM_PX,
-                _anchor_offset_collection(anchor_class, _LABEL_MIN_BASE_PX * em_per_px),
-                _LABEL_MAX_CLEARANCE_PX,
-                _anchor_offset_collection(
-                    anchor_class, (_LABEL_MAX_CLEARANCE_PX - _LABEL_CLEARANCE_TRIM_PX) * em_per_px
-                ),
-            ]
-
-        expr: list[object] = ["match", ["get", "anchor_class"]]
-        for anchor_class in _ANCHOR_ORDERS:
-            if anchor_class != _DEFAULT_ANCHOR_CLASS:
-                expr += [anchor_class, _for_class(anchor_class)]
-        expr.append(_for_class(_DEFAULT_ANCHOR_CLASS))
-        return expr
-
-    if min_z >= end_z:
-        return _offset_at(min_z, full_font)
-
-    expr: list[object] = [
-        "interpolate",
-        ["exponential", _ZOOM_SCALE_BASE],
-        ["zoom"],
-        min_z,
-        _offset_at(min_z, min_font),
-    ]
-    if min_z < max_z < end_z:
-        expr += [max_z, _offset_at(max_z, full_font)]
-    expr += [end_z, _offset_at(end_z, full_font)]
+    radius_em = LABEL_GAP_PX / float(font_size)
+    expr: list[object] = ["match", ["get", "label_side"]]
+    for side in _SIDE_ANCHORS:
+        if side != _DEFAULT_LABEL_SIDE:
+            expr += [side, _anchor_offset_collection(side, radius_em)]
+    expr.append(_anchor_offset_collection(_DEFAULT_LABEL_SIDE, radius_em))
     return expr
 
 
 def _build_band_layers(
     resolved_bands: Sequence[ResolvedBandConfig],
-    *,
-    max_tile_zoom: int,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     route_layers: list[dict[str, object]] = []
     station_layers: list[dict[str, object]] = []
@@ -434,12 +367,7 @@ def _build_band_layers(
             for layer_id, hub_filter, font_stack, tier_font_size in label_tiers:
                 full_font = round(tier_font_size, _SIZE_DECIMALS)
                 min_font = round(tier_font_size * _LABEL_MIN_ZOOM_FONT_SCALE, _SIZE_DECIMALS)
-                anchor_offset = build_label_anchor_offset_expression(
-                    band,
-                    tier_font_size,
-                    is_top=is_top,
-                    max_tile_zoom=max_tile_zoom,
-                )
+                anchor_offset = build_label_anchor_offset_expression(tier_font_size)
                 text_size_expr: float | list[object] = (
                     [
                         "interpolate",
@@ -521,7 +449,6 @@ def build_overlay_spec(
     band_entries = build_band_metadata(bands, cfg.output.max_tile_zoom)
     under_labels, over_labels = _build_band_layers(
         resolved_bands,
-        max_tile_zoom=cfg.output.max_tile_zoom,
     )
 
     theme_overrides: dict[str, dict[str, dict[str, str]]] = {

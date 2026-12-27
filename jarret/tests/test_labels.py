@@ -1,4 +1,4 @@
-"""Unit tests for station label formatting, anchor classification, and clearance sizing."""
+"""Unit tests for station label formatting and placement beside Station Markers."""
 
 from __future__ import annotations
 
@@ -7,8 +7,7 @@ from shapely.geometry import Polygon
 
 from ..config import StationLabelStyle
 from ..labels import (
-    CLEARANCE_PADDING_PX,
-    MIN_CLEARANCE_PX,
+    LABEL_GAP_PX,
     StationLabel,
     build_station_labels,
     format_station_label,
@@ -130,7 +129,7 @@ def test_format_station_label_station_merge_dedupes_suffix_and_wraps_slash():
     )
 
 
-def test_build_station_labels_anchor_classes_clearance_mode_and_sort_key():
+def test_build_station_labels_sides_mode_and_sort_key():
     style = StationLabelStyle(
         strip_patterns=(r"\bStation\b",),
         name_overrides={"Special Hub": "Union"},
@@ -150,7 +149,7 @@ def test_build_station_labels_anchor_classes_clearance_mode_and_sort_key():
         ),
         StationMarker(
             name="NE Station",
-            polygon=_pill_poly(540100.0, 4810000.0),
+            polygon=_pill_poly(541000.0, 4810000.0),
             stop_ids=["s2"],
             station_routes=["7"],
             routes=["7"],
@@ -162,7 +161,7 @@ def test_build_station_labels_anchor_classes_clearance_mode_and_sort_key():
         ),
         StationMarker(
             name="NS Station",
-            polygon=_pill_poly(540200.0, 4810000.0),
+            polygon=_pill_poly(542000.0, 4810000.0),
             stop_ids=["s3"],
             station_routes=["301"],
             routes=["301"],
@@ -174,7 +173,7 @@ def test_build_station_labels_anchor_classes_clearance_mode_and_sort_key():
         ),
         StationMarker(
             name="NW Station",
-            polygon=_pill_poly(540300.0, 4810000.0),
+            polygon=_pill_poly(543000.0, 4810000.0),
             stop_ids=["s4"],
             station_routes=["301"],
             routes=["301"],
@@ -186,7 +185,7 @@ def test_build_station_labels_anchor_classes_clearance_mode_and_sort_key():
         ),
         StationMarker(
             name="EW Wrap",
-            polygon=_pill_poly(540400.0, 4810000.0),
+            polygon=_pill_poly(544000.0, 4810000.0),
             stop_ids=["s5"],
             station_routes=["7"],
             routes=["7"],
@@ -198,7 +197,7 @@ def test_build_station_labels_anchor_classes_clearance_mode_and_sort_key():
         ),
         StationMarker(
             name="Special Hub",
-            polygon=_pill_poly(540500.0, 4810000.0, hw=20.0, hh=20.0),
+            polygon=_pill_poly(545000.0, 4810000.0, hw=20.0, hh=20.0),
             stop_ids=["s6"],
             station_routes=["301"],
             routes=["301", "7"],
@@ -216,24 +215,24 @@ def test_build_station_labels_anchor_classes_clearance_mode_and_sort_key():
 
     assert isinstance(by_raw["EW Station"], StationLabel)
     assert by_raw["EW Station"].name == "EW"
-    assert by_raw["EW Station"].anchor_class == "ew"
-    assert by_raw["EW Station"].clearance_px == pytest.approx(60.0 / 4.0 + CLEARANCE_PADDING_PX)
-    assert by_raw["EW Station"].point.equals(markers[0].polygon.centroid)
+    # East-west corridor: the label goes above, on the pill's outline (half height plus
+    # half the 2 px outline at 4 m per pixel).
+    assert by_raw["EW Station"].side == "n"
+    assert (by_raw["EW Station"].point.x, by_raw["EW Station"].point.y) == pytest.approx(
+        (540000.0, 4810034.0)
+    )
     assert by_raw["EW Station"].routes == ("7", "301")
     assert by_raw["EW Station"].band == "urban"
     assert by_raw["EW Station"].sort_key == 3.0
 
-    # Priority pill station keeps corridor-aware anchor class (not "circle").
-    assert by_raw["NE Station"].anchor_class == "ne"
+    assert by_raw["NE Station"].side == "nw"
     assert by_raw["NE Station"].is_hub is True
-    assert by_raw["NE Station"].clearance_px == MIN_CLEARANCE_PX
-
-    assert by_raw["NS Station"].anchor_class == "ns"
-    assert by_raw["NW Station"].anchor_class == "nw"
-    assert by_raw["EW Wrap"].anchor_class == "ew"
+    assert by_raw["NS Station"].side == "e"
+    assert by_raw["NW Station"].side == "ne"
+    assert by_raw["EW Wrap"].side == "n"
 
     assert by_raw["Special Hub"].name == "Union"
-    assert by_raw["Special Hub"].anchor_class == "circle"
+    assert by_raw["Special Hub"].side == "n"
     assert by_raw["Special Hub"].sort_key == 0.0
     assert all(lbl.sort_key < 10000.0 for lbl in all_labels)
 
@@ -245,6 +244,64 @@ def test_build_station_labels_anchor_classes_clearance_mode_and_sort_key():
 
     with pytest.raises(ValueError, match="label mode"):
         build_station_labels(markers, style, "bogus", pixel_size=4.0, band_name="urban")
+
+
+def _marker(name, polygon, angle=0.0, sort_key=0.0):
+    return StationMarker(
+        name=name,
+        polygon=polygon,
+        stop_ids=[name],
+        station_routes=["7"],
+        routes=["7"],
+        marker_kind="pill",
+        corridor_angle_deg=angle,
+        sort_key=sort_key,
+    )
+
+
+def _only_label(markers, name, **kwargs):
+    labels = build_station_labels(
+        markers, StationLabelStyle(), "all", pixel_size=4.0, band_name="urban", **kwargs
+    )
+    return next(label for label in labels if label.raw_name == name)
+
+
+def test_label_side_avoids_a_neighbouring_marker_and_route_strokes():
+    from shapely.geometry import LineString
+
+    from ..scene import RouteStroke
+
+    here = _marker("Here", _pill_poly())
+    assert _only_label([here], "Here").side == "n"
+    # A neighbour just to the north would make a label above read as the neighbour's.
+    north = _marker("North", _pill_poly(540000.0, 4810100.0), sort_key=1.0)
+    assert _only_label([here, north], "Here").side == "s"
+    stroke = RouteStroke(
+        route="7",
+        geometry=LineString([(539800.0, 4810060.0), (540200.0, 4810060.0)]),
+        stroke_color="#000000",
+        stroke_width=8.0,
+    )
+    assert _only_label([here], "Here", strokes=[stroke]).side == "s"
+
+
+def test_label_keeps_the_side_another_band_chose_unless_it_is_blocked():
+    here = _marker("Here", _pill_poly())
+    assert _only_label([here], "Here", preferred_sides={"Here": "w"}).side == "w"
+    west = _marker("West", _pill_poly(539940.0, 4810000.0), sort_key=1.0)
+    assert _only_label([here, west], "Here", preferred_sides={"Here": "w"}).side != "w"
+
+
+def test_label_point_on_a_slanted_pill_is_at_its_end():
+    from shapely.geometry import LineString
+
+    centre_x, centre_y = 540000.0, 4810000.0
+    spine = LineString([(centre_x - 60.0, centre_y - 60.0), (centre_x + 60.0, centre_y + 60.0)])
+    pill = _marker("Slant", spine.buffer(10.0), angle=135.0)
+    label = _only_label([pill], "Slant", preferred_sides={"Slant": "n"})
+    # Above the pill's north-east end, not above the middle of it.
+    assert label.point.x > centre_x + 50.0
+    assert pill.polygon.distance(label.point) < LABEL_GAP_PX * 4.0
 
 
 def test_build_station_labels_formats_merged_couplet_marker():
@@ -328,7 +385,7 @@ def test_build_scene_and_simple_map_emit_label_points_in_geojson():
     assert len(scene.labels) == len(scene.stations) == 2
     by_raw = {lbl.raw_name: lbl for lbl in scene.labels}
     assert by_raw["Main Station"].name == "Main"
-    assert by_raw["Main Station"].anchor_class == "ew"
+    assert by_raw["Main Station"].side == "n"
     assert by_raw["Central Hub"].is_hub is True
 
     scene.reference_zoom = 14.0
@@ -344,8 +401,7 @@ def test_build_scene_and_simple_map_emit_label_points_in_geojson():
     assert main_props["name"] == "Main"
     assert main_props["band"] == "urban"
     assert main_props["is_hub"] is False
-    assert main_props["anchor_class"] == "ew"
-    assert main_props["clearance_px"] > 0.0
+    assert main_props["label_side"] == "n"
     assert main_props["sort_key"] == 2.0
     assert main_props["routes"] == ["301", "7"]
     assert main_props["routes_pipe"] == "|301|7|"
@@ -444,8 +500,7 @@ def test_map_scene_to_geojson_emits_kind_on_all_feature_types():
                 point=Point(cx, cy),
                 sort_key=0.0,
                 is_hub=True,
-                anchor_class="ew",
-                clearance_px=16.0,
+                side="n",
                 routes=("7", "301"),
                 band="urban",
             )
