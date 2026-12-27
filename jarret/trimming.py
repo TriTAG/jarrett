@@ -1485,15 +1485,17 @@ def expand_width_step_taper_trims(graph, config: LayoutConfig) -> None:
         ]
         if not raw_pairs:
             continue
-        has_width_change = any(
-            abs(
-                config.corridor_route_line_thickness(fe_a, r_a)
-                - config.corridor_route_line_thickness(fe_b, r_b)
-            )
-            > _CORRIDOR_WIDTH_EPS_M
+        a_thinner = any(
+            config.corridor_route_line_thickness(fe_a, r_a)
+            < config.corridor_route_line_thickness(fe_b, r_b) - _CORRIDOR_WIDTH_EPS_M
             for r_a, r_b in raw_pairs
         )
-        if not has_width_change:
+        b_thinner = any(
+            config.corridor_route_line_thickness(fe_b, r_b)
+            < config.corridor_route_line_thickness(fe_a, r_a) - _CORRIDOR_WIDTH_EPS_M
+            for r_a, r_b in raw_pairs
+        )
+        if not a_thinner and not b_thinner:
             continue
         end_a, d_a = getDirection(edge_a["geom"], firstNode(node_a))
         end_b, d_b = getDirection(edge_b["geom"], firstNode(node_b))
@@ -1512,11 +1514,9 @@ def expand_width_step_taper_trims(graph, config: LayoutConfig) -> None:
             p_b = end_b + off_b * np.dot(d_b, t_rot)
             max_lat = max(max_lat, abs(_cross2d(p_b - p_a, d_a)))
         target = max(taper_len, STRAIGHT_WIDTH_STEP_SLOPE_RATIO * max_lat)
-        w_a = float(edge_a.get("width", 0.0))
-        w_b = float(edge_b.get("width", 0.0))
-        if w_a < w_b - _CORRIDOR_WIDTH_EPS_M:
+        if a_thinner and not b_thinner:
             wanted[node_a] = max(wanted.get(node_a, 0.0), target)
-        elif w_b < w_a - _CORRIDOR_WIDTH_EPS_M:
+        elif b_thinner and not a_thinner:
             wanted[node_b] = max(wanted.get(node_b, 0.0), target)
         else:
             half_target = _HALF_FACTOR * target

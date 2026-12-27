@@ -1640,3 +1640,60 @@ def test_expand_width_step_taper_trims_full_and_short_thin_stretch():
     assert g_short.nodes[(3, e_r)]["trim"] == 0.0
     assert g_short.nodes[(2, e_m)]["trim"] == pytest.approx(expected_half)
     assert g_short.nodes[(3, e_m)]["trim"] == pytest.approx(expected_half)
+
+
+def test_expand_width_step_taper_trims_uses_per_route_width_not_corridor_total():
+    """Setback sits on the tapering route's thinner side even when extra routes make that
+    Corridor wider overall."""
+    from ..corridors import find_offsets
+    from ..junctions import TAPER_LENGTH_PX
+    from ..trimming import expand_width_step_taper_trims
+
+    e_a = (1, 2, 0)
+    e_b = (2, 3, 0)
+    fe_a = ((1, e_a), (2, e_a))
+    fe_b = ((2, e_b), (3, e_b))
+    g = nx.Graph()
+    g.add_edge(
+        *fe_a,
+        junction=False,
+        geom=LineString([(0.0, 0.0), (200.0, 0.0)]),
+        routes={"51": [("t1", 1)], "extra1": [("t2", 1)], "extra2": [("t3", 1)]},
+        sequence=["51", "extra1", "extra2"],
+    )
+    g.add_edge(
+        *fe_b,
+        junction=False,
+        geom=LineString([(200.0, 0.0), (400.0, 0.0)]),
+        routes={"51": [("t1", 1)]},
+        sequence=["51"],
+    )
+    g.add_edge((2, e_a), (2, e_b), junction=True, routes={"51": [("t1", 1)]})
+    for n in (*fe_a, *fe_b):
+        g.nodes[n]["order"] = []
+        g.nodes[n]["trim"] = 0.0
+    g.nodes[(2, e_a)]["order"] = [(2, e_b)]
+    g.nodes[(2, e_b)]["order"] = [(2, e_a)]
+    cfg = LayoutConfig(
+        thickness=3.5,
+        standard_thickness=3.5,
+        spacing=1.0,
+        pixel_size=2.0,
+        min_radius=5.8,
+        corridor_route_widths={
+            (e_a, "51"): 3.5,
+            (e_a, "extra1"): 3.5,
+            (e_a, "extra2"): 3.5,
+            (e_b, "51"): 6.0,
+        },
+    )
+    for fe in (fe_a, fe_b):
+        g.edges[fe]["width"] = sum(
+            cfg.corridor_route_total_thickness(fe, r) for r in g.edges[fe]["sequence"]
+        )
+    assert g.edges[fe_a]["width"] > g.edges[fe_b]["width"]
+    find_offsets(g, cfg)
+    expand_width_step_taper_trims(g, cfg)
+    expected_taper = TAPER_LENGTH_PX * cfg.pixel_size
+    assert g.nodes[(2, e_a)]["trim"] == pytest.approx(expected_taper)
+    assert g.nodes[(2, e_b)]["trim"] == 0.0
