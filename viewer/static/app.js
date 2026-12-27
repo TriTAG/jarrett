@@ -97,6 +97,8 @@
 
   // Web Mercator tile scale doubles per zoom level (2^(z - reference_zoom)).
   const ZOOM_SCALE_BASE = 2;
+  // Top-band widths stop growing here (mirrors jarret/overlay.py _WIDTH_GROWTH_MAX_ZOOM).
+  const WIDTH_GROWTH_MAX_ZOOM = 17;
   const DEFAULT_GLYPHS = "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf";
   const CLICK_TOLERANCE_PX = 6;
   const DEFAULT_SHIELD_SPACING_PX = 800;
@@ -512,18 +514,20 @@
     const refZ = Number(referenceZoom);
     const hasMaxZ = maxZoom !== null && maxZoom !== undefined && Number.isFinite(Number(maxZoom));
     if (isTop || !hasMaxZ) {
-      if (minZ < refZ) {
+      const growthCap = hasMaxZ ? Math.min(Number(maxZoom), WIDTH_GROWTH_MAX_ZOOM) : WIDTH_GROWTH_MAX_ZOOM;
+      const holdZ = Math.max(refZ, growthCap);
+      if (minZ < holdZ) {
         return [
           "interpolate",
           ["exponential", ZOOM_SCALE_BASE],
           ["zoom"],
           minZ,
           scaledStrokeWidth(minZ, refZ, baseWidth),
-          refZ,
-          baseWidth,
+          holdZ,
+          scaledStrokeWidth(holdZ, refZ, baseWidth),
         ];
       }
-      return baseWidth;
+      return scaledStrokeWidth(holdZ, refZ, baseWidth);
     }
     const maxZ = Number(maxZoom);
     if (minZ < maxZ) {
