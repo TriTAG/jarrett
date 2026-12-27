@@ -1221,9 +1221,9 @@ CENTRELINE_OFFSET_BEND_MAX_DOT = -0.5
 # from a straight junction onto a bend is never profitable).
 CENTRELINE_OFFSET_BEND_CONTINUITY_WEIGHT = 1.0
 # Distance from a configured station (in standard Route Slots, with a metre floor) within which
-# Corridors are pinned to centreline_offset = 0 so station approaches do not pull apart or skew.
+# ending Corridors are pinned to centreline_offset = 0 so station approaches do not pull apart.
 CENTRELINE_OFFSET_STATION_PIN_SLOTS = 5.0
-CENTRELINE_OFFSET_STATION_PIN_MIN_M = 40.0
+CENTRELINE_OFFSET_STATION_PIN_MIN_M = 60.0
 # Snap-to-zero tolerance (metres) for near-zero offsets and jogs.
 CENTRELINE_OFFSET_ZERO_EPS = 1e-9
 # Half-width multiplier used when centering routes around a Corridor's width.
@@ -1267,13 +1267,15 @@ def _station_pinned_edges(graph, config: LayoutConfig, station_catalog) -> set[C
                 near.append((fe, routes))
         if not near:
             continue
-        is_interchange = (
-            getattr(st, "is_hub", False)
-            or getattr(st, "is_terminus", False)
-            or (bool(st_routes) and any(routes.isdisjoint(st_routes) for _, routes in near))
-        )
-        if is_interchange:
+        if getattr(st, "is_hub", False) or getattr(st, "is_terminus", False):
             pinned.update(fe for fe, _ in near)
+        elif st_routes:
+            # At non-hub stations, pin only separate connecting corridors (disjoint from the
+            # station's own routes, e.g. bus approaches at a rail station) while letting the
+            # station's own trunk continue aligning straight through.
+            pinned.update(
+                fe for fe, routes in near if routes.isdisjoint(st_routes)
+            )
     return pinned
 
 
