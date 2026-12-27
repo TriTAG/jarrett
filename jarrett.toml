@@ -1,12 +1,13 @@
 # Region of Waterloo / Grand River Transit (GRT) map configuration.
 # Relative paths are resolved relative to this file's directory.
+# A commented-out setting shows its default. Uncomment it to change it.
 
 [inputs]
 feeds = [
     "https://webapps.regionofwaterloo.ca/api/grt-routes/api/staticfeeds/1",
     "https://webapps.regionofwaterloo.ca/api/grt-routes/api/staticfeeds/2",
 ]
-exclude_shapes = []
+# exclude_shapes = []
 roads = "Roads.geojson.json"
 # Regular winter weekday (holiday service ends 2027-01-01); the feed ends 2027-04-25.
 service_date = "2027-01-20"
@@ -26,8 +27,8 @@ geojson = "test.geojson"
 max_tile_zoom = 16
 
 [cache]
-topology_dir = ".topology_cache"
-gtfs_dir = ".gtfs_cache"
+# topology_dir = ".topology_cache"
+# gtfs_dir = ".gtfs_cache"
 
 [route_groups.ion]
 routes = ["301", "302"]
@@ -47,12 +48,12 @@ any_of = ["ion", "rapid_buses"]
 
 # Spatial parameters are authored in px at Reference Zoom (turn_threshold in degrees).
 [topology]
-thickness = 2.3
-min_inner_perimeter = 43.0
-turn_threshold = 10.0
-scope = 10.0
-merge_gap = 5.8
-increment = 14.5
+# thickness = 2.3
+# min_inner_perimeter = 43.0
+# turn_threshold = 10.0
+# scope = 10.0
+# merge_gap = 5.8
+# increment = 14.5
 carriageway_gap_m = 60.0
 
 [graph]
@@ -77,18 +78,18 @@ along_route = ["University Of Waterloo Station"]
 rapid = 3.0
 
 [style]
-thickness = 3.0
-spacing = 1.0
+# thickness = 3.0
+# spacing = 1.0
 min_radius = 2.9
-max_angle = 20.0
-fallback_color = "666666"
+# max_angle = 20.0
+# fallback_color = "666666"
 
 [style.station_marker]
-stroke_color = "#1e293b"
-stroke_width = 2.0
-stroke_opacity = 1.0
-fill_color = "#ffffff"
-fill_opacity = 1.0
+# stroke_color = "#1e293b"
+# stroke_width = 2.0
+# stroke_opacity = 1.0
+# fill_color = "#ffffff"
+# fill_opacity = 1.0
 
 [style.station_label]
 strip_patterns = ['\s+Station$']
