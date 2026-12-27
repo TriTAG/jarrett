@@ -62,6 +62,18 @@ TRIM_CROWDED_STUB_MAX_SLOTS = 4.3
 _MIN_KEEP_LENGTH_SHARE = 0.1
 # Fraction of the full bundle spacing below which a stub counts as crowding its sibling branch.
 TRIM_CROWDED_STUB_CLEARANCE_FRACTION = 0.9
+# Minimum setback on the thinner side of a straight degree-2 width-change joint, in
+# multiples of config.standard_slot, so the offset shift renders as a short slope instead
+# of an abrupt sideways step (until tapered strokes replace Junction Curves at splits).
+STRAIGHT_WIDTH_STEP_SLOPE_SLOTS = 1.0
+# Minimum longitudinal-to-lateral ratio for a straight degree-2 width-change slope so
+# wide multi-route width drops never turn sharply or trigger audit sharp_bend.
+STRAIGHT_WIDTH_STEP_SLOPE_RATIO = 1.5
+# Maximum centreline lateral offset (in standard Route Slots) for a straight degree-2
+# joint to be treated as an inline width-change step rather than a shifted-street S-curve.
+STRAIGHT_WIDTH_STEP_CENTER_TOL_SLOTS = 0.05
+# Tolerance (metres) for comparing Corridor widths and offset shifts at a width-change joint.
+_CORRIDOR_WIDTH_EPS_M = 1e-6
 
 
 def _is_level_split_node(graph, node) -> bool:
@@ -362,19 +374,58 @@ def calc_edge_trim(graph, A, current_edge, config: LayoutConfig):
                 if use_straight_trim:
                     lat_shift = abs(_cross2d(pO - pA, dA))
                     along = float(np.dot(pO - pA, dA))
-                    radius = config.min_radius + 0.5 * (
-                        pair_radii[(rA, rO)] - config.min_radius
-                    )
-                    needed = (
-                        np.sqrt(
-                            max(0.0, radius ** 2.0 - max(0.0, radius - lat_shift * 0.5) ** 2.0)
-                        )
-                        * 1.1
-                    )
                     center_lat = abs(_cross2d(endO - endA, dA))
-                    s_curve_need = min(center_lat * 1.25, current_edge["geom"].length * 0.3)
-                    needed = max(needed, s_curve_need)
-                    trim = max(0.0, needed + along * 0.5)
+                    is_deg2_inline = (
+                        len(graph.nodes[A]["order"]) == 1
+                        and len(graph.nodes[other]["order"]) == 1
+                        and cosAO < 0.0
+                        and center_lat
+                        <= STRAIGHT_WIDTH_STEP_CENTER_TOL_SLOTS * config.standard_slot
+                    )
+                    wA = float(current_edge.get("width", 0.0))
+                    wO = float(other_edge.get("width", 0.0))
+                    is_width_step = (
+                        is_deg2_inline
+                        and lat_shift > _CORRIDOR_WIDTH_EPS_M
+                        and (
+                            abs(wA - wO) > _CORRIDOR_WIDTH_EPS_M
+                            or _is_level_split_node(graph, A)
+                            or _is_level_split_node(graph, other)
+                        )
+                    )
+                    if is_width_step:
+                        slope = max(
+                            STRAIGHT_WIDTH_STEP_SLOPE_SLOTS * config.standard_slot,
+                            STRAIGHT_WIDTH_STEP_SLOPE_RATIO * lat_shift,
+                        )
+                        if wA > wO + _CORRIDOR_WIDTH_EPS_M:
+                            # Keep the thicker side right up to the joint.
+                            trim = 0.0
+                        elif wA < wO - _CORRIDOR_WIDTH_EPS_M:
+                            # Set the thinner side back so the connecting curve slopes cleanly.
+                            trim = max(0.0, slope + along)
+                        else:
+                            # Equal total width (e.g. offsetting level swaps): share the slope.
+                            trim = max(0.0, _HALF_FACTOR * slope + _HALF_FACTOR * along)
+                    else:
+                        radius = config.min_radius + 0.5 * (
+                            pair_radii[(rA, rO)] - config.min_radius
+                        )
+                        needed = (
+                            np.sqrt(
+                                max(
+                                    0.0,
+                                    radius ** 2.0
+                                    - max(0.0, radius - lat_shift * 0.5) ** 2.0,
+                                )
+                            )
+                            * 1.1
+                        )
+                        s_curve_need = min(
+                            center_lat * 1.25, current_edge["geom"].length * 0.3
+                        )
+                        needed = max(needed, s_curve_need)
+                        trim = max(0.0, needed + along * 0.5)
                 else:
                     trim = max(0.0, setback + adjustment)
                 trimA = max(trimA, trim)
