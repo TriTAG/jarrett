@@ -896,7 +896,7 @@ def test_serialize_routes_keeps_taper_pieces_separate_from_dashed_chains():
 
 
 def test_stop_dots_layer_serialized_in_32px_buffer_group(tmp_path):
-    from shapely.geometry import Point
+    from shapely.geometry import LineString, Point
 
     from ..config import BandConfig
     from ..packager import (
@@ -929,6 +929,7 @@ def test_stop_dots_layer_serialized_in_32px_buffer_group(tmp_path):
                 service_level="frequent",
                 stopping_pattern="limited-stop-express",
                 agency="GRT",
+                routes=("201", "202"),
             ),
             StopDot(
                 point=Point(ox + 50.0, oy),
@@ -941,6 +942,8 @@ def test_stop_dots_layer_serialized_in_32px_buffer_group(tmp_path):
                 service_level="infrequent",
                 stopping_pattern="limited-stop-express",
                 agency="GRT",
+                routes=("203", "206"),
+                pill_line=LineString([(ox + 50.0, oy - 4.0), (ox + 50.0, oy + 4.0)]),
             ),
         ],
     )
@@ -952,6 +955,8 @@ def test_stop_dots_layer_serialized_in_32px_buffer_group(tmp_path):
         "kind": "stop_dot",
         "band": "street",
         "route": "201",
+        "routes_pipe": "|201|202|",
+        "routes_json": '["201","202"]',
         "stop_name": "King / University",
         "line_width": 6.0,
         "stroke": "#c8102e",
@@ -960,6 +965,10 @@ def test_stop_dots_layer_serialized_in_32px_buffer_group(tmp_path):
         "agency": "GRT",
     }
     assert "stroke_dark" not in dots[0]["properties"]
+    assert dots[1]["geometry"]["type"] == "LineString"
+    assert len(dots[1]["geometry"]["coordinates"]) == 2
+    assert dots[1]["properties"]["routes_pipe"] == "|203|206|"
+    assert dots[1]["properties"]["routes_json"] == '["203","206"]'
     assert dots[1]["properties"]["stroke_dark"] == "#454c57"
 
     band = BandConfig(name="street", min_zoom=15, max_zoom=18, reference_zoom=15.0)

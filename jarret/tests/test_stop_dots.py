@@ -102,6 +102,7 @@ def test_multiple_express_routes_get_own_dot_and_style():
             "203": "limited-stop-express",
         },
         band_name="street",
+        pixel_size=1.7336,
     )
     by_route = {d.route: d for d in dots}
     assert set(by_route) == {"201", "202", "203"}
@@ -255,6 +256,7 @@ def test_map_scene_geojson_serializes_stop_dots():
             service_level="frequent",
             stopping_pattern="limited-stop-express",
             agency="GRT",
+            routes=("201", "202"),
         ),
         StopDot(
             point=Point(x + 50.0, y),
@@ -267,6 +269,8 @@ def test_map_scene_geojson_serializes_stop_dots():
             service_level="infrequent",
             stopping_pattern="limited-stop-express",
             agency="GRT",
+            routes=("203", "206"),
+            pill_line=LineString([(x + 50.0, y - 4.0), (x + 50.0, y + 4.0)]),
         ),
     ]
     fc = scene.to_geojson()
@@ -277,6 +281,8 @@ def test_map_scene_geojson_serializes_stop_dots():
         "kind": "stop_dot",
         "band": "street",
         "route": "201",
+        "routes_pipe": "|201|202|",
+        "routes_json": '["201","202"]',
         "stop_name": "King / University",
         "line_width": 6.0,
         "stroke": "#c8102e",
@@ -285,6 +291,10 @@ def test_map_scene_geojson_serializes_stop_dots():
         "agency": "GRT",
     }
     assert "stroke_dark" not in f1["properties"]
+    assert f2["geometry"]["type"] == "LineString"
+    assert len(f2["geometry"]["coordinates"]) == 2
+    assert f2["properties"]["routes_pipe"] == "|203|206|"
+    assert f2["properties"]["routes_json"] == '["203","206"]'
     assert f2["properties"]["stroke_dark"] == "#454c57"
     assert f2["properties"]["line_width"] == 1.5
 
@@ -535,3 +545,141 @@ def test_opposite_dir_different_names_on_split_street_stay_separate():
     )
     assert len(dots) == 2
     assert sorted(d.point.y for d in dots) == [pytest.approx(0.0), pytest.approx(100.0)]
+
+
+def test_cross_route_crossing_reversed_names_snap_to_intersection():
+    """Intersecting routes with reversed A / B vs B / A names merge at the exact crossing."""
+    items = [
+        _stroke("201", [(500.0, 0.0), (500.0, 1000.0)], width=6.0, color="#c8102e"),
+        _stroke("202", [(0.0, 500.0), (1000.0, 500.0)], width=6.0, color="#c8102e"),
+    ]
+    stops = [
+        StopRecord("1972", "Fischer-Hallman / Erb", 495.0, 520.0, ("201",)),
+        StopRecord("1994", "Erb / Fischer-Hallman", 525.0, 495.0, ("202",)),
+    ]
+    dots = build_stop_dots(
+        items,
+        [],
+        None,
+        stops,
+        {"201": "limited-stop-express", "202": "limited-stop-express"},
+        band_name="street",
+        pixel_size=1.7336,
+    )
+    assert len(dots) == 1
+    assert dots[0].pill_line is None
+    assert dots[0].routes == ("201", "202")
+    assert dots[0].stop_name == "Fischer-Hallman / Erb"
+    assert dots[0].point.x == pytest.approx(500.0)
+    assert dots[0].point.y == pytest.approx(500.0)
+
+
+def test_cross_route_handoff_shared_stop_snaps_to_shared_endpoint():
+    """Head-to-head handoff routes sharing stop_ids merge into one dot at the shared endpoint."""
+    items = [
+        _stroke("204", [(0.0, 0.0), (500.0, 0.0)], width=6.0, color="#c8102e"),
+        _stroke("205", [(500.0, 0.0), (1000.0, 0.0)], width=6.0, color="#c8102e"),
+    ]
+    stops = [
+        StopRecord("1057", "Ottawa / Lackner", 485.0, 5.0, ("204", "205")),
+        StopRecord("1277", "Ottawa / Lackner", 520.0, -5.0, ("204", "205")),
+    ]
+    dots = build_stop_dots(
+        items,
+        [],
+        None,
+        stops,
+        {"204": "limited-stop-express", "205": "limited-stop-express"},
+        band_name="street",
+        pixel_size=1.7336,
+    )
+    assert len(dots) == 1
+    assert dots[0].pill_line is None
+    assert dots[0].routes == ("204", "205")
+    assert dots[0].stop_name == "Ottawa / Lackner"
+    assert dots[0].point.x == pytest.approx(500.0)
+    assert dots[0].point.y == pytest.approx(0.0)
+
+
+def test_adjacent_parallel_shared_stop_becomes_mini_pill():
+    """Adjacent parallel express routes with zero intervening routes emit a transverse mini-pill."""
+    items = [
+        _stroke("203", [(0.0, 0.0), (1000.0, 0.0)], width=3.5, color="#00857c"),
+        _stroke("206", [(0.0, 7.8), (1000.0, 7.8)], width=3.5, color="#00857c"),
+    ]
+    stops = [
+        StopRecord("1573", "Gateway Park / Sportsworld", 500.0, 3.9, ("203", "206")),
+    ]
+    dots = build_stop_dots(
+        items,
+        [],
+        None,
+        stops,
+        {"203": "limited-stop-express", "206": "limited-stop-express"},
+        band_name="street",
+        pixel_size=1.7336,
+    )
+    assert len(dots) == 1
+    dot = dots[0]
+    assert dot.routes == ("203", "206")
+    assert dot.pill_line is not None
+    assert dot.pill_line.length == pytest.approx(7.8)
+    ys = sorted(c[1] for c in dot.pill_line.coords)
+    assert ys == [pytest.approx(0.0), pytest.approx(7.8)]
+    assert all(c[0] == pytest.approx(500.0) for c in dot.pill_line.coords)
+
+
+def test_parallel_shared_stop_with_intervening_route_stays_separate():
+    """Even within adjacent slot distance, an intervening conventional route blocks mini-pill merge."""
+    items = [
+        _stroke("201", [(0.0, 0.0), (1000.0, 0.0)], width=3.5, color="#c8102e"),
+        _stroke(
+            "16",
+            [(0.0, 4.0), (1000.0, 4.0)],
+            width=3.5,
+            color="#00857c",
+            stopping_pattern="conventional",
+        ),
+        _stroke("203", [(0.0, 8.0), (1000.0, 8.0)], width=3.5, color="#00857c"),
+    ]
+    stops = [
+        StopRecord("1728", "Conestoga College Blvd. / Homer Watson", 500.0, 4.0, ("201", "203")),
+    ]
+    dots = build_stop_dots(
+        items,
+        [],
+        None,
+        stops,
+        {
+            "201": "limited-stop-express",
+            "16": "conventional",
+            "203": "limited-stop-express",
+        },
+        band_name="street",
+        pixel_size=1.7336,
+    )
+    assert len(dots) == 2
+    assert {d.route for d in dots} == {"201", "203"}
+    assert all(d.pill_line is None for d in dots)
+
+
+def test_coincident_parallel_shared_stop_collapses_to_point():
+    """Two routes sharing the exact same drawn centerline emit a Point dot instead of a zero-length pill."""
+    items = [
+        _stroke("203", [(0.0, 0.0), (1000.0, 0.0)], width=3.5, color="#00857c"),
+        _stroke("206", [(0.0, 0.0), (1000.0, 0.0)], width=3.5, color="#00857c"),
+    ]
+    stops = [StopRecord("1573", "Gateway Park / Sportsworld", 500.0, 0.0, ("203", "206"))]
+    dots = build_stop_dots(
+        items,
+        [],
+        None,
+        stops,
+        {"203": "limited-stop-express", "206": "limited-stop-express"},
+        band_name="street",
+        pixel_size=1.7336,
+    )
+    assert len(dots) == 1
+    assert dots[0].pill_line is None
+    assert dots[0].routes == ("203", "206")
+

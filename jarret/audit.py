@@ -556,7 +556,7 @@ def audit_geojson_data(
         (idx, feat)
         for idx, feat in enumerate(features)
         if (feat.get("geometry") or {}).get("type") == "LineString"
-        and (feat.get("properties") or {}).get("kind") != "shield"
+        and (feat.get("properties") or {}).get("kind") not in ("shield", "stop_dot")
     ]
     taper_pieces = sum(
         1

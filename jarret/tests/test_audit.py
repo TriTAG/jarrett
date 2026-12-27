@@ -923,6 +923,37 @@ def test_audit_skips_stop_dot_features():
     assert report["anomalies"] == []
 
 
+def test_audit_ignores_stop_dot_linestring_mini_pills():
+    """LineString Stop Dot mini-pills are excluded from route-stroke anomaly checks."""
+    geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {
+                    "kind": "stop_dot",
+                    "band": "street",
+                    "route": "203",
+                    "routes_pipe": "|203|206|",
+                    "routes_json": '["203","206"]',
+                    "stop_name": "Gateway Park / Sportsworld",
+                    "line_width": 3.5,
+                    "stroke": "#00857c",
+                },
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-80.38800, 43.40600], [-80.38805, 43.40605]],
+                },
+            },
+        ],
+    }
+    report = audit_geojson_data(geojson)
+    assert report["total_features"] == 1
+    assert report["counts"] == {}
+    assert report["severe_count"] == 0
+    assert report["anomalies"] == []
+
+
 def test_audit_ignores_flush_straight_connector_in_zero_chord_loop():
     """A sub-2m straight 2-point connector (chord == path) is not a zero-chord loop."""
     geojson = {
