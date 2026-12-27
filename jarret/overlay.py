@@ -50,6 +50,8 @@ _OFFSET_DECIMALS = 4
 _OVERZOOM_LABEL_MAX_ZOOM = 18
 # Web Mercator tile scale doubles per zoom level (2^(z - reference_zoom)).
 _ZOOM_SCALE_BASE = 2
+# Top-band widths stop growing here (mirrors viewer/static/app.js WIDTH_GROWTH_MAX_ZOOM).
+_WIDTH_GROWTH_MAX_ZOOM = 17
 # Provisional min-zoom text-size ramp factors and label typography spacing defaults.
 _SHIELD_MIN_ZOOM_FONT_SCALE = 0.85
 _LABEL_MIN_ZOOM_FONT_SCALE = 0.9
@@ -123,24 +125,26 @@ def build_line_width_expression(
 ) -> list[object]:
     """Return the MapLibre ``line-width`` expression for one Zoom Band.
 
-    In every band except the most zoomed-in one (``is_top=False`` with ``max_zoom`` set), widths
-    double with each zoom level across ``[min_zoom, max_zoom]`` so strokes keep their real-world
-    size on both sides of *reference_zoom*. In the most zoomed-in band (or when ``max_zoom`` is
-    omitted), widths double up to *reference_zoom* and hold at ``stroke-width`` above it (falling
-    back to flat ``["get", "stroke-width"]`` when ``min_zoom >= reference_zoom``).
+    Widths double with each zoom level so strokes keep their real-world size, and stay in step with
+    the spacing of parallel routes. Every band except the most zoomed-in one (``is_top=False`` with
+    ``max_zoom`` set) does this across ``[min_zoom, max_zoom]``. The most zoomed-in band (or one
+    without ``max_zoom``) stops growing at zoom 17, or at its ``max_zoom`` if that is lower, but
+    never below *reference_zoom*, and holds that width above it.
     """
     if is_top or max_zoom is None:
-        if min_zoom < reference_zoom:
+        growth_cap = _WIDTH_GROWTH_MAX_ZOOM if max_zoom is None else min(max_zoom, _WIDTH_GROWTH_MAX_ZOOM)
+        hold_zoom = max(float(reference_zoom), float(growth_cap))
+        if min_zoom < hold_zoom:
             return [
                 "interpolate",
                 ["exponential", _ZOOM_SCALE_BASE],
                 ["zoom"],
                 int(min_zoom),
                 _scaled_stroke_width(min_zoom, reference_zoom),
-                float(reference_zoom),
-                ["get", "stroke-width"],
+                hold_zoom,
+                _scaled_stroke_width(hold_zoom, reference_zoom),
             ]
-        return ["get", "stroke-width"]
+        return _scaled_stroke_width(hold_zoom, reference_zoom)
 
     if min_zoom < max_zoom:
         return [

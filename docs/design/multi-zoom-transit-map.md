@@ -196,9 +196,7 @@ flowchart TD
 - **Single-scale GeoJSON** mirrors all 4 feature kinds (`routes` + `stations` keep list properties alongside `kind` for backwards compatibility with inspection and audit) and includes a top-level `"jarrett"` metadata block (`version`, `band`, `reference_zoom`, `pixel_size`).
 - **PMTiles v3 metadata** embeds `"jarrett": {"version": 1, "bands": [...], "routes": [{"route_id", "route_short_name", "color"}]}`.
 - **Overlay spec JSON (`.overlay.json`)** contains `version`, `pmtiles`, `bounds`, `default_basemap`, `glyphs_fallback`, `interleave` (`before_layer`, `hide_basemap_transit`), `bands`, `routes`, `layers: {under_labels, over_labels}`, and `theme_overrides: {light, dark}`.
-- **Provisional `line-width` curve per band**:
-  - If `min_zoom < reference_zoom`: `["interpolate", ["exponential", 2], ["zoom"], min_zoom, ["*", ["get", "stroke-width"], 2^(min_zoom - reference_zoom)], reference_zoom, ["get", "stroke-width"]]` (shrinks with the map below `z_0`, holds at `w_0` above `z_0`).
-  - If `min_zoom == reference_zoom`: `["get", "stroke-width"]`.
+- **`line-width` curve per band**: widths double with each zoom level, in step with route spacing, across every band. The most zoomed-in band stops growing at zoom 17 (or its `max_zoom` if lower, but never short of `reference_zoom`). See [Configuration](../configuration.md).
 - **Map issue records (`map_issues/*.json`)**: preserve all existing fields and add optional `zoom` (`float | null`) and `band` (`str | null`).
 
 ---
