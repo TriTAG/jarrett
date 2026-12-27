@@ -69,6 +69,10 @@ AUDIT_MERGED_APPROACH_HALF_WIDTHS = 3.0
 AUDIT_SKEWED_APPROACH_MAX_DEG = 45.0
 # Minimum vector norm before trusting a computed direction.
 _DIR_EPS = 1e-6
+# Maximum path/chord ratio for a short taper slice to count as straight rather than a loop.
+# Short straight seam slices emitted when a taper crosses onto a Route Stroke can fall below
+# AUDIT_MIN_CHORD_M while remaining strictly straight (path / chord ≈ 1.0).
+AUDIT_TAPER_STRAIGHT_RATIO = 1.1
 
 
 @dataclass(frozen=True)
@@ -765,7 +769,16 @@ def audit_geojson_data(
         if not ls.is_simple and path_m > min_self_intersect_m:
             reasons.append("self_intersect")
             counts["self_intersect"] += 1
-        if is_junc and path_m > min_zero_chord_path_m and chord_m < min_chord_m:
+        if (
+            is_junc
+            and path_m > min_zero_chord_path_m
+            and chord_m < min_chord_m
+            and not (
+                _is_taper_feature(props)
+                and chord_m > 0.0
+                and path_m <= chord_m * AUDIT_TAPER_STRAIGHT_RATIO
+            )
+        ):
             reasons.append("zero_chord_loop")
             counts["zero_chord_loop"] += 1
         if (
