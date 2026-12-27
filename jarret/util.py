@@ -2,8 +2,17 @@ import math
 
 import numpy as np
 import pyproj
+import shapely
 
 from .gtfs import get_stop_bounding_box
+
+# Half-length (m) of the chord probed either side of a point to estimate a tangent.
+TANGENT_PROBE_M = 2.0
+# Cap on that half-length as a share of the line, so short lines are still probed locally.
+TANGENT_PROBE_MAX_SHARE = 0.1
+# Probe spans and chords (m) at or below these are degenerate and fall back to the x-axis.
+TANGENT_MIN_SPAN_M = 1e-6
+TANGENT_MIN_CHORD_M = 1e-9
 
 
 def utm_projector_for_lon(lon: float, lat: float = 0.0) -> pyproj.Proj:
@@ -111,14 +120,31 @@ def cubic_bezier_points(p0, p1, p2, p3, steps=10):
 def tangent_at_dist(geom, dist):
     """Return unit tangent vector of *geom* at arc-length *dist*."""
     geom_len = geom.length
-    eps = min(2.0, geom_len * 0.1)
+    eps = min(TANGENT_PROBE_M, geom_len * TANGENT_PROBE_MAX_SHARE)
     d0 = max(0.0, dist - eps)
     d1 = min(geom_len, dist + eps)
-    if d1 - d0 < 1e-6:
+    if d1 - d0 < TANGENT_MIN_SPAN_M:
         return np.array([1.0, 0.0])
     p0 = geom.interpolate(d0)
     p1 = geom.interpolate(d1)
     dx = p1.x - p0.x
     dy = p1.y - p0.y
     n = math.hypot(dx, dy)
-    return np.array([dx / n, dy / n], dtype=float) if n > 1e-9 else np.array([1.0, 0.0])
+    return np.array([dx / n, dy / n], dtype=float) if n > TANGENT_MIN_CHORD_M else np.array([1.0, 0.0])
+
+
+def tangents_at_dists(geom, dists):
+    """Return an ``(n, 2)`` array of :func:`tangent_at_dist` results for *geom* at each of *dists*."""
+    dists = np.asarray(dists, dtype=float)
+    geom_len = geom.length
+    eps = min(TANGENT_PROBE_M, geom_len * TANGENT_PROBE_MAX_SHARE)
+    d0 = np.maximum(0.0, dists - eps)
+    d1 = np.minimum(geom_len, dists + eps)
+    p0 = shapely.get_coordinates(shapely.line_interpolate_point(geom, d0))
+    p1 = shapely.get_coordinates(shapely.line_interpolate_point(geom, d1))
+    chords = p1 - p0
+    norms = np.hypot(chords[:, 0], chords[:, 1])
+    valid = (d1 - d0 >= TANGENT_MIN_SPAN_M) & (norms > TANGENT_MIN_CHORD_M)
+    tangents = np.tile((1.0, 0.0), (len(dists), 1))
+    tangents[valid] = chords[valid] / norms[valid, None]
+    return tangents

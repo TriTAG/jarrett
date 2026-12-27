@@ -19,7 +19,7 @@ from .config import ServiceLevelConfig, StationMarkerStyle, StyleConfig
 from .graph import junction_route_pairs
 from .route_groups import ResolvedRouteGroups
 from .topology import CanonicalEdge, _build_shape_to_routes, canonical_edge
-from .util import firstNode, fullEdge, getDirection
+from .util import firstNode, fullEdge, getDirection, tangents_at_dists
 from .util import tangent_at_dist as _tangent_at_dist
 
 if TYPE_CHECKING:
@@ -166,19 +166,9 @@ def _longitudinal_projected_length(fine_geom: LineString, coarse_geom: LineStrin
     deltas = deltas[valid]
     seg_lens = seg_lens[valid]
     mids = 0.5 * (coords[:-1][valid] + coords[1:][valid])
-    c_len = float(coarse_geom.length)
-    eps = min(2.0, c_len * 0.1)
     s_vals = shapely.line_locate_point(coarse_geom, shapely.points(mids))
-    d0 = np.maximum(0.0, s_vals - eps)
-    d1 = np.minimum(c_len, s_vals + eps)
-    p0 = shapely.get_coordinates(shapely.line_interpolate_point(coarse_geom, d0))
-    p1 = shapely.get_coordinates(shapely.line_interpolate_point(coarse_geom, d1))
-    tv = p1 - p0
-    tn = np.hypot(tv[:, 0], tv[:, 1])
-    span_ok = (d1 - d0 >= 1e-6) & (tn > 1e-9)
-    tx = np.where(span_ok, tv[:, 0] / np.where(span_ok, tn, 1.0), 1.0)
-    ty = np.where(span_ok, tv[:, 1] / np.where(span_ok, tn, 1.0), 0.0)
-    dots = (deltas[:, 0] / seg_lens) * tx + (deltas[:, 1] / seg_lens) * ty
+    tangents = tangents_at_dists(coarse_geom, s_vals)
+    dots = np.sum(deltas * tangents, axis=1) / seg_lens
     return float(np.sum(seg_lens * np.abs(dots)))
 
 
