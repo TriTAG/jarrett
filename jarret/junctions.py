@@ -53,8 +53,9 @@ S_CURVE_ARC_STEP_RAD = math.radians(6.0)
 # Minimum number of chord segments per half-arc in a bi-arc S-curve.
 S_CURVE_MIN_ARC_STEPS = 4
 # Minimum innermost lane radius of a bi-arc S-curve as a fraction of config.min_radius so tight
-# lateral shifts never cusp or invert an inner lane.
-S_CURVE_MIN_INNER_RADIUS_FRAC = 0.5
+# lateral shifts never cusp or invert an inner lane. A lane tighter than an ordinary corner
+# (route 206 at Fairway was drawn with a ~3 m kink) falls back to Bezier curves instead.
+S_CURVE_MIN_INNER_RADIUS_FRAC = 1.0
 # Multiplier relating equal-radius bi-arc radius to centre-to-centre tangent distance (2 * r).
 _BIARC_CENTER_DIST_FACTOR = 2.0
 # Taper length (px at the band's Reference Zoom) over which a route shrinks on the thinner side

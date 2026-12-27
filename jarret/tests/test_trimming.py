@@ -218,3 +218,52 @@ def test_resolve_corner_overshoots_skips_obtuse_bend_with_large_overshoot():
     resolve_corner_overshoots(g, cfg)
     assert g.nodes[n_a]["trim"] == 0.0
     assert g.nodes[n_b]["trim"] == 6.8
+
+
+def _wide_scurve_graph(shift: float, routes: list[str], sep: float, gap: float = 60.0):
+    """Two straight corridors joined by a junction that moves a whole bundle sideways by *shift*."""
+    e_in, e_out = (1, 2, 0), (2, 3, 0)
+    n1, n2_in, n2_out, n3 = (1, e_in), (2, e_in), (2, e_out), (3, e_out)
+    offs = {r: (i - 0.5 * (len(routes) - 1)) * sep for i, r in enumerate(routes)}
+
+    g = nx.Graph()
+    g.add_node(n1, order=[], trim=0.0)
+    g.add_node(n2_in, order=[n2_out], trim=0.0)
+    g.add_node(n2_out, order=[n2_in], trim=0.0)
+    g.add_node(n3, order=[], trim=0.0)
+    for u, v, line in (
+        (n1, n2_in, [(0.0, 0.0), (200.0, 0.0)]),
+        (n2_out, n3, [(200.0 + gap, shift), (400.0 + gap, shift)]),
+    ):
+        g.add_edge(
+            u, v, junction=False, geom=LineString(line),
+            sequence=routes, offsets=offs, routes={r: [("t", 1)] for r in routes},
+        )
+    g.add_edge(n2_in, n2_out, junction=True, routes={r: [("t", 1)] for r in routes})
+    return g
+
+
+def _curves(graph, cfg):
+    node_points, node_dirs, _ = _trimmed_offset_snapshot(graph, cfg, collect_segs=True)
+    return build_junction_curves(graph, node_points, node_dirs, cfg)
+
+
+def _min_radius(pts) -> float:
+    """Smallest circumradius of three consecutive vertices."""
+    radii = []
+    for a, b, c in zip(pts, pts[1:], pts[2:]):
+        area = abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+        if area > 1e-6:
+            radii.append(math.dist(a, b) * math.dist(b, c) * math.dist(a, c) / (2.0 * area))
+    return min(radii)
+
+
+def test_scurve_bundle_falls_back_rather_than_kink_an_inner_lane():
+    """A shared bi-arc would turn the inner lane at about 3 m here, well inside min_radius."""
+    routes = [str(i) for i in range(8)]
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=1.7336, min_radius=2.9, max_angle=math.radians(20.0)
+    )
+    curves = _curves(_wide_scurve_graph(8.0, routes, 7.8, gap=30.0), cfg)
+
+    assert min(_min_radius(info["pts"]) for info in curves.values()) >= cfg.min_radius
