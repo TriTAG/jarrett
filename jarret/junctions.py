@@ -500,28 +500,34 @@ def _fit_non_crossing_bezier(ptA, dA, ptB, dB, obstacles, *, slot_width=None):
     tA = -dA
     tB = dB
     best = None
-    f0_vals = (0.05, 0.10, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85)
-    f1_vals = (0.05, 0.10, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85)
-    for f0 in f0_vals:
+    f_vals = (0.05, 0.10, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85)
+    f_pairs = sorted(
+        ((f0, f1, (f0 - 0.35) ** 2 + (f1 - 0.35) ** 2) for f0 in f_vals for f1 in f_vals),
+        key=lambda item: item[2],
+    )
+    for f0, f1, base_score in f_pairs:
+        if best is not None and base_score >= best[0]:
+            break
         p1 = ptA + (f0 * chord_len) * tA
-        for f1 in f1_vals:
-            p2 = ptB - (f1 * chord_len) * tB
-            pts = cubic_bezier_points(ptA, p1, p2, ptB, steps=14)
-            ls = LineString(pts)
-            if not ls.is_simple:
-                continue
-            if ls.length / chord_len > 1.55:
-                continue
-            if _min_polyline_dot(pts) < 0.0:
-                continue
-            if any(
-                curves_strictly_cross(ls, obs, endpoint_tol=endpoint_tol) or ls.crosses(obs)
-                for obs in obstacles
-            ):
-                continue
-            score = (f0 - 0.35) ** 2 + (f1 - 0.35) ** 2 + 0.5 * (ls.length / chord_len - 1.0)
-            if best is None or score < best[0]:
-                best = (score, pts, ls)
+        p2 = ptB - (f1 * chord_len) * tB
+        pts = cubic_bezier_points(ptA, p1, p2, ptB, steps=14)
+        ls = LineString(pts)
+        ls_len = ls.length
+        if ls_len / chord_len > 1.55:
+            continue
+        score = base_score + 0.5 * (ls_len / chord_len - 1.0)
+        if best is not None and score >= best[0]:
+            continue
+        if not ls.is_simple:
+            continue
+        if _min_polyline_dot(pts) < 0.0:
+            continue
+        if any(
+            curves_strictly_cross(ls, obs, endpoint_tol=endpoint_tol) or ls.crosses(obs)
+            for obs in obstacles
+        ):
+            continue
+        best = (score, pts, ls)
     if best is None:
         return None
     return best[1], best[2]

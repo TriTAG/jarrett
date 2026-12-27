@@ -1,10 +1,9 @@
 """Edge trimming and short-edge collapse: resolves trims, corner clearances, and slices corridor edges."""
 import math
-from bisect import bisect_left
 from itertools import combinations, product
 
 import numpy as np
-from scipy.interpolate import interp1d
+import shapely
 from shapely.geometry import LineString, Point
 from shapely.ops import nearest_points
 
@@ -94,24 +93,41 @@ def _can_collapse_edge(graph, edge) -> bool:
 
 def slice_edge_geom(geom, trim_start, trim_end, *, simplify_tol: float = 1.0):
     """Return *geom* trimmed by *trim_start* at its start and *trim_end* at its end."""
-    distances = [
-        LineString([p, q]).length
-        for p, q in zip(geom.coords[:-1], geom.coords[1:])
-    ]
-    distances = [0.0] + list(np.cumsum(distances))
-    x, y = zip(*geom.coords)
-    X = interp1d(distances, x)
-    Y = interp1d(distances, y)
-    starti = bisect_left(distances, trim_start)
-    startP = [float(X(trim_start)), float(Y(trim_start))]
-    d = geom.length - trim_end
-    endi = bisect_left(distances, d)
-    endP = [float(X(d)), float(Y(d))]
-    coords = [startP] + list(geom.coords)[starti:endi] + [endP]
-    return LineString(coords).simplify(simplify_tol)
+    xy = shapely.get_coordinates(geom)
+    deltas = np.diff(xy, axis=0)
+    seg_lens = np.hypot(deltas[:, 0], deltas[:, 1])
+    distances = np.empty(len(xy), dtype=float)
+    distances[0] = 0.0
+    np.cumsum(seg_lens, out=distances[1:])
+    d = float(distances[-1]) - trim_end
+    starti = int(np.searchsorted(distances, trim_start, side="left"))
+    endi = int(np.searchsorted(distances, d, side="left"))
+    xs = xy[:, 0]
+    ys = xy[:, 1]
+    start_x = float(np.interp(trim_start, distances, xs))
+    start_y = float(np.interp(trim_start, distances, ys))
+    end_x = float(np.interp(d, distances, xs))
+    end_y = float(np.interp(d, distances, ys))
+    mid = xy[starti:endi]
+    n_mid = len(mid)
+    out = np.empty((n_mid + 2, 2), dtype=float)
+    out[0, 0] = start_x
+    out[0, 1] = start_y
+    if n_mid:
+        out[1 : 1 + n_mid] = mid
+    out[-1, 0] = end_x
+    out[-1, 1] = end_y
+    return LineString(out).simplify(simplify_tol)
 
 
-def _trimmed_offset_snapshot(graph, config: LayoutConfig, *, collect_segs=False, only_edges=None):
+def _trimmed_offset_snapshot(
+    graph,
+    config: LayoutConfig,
+    *,
+    collect_segs=False,
+    only_edges=None,
+    snap_cache=None,
+):
     """Compute provisional trimmed offset endpoints/directions (and optionally segments)."""
     simplify_tol = max(TRIM_SIMPLIFY_MIN_M, TRIM_SIMPLIFY_PX * config.pixel_size)
     seg_geoms = {} if collect_segs else None
@@ -125,22 +141,44 @@ def _trimmed_offset_snapshot(graph, config: LayoutConfig, *, collect_segs=False,
         current_edge = graph.edges[edge]
         trimA = graph.nodes[A]["trim"]
         trimB = graph.nodes[B]["trim"]
-        if trimA + trimB >= current_edge["geom"].length - 1e-3:
+        geom_orig = current_edge["geom"]
+        if trimA + trimB >= geom_orig.length - 1e-3:
+            continue
+        fe = (A, B)
+        ckey = (fe, trimA, trimB, id(geom_orig)) if snap_cache is not None else None
+        cached = snap_cache.get(ckey) if ckey is not None else None
+        if cached is not None and (not collect_segs or cached[4] is not None):
+            dirA, dirB, ptsA, ptsB, edge_segs = cached
+            node_dirs[A] = dirA
+            node_dirs[B] = dirB
+            node_points[A] = ptsA
+            node_points[B] = ptsB
+            if collect_segs:
+                for route, g in edge_segs.items():
+                    seg_geoms[(fe, route)] = g
             continue
         trimmed = slice_edge_geom(
-            current_edge["geom"], trimA, trimB, simplify_tol=simplify_tol
+            geom_orig, trimA, trimB, simplify_tol=simplify_tol
         )
         centre_geom = trimmed.simplify(config.standard_slot * _HALF_FACTOR)
-        _, node_dirs[A] = getDirection(centre_geom, True)
-        _, node_dirs[B] = getDirection(centre_geom, False)
-        node_points[A] = {}
-        node_points[B] = {}
+        _, dirA = getDirection(centre_geom, True)
+        _, dirB = getDirection(centre_geom, False)
+        node_dirs[A] = dirA
+        node_dirs[B] = dirB
+        ptsA = {}
+        ptsB = {}
+        edge_segs = {} if collect_segs else None
         for route in current_edge["sequence"]:
             geom = oriented_offset_curve(centre_geom, current_edge["offsets"][route])
-            node_points[A][route] = geom.coords[0]
-            node_points[B][route] = geom.coords[-1]
+            ptsA[route] = geom.coords[0]
+            ptsB[route] = geom.coords[-1]
             if collect_segs:
-                seg_geoms[(fullEdge(A), route)] = geom
+                seg_geoms[(fe, route)] = geom
+                edge_segs[route] = geom
+        node_points[A] = ptsA
+        node_points[B] = ptsB
+        if ckey is not None:
+            snap_cache[ckey] = (dirA, dirB, ptsA, ptsB, edge_segs)
     return node_points, node_dirs, seg_geoms
 
 
@@ -519,11 +557,14 @@ def run_trim_collapses(graph, config: LayoutConfig):
     slot_w = config.standard_slot
     min_keep_cap = TRIM_MIN_KEEP_SLOTS * slot_w
     remnant_tol = TRIM_REMNANT_MARGIN_SLOTS * slot_w
+    dirty_edges = None
     while True:
         to_kill = []
         for edge in graph.edges:
             current_edge = graph.edges[edge]
             if not current_edge["junction"]:
+                if dirty_edges is not None and fullEdge(edge[0]) not in dirty_edges:
+                    continue
                 A, B = edge
                 trimA = calc_edge_trim(graph, A, current_edge, config)
                 trimB = calc_edge_trim(graph, B, current_edge, config)
@@ -563,7 +604,22 @@ def run_trim_collapses(graph, config: LayoutConfig):
                     to_kill.append(edge)
         if not to_kill:
             break
+        # Only edges within 2 hops of a collapsed edge can have their trims or collapse
+        # predicates affected by apply_edge_collapses.
+        affected_nodes = set()
+        for A, B in to_kill:
+            affected_nodes.add(A)
+            affected_nodes.add(B)
+            for end in (A, B):
+                for nb in graph.nodes[end].get("order", ()):
+                    affected_nodes.add(nb)
+                    fe_nb = fullEdge(nb)
+                    opp = fe_nb[1] if nb == fe_nb[0] else fe_nb[0]
+                    affected_nodes.add(opp)
+                    for nb2 in graph.nodes[opp].get("order", ()):
+                        affected_nodes.add(nb2)
         apply_edge_collapses(graph, to_kill)
+        dirty_edges = {fullEdge(u) for u in affected_nodes if u in graph}
 
 
 def _splits_without_crossing(graph, trunk, end_a, routes_a, end_b, routes_b):
@@ -787,14 +843,14 @@ def _mid_curve_pinch_extra_trim(
     return 0.0
 
 
-def resolve_mid_curve_pinches(graph, config: LayoutConfig):
+def resolve_mid_curve_pinches(graph, config: LayoutConfig, *, snap_cache=None):
     """Trim the far arm of a fallback curve when its mid-span pinches a non-crossing sibling."""
     slot_w = config.standard_slot
     fine_tol = TRIM_FINE_TOL_SLOTS * slot_w
     rem_margin = TRIM_REMNANT_MARGIN_SLOTS * slot_w
     for _ in range(2):
         node_points, node_dirs, seg_geoms = _trimmed_offset_snapshot(
-            graph, config, collect_segs=True
+            graph, config, collect_segs=True, snap_cache=snap_cache
         )
         junc_curves = build_junction_curves(graph, node_points, node_dirs, config)
         by_node_route, by_node, by_junc = index_junction_curves(junc_curves)
@@ -805,6 +861,8 @@ def resolve_mid_curve_pinches(graph, config: LayoutConfig):
                 continue
             for (k1, r1, o1, ro1), (k2, r2, o2, ro2) in combinations(inc, 2):
                 if r1 == r2 or o1 == o2:
+                    continue
+                if not (junc_curves[k1]["used_fallback"] or junc_curves[k2]["used_fallback"]):
                     continue
                 if not are_non_crossing_at_node(graph, node, r1, o1, r2, o2):
                     continue
@@ -890,7 +948,7 @@ def resolve_mid_curve_pinches(graph, config: LayoutConfig):
             break
 
 
-def resolve_branch_clearances(graph, config: LayoutConfig):
+def resolve_branch_clearances(graph, config: LayoutConfig, *, snap_cache=None):
     """Trim branch endpoints whose offset segment is crossed or pinched by a sibling junction."""
     slot_w = config.standard_slot
     endpoint_tol = max(TRIM_ENDPOINT_TOL_MIN_M, TRIM_FINE_TOL_SLOTS * slot_w)
@@ -898,7 +956,7 @@ def resolve_branch_clearances(graph, config: LayoutConfig):
     rem_margin = TRIM_REMNANT_MARGIN_SLOTS * slot_w
     for _ in range(2):
         node_points, node_dirs, seg_geoms = _trimmed_offset_snapshot(
-            graph, config, collect_segs=True
+            graph, config, collect_segs=True, snap_cache=snap_cache
         )
         junc_curves = build_junction_curves(graph, node_points, node_dirs, config)
         by_node_route, by_node, _ = index_junction_curves(junc_curves)
@@ -943,6 +1001,8 @@ def resolve_branch_clearances(graph, config: LayoutConfig):
                 continue
             for (k1, r1, o1, ro1), (k2, r2, o2, ro2) in combinations(inc, 2):
                 if r1 == r2 or o1 == o2:
+                    continue
+                if not (junc_curves[k1]["used_fallback"] or junc_curves[k2]["used_fallback"]):
                     continue
                 if not are_non_crossing_at_node(graph, node, r1, o1, r2, o2):
                     continue
@@ -1007,7 +1067,7 @@ def resolve_branch_clearances(graph, config: LayoutConfig):
             break
 
 
-def resolve_pinched_corners(graph, config: LayoutConfig):
+def resolve_pinched_corners(graph, config: LayoutConfig, *, snap_cache=None):
     """Widen the smaller-bundle turning corner when opposite turns collide or pinch a middle route."""
     slot_w = config.standard_slot
     fine_tol = TRIM_FINE_TOL_SLOTS * slot_w
@@ -1126,7 +1186,9 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
         return False
 
     for _ in range(4):
-        node_points, node_dirs, _ = _trimmed_offset_snapshot(graph, config)
+        node_points, node_dirs, _ = _trimmed_offset_snapshot(
+            graph, config, snap_cache=snap_cache
+        )
         junc_curves = build_junction_curves(graph, node_points, node_dirs, config)
         by_node = {}
         by_vertex = {}
@@ -1270,7 +1332,7 @@ def resolve_pinched_corners(graph, config: LayoutConfig):
             break
 
 
-def resolve_corner_overshoots(graph, config: LayoutConfig):
+def resolve_corner_overshoots(graph, config: LayoutConfig, *, snap_cache=None):
     """Increase trims when post-trim simplification sharpens a corner and causes inner routes to overshoot."""
     slot_w = config.standard_slot
     fine_tol = TRIM_FINE_TOL_SLOTS * slot_w
@@ -1278,7 +1340,9 @@ def resolve_corner_overshoots(graph, config: LayoutConfig):
     rem_margin = TRIM_REMNANT_MARGIN_SLOTS * slot_w
     max_overshoot = max(TRIM_MAX_OVERSHOOT_SLOTS * slot_w, 2.0 * config.min_radius)
     for _ in range(4):
-        node_points, node_dirs, _ = _trimmed_offset_snapshot(graph, config)
+        node_points, node_dirs, _ = _trimmed_offset_snapshot(
+            graph, config, snap_cache=snap_cache
+        )
         extra_trims = {}
         for edge in graph.edges:
             if not graph.edges[edge]["junction"]:
@@ -1572,10 +1636,11 @@ def trim_and_collapse_edges(graph, config: LayoutConfig):
     run_trim_collapses(graph, config)
     collapse_crowded_branch_stubs(graph, config)
     resolve_reversal_trims(graph, config)
-    resolve_corner_overshoots(graph, config)
-    resolve_branch_clearances(graph, config)
-    resolve_pinched_corners(graph, config)
-    resolve_mid_curve_pinches(graph, config)
+    snap_cache = {}
+    resolve_corner_overshoots(graph, config, snap_cache=snap_cache)
+    resolve_branch_clearances(graph, config, snap_cache=snap_cache)
+    resolve_pinched_corners(graph, config, snap_cache=snap_cache)
+    resolve_mid_curve_pinches(graph, config, snap_cache=snap_cache)
     balance_t_stub_radii(graph, config)
     expand_width_step_taper_trims(graph, config)
 

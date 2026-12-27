@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 import networkx as nx
 import numpy as np
 import pandas as pd
+import shapely
 from shapely.geometry import LineString, Point
 from shapely.ops import substring
 
@@ -171,6 +172,7 @@ class _ShapePathInfo:
     shape_id: str
     edges: tuple[tuple[CanonicalEdge, int, float], ...]
     edge_geoms: tuple[LineString, ...]
+    edge_geoms_arr: np.ndarray
     cum_s: tuple[float, ...]
     mid_s: tuple[float, ...]
 
@@ -363,16 +365,28 @@ def _build_stop_coords(schedule, utm) -> dict[str, Point]:
     stops_df = getattr(schedule, "stops", None)
     if stops_df is None or stops_df.empty:
         return {}
-    coords: dict[str, Point] = {}
+    stop_ids: list[str] = []
+    lons: list[float] = []
+    lats: list[float] = []
     for row in stops_df[["stop_id", "stop_lat", "stop_lon"]].itertuples(
         index=False, name=None
     ):
         stop_id = _clean_id(row[0])
         if stop_id is None or pd.isna(row[1]) or pd.isna(row[2]):
             continue
-        x, y = utm(float(row[2]), float(row[1]))
-        coords[stop_id] = Point(float(x), float(y))
-    return coords
+        stop_ids.append(stop_id)
+        lats.append(float(row[1]))
+        lons.append(float(row[2]))
+    if not stop_ids:
+        return {}
+    try:
+        xs, ys = utm(np.asarray(lons, dtype=float), np.asarray(lats, dtype=float))
+    except TypeError:
+        coords_xy = [utm(lon, lat) for lon, lat in zip(lons, lats)]
+        xs = [c[0] for c in coords_xy]
+        ys = [c[1] for c in coords_xy]
+    pts = shapely.points(xs, ys)
+    return dict(zip(stop_ids, pts))
 
 
 def _build_shape_infos(
@@ -416,6 +430,7 @@ def _build_shape_infos(
             shape_id=str(shape_id),
             edges=tuple(edges),
             edge_geoms=tuple(geoms),
+            edge_geoms_arr=np.asarray(geoms, dtype=object),
             cum_s=tuple(cum_s),
             mid_s=tuple(mid_s),
         )
@@ -451,12 +466,8 @@ def _project_stop_sequence(
         entry = stop_edge_cache.get(pair_key)
         if entry is None:
             pt = stop_points[sid]
-            d_row: list[float] = []
-            s_row: list[float] = []
-            for geom in info.edge_geoms:
-                loc_s = float(geom.project(pt))
-                d_row.append(float(pt.distance(geom.interpolate(loc_s))))
-                s_row.append(loc_s)
+            d_row = shapely.distance(info.edge_geoms_arr, pt).tolist()
+            s_row = shapely.line_locate_point(info.edge_geoms_arr, pt).tolist()
             entry = (d_row, s_row)
             stop_edge_cache[pair_key] = entry
         dists_rows.append(entry[0])
@@ -546,13 +557,18 @@ def _collect_corridor_observations(
     trips: Sequence[_ConcreteTrip],
     shape_infos: Mapping[str, _ShapePathInfo],
     stop_points: Mapping[str, Point],
+    *,
+    stop_edge_cache: dict[tuple[str, str], tuple[list[float], list[float]]] | None = None,
+    seq_cache: dict[tuple[str, tuple[str, ...]], tuple[float | None, ...]] | None = None,
 ) -> tuple[
     dict[tuple[str, CanonicalEdge], dict[DirectionGroupKey, list[float]]],
     dict[tuple[str, CanonicalEdge], dict[DirectionGroupKey, set[str]]],
     dict[str, set[CanonicalEdge]],
 ]:
-    stop_edge_cache: dict[tuple[str, str], tuple[list[float], list[float]]] = {}
-    seq_cache: dict[tuple[str, tuple[str, ...]], tuple[float | None, ...]] = {}
+    if stop_edge_cache is None:
+        stop_edge_cache = {}
+    if seq_cache is None:
+        seq_cache = {}
 
     group_times: dict[tuple[str, CanonicalEdge], dict[DirectionGroupKey, list[float]]] = {}
     group_trips: dict[tuple[str, CanonicalEdge], dict[DirectionGroupKey, set[str]]] = {}
@@ -1073,18 +1089,42 @@ def classify_service_levels(
     route_max_headways: Mapping[str, Mapping[str, float]] | None = None,
     default_route_levels: Mapping[str, str] | None = None,
     discovery_exclude_routes: Collection[str] | None = None,
+    shared_cache: dict[str, object] | None = None,
 ) -> ServiceLevelResult:
     """Classify every route and finest Corridor according to *schedule* and *service_levels*."""
     levels_tuple = tuple(service_levels)
     level_rank = {lvl.name: idx for idx, lvl in enumerate(levels_tuple)}
 
-    shape_infos, canonical_geoms, edge_lengths = _build_shape_infos(
-        fine_graph, fine_paths
-    )
-    stop_points = _build_stop_coords(schedule, utm)
-    trips = _expand_trips(schedule, set(shape_infos))
+    if shared_cache is not None and "shape_infos" in shared_cache:
+        shape_infos = shared_cache["shape_infos"]
+        canonical_geoms = shared_cache["canonical_geoms"]
+        edge_lengths = shared_cache["edge_lengths"]
+        stop_points = shared_cache["stop_points"]
+        trips = shared_cache["trips"]
+        stop_edge_cache = shared_cache["stop_edge_cache"]
+        seq_cache = shared_cache["seq_cache"]
+    else:
+        shape_infos, canonical_geoms, edge_lengths = _build_shape_infos(
+            fine_graph, fine_paths
+        )
+        stop_points = _build_stop_coords(schedule, utm)
+        trips = _expand_trips(schedule, set(shape_infos))
+        stop_edge_cache = {}
+        seq_cache = {}
+        if shared_cache is not None:
+            shared_cache["shape_infos"] = shape_infos
+            shared_cache["canonical_geoms"] = canonical_geoms
+            shared_cache["edge_lengths"] = edge_lengths
+            shared_cache["stop_points"] = stop_points
+            shared_cache["trips"] = trips
+            shared_cache["stop_edge_cache"] = stop_edge_cache
+            shared_cache["seq_cache"] = seq_cache
     group_times, group_trips, route_edges = _collect_corridor_observations(
-        trips, shape_infos, stop_points
+        trips,
+        shape_infos,
+        stop_points,
+        stop_edge_cache=stop_edge_cache,
+        seq_cache=seq_cache,
     )
 
     # Stretches still see every trip. Only the level test and pairing ignore strays.
@@ -1305,6 +1345,7 @@ def detect_stopping_patterns(
     *,
     route_metadata: Mapping[str, Mapping[str, object]] | None = None,
     manual_stopping_patterns: Mapping[str, str] | None = None,
+    shared_cache: dict[str, object] | None = None,
 ) -> StoppingPatternResult:
     """Detect each route's Stopping Pattern on the finest Road Topology (Decision #24).
 
@@ -1326,9 +1367,18 @@ def detect_stopping_patterns(
             manual_routes=frozenset(manual_map),
         )
 
-    shape_infos, _, _ = _build_shape_infos(fine_graph, fine_paths)
-    stop_points = _build_stop_coords(schedule, utm)
-    trips = _expand_trips(schedule, set(shape_infos))
+    if shared_cache is not None and "shape_infos" in shared_cache:
+        shape_infos = shared_cache["shape_infos"]
+        stop_points = shared_cache["stop_points"]
+        trips = shared_cache["trips"]
+        stop_edge_cache = shared_cache["stop_edge_cache"]
+        seq_cache = shared_cache["seq_cache"]
+    else:
+        shape_infos, _, _ = _build_shape_infos(fine_graph, fine_paths)
+        stop_points = _build_stop_coords(schedule, utm)
+        trips = _expand_trips(schedule, set(shape_infos))
+        stop_edge_cache = {}
+        seq_cache = {}
     route_types = _route_types_from_metadata(schedule, route_metadata)
 
     # Group concrete trips by (route_id, shape_id, stop_ids) so stop projection and
@@ -1337,8 +1387,6 @@ def detect_stopping_patterns(
     for trip in trips:
         pattern_counts[(trip.route_id, trip.shape_id, trip.stop_ids)] += 1
 
-    stop_edge_cache: dict[tuple[str, str], tuple[list[float], list[float]]] = {}
-    seq_cache: dict[tuple[str, tuple[str, ...]], tuple[float | None, ...]] = {}
     dir_edge_stops: dict[tuple[int, tuple[CanonicalEdge, int]], dict[str, set[str]]] = {}
     projected_patterns: list[
         tuple[str, _ShapePathInfo, int | None, list[tuple[str, float]], int]

@@ -610,6 +610,7 @@ def main(
         recompute_all=args.full_run,
     )
     utm = utm_projector_for_lon((bounds[0] + bounds[2]) / 2.0, latitude)
+    classify_cache: dict[str, object] = {}
     service_level_result = None
     if cfg.classification.enabled:
         manual_route_levels, route_max_headways = resolve_classification_overrides(
@@ -635,6 +636,7 @@ def main(
             discovery_exclude_routes=(
                 filter_res.discovery_exclude_routes if filter_res is not None else None
             ),
+            shared_cache=classify_cache,
         )
         print(
             format_service_level_report(
@@ -656,6 +658,7 @@ def main(
         cfg.stopping_patterns,
         route_metadata=route_meta,
         manual_stopping_patterns=manual_stopping_patterns,
+        shared_cache=classify_cache,
     )
     if cfg.stopping_patterns.detect or stopping_pattern_result.manual_routes:
         print(format_stopping_pattern_report(stopping_pattern_result, route_meta))
