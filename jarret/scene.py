@@ -12,6 +12,8 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import linemerge, nearest_points, substring
 
 from .config import (
+    ROUTE_ORDER_FREQUENT_FIRST,
+    ROUTE_ORDER_LEAST_FREQUENT_FIRST,
     RouteShieldStyle,
     ServiceLevelConfig,
     StationLabelStyle,
@@ -361,6 +363,7 @@ class RouteStroke:
     stopping_pattern: str | None = None
     agency: str | None = None
     stroke_color_dark: str | None = None
+    sort_key: float = 0.0
 
 
 @dataclass
@@ -379,6 +382,98 @@ class JunctionCurve:
     stopping_pattern: str | None = None
     agency: str | None = None
     stroke_color_dark: str | None = None
+    sort_key: float = 0.0
+
+
+def _natural_route_label_key(label: str) -> tuple[int, int, str]:
+    """Order numeric route labels before alphabetic ones in natural ascending order."""
+    if label.isdigit():
+        return (0, int(label), label)
+    return (1, 0, label)
+
+
+def assign_route_sort_keys(
+    items: Sequence[RouteStroke | JunctionCurve],
+    route_order: str | Sequence[str] = ROUTE_ORDER_FREQUENT_FIRST,
+    *,
+    route_metadata: Mapping[str, Mapping[str, object]] | None = None,
+    route_service_levels: Mapping[str, str] | None = None,
+    service_level_rank: Mapping[str, int] | None = None,
+) -> dict[str, float]:
+    """Assign a unique ascending MapLibre ``line-sort-key`` per route and apply it to *items*.
+
+    Higher values draw on top in MapLibre ``line-sort-key``. Under ``"frequent_first"``,
+    more frequent Service Levels (lower ``service_level_rank``) receive higher keys;
+    ``"least_frequent_first"`` reverses that order; a custom sequence places listed routes
+    on top in listed order (matching ``route_id`` or ``route_short_name``), followed by
+    unlisted routes in ``"frequent_first"`` order.
+    """
+    max_width_by_route: dict[str, float] = {}
+    for item in items:
+        rid = str(item.route)
+        prev = max_width_by_route.get(rid)
+        width = float(item.stroke_width)
+        if prev is None or width > prev:
+            max_width_by_route[rid] = width
+
+    routes = list(max_width_by_route.keys())
+    if not routes:
+        return {}
+
+    meta = route_metadata if route_metadata is not None else {}
+    unranked = len(service_level_rank) if service_level_rank else 0
+
+    def _short_name(rid: str) -> str:
+        info = meta.get(rid, {})
+        raw = info.get("route_short_name")
+        return str(raw).strip() if raw is not None else ""
+
+    def _frequent_key(rid: str) -> tuple[int, float, tuple[int, int, str], str]:
+        lvl = route_service_levels.get(rid) if route_service_levels else None
+        lvl_rank = (
+            service_level_rank.get(lvl, unranked)
+            if service_level_rank and lvl is not None
+            else unranked
+        )
+        short = _short_name(rid) or rid
+        return (lvl_rank, -max_width_by_route[rid], _natural_route_label_key(short), rid)
+
+    if isinstance(route_order, str):
+        ordered_top_to_bottom = sorted(routes, key=_frequent_key)
+        if route_order == ROUTE_ORDER_LEAST_FREQUENT_FIRST:
+            ordered_top_to_bottom.reverse()
+        elif route_order != ROUTE_ORDER_FREQUENT_FIRST:
+            raise ValueError(
+                f"Unsupported route_order {route_order!r}; expected "
+                f"{ROUTE_ORDER_FREQUENT_FIRST!r}, {ROUTE_ORDER_LEAST_FREQUENT_FIRST!r}, "
+                "or a sequence of route IDs/short names"
+            )
+    else:
+        custom_index: dict[str, int] = {}
+        for idx, entry in enumerate(route_order):
+            custom_index.setdefault(str(entry), idx)
+        unlisted_rank = len(custom_index)
+
+        def _custom_key(rid: str) -> tuple[int, int, float, tuple[int, int, str], str]:
+            short = _short_name(rid)
+            if rid in custom_index:
+                c_rank = custom_index[rid]
+            elif short and short in custom_index:
+                c_rank = custom_index[short]
+            else:
+                c_rank = unlisted_rank
+            freq_k = _frequent_key(rid)
+            return (c_rank, *freq_k)
+
+        ordered_top_to_bottom = sorted(routes, key=_custom_key)
+
+    max_key = len(ordered_top_to_bottom) - 1
+    sort_keys = {
+        rid: float(max_key - idx) for idx, rid in enumerate(ordered_top_to_bottom)
+    }
+    for item in items:
+        item.sort_key = sort_keys[str(item.route)]
+    return sort_keys
 
 
 def apply_service_level_fades(
@@ -457,6 +552,7 @@ class MapScene:
     def to_geojson(self):
         """Project this planar scene to WGS84 and return a GeoJSON FeatureCollection dict."""
         features = []
+        line_entries: list[tuple[float, int, dict[str, object]]] = []
         for stroke in self.strokes:
             coords = [list(self.utm(*c, inverse=True)) for c in stroke.geometry.coords]
             props = {
@@ -465,6 +561,7 @@ class MapScene:
                 "stroke": stroke.stroke_color,
                 "stroke-opacity": stroke.stroke_opacity,
                 "route": stroke.route,
+                "sort_key": stroke.sort_key,
             }
             if stroke.service_level is not None:
                 props["service_level"] = stroke.service_level
@@ -476,12 +573,16 @@ class MapScene:
                 props["stroke_dark"] = stroke.stroke_color_dark
             if stroke.agency is not None:
                 props["agency"] = stroke.agency
-            features.append(
-                {
-                    "type": "Feature",
-                    "properties": props,
-                    "geometry": {"type": "LineString", "coordinates": coords},
-                }
+            line_entries.append(
+                (
+                    float(stroke.sort_key),
+                    0,
+                    {
+                        "type": "Feature",
+                        "properties": props,
+                        "geometry": {"type": "LineString", "coordinates": coords},
+                    },
+                )
             )
 
         for curve in self.junctions:
@@ -494,6 +595,7 @@ class MapScene:
                 "route": curve.route,
                 "junction": True,
                 "angles": curve.angles,
+                "sort_key": curve.sort_key,
             }
             if curve.interline is not None:
                 props["interline"] = f"{curve.interline[0]}<->{curve.interline[1]}"
@@ -507,13 +609,20 @@ class MapScene:
                 props["stroke_dark"] = curve.stroke_color_dark
             if curve.agency is not None:
                 props["agency"] = curve.agency
-            features.append(
-                {
-                    "type": "Feature",
-                    "properties": props,
-                    "geometry": {"type": "LineString", "coordinates": coords},
-                }
+            line_entries.append(
+                (
+                    float(curve.sort_key),
+                    1,
+                    {
+                        "type": "Feature",
+                        "properties": props,
+                        "geometry": {"type": "LineString", "coordinates": coords},
+                    },
+                )
             )
+
+        line_entries.sort(key=lambda entry: (entry[0], entry[1]))
+        features.extend(entry[2] for entry in line_entries)
 
         for station in self.stations:
             ring_coords = [
@@ -2152,6 +2261,7 @@ def build_scene(
     service_level_rank: Mapping[str, int] | None = None,
     route_stopping_patterns: Mapping[str, str] | None = None,
     service_levels: Sequence[ServiceLevelConfig] | None = None,
+    route_order: str | Sequence[str] = ROUTE_ORDER_FREQUENT_FIRST,
 ) -> MapScene:
     """Build a planar (UTM) MapScene from a laid-out graph: strokes, junctions, and stations."""
     strokes: list[RouteStroke] = []
@@ -3231,6 +3341,13 @@ def build_scene(
         ]
 
     apply_service_level_fades(line_items, service_levels)
+    assign_route_sort_keys(
+        line_items,
+        route_order,
+        route_metadata=route_metadata,
+        route_service_levels=route_service_levels,
+        service_level_rank=service_level_rank,
+    )
     final_strokes = [item for item in line_items if isinstance(item, RouteStroke)]
     final_junctions = [item for item in line_items if isinstance(item, JunctionCurve)]
     shields = (

@@ -2438,3 +2438,79 @@ def test_build_scene_fades_per_stretch_and_keeps_shields_unfaded_and_continuous(
     assert len(scene.shields) == 1
     assert scene.shields[0].color == "#0055aa"
     assert scene.shields[0].geometry.length > 400.0
+
+
+def test_assign_route_sort_keys_modes_and_geojson_order():
+    from shapely.geometry import LineString
+
+    from ..scene import JunctionCurve, MapScene, RouteStroke, assign_route_sort_keys
+    from ..util import utm_projector_for_lon
+
+    def _make_items():
+        line = LineString([(540000.0, 4810000.0), (540100.0, 4810000.0)])
+        return [
+            RouteStroke(route="r22", geometry=line, stroke_color="#00857c", stroke_width=3.5, service_level="all-day"),
+            JunctionCurve(route="r7", geometry=line, stroke_color="#c8102e", stroke_width=6.0, service_level="frequent"),
+            RouteStroke(route="r7", geometry=line, stroke_color="#c8102e", stroke_width=6.0, service_level="frequent"),
+            JunctionCurve(route="r22", geometry=line, stroke_color="#00857c", stroke_width=3.5, service_level="frequent"),
+            RouteStroke(route="r301", geometry=line, stroke_color="#0055aa", stroke_width=9.0, service_level="frequent"),
+        ]
+
+    meta = {
+        "r301": {"route_short_name": "301"},
+        "r7": {"route_short_name": "7"},
+        "r22": {"route_short_name": "22"},
+    }
+    levels = {"r301": "frequent", "r7": "frequent", "r22": "all-day"}
+    ranks = {"frequent": 0, "all-day": 1}
+
+    # Default: frequent_first -> r301 (thicker frequent) > r7 (frequent) > r22 (all-day).
+    items = _make_items()
+    keys = assign_route_sort_keys(
+        items,
+        "frequent_first",
+        route_metadata=meta,
+        route_service_levels=levels,
+        service_level_rank=ranks,
+    )
+    assert keys == {"r301": 2.0, "r7": 1.0, "r22": 0.0}
+    # Every stroke and junction of a route shares that route's unique sort_key
+    # (even when one segment has a different corridor service_level).
+    assert len({item.sort_key for item in items if item.route == "r22"}) == 1
+    assert len({item.sort_key for item in items if item.route == "r7"}) == 1
+
+    # GeoJSON emits line features sorted bottom-to-top (ascending sort_key).
+    utm = utm_projector_for_lon(-80.5, 43.45)
+    scene = MapScene(
+        strokes=[i for i in items if isinstance(i, RouteStroke)],
+        junctions=[i for i in items if isinstance(i, JunctionCurve)],
+        stations=[],
+        utm=utm,
+    )
+    gj = scene.to_geojson()
+    line_routes = [f["properties"]["route"] for f in gj["features"]]
+    line_keys = [f["properties"]["sort_key"] for f in gj["features"]]
+    assert line_routes == ["r22", "r22", "r7", "r7", "r301"]
+    assert line_keys == [0.0, 0.0, 1.0, 1.0, 2.0]
+
+    # least_frequent_first reverses the order.
+    items_rev = _make_items()
+    keys_rev = assign_route_sort_keys(
+        items_rev,
+        "least_frequent_first",
+        route_metadata=meta,
+        route_service_levels=levels,
+        service_level_rank=ranks,
+    )
+    assert keys_rev == {"r22": 2.0, "r7": 1.0, "r301": 0.0}
+
+    # Custom order puts listed routes on top in listed order, matching short name or id.
+    items_custom = _make_items()
+    keys_custom = assign_route_sort_keys(
+        items_custom,
+        ["22", "r301"],
+        route_metadata=meta,
+        route_service_levels=levels,
+        service_level_rank=ranks,
+    )
+    assert keys_custom == {"r22": 2.0, "r301": 1.0, "r7": 0.0}
