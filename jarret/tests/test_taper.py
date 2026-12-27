@@ -431,9 +431,10 @@ def test_taper_under_station_marker_is_preserved():
     assert sum(1 for f in geo["features"] if f["properties"].get("taper") is True) == TAPER_PIECE_COUNT
 
 
-def test_wye_split_continues_past_thin_sibling_junction_but_stops_at_competing_taper():
+def test_wye_split_and_merge_continue_onto_stem_keeping_wider_slice():
     """At a Y-split, taper continues past a thin-to-thin wye link onto the branch stroke;
-    when two wide-to-thin junctions merge into one thin stroke, both stop at the merge."""
+    when two wide-to-thin curves merge into one thin stem, both continue onto the stem and
+    keep the wider width where they overlap."""
     cfg = _make_config({})
     # Case 1: thick trunk -> 2 thin branches with a thin-to-thin wye connector between branches.
     trunk = RouteStroke("51", LineString([(0.0, 0.0), (100.0, 0.0)]), "#c8102e", 6.0)
@@ -450,15 +451,31 @@ def test_wye_split_continues_past_thin_sibling_junction_but_stops_at_competing_t
     assert any(isinstance(i, RouteStroke) for i in up_tapers)
     assert any(isinstance(i, RouteStroke) for i in dn_tapers)
 
-    # Case 2: two wide trunks merging via two curves into one thin peak-only stroke.
+    # Case 2: two 3.5 px trunks merging via two ~11.2 px curves into one 2.5 px stem (pixel_size=1.0).
+    # Both tapers must run the full 24 px onto the stem, merging overlapping slices by max width.
+    cfg_px1 = _make_config({}, pixel_size=1.0)
     t1 = RouteStroke("5", LineString([(0.0, 5.0), (100.0, 5.0)]), "#00529b", 3.5)
     t2 = RouteStroke("5", LineString([(0.0, -5.0), (100.0, -5.0)]), "#00529b", 3.5)
     m1 = JunctionCurve("5", LineString([(100.0, 5.0), (110.0, 0.0)]), "#00529b", 2.5)
     m2 = JunctionCurve("5", LineString([(100.0, -5.0), (110.0, 0.0)]), "#00529b", 2.5)
     thin = RouteStroke("5", LineString([(110.0, 0.0), (250.0, 0.0)]), "#00529b", 2.5)
-    res_merge = apply_width_tapers([t1, t2, m1, m2, thin], cfg)
-    thin_after = [i for i in res_merge if isinstance(i, RouteStroke) and i.stroke_width == 2.5]
-    assert len(thin_after) == 1
-    assert not thin_after[0].taper
-    assert thin_after[0].geometry.coords[0] == (110.0, 0.0)
-    assert sum(1 for i in res_merge if i.taper) == 2 * TAPER_PIECE_COUNT
+    res_merge = apply_width_tapers([t1, t2, m1, m2, thin], cfg_px1)
+    curve_len = math.hypot(10.0, 5.0)
+    expected_stem_taper = TAPER_LENGTH_PX * cfg_px1.pixel_size - curve_len
+    stem_tapers = [i for i in res_merge if isinstance(i, RouteStroke) and i.taper]
+    stem_rest = [
+        i
+        for i in res_merge
+        if isinstance(i, RouteStroke) and not i.taper and i.geometry.coords[0][0] > 110.0
+    ]
+    assert sum(i.geometry.length for i in stem_tapers) == pytest.approx(
+        expected_stem_taper, abs=1e-3
+    )
+    # Non-overlapping slices along the stem shrink monotonically down to 2.5 px.
+    stem_tapers.sort(key=lambda s: s.geometry.coords[0][0])
+    for prev_s, next_s in zip(stem_tapers, stem_tapers[1:]):
+        assert prev_s.geometry.coords[-1][0] == pytest.approx(next_s.geometry.coords[0][0])
+        assert prev_s.stroke_width >= next_s.stroke_width
+    assert len(stem_rest) == 1
+    assert stem_rest[0].stroke_width == 2.5
+    assert stem_rest[0].geometry.coords[0][0] == pytest.approx(110.0 + expected_stem_taper, abs=1e-3)

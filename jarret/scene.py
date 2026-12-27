@@ -656,8 +656,8 @@ def apply_width_tapers(
     if not seeds:
         return list(line_items)
 
-    # Index seed endpoints so we never push two competing tapers onto the same Route Stroke.
-    seed_item_indices = {idx_start for idx_start, _, _ in seeds}
+    # Index seed endpoints so opposing tapers starting from a node stop before entering each other.
+    seed_endpoints = {(idx_start, end_start) for idx_start, end_start, _ in seeds}
 
     # Walk each seed forward along same-route, same-width segments (stopping at branches or
     # width changes), looking ahead far enough to detect an opposing taper on a short stretch.
@@ -701,15 +701,16 @@ def apply_width_tapers(
             if len(cont_same) == 1:
                 next_pair = cont_same[0]
             elif isinstance(cur_item, JunctionCurve):
-                # At a wye split, a thin-to-thin sibling Junction Curve shares the branch
-                # endpoint; continue onto the sole Route Stroke unless another taper meets here.
+                # At a wye split or merge, a thin-to-thin sibling Junction Curve shares the
+                # endpoint; continue onto the sole Route Stroke unless an opposing taper starts
+                # from this node (same-direction merging tapers merge cleanly on the stem).
                 cont_strokes = [
                     pair for pair in cont_same if isinstance(line_items[pair[0]], RouteStroke)
                 ]
-                has_competing_taper = any(
-                    pair[0] in seed_item_indices for pair in cont_same
+                has_opposing_taper = any(
+                    (pair[0], pair[1]) in seed_endpoints for pair in cont_same
                 )
-                if len(cont_strokes) == 1 and not has_competing_taper:
+                if len(cont_strokes) == 1 and not has_opposing_taper:
                     next_pair = cont_strokes[0]
                 else:
                     break
@@ -797,19 +798,44 @@ def apply_width_tapers(
             continue
         geom = item.geometry
         item_len = float(geom.length)
-        slices.sort(key=lambda s: s[0])
-        parts: list[tuple[float, float, float, bool]] = []
-        cursor = 0.0
+        # Merge potentially overlapping slices (e.g. same-direction merging tapers on a stem)
+        # via a breakpoint sweep, keeping the wider width where two slices overlap.
+        raw_breaks = [0.0, item_len]
+        clamped_slices: list[tuple[float, float, float]] = []
         for loc0, loc1, w_piece in slices:
-            clamped0 = max(cursor, min(item_len, loc0))
-            clamped1 = max(clamped0, min(item_len, loc1))
-            if clamped0 - cursor > _MIN_TAPER_SEG_M:
-                parts.append((cursor, clamped0, float(item.stroke_width), False))
-            if clamped1 - clamped0 > _MIN_TAPER_SEG_M:
-                parts.append((clamped0, clamped1, w_piece, True))
-            cursor = max(cursor, clamped1)
-        if item_len - cursor > _MIN_TAPER_SEG_M:
-            parts.append((cursor, item_len, float(item.stroke_width), False))
+            c0 = max(0.0, min(item_len, loc0))
+            c1 = max(c0, min(item_len, loc1))
+            if c1 - c0 > _MIN_TAPER_SEG_M:
+                clamped_slices.append((c0, c1, w_piece))
+                raw_breaks.append(c0)
+                raw_breaks.append(c1)
+        raw_breaks.sort()
+        breaks: list[float] = []
+        for bp in raw_breaks:
+            if not breaks or bp - breaks[-1] > _MIN_TAPER_SEG_M:
+                breaks.append(bp)
+
+        parts: list[tuple[float, float, float, bool]] = []
+        for a, b in zip(breaks, breaks[1:]):
+            if b - a <= _MIN_TAPER_SEG_M:
+                continue
+            mid = _HALF_WIDTH_FACTOR * (a + b)
+            covering_widths = [w for c0, c1, w in clamped_slices if c0 <= mid <= c1]
+            if covering_widths:
+                width = max(covering_widths)
+                is_taper = True
+            else:
+                width = float(item.stroke_width)
+                is_taper = False
+            if (
+                parts
+                and parts[-1][3] == is_taper
+                and abs(parts[-1][2] - width) <= _WIDTH_TAPER_EPS_PX
+            ):
+                prev_a, _, prev_w, prev_t = parts[-1]
+                parts[-1] = (prev_a, b, prev_w, prev_t)
+            else:
+                parts.append((a, b, width, is_taper))
 
         emitted = False
         for a, b, width, is_taper in parts:
