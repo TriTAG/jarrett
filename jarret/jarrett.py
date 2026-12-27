@@ -18,8 +18,11 @@ from shapely.geometry import LineString, Point
 from .classify import (
     carry_service_levels_to_band,
     classify_service_levels,
+    detect_stopping_patterns,
     format_service_level_report,
+    format_stopping_pattern_report,
     resolve_classification_overrides,
+    resolve_stopping_pattern_overrides,
 )
 from .config import (
     DEFAULT_CONFIG_FILENAME,
@@ -615,6 +618,20 @@ def main(
                 ),
             )
         )
+    manual_stopping_patterns = resolve_stopping_pattern_overrides(
+        cfg.classification_overrides, partial_groups
+    )
+    stopping_pattern_result = detect_stopping_patterns(
+        schedule,
+        fine_bt.graph,
+        fine_bt.paths,
+        utm,
+        cfg.stopping_patterns,
+        route_metadata=route_meta,
+        manual_stopping_patterns=manual_stopping_patterns,
+    )
+    if cfg.stopping_patterns.detect or stopping_pattern_result.manual_routes:
+        print(format_stopping_pattern_report(stopping_pattern_result, route_meta))
     route_groups = ResolvedRouteGroups.from_metadata(
         cfg.route_groups,
         route_meta,
@@ -623,6 +640,7 @@ def main(
             if service_level_result is not None
             else None
         ),
+        route_stopping_patterns=stopping_pattern_result.route_patterns,
     )
     for nesting_warning in route_groups.check_nesting_warnings(cfg.bands):
         warnings.warn(nesting_warning, UserWarning, stacklevel=2)
@@ -786,6 +804,7 @@ def main(
                 if service_level_result is not None
                 else None
             ),
+            route_stopping_patterns=stopping_pattern_result.route_patterns,
         )
         M.record_fine_orders(prior_fine_orders)
         if cascade_direction != "coarse_to_fine":

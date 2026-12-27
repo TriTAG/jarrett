@@ -316,6 +316,7 @@ class RouteStroke:
     stroke_opacity: float = 1
     service_level: str | None = None
     route_service_level: str | None = None
+    stopping_pattern: str | None = None
     agency: str | None = None
 
 
@@ -332,6 +333,7 @@ class JunctionCurve:
     interline: tuple[str, str] | None = None
     service_level: str | None = None
     route_service_level: str | None = None
+    stopping_pattern: str | None = None
     agency: str | None = None
 
 
@@ -394,6 +396,8 @@ class MapScene:
                 props["service_level"] = stroke.service_level
             if stroke.route_service_level is not None:
                 props["route_service_level"] = stroke.route_service_level
+            if stroke.stopping_pattern is not None:
+                props["stopping_pattern"] = stroke.stopping_pattern
             if stroke.agency is not None:
                 props["agency"] = stroke.agency
             features.append(
@@ -421,6 +425,8 @@ class MapScene:
                 props["service_level"] = curve.service_level
             if curve.route_service_level is not None:
                 props["route_service_level"] = curve.route_service_level
+            if curve.stopping_pattern is not None:
+                props["stopping_pattern"] = curve.stopping_pattern
             if curve.agency is not None:
                 props["agency"] = curve.agency
             features.append(
@@ -745,6 +751,7 @@ def _shift_interline_handoff_to_station(
     )
     far_service_level = far_ref.service_level if far_ref is not None else None
     far_route_service_level = far_ref.route_service_level if far_ref is not None else None
+    far_stopping_pattern = far_ref.stopping_pattern if far_ref is not None else None
     far_agency = far_ref.agency if far_ref is not None else None
 
     for idx in chain:
@@ -754,6 +761,7 @@ def _shift_interline_handoff_to_station(
         item.stroke_width = far_thick
         item.service_level = far_service_level
         item.route_service_level = far_route_service_level
+        item.stopping_pattern = far_stopping_pattern
         item.agency = far_agency
     if r_line is not None and sp_ls.intersects(r_line):
         inter = sp_ls.intersection(r_line)
@@ -785,6 +793,7 @@ def _shift_interline_handoff_to_station(
             stroke_width=far_thick,
             service_level=far_service_level,
             route_service_level=far_route_service_level,
+            stopping_pattern=far_stopping_pattern,
             agency=far_agency,
         )
         line_items.append(far_item)
@@ -797,6 +806,7 @@ def _shift_interline_handoff_to_station(
         sp_item.stroke_width = far_thick
         sp_item.service_level = far_service_level
         sp_item.route_service_level = far_route_service_level
+        sp_item.stopping_pattern = far_stopping_pattern
         sp_item.agency = far_agency
     return True
 
@@ -1810,6 +1820,11 @@ def _clip_station_dangling_overshoots(
                                         if other_item is not None
                                         else None
                                     ),
+                                    stopping_pattern=(
+                                        other_item.stopping_pattern
+                                        if other_item is not None
+                                        else None
+                                    ),
                                     agency=(
                                         other_item.agency
                                         if other_item is not None
@@ -2057,6 +2072,7 @@ def build_scene(
     corridor_service_levels: Mapping[tuple[CanonicalEdge, str], str] | None = None,
     route_service_levels: Mapping[str, str] | None = None,
     service_level_rank: Mapping[str, int] | None = None,
+    route_stopping_patterns: Mapping[str, str] | None = None,
 ) -> MapScene:
     """Build a planar (UTM) MapScene from a laid-out graph: strokes, junctions, and stations."""
     strokes: list[RouteStroke] = []
@@ -2103,6 +2119,11 @@ def build_scene(
                     route_service_level=(
                         route_service_levels.get(route)
                         if route_service_levels is not None
+                        else None
+                    ),
+                    stopping_pattern=(
+                        route_stopping_patterns.get(route)
+                        if route_stopping_patterns is not None
                         else None
                     ),
                     agency=_route_agency(route, route_metadata),
@@ -2156,6 +2177,11 @@ def build_scene(
                         if route_service_levels is not None
                         else None
                     ),
+                    stopping_pattern=(
+                        route_stopping_patterns.get(rA)
+                        if route_stopping_patterns is not None
+                        else None
+                    ),
                     agency=_route_agency(rA, route_metadata),
                 )
             )
@@ -2183,6 +2209,11 @@ def build_scene(
                         route_service_level=(
                             route_service_levels.get(route)
                             if route_service_levels is not None
+                            else None
+                        ),
+                        stopping_pattern=(
+                            route_stopping_patterns.get(route)
+                            if route_stopping_patterns is not None
                             else None
                         ),
                         agency=_route_agency(route, route_metadata),
