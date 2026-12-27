@@ -10,10 +10,12 @@ from jarret.scene import JunctionCurve, MapScene, RouteStroke, StationMarker
 from jarret.stations import StationCatalog, StationRecord
 from jarret.stop_dots import (
     STOP_DOT_MERGE_RADIUS_M,
+    STOP_DOT_OPPOSITE_DIR_MERGE_RADIUS_M,
     STOP_DOT_SNAP_DIST_M,
     StopRecord,
     build_stop_dots,
     excluded_stop_ids_for_stations,
+    format_merged_stop_name,
 )
 
 _UTM17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
@@ -355,3 +357,181 @@ def test_default_snap_dist_keeps_186m_stop_and_drops_300m_stop():
     assert [d.stop_name for d in dots] == ["Cambridge Campus"]
     assert dots[0].point.x == pytest.approx(250.0)
     assert dots[0].point.y == pytest.approx(0.0)
+
+
+def test_format_merged_stop_name_variants():
+    # Shared first street
+    assert (
+        format_merged_stop_name([(0, "Wellington / Main"), (1, "Wellington / Dickson")])
+        == "Wellington / Main - Dickson"
+    )
+    # Shared second/swapped street
+    assert (
+        format_merged_stop_name([(0, "Woodside / Cedar"), (1, "Cedar / Southgate")])
+        == "Cedar / Woodside - Southgate"
+    )
+    # Reversed A / B and B / A
+    assert (
+        format_merged_stop_name([(0, "King / Columbia"), (1, "Columbia / King")])
+        == "King / Columbia"
+    )
+    # Trailing parenthetical collapses to base name
+    assert (
+        format_merged_stop_name(
+            [(0, "Maple Grove / Fountain (East Side)"), (1, "Maple Grove / Fountain")]
+        )
+        == "Maple Grove / Fountain"
+    )
+    # Unrelated fallback
+    assert (
+        format_merged_stop_name([(0, "Alpha Station"), (1, "Beta Plaza")])
+        == "Alpha Station - Beta Plaza"
+    )
+
+
+def test_opposite_dir_different_names_merge_within_150m():
+    line = _stroke("206", [(0.0, 0.0), (1000.0, 0.0)])
+    stops = [
+        StopRecord(
+            "1605",
+            "Wellington / Main",
+            200.0,
+            5.0,
+            ("206",),
+            {"206": frozenset({0})},
+        ),
+        StopRecord(
+            "3536",
+            "Wellington / Dickson",
+            277.0,
+            -5.0,
+            ("206",),
+            {"206": frozenset({1})},
+        ),
+        # Same direction within 150 m -> must NOT merge
+        StopRecord(
+            "s_same_1",
+            "Queen / First",
+            500.0,
+            5.0,
+            ("206",),
+            {"206": frozenset({0})},
+        ),
+        StopRecord(
+            "s_same_2",
+            "Queen / Second",
+            600.0,
+            5.0,
+            ("206",),
+            {"206": frozenset({0})},
+        ),
+        # Opposite direction > 150 m apart -> must NOT merge
+        StopRecord(
+            "s_far_1",
+            "Courtland / Borden",
+            750.0,
+            5.0,
+            ("206",),
+            {"206": frozenset({0})},
+        ),
+        StopRecord(
+            "s_far_2",
+            "Ottawa / Courtland",
+            750.0 + STOP_DOT_OPPOSITE_DIR_MERGE_RADIUS_M + 9.0,
+            -5.0,
+            ("206",),
+            {"206": frozenset({1})},
+        ),
+    ]
+    assert STOP_DOT_OPPOSITE_DIR_MERGE_RADIUS_M == 150.0
+    dots = build_stop_dots(
+        [line], [], None, stops, {"206": "limited-stop-express"}, band_name="street"
+    )
+    by_name = {d.stop_name: d for d in dots}
+    assert set(by_name) == {
+        "Wellington / Main - Dickson",
+        "Queen / First",
+        "Queen / Second",
+        "Courtland / Borden",
+        "Ottawa / Courtland",
+    }
+    assert by_name["Wellington / Main - Dickson"].point.x == pytest.approx(238.5)
+    assert by_name["Wellington / Main - Dickson"].point.y == pytest.approx(0.0)
+
+
+def test_same_name_priority_prevents_cross_pairing_adjacent_stops():
+    """Two nearby bidirectional stops pair by name first and never steal each other's opposite."""
+    line = _stroke("202", [(0.0, 0.0), (1000.0, 0.0)])
+    stops = [
+        StopRecord("2785", "University Ave. / King", 200.0, 5.0, ("202",), {"202": frozenset({0})}),
+        StopRecord("1166", "University Ave. / King", 230.0, -5.0, ("202",), {"202": frozenset({1})}),
+        StopRecord(
+            "3620",
+            "University Ave. / WLU",
+            360.0,
+            5.0,
+            ("202",),
+            {"202": frozenset({0})},
+        ),
+        StopRecord(
+            "3619",
+            "University Ave. / WLU",
+            390.0,
+            -5.0,
+            ("202",),
+            {"202": frozenset({1})},
+        ),
+    ]
+    dots = build_stop_dots(
+        [line], [], None, stops, {"202": "limited-stop-express"}, band_name="street"
+    )
+    by_name = {d.stop_name: d for d in dots}
+    assert set(by_name) == {"University Ave. / King", "University Ave. / WLU"}
+    assert by_name["University Ave. / King"].point.x == pytest.approx(215.0)
+    assert by_name["University Ave. / WLU"].point.x == pytest.approx(375.0)
+
+
+def test_staggered_opposite_dir_cluster_pairs_only_mnn_without_chaining():
+    """Mirror GRT 203 Franklin/Adam/Tannery/Shamrock: only mutual nearest neighbors merge."""
+    line = _stroke("203", [(0.0, 0.0), (1000.0, 0.0)])
+    stops = [
+        # d=0: 1299 at 300, 1281 at 492
+        StopRecord("1299", "Tannery / Queen", 300.0, 5.0, ("203",), {"203": frozenset({0})}),
+        StopRecord("1281", "Franklin / Adam", 492.0, 5.0, ("203",), {"203": frozenset({0})}),
+        # d=1: 1309 at 410 (82 m from 1281, 110 m from 1299), 1310 at 590 (98 m from 1281)
+        StopRecord("1309", "Adam / Tannery", 410.0, -5.0, ("203",), {"203": frozenset({1})}),
+        StopRecord("1310", "Franklin / Shamrock", 590.0, -5.0, ("203",), {"203": frozenset({1})}),
+    ]
+    dots = build_stop_dots(
+        [line], [], None, stops, {"203": "limited-stop-express"}, band_name="street"
+    )
+    by_name = {d.stop_name: d for d in dots}
+    assert set(by_name) == {
+        "Adam / Franklin - Tannery",
+        "Tannery / Queen",
+        "Franklin / Shamrock",
+    }
+    assert by_name["Adam / Franklin - Tannery"].point.x == pytest.approx(451.0)
+
+
+def test_opposite_dir_different_names_on_split_street_stay_separate():
+    lines = [
+        _stroke("206", [(0.0, 0.0), (1000.0, 0.0)]),
+        _stroke("206", [(0.0, 100.0), (1000.0, 100.0)]),
+    ]
+    stops = [
+        StopRecord("2134", "Woodside / Victoria", 500.0, 0.0, ("206",), {"206": frozenset({0})}),
+        StopRecord(
+            "2249",
+            "Cedar / Westgate Centre",
+            500.0,
+            100.0,
+            ("206",),
+            {"206": frozenset({1})},
+        ),
+    ]
+    dots = build_stop_dots(
+        lines, [], None, stops, {"206": "limited-stop-express"}, band_name="street"
+    )
+    assert len(dots) == 2
+    assert sorted(d.point.y for d in dots) == [pytest.approx(0.0), pytest.approx(100.0)]

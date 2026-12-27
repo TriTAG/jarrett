@@ -6,12 +6,12 @@ import heapq
 import math
 import re
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from shapely.geometry import Point
 
 from .config import LIMITED_STOP_EXPRESS_PATTERN
-from .gtfs import get_route_stops
+from .gtfs import get_route_stops, index_stop_route_order
 from .stations import (
     CONNECTING_ROUTE_RADIUS_M,
     StationCatalog,
@@ -22,6 +22,11 @@ from .util import tangent_at_dist
 # Maximum separation (metres) for merging opposite-direction stops sharing a route and normalized
 # name into a single Stop Dot. Matches GTFS_CONNECTING_STOP_RADIUS_M / CONNECTING_ROUTE_RADIUS_M.
 STOP_DOT_MERGE_RADIUS_M = CONNECTING_ROUTE_RADIUS_M
+# Tighter maximum separation (metres) for pairing unmatched opposite-direction stops with
+# different names on the same route (calibrated on GRT street band: merges all 20 genuine
+# opposite-direction pairs at 22–148 m while leaving 159 m Courtland/Borden vs Ottawa/Courtland,
+# 195 m Gateway Park/King vs King/Limerick, and 232 m Victoria/Rothsay vs Natchez separate).
+STOP_DOT_OPPOSITE_DIR_MERGE_RADIUS_M = 150.0
 # Maximum snap distance (metres) from a stop to its route's drawn geometry. Keeps legitimate
 # spur/campus stops (e.g. GRT route 203 Conestoga College Cambridge Campus at 186 m) while
 # dropping stops on un-drawn branches farther away than STOP_DOT_MERGE_RADIUS_M (250 m).
@@ -35,6 +40,12 @@ STOP_DOT_ENDPOINT_TOL_M = 1.0
 STOP_DOT_SAME_LINE_CHORD_MIN_DOT = 0.5
 # Below this separation (metres), two snapped points coincide on the same drawn line.
 _CHORD_ZERO_EPS_M = 1e-3
+# Strips trailing parenthetical qualifiers (e.g. '(East Side)', '(Temporary Stop)').
+_TRAILING_PAREN_RE = re.compile(r"\s*\([^()]+\)\s*$")
+# Direction-set size required to treat a stop as unambiguously single-direction on a route.
+_SINGLE_DIRECTION_COUNT = 1
+# Street-name token count for 'A / X' + 'A / Y' -> 'A / X - Y' merging.
+_TWO_STREET_PARTS = 2
 
 
 @dataclass(frozen=True)
@@ -46,6 +57,7 @@ class StopRecord:
     x: float
     y: float
     routes: tuple[str, ...]
+    directions_by_route: Mapping[str, frozenset[int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -73,16 +85,25 @@ def extract_stop_records(
     wanted = sorted({str(r) for r in route_ids})
     if not wanted or schedule is None:
         return []
+    _, _, stop_route_dirs = index_stop_route_order(schedule, wanted)
     records: list[StopRecord] = []
     for stop in get_route_stops(schedule, wanted):
+        sid = str(stop["stop_id"])
+        routes = tuple(sorted(str(r) for r in stop["routes"]))
         sx, sy = utm_proj(stop["stop_lon"], stop["stop_lat"])
+        dirs_by_route = {
+            r: stop_route_dirs[(sid, r)]
+            for r in routes
+            if (sid, r) in stop_route_dirs and stop_route_dirs[(sid, r)]
+        }
         records.append(
             StopRecord(
-                stop_id=str(stop["stop_id"]),
+                stop_id=sid,
                 name=str(stop["stop_name"]),
                 x=float(sx),
                 y=float(sy),
-                routes=tuple(sorted(str(r) for r in stop["routes"])),
+                routes=routes,
+                directions_by_route=dirs_by_route,
             )
         )
     return records
@@ -277,6 +298,134 @@ def _cluster_snapped_stops(
     return clusters
 
 
+def format_merged_stop_name(
+    names_with_order: Sequence[tuple[int | None, str]],
+) -> str:
+    """Format a deterministic display name for merged Stop Dot names.
+
+    Entries are sorted by ``(direction_id is None, direction_id, name.lower())`` and
+    deduplicated case-insensitively. For two distinct names:
+    - Trailing parenthetical qualifiers matching the same base name collapse to the base name.
+    - Reversed ``A / B`` and ``B / A`` names collapse to the primary ``A / B`` form.
+    - Two-part intersection names sharing exactly one street format as ``Shared / A - B``.
+    - Otherwise falls back to ``" - ".join(unique_names)``.
+    """
+    ordered = sorted(
+        ((order, name.strip()) for order, name in names_with_order if name and name.strip()),
+        key=lambda pair: (0 if pair[0] is not None else 1, pair[0] if pair[0] is not None else 0, pair[1].lower()),
+    )
+    unique_names: list[str] = []
+    seen: set[str] = set()
+    for _, name in ordered:
+        key = name.lower()
+        if key not in seen:
+            seen.add(key)
+            unique_names.append(name)
+
+    if not unique_names:
+        return ""
+    if len(unique_names) == 1:
+        return unique_names[0]
+
+    if len(unique_names) == _TWO_STREET_PARTS:
+        name_a, name_b = unique_names
+        base_a = _TRAILING_PAREN_RE.sub("", name_a).strip()
+        base_b = _TRAILING_PAREN_RE.sub("", name_b).strip()
+        if base_a and base_a.lower() == base_b.lower():
+            return min((base_a, base_b), key=len)
+
+        parts_a = [p.strip() for p in name_a.split("/") if p.strip()]
+        parts_b = [p.strip() for p in name_b.split("/") if p.strip()]
+        if (
+            len(parts_a) == len(parts_b)
+            and len(parts_a) >= _TWO_STREET_PARTS
+            and {p.lower() for p in parts_a} == {p.lower() for p in parts_b}
+        ):
+            return name_a
+        if len(parts_a) == _TWO_STREET_PARTS and len(parts_b) == _TWO_STREET_PARTS:
+            common = {p.lower() for p in parts_a} & {p.lower() for p in parts_b}
+            if len(common) == 1:
+                shared_key = next(iter(common))
+                shared = next(p for p in parts_a if p.lower() == shared_key)
+                other_a = next(p for p in parts_a if p.lower() != shared_key)
+                other_b = next(p for p in parts_b if p.lower() != shared_key)
+                return f"{shared} / {other_a} - {other_b}"
+
+    return " - ".join(unique_names)
+
+
+def _merge_unmatched_opposite_dir_clusters(
+    route: str,
+    clusters: list[tuple[str, list[_SnappedStop]]],
+    item_ends: Sequence[tuple[int, int, float]],
+    adj: Sequence[Sequence[tuple[int, float]]],
+    opposite_dir_merge_radius_m: float,
+) -> list[tuple[str, list[_SnappedStop]]]:
+    """Pair unmatched single-direction Stage-1 clusters on *route* by mutual nearest neighbor."""
+    eligible: list[tuple[int, int, _SnappedStop]] = []
+    for idx, (_, members) in enumerate(clusters):
+        if len(members) != 1:
+            continue
+        snapped = members[0]
+        dirs = snapped.stop.directions_by_route.get(route, frozenset())
+        if len(dirs) != _SINGLE_DIRECTION_COUNT:
+            continue
+        eligible.append((idx, next(iter(dirs)), snapped))
+
+    if len(eligible) < _TWO_STREET_PARTS:
+        return clusters
+
+    best_partner: dict[int, int] = {}
+    for pos_i, (idx_i, dir_i, snap_i) in enumerate(eligible):
+        best_key: tuple[float, str] | None = None
+        best_idx: int | None = None
+        for pos_j, (idx_j, dir_j, snap_j) in enumerate(eligible):
+            if pos_i == pos_j or dir_i == dir_j:
+                continue
+            raw_dist = math.hypot(
+                snap_i.stop.x - snap_j.stop.x,
+                snap_i.stop.y - snap_j.stop.y,
+            )
+            if raw_dist > opposite_dir_merge_radius_m:
+                continue
+            if not _on_same_drawn_line(snap_i, snap_j, item_ends, adj, opposite_dir_merge_radius_m):
+                continue
+            key = (raw_dist, snap_j.stop.stop_id)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_idx = idx_j
+        if best_idx is not None:
+            best_partner[idx_i] = best_idx
+
+    merged_out: list[tuple[str, list[_SnappedStop]]] = []
+    consumed: set[int] = set()
+    dir_by_idx = {idx: d for idx, d, _ in eligible}
+    for idx_i in range(len(clusters)):
+        if idx_i in consumed:
+            continue
+        partner_j = best_partner.get(idx_i)
+        if (
+            partner_j is not None
+            and partner_j not in consumed
+            and best_partner.get(partner_j) == idx_i
+        ):
+            name_i, members_i = clusters[idx_i]
+            name_j, members_j = clusters[partner_j]
+            merged_name = format_merged_stop_name(
+                [
+                    (dir_by_idx[idx_i], name_i),
+                    (dir_by_idx[partner_j], name_j),
+                ]
+            )
+            merged_out.append((merged_name, [*members_i, *members_j]))
+            consumed.add(idx_i)
+            consumed.add(partner_j)
+        else:
+            merged_out.append(clusters[idx_i])
+            consumed.add(idx_i)
+    return merged_out
+
+
 def build_stop_dots(
     line_items: Sequence[object],
     drawn_stations: Sequence[object],
@@ -287,6 +436,7 @@ def build_stop_dots(
     band_name: str = "",
     directional_suffix_pattern: str | re.Pattern[str] | None = None,
     merge_radius_m: float = STOP_DOT_MERGE_RADIUS_M,
+    opposite_dir_merge_radius_m: float = STOP_DOT_OPPOSITE_DIR_MERGE_RADIUS_M,
     max_snap_dist: float | None = STOP_DOT_SNAP_DIST_M,
     endpoint_tol: float = STOP_DOT_ENDPOINT_TOL_M,
 ) -> list[StopDot]:
@@ -296,7 +446,9 @@ def build_stop_dots(
     that line's ``stroke_width``, ``stroke_color``, and ``stroke_color_dark`` at the snapped
     point). Opposite-direction stops serving the same route with the same
     :func:`normalize_station_name` merge into one Stop Dot only when they lie within
-    *merge_radius_m* on the same continuous drawn line.
+    *merge_radius_m* on the same continuous drawn line. Remaining unmatched single-direction
+    stops with different names pair 1-to-1 by mutual nearest neighbor within
+    *opposite_dir_merge_radius_m* on the same drawn line when their GTFS ``direction_id``s differ.
     """
     if not stops or not route_stopping_patterns or not line_items:
         return []
@@ -339,7 +491,7 @@ def build_stop_dots(
             else:
                 stops_by_route_name[bucket_key][1].append(stop)
 
-    dots: list[StopDot] = []
+    clusters_by_route: dict[str, list[tuple[str, list[_SnappedStop]]]] = {}
     for (route, _), (display_name, bucket_stops) in sorted(stops_by_route_name.items()):
         route_items = items_by_route[route]
         item_ends, adj = route_graphs[route]
@@ -376,6 +528,20 @@ def build_stop_dots(
             continue
 
         for cluster in _cluster_snapped_stops(snapped_stops, item_ends, adj, merge_radius_m):
+            clusters_by_route.setdefault(route, []).append((display_name, cluster))
+
+    dots: list[StopDot] = []
+    for route in sorted(clusters_by_route):
+        route_items = items_by_route[route]
+        item_ends, adj = route_graphs[route]
+        merged_clusters = _merge_unmatched_opposite_dir_clusters(
+            route,
+            clusters_by_route[route],
+            item_ends,
+            adj,
+            opposite_dir_merge_radius_m,
+        )
+        for display_name, cluster in merged_clusters:
             cx = sum(m.stop.x for m in cluster) / len(cluster)
             cy = sum(m.stop.y for m in cluster) / len(cluster)
             query_pt = Point(cx, cy)
