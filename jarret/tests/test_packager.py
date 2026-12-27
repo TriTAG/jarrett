@@ -774,3 +774,70 @@ def test_serialize_routes_breaks_dashed_chain_on_style_change():
         scene, "urban", dashed_levels={"peak-only", "other-dash"}
     )["routes"]
     assert len(feats) == 3
+
+
+def test_serialize_routes_drops_sub_tol_slivers_before_chaining_dashed():
+    utm = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    ox, oy = utm(-80.5, 43.45)
+
+    def ls(*pts):
+        return LineString([(ox + x, oy + y) for x, y in pts])
+
+    scene = MapScene(
+        strokes=[
+            # r1: two long dashed strokes separated by a 0.3 m sliver (<= 0.5 m default endpoint_tol).
+            # Keeping the sliver would create a self-loop raising node degree from 2 to 4 and splitting r1.
+            RouteStroke(
+                route="r1",
+                geometry=ls((0, 0), (100, 0)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                service_level="peak-only",
+            ),
+            RouteStroke(
+                route="r1",
+                geometry=ls((100, 0), (100.3, 0)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                service_level="peak-only",
+            ),
+            RouteStroke(
+                route="r1",
+                geometry=ls((100.3, 0), (200, 0)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                service_level="peak-only",
+            ),
+            # r2: a lone sliver <= endpoint_tol must also be dropped consistently.
+            RouteStroke(
+                route="r2",
+                geometry=ls((0, 100), (0.4, 100)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                service_level="peak-only",
+            ),
+            # r3: two slivers <= endpoint_tol leaving an empty usable list must not raise.
+            RouteStroke(
+                route="r3",
+                geometry=ls((0, 200), (0.2, 200)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                service_level="peak-only",
+            ),
+            RouteStroke(
+                route="r3",
+                geometry=ls((0.2, 200), (0.4, 200)),
+                stroke_color="#7a5195",
+                stroke_width=2.5,
+                service_level="peak-only",
+            ),
+        ],
+        junctions=[],
+        stations=[],
+        utm=utm,
+    )
+    feats = serialize_scene_layers(scene, "urban", dashed_levels={"peak-only"})["routes"]
+    r1 = [f for f in feats if f["properties"]["route"] == "r1"]
+    assert len(r1) == 1
+    assert len(r1[0]["geometry"]["coordinates"]) == 3
+    assert [f for f in feats if f["properties"]["route"] in ("r2", "r3")] == []

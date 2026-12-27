@@ -312,12 +312,15 @@ def _serialize_routes(
             else _MIN_DASH_ENDPOINT_TOL_M
         )
         for items in dashed_groups.values():
-            if len(items) == 1:
-                features.append(_serialize_single_route_item(scene, band_name, items[0]))
+            usable = [item for item in items if item.geometry.length > endpoint_tol]
+            if not usable:
                 continue
-            sample = items[0]
+            if len(usable) == 1:
+                features.append(_serialize_single_route_item(scene, band_name, usable[0]))
+                continue
+            sample = usable[0]
             for chain in chain_route_segments(
-                [item.geometry for item in items], endpoint_tol
+                [item.geometry for item in usable], endpoint_tol
             ):
                 props = _common_route_props(
                     band_name=band_name,
