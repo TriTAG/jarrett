@@ -198,10 +198,6 @@ function testThemeOverrides() {
   const overlay = sampleOverlaySpec();
 
   const dark = JarrettOverlay.composeStyle(basemap, overlay, { theme: "dark" });
-  const darkIds = dark.layers.map((l) => l.id);
-  assert.ok(
-    darkIds.indexOf("jarrett-routes-local-peak-only") < darkIds.indexOf("jarrett-routes-local")
-  );
   const darkById = Object.fromEntries(dark.layers.map((l) => [l.id, l]));
   assert.strictEqual(darkById["jarrett-stations-fill-local"].paint["fill-color"], "#0f172a");
   assert.strictEqual(darkById["jarrett-stations-outline-local"].paint["line-color"], "#e2e8f0");
@@ -672,9 +668,9 @@ function testDashedLayersAndDarkThemeRouteColorOverrides() {
 
   const dark = JarrettOverlay.composeStyle(basemap, overlay, { theme: "dark" });
   const darkIds = dark.layers.map((l) => l.id);
-  assert.ok(
-    darkIds.indexOf("jarrett-routes-local-peak-only") < darkIds.indexOf("jarrett-routes-local")
-  );
+  const darkDashedIdx = darkIds.indexOf("jarrett-routes-local-peak-only");
+  const darkSolidIdx = darkIds.indexOf("jarrett-routes-local");
+  assert.ok(darkDashedIdx >= 0 && darkSolidIdx >= 0 && darkDashedIdx < darkSolidIdx);
   const darkById = Object.fromEntries(dark.layers.map((l) => [l.id, l]));
   const solidDark = darkById["jarrett-routes-local"];
   const dashedDark = darkById["jarrett-routes-local-peak-only"];
@@ -699,9 +695,9 @@ function testDashedLayersAndDarkThemeRouteColorOverrides() {
 
   const light = JarrettOverlay.composeStyle(basemap, overlay, { theme: "light" });
   const lightIds = light.layers.map((l) => l.id);
-  assert.ok(
-    lightIds.indexOf("jarrett-routes-local-peak-only") < lightIds.indexOf("jarrett-routes-local")
-  );
+  const lightDashedIdx = lightIds.indexOf("jarrett-routes-local-peak-only");
+  const lightSolidIdx = lightIds.indexOf("jarrett-routes-local");
+  assert.ok(lightDashedIdx >= 0 && lightSolidIdx >= 0 && lightDashedIdx < lightSolidIdx);
   const lightById = Object.fromEntries(light.layers.map((l) => [l.id, l]));
   assert.deepStrictEqual(lightById["jarrett-routes-local"].paint["line-color"], ["get", "stroke"]);
   assert.deepStrictEqual(lightById["jarrett-routes-local-peak-only"].paint["line-color"], [
