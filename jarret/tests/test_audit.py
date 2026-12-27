@@ -778,3 +778,70 @@ def test_committed_grt_map_has_no_crammed_station_approaches():
         if reason.startswith("crammed_station_approach")
     ]
     assert crammed == []
+
+
+def test_audit_recognizes_taper_pieces_without_hiding_defects():
+    """Audit counts taper pieces, flags faded tapers, and still reports severe defects on tapers."""
+    geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            # Clean taper piece
+            {
+                "type": "Feature",
+                "properties": {
+                    "kind": "stroke",
+                    "route": "51",
+                    "taper": True,
+                    "service_level": "all-day",
+                    "stroke": "#c8102e",
+                    "stroke-width": 4.75,
+                },
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-80.5000, 43.4500], [-80.4999, 43.4500]],
+                },
+            },
+            # Faded taper piece (must be flagged)
+            {
+                "type": "Feature",
+                "properties": {
+                    "kind": "stroke",
+                    "route": "62",
+                    "taper": True,
+                    "service_level": "infrequent",
+                    "stroke": "#aabbcc",
+                    "stroke_dark": "#112233",
+                    "stroke-width": 2.5,
+                },
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-80.4980, 43.4500], [-80.4979, 43.4500]],
+                },
+            },
+            # Self-intersecting taper piece (must still be flagged severe!)
+            {
+                "type": "Feature",
+                "properties": {
+                    "kind": "junction",
+                    "junction": True,
+                    "route": "10",
+                    "taper": True,
+                    "angles": "",
+                },
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [
+                        [-80.4990, 43.4530],
+                        [-80.4985, 43.4533],
+                        [-80.4985, 43.4530],
+                        [-80.4990, 43.4533],
+                    ],
+                },
+            },
+        ],
+    }
+    report = audit_geojson_data(geojson)
+    assert report["taper_pieces"] == 3
+    assert report["counts"]["faded_taper"] == 1
+    assert report["counts"]["self_intersect"] == 1
+    assert report["severe_count"] == 1
