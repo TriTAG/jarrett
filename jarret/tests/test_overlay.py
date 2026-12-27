@@ -212,24 +212,24 @@ def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
             assert lbl_paint["text-halo-color"] == "#ffffff"
             assert lbl_paint["text-halo-width"] == 1.5
     assert [layer["source-layer"] for layer in under] == [
-        "routes",
-        "routes",
-        "routes",
-        "stations",
-        "stations",
-        "stations",
-        "stations",
-        "stations",
-        "stations",
+        *(["routes"] * 6),
+        *(["stations"] * 6),
     ]
-    assert [layer["id"] for layer in under[:3]] == [
+    assert [layer["id"] for layer in under[:6]] == [
         "jarrett-routes-metro",
+        "jarrett-routes-metro-peak-only",
         "jarrett-routes-city",
+        "jarrett-routes-city-peak-only",
         "jarrett-routes-urban",
+        "jarrett-routes-urban-peak-only",
     ]
 
     # Non-top bands carry half-open [minzoom, maxzoom); top band omits maxzoom for overzoom.
-    routes_by_band = {layer["metadata"]["jarrett:band"]: layer for layer in under[:3]}
+    routes_by_id = {layer["id"]: layer for layer in under[:6]}
+    routes_by_band = {band: routes_by_id[f"jarrett-routes-{band}"] for band in ("metro", "city", "urban")}
+    dashed_by_band = {
+        band: routes_by_id[f"jarrett-routes-{band}-peak-only"] for band in ("metro", "city", "urban")
+    }
     assert routes_by_band["metro"]["minzoom"] == 9
     assert routes_by_band["metro"]["maxzoom"] == 11
     assert routes_by_band["city"]["minzoom"] == 11
@@ -244,18 +244,43 @@ def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
         if layer["metadata"]["jarrett:kind"] == "stations-outline"
     }
     for band_name in ("metro", "city", "urban"):
+        solid = routes_by_band[band_name]
+        dashed = dashed_by_band[band_name]
         assert (
             outlines_by_band[band_name]["paint"]["line-width"]
-            == routes_by_band[band_name]["paint"]["line-width"]
+            == solid["paint"]["line-width"]
         )
-        assert routes_by_band[band_name]["filter"] == ["==", ["get", "band"], band_name]
+        assert solid["layout"]["line-cap"] == "round"
+        assert solid["filter"] == [
+            "all",
+            ["==", ["get", "band"], band_name],
+            ["!", ["in", ["coalesce", ["get", "service_level"], ""], ["literal", ["peak-only"]]]],
+        ]
+        assert dashed["layout"] == {"line-cap": "butt", "line-join": "round"}
+        assert dashed["paint"]["line-dasharray"] == [2.6, 1.4]
+        assert dashed["paint"]["line-width"] == solid["paint"]["line-width"]
+        assert dashed["paint"]["line-color"] == ["get", "stroke"]
+        assert dashed["paint"]["line-opacity"] == ["get", "stroke-opacity"]
+        assert dashed["metadata"] == {"jarrett:kind": "routes", "jarrett:band": band_name}
+        assert dashed["filter"] == [
+            "all",
+            ["==", ["get", "band"], band_name],
+            ["==", ["get", "service_level"], "peak-only"],
+        ]
+        assert dashed["minzoom"] == solid["minzoom"]
         assert outlines_by_band[band_name]["filter"] == ["==", ["get", "band"], band_name]
         if band_name == "urban":
             assert "maxzoom" not in outlines_by_band[band_name]
+            assert "maxzoom" not in dashed
         else:
-            assert outlines_by_band[band_name]["maxzoom"] == routes_by_band[band_name]["maxzoom"]
+            assert outlines_by_band[band_name]["maxzoom"] == solid["maxzoom"]
+            assert dashed["maxzoom"] == solid["maxzoom"]
 
     assert set(spec["theme_overrides"].keys()) == {"light", "dark"}
+    assert spec["theme_overrides"]["light"]["routes"] == {"line-color": ["get", "stroke"]}
+    assert spec["theme_overrides"]["dark"]["routes"] == {
+        "line-color": ["coalesce", ["get", "stroke_dark"], ["get", "stroke"]]
+    }
     assert "stations-fill" in spec["theme_overrides"]["light"]
     assert "stations-outline" in spec["theme_overrides"]["light"]
     assert "stations-fill" in spec["theme_overrides"]["dark"]
@@ -568,3 +593,96 @@ def test_route_shield_rotate_setting(rotate, alignment):
         assert layout["icon-rotation-alignment"] == alignment
         assert layout["text-rotation-alignment"] == alignment
         assert layout["icon-keep-upright"] is rotate
+
+
+def test_overlay_dashed_layers_respect_custom_levels_and_classification_disabled():
+    cfg_disabled = parse_config(
+        {
+            "classification": {"enabled": False},
+            "bands": [{"name": "urban", "min_zoom": 13, "max_zoom": 17, "reference_zoom": 14}],
+        }
+    )
+    spec_disabled = build_overlay_spec(
+        cfg_disabled, [cfg_disabled.resolve_band("urban")], [], None
+    )
+    disabled_routes = [
+        layer
+        for layer in spec_disabled["layers"]["under_labels"]
+        if layer["metadata"]["jarrett:kind"] == "routes"
+    ]
+    assert [layer["id"] for layer in disabled_routes] == ["jarrett-routes-urban"]
+    assert disabled_routes[0]["filter"] == ["==", ["get", "band"], "urban"]
+
+    cfg_custom = parse_config(
+        {
+            "service_levels": [
+                {
+                    "name": "express-rush",
+                    "max_headway": 15.0,
+                    "width": 4.0,
+                    "color": "123456",
+                    "dash": [4.0, 2.0],
+                },
+                {
+                    "name": "peak-only",
+                    "dash": [2.0, 1.0, 0.5, 1.0],
+                },
+            ],
+            "bands": [{"name": "urban", "min_zoom": 13, "max_zoom": 17, "reference_zoom": 14}],
+        }
+    )
+    spec_custom = build_overlay_spec(
+        cfg_custom, [cfg_custom.resolve_band("urban")], [], None
+    )
+    custom_routes = {
+        layer["id"]: layer
+        for layer in spec_custom["layers"]["under_labels"]
+        if layer["metadata"]["jarrett:kind"] == "routes"
+    }
+    assert list(custom_routes.keys()) == [
+        "jarrett-routes-urban",
+        "jarrett-routes-urban-express-rush",
+        "jarrett-routes-urban-peak-only",
+    ]
+    assert custom_routes["jarrett-routes-urban"]["filter"] == [
+        "all",
+        ["==", ["get", "band"], "urban"],
+        [
+            "!",
+            [
+                "in",
+                ["coalesce", ["get", "service_level"], ""],
+                ["literal", ["express-rush", "peak-only"]],
+            ],
+        ],
+    ]
+    assert custom_routes["jarrett-routes-urban-express-rush"]["layout"]["line-cap"] == "butt"
+    assert custom_routes["jarrett-routes-urban-express-rush"]["paint"]["line-dasharray"] == [
+        4.0,
+        2.0,
+    ]
+    assert custom_routes["jarrett-routes-urban-peak-only"]["layout"]["line-cap"] == "butt"
+    assert custom_routes["jarrett-routes-urban-peak-only"]["paint"]["line-dasharray"] == [
+        2.0,
+        1.0,
+        0.5,
+        1.0,
+    ]
+
+    # Setting dash = [] makes peak-only solid and drops all dashed layers.
+    cfg_solid = parse_config(
+        {
+            "service_levels": [{"name": "peak-only", "dash": []}],
+            "bands": [{"name": "urban", "min_zoom": 13, "max_zoom": 17, "reference_zoom": 14}],
+        }
+    )
+    spec_solid = build_overlay_spec(
+        cfg_solid, [cfg_solid.resolve_band("urban")], [], None
+    )
+    solid_routes = [
+        layer
+        for layer in spec_solid["layers"]["under_labels"]
+        if layer["metadata"]["jarrett:kind"] == "routes"
+    ]
+    assert [layer["id"] for layer in solid_routes] == ["jarrett-routes-urban"]
+    assert solid_routes[0]["filter"] == ["==", ["get", "band"], "urban"]
