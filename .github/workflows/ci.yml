@@ -36,11 +36,11 @@ jobs:
       - name: Run tests
         run: pytest -v
 
-      # Builds the GRT map from the live feeds, so one Python version is enough.
+      # Builds the GRT map from the archived feeds; one Python version is enough.
       # A step of `checks` rather than its own job, so that it blocks merging.
       - name: Audit station approaches
         if: matrix.python-version == '3.13'
-        run: jarrett --audit-stations
+        run: jarrett --audit-stations --feeds testdata/grt/staticfeeds-1.zip testdata/grt/staticfeeds-2.zip
 
   # Temporary: the ruleset on `main` still requires a check named `test`.
   # Remove once it requires `checks (3.11)` and `checks (3.13)` instead.
