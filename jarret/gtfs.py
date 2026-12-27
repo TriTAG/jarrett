@@ -6,7 +6,8 @@ import datetime
 import hashlib
 import math
 import warnings
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median_low
 
@@ -14,23 +15,93 @@ import gtfs_kit as gk
 import pandas as pd
 import requests
 
-from .config import parse_service_date
+from .config import ClassificationConfig, parse_service_date
 
 DEFAULT_CACHE_DIR = Path(".gtfs_cache")
 # Python weekday() numbering: Monday=0 .. Friday=4; Saturday=5, Sunday=6.
 _FIRST_WEEKEND_WEEKDAY = 5
+_DAYS_PER_WEEK = 7
 _GTFS_DATE_FMT = "%Y%m%d"
 # How far ahead to compare weekday trip counts when choosing a default date: long enough that a
 # two-week holiday period stays a minority of the weekdays considered.
 _TYPICAL_WINDOW_DAYS = 42
+# Unit conversions and timing tolerances for daytime/frequency checks.
+_SECONDS_PER_HOUR = 3600.0
+_SECONDS_PER_MINUTE = 60.0
+_EXPECTED_TIME_PARTS = 3
+_TIME_EPS_S = 1e-6
+_INFREQUENT_LEVEL = "infrequent"
 # Internal columns attached to feed.routes before merging so original pre-merge agency
 # identifiers survive gtfs_kit.combine_feeds() ID prefixing without alteration.
 _ORIG_AGENCY_ID_COL = "_jarrett_agency_id"
 _ORIG_AGENCY_NAME_COL = "_jarrett_agency_name"
+# Internal column marking trips loaded from a day other than service_date so TransitGraph
+# never links them by vehicle block to any other trip.
+OFF_DAY_TRIP_COL = "_jarrett_off_day"
+# Temporary internal column marking trips from feeds without calendar tables across combine_feeds.
+_ALWAYS_ACTIVE_TRIP_COL = "_jarrett_always_active"
 
 
 class ServiceDateError(ValueError):
     """Raised when a GTFS feed has no active trips on the requested service_date."""
+
+
+@dataclass(frozen=True)
+class WeekScheduleInfo:
+    """Metadata describing the Monday–Sunday week loaded into a combined GTFS feed."""
+
+    service_date: datetime.date
+    week_days: tuple[datetime.date, ...]
+    missing_days_by_feed: Mapping[str, tuple[datetime.date, ...]] = field(
+        default_factory=dict
+    )
+
+
+@dataclass(frozen=True)
+class HiddenRoutesSummary:
+    """Routes omitted (or restored from another day) during Mon–Sun visibility filtering."""
+
+    other_weekday: tuple[str, ...] = ()
+    late_night_only: tuple[str, ...] = ()
+    weekend_only: tuple[str, ...] = ()
+    restored_days: Mapping[str, datetime.date] = field(default_factory=dict)
+
+    @property
+    def has_hidden(self) -> bool:
+        """Return True if any route was hidden by any visibility rule."""
+        return bool(self.other_weekday or self.late_night_only or self.weekend_only)
+
+
+@dataclass(frozen=True)
+class WeekFilterResult:
+    """Filtered schedule plus classification hints from Mon–Sun visibility rules."""
+
+    schedule: gk.Feed
+    hidden_routes: HiddenRoutesSummary
+    default_route_levels: Mapping[str, str] = field(default_factory=dict)
+    discovery_exclude_routes: frozenset[str] = field(default_factory=frozenset)
+    propagated_manual_levels: Mapping[str, str] = field(default_factory=dict)
+
+
+def week_dates_for(service_date: datetime.date) -> tuple[datetime.date, ...]:
+    """Return the 7 Monday–Sunday dates of the week containing *service_date*."""
+    monday = service_date - datetime.timedelta(days=service_date.weekday())
+    return tuple(
+        monday + datetime.timedelta(days=offset) for offset in range(_DAYS_PER_WEEK)
+    )
+
+
+def require_weekday_service_date(service_date: str | datetime.date) -> datetime.date:
+    """Parse *service_date* and raise :class:`ServiceDateError` on Saturday or Sunday."""
+    target = parse_service_date(service_date)
+    if target.weekday() >= _FIRST_WEEKEND_WEEKDAY:
+        day_name = target.strftime("%A")
+        raise ServiceDateError(
+            f"service_date {target.isoformat()} is a {day_name}; Service Level "
+            "classification requires a Monday–Friday service_date. Set "
+            "classification.enabled = false to draw a weekend map."
+        )
+    return target
 
 
 def next_weekday(today: datetime.date | None = None) -> datetime.date:
@@ -257,6 +328,79 @@ def _feeds_share_ids(feeds: Sequence[gk.Feed]) -> bool:
     return False
 
 
+def _read_raw_feeds(
+    sources: Sequence[str | Path],
+    dist_units: str,
+    cache_dir: str | Path,
+    refresh: bool,
+    timeout: int,
+) -> list[tuple[str, gk.Feed]]:
+    if not sources:
+        raise ValueError("At least one GTFS feed source must be provided")
+    raw_feeds: list[tuple[str, gk.Feed]] = []
+    for source in sources:
+        source_str = str(source)
+        if source_str.startswith(("http://", "https://")):
+            path = download_feed(
+                source_str, cache_dir=cache_dir, refresh=refresh, timeout=timeout
+            )
+        else:
+            path = Path(source)
+        raw_feeds.append((source_str, gk.read_feed(path, dist_units=dist_units)))
+    return raw_feeds
+
+
+def _resolve_target_and_shared_fallback(
+    raw_feeds: Sequence[tuple[str, gk.Feed]],
+    service_date: str | datetime.date,
+    *,
+    fallback_to_nearest_weekday: bool,
+    warning_stacklevel: int = 3,
+) -> tuple[datetime.date, datetime.date | None]:
+    target = parse_service_date(service_date)
+    if fallback_to_nearest_weekday:
+        target = _typical_weekday([feed for _, feed in raw_feeds], target) or target
+        print(f"Using default GTFS service date {target.isoformat()}")
+    shared_cand: datetime.date | None = None
+    if fallback_to_nearest_weekday and len(raw_feeds) > 1:
+        cal_feeds: list[tuple[int, str, gk.Feed, list[datetime.date], set[str]]] = []
+        for idx, (source_str, feed) in enumerate(raw_feeds):
+            dates = feed.get_dates(as_date_obj=True)
+            if dates:
+                cal_feeds.append((idx, source_str, feed, dates, _trip_service_ids(feed)))
+        if len(cal_feeds) > 1 and not all(
+            _feed_has_active_trips(feed, target, sids)
+            for _, _, feed, _, sids in cal_feeds
+        ):
+            common_dates = set.intersection(*(set(dates) for _, _, _, dates, _ in cal_feeds))
+            for cand in _sorted_candidate_dates(common_dates, target):
+                if all(
+                    _feed_has_active_trips(feed, cand, sids)
+                    for _, _, feed, _, sids in cal_feeds
+                ):
+                    shared_cand = cand
+                    break
+    if shared_cand is not None:
+        kind = "weekday" if shared_cand.weekday() < _FIRST_WEEKEND_WEEKDAY else "date"
+        warnings.warn(
+            f"Not all GTFS feeds have active trips on default service_date "
+            f"{target.isoformat()}; falling back across feeds to shared nearest active "
+            f"{kind} {shared_cand.isoformat()}.",
+            UserWarning,
+            stacklevel=warning_stacklevel,
+        )
+    return target, shared_cand
+
+
+def _combine_resolved_feeds(feeds: Sequence[gk.Feed]) -> gk.Feed:
+    resolved = [_resolve_feed_agencies(feed) for feed in feeds]
+    if len(resolved) == 1:
+        return resolved[0]
+    if _feeds_share_ids(resolved):
+        return gk.combine_feeds(resolved)
+    return gk.concatenate_feeds(resolved)
+
+
 def load_feeds(
     sources: Sequence[str | Path],
     dist_units: str = "m",
@@ -273,53 +417,15 @@ def load_feeds(
     a default: the first typical weekday from that date is used (see ``_typical_weekday``), or the
     nearest active weekday when the feeds have none.
     """
-    if not sources:
-        raise ValueError("At least one GTFS feed source must be provided")
-
-    raw_feeds: list[tuple[str, gk.Feed]] = []
-    for source in sources:
-        source_str = str(source)
-        if source_str.startswith(("http://", "https://")):
-            path = download_feed(
-                source_str, cache_dir=cache_dir, refresh=refresh, timeout=timeout
-            )
-        else:
-            path = Path(source)
-        raw_feeds.append((source_str, gk.read_feed(path, dist_units=dist_units)))
+    raw_feeds = _read_raw_feeds(sources, dist_units, cache_dir, refresh, timeout)
 
     if service_date is not None:
-        target = parse_service_date(service_date)
-        if fallback_to_nearest_weekday:
-            target = _typical_weekday([feed for _, feed in raw_feeds], target) or target
-            print(f"Using default GTFS service date {target.isoformat()}")
-        shared_cand: datetime.date | None = None
-        if fallback_to_nearest_weekday and len(raw_feeds) > 1:
-            cal_feeds: list[tuple[int, str, gk.Feed, list[datetime.date], set[str]]] = []
-            for idx, (source_str, feed) in enumerate(raw_feeds):
-                dates = feed.get_dates(as_date_obj=True)
-                if dates:
-                    cal_feeds.append((idx, source_str, feed, dates, _trip_service_ids(feed)))
-            if len(cal_feeds) > 1 and not all(
-                _feed_has_active_trips(feed, target, sids)
-                for _, _, feed, _, sids in cal_feeds
-            ):
-                common_dates = set.intersection(*(set(dates) for _, _, _, dates, _ in cal_feeds))
-                for cand in _sorted_candidate_dates(common_dates, target):
-                    if all(
-                        _feed_has_active_trips(feed, cand, sids)
-                        for _, _, feed, _, sids in cal_feeds
-                    ):
-                        shared_cand = cand
-                        break
+        target, shared_cand = _resolve_target_and_shared_fallback(
+            raw_feeds,
+            service_date,
+            fallback_to_nearest_weekday=fallback_to_nearest_weekday,
+        )
         if shared_cand is not None:
-            kind = "weekday" if shared_cand.weekday() < _FIRST_WEEKEND_WEEKDAY else "date"
-            warnings.warn(
-                f"Not all GTFS feeds have active trips on default service_date "
-                f"{target.isoformat()}; falling back across feeds to shared nearest active "
-                f"{kind} {shared_cand.isoformat()}.",
-                UserWarning,
-                stacklevel=2,
-            )
             date_str = shared_cand.strftime(_GTFS_DATE_FMT)
             feeds = [
                 feed.restrict_to_dates([date_str]) if feed.get_dates(as_date_obj=True) else feed
@@ -339,12 +445,518 @@ def load_feeds(
     else:
         feeds = [feed for _, feed in raw_feeds]
 
-    feeds = [_resolve_feed_agencies(feed) for feed in feeds]
-    if len(feeds) == 1:
-        return feeds[0]
-    if _feeds_share_ids(feeds):
-        return gk.combine_feeds(feeds)
-    return gk.concatenate_feeds(feeds)
+    return _combine_resolved_feeds(feeds)
+
+
+def _mark_always_active_trips(feed: gk.Feed) -> gk.Feed:
+    out = feed.copy()
+    if getattr(out, "trips", None) is not None and not out.trips.empty:
+        trips_copy = out.trips.copy()
+        trips_copy[_ALWAYS_ACTIVE_TRIP_COL] = True
+        out.trips = trips_copy
+    return out
+
+
+def _resolve_single_feed_date(
+    feed: gk.Feed,
+    target: datetime.date,
+    *,
+    fallback_to_nearest_weekday: bool,
+    source_label: str,
+    warning_stacklevel: int = 3,
+) -> datetime.date:
+    feed_dates = feed.get_dates(as_date_obj=True)
+    if not feed_dates:
+        return target
+    trip_sids = _trip_service_ids(feed)
+    if _feed_has_active_trips(feed, target, trip_sids):
+        return target
+    start_iso = feed_dates[0].isoformat()
+    end_iso = feed_dates[-1].isoformat()
+    if not fallback_to_nearest_weekday:
+        raise ServiceDateError(
+            f"GTFS feed {source_label!r} has no active trips on service_date "
+            f"{target.isoformat()} (feed covers {start_iso} to {end_iso})."
+        )
+    for cand in _sorted_candidate_dates(feed_dates, target):
+        if _feed_has_active_trips(feed, cand, trip_sids):
+            kind = "weekday" if cand.weekday() < _FIRST_WEEKEND_WEEKDAY else "date"
+            warnings.warn(
+                f"GTFS feed {source_label!r} has no active trips on default service_date "
+                f"{target.isoformat()} (feed covers {start_iso} to {end_iso}); falling back "
+                f"to nearest active {kind} {cand.isoformat()}.",
+                UserWarning,
+                stacklevel=warning_stacklevel,
+            )
+            return cand
+    raise ServiceDateError(
+        f"GTFS feed {source_label!r} has no active trips on any date in {start_iso} to {end_iso}."
+    )
+
+
+def load_feeds_for_week(
+    sources: Sequence[str | Path],
+    service_date: str | datetime.date,
+    dist_units: str = "m",
+    cache_dir: str | Path = DEFAULT_CACHE_DIR,
+    refresh: bool = False,
+    timeout: int = 60,
+    *,
+    fallback_to_nearest_weekday: bool = False,
+) -> tuple[gk.Feed, WeekScheduleInfo]:
+    """Load GTFS feeds restricted to the Monday–Sunday week containing *service_date*.
+
+    Requires *service_date* to be Monday–Friday (raises :class:`ServiceDateError` on weekends).
+    Feeds that do not cover all 7 days of the week emit a :class:`UserWarning` and treat
+    missing days as having no service.
+    """
+    if not fallback_to_nearest_weekday:
+        require_weekday_service_date(service_date)
+
+    raw_feeds = _read_raw_feeds(sources, dist_units, cache_dir, refresh, timeout)
+    target, shared_cand = _resolve_target_and_shared_fallback(
+        raw_feeds,
+        service_date,
+        fallback_to_nearest_weekday=fallback_to_nearest_weekday,
+    )
+    effective_date = shared_cand if shared_cand is not None else target
+    if shared_cand is None and fallback_to_nearest_weekday:
+        cal_feed_count = sum(1 for _, feed in raw_feeds if feed.get_dates(as_date_obj=True))
+        for source_str, feed in raw_feeds:
+            cand = _resolve_single_feed_date(
+                feed,
+                target,
+                fallback_to_nearest_weekday=True,
+                source_label=source_str,
+                warning_stacklevel=3,
+            )
+            if cand != target and cal_feed_count == 1:
+                effective_date = cand
+    elif shared_cand is None:
+        for source_str, feed in raw_feeds:
+            _resolve_single_feed_date(
+                feed,
+                target,
+                fallback_to_nearest_weekday=False,
+                source_label=source_str,
+                warning_stacklevel=3,
+            )
+
+    require_weekday_service_date(effective_date)
+    week_days = week_dates_for(effective_date)
+    missing_by_feed: dict[str, tuple[datetime.date, ...]] = {}
+    week_feeds: list[gk.Feed] = []
+    for source_str, feed in raw_feeds:
+        feed_dates = feed.get_dates(as_date_obj=True)
+        if not feed_dates:
+            week_feeds.append(_mark_always_active_trips(feed))
+            continue
+        feed_start, feed_end = feed_dates[0], feed_dates[-1]
+        missing = tuple(d for d in week_days if d < feed_start or d > feed_end)
+        if missing:
+            missing_by_feed[source_str] = missing
+            missing_iso = ", ".join(d.isoformat() for d in missing)
+            warnings.warn(
+                f"GTFS feed {source_str!r} does not cover the full Monday–Sunday week "
+                f"({week_days[0].isoformat()} to {week_days[-1].isoformat()}); feed covers "
+                f"{feed_start.isoformat()} to {feed_end.isoformat()}. Treating missing "
+                f"day(s) [{missing_iso}] as no service.",
+                UserWarning,
+                stacklevel=2,
+            )
+        covered = [d.strftime(_GTFS_DATE_FMT) for d in week_days if feed_start <= d <= feed_end]
+        if covered:
+            week_feeds.append(feed.restrict_to_dates(covered))
+        else:
+            week_feeds.append(_empty_feed_like(feed))
+
+    combined = _combine_resolved_feeds(week_feeds)
+    info = WeekScheduleInfo(
+        service_date=effective_date,
+        week_days=week_days,
+        missing_days_by_feed=missing_by_feed,
+    )
+    return combined, info
+
+
+def _empty_feed_like(feed: gk.Feed) -> gk.Feed:
+    """Return a copy of *feed* with empty schedule tables preserving columns."""
+    out = feed.copy()
+    for name in ("routes", "trips", "stop_times", "shapes", "stops", "frequencies"):
+        df = getattr(out, name, None)
+        if df is not None:
+            setattr(out, name, df.iloc[0:0].copy())
+    return out
+
+
+def _parse_gtfs_time_seconds(value: object, cache: dict[str, float | None]) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        fval = float(value)
+        return None if math.isnan(fval) else fval
+    if pd.isna(value):
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text in cache:
+        return cache[text]
+    parts = text.split(":")
+    if len(parts) != _EXPECTED_TIME_PARTS:
+        cache[text] = None
+        return None
+    try:
+        hours = int(parts[0])
+        minutes = int(parts[1])
+        seconds = float(parts[2])
+    except ValueError:
+        cache[text] = None
+        return None
+    result = hours * _SECONDS_PER_HOUR + minutes * _SECONDS_PER_MINUTE + seconds
+    cache[text] = result
+    return result
+
+
+def route_match_key(info: Mapping[str, object]) -> tuple[str | None, str]:
+    """Return the cross-day route matching key ``(agency_key, label)``.
+
+    Uses ``route_short_name`` if non-blank, else ``route_long_name`` if non-blank,
+    else ``route_id``.
+    """
+    agency = info.get("agency")
+    if agency is None:
+        agency = info.get("agency_id") or info.get("agency_name")
+    agency_key = _clean_str(agency)
+    for field_name in ("route_short_name", "route_long_name", "route_id"):
+        val = _clean_str(info.get(field_name))
+        if val is not None:
+            return (agency_key, val)
+    return (agency_key, "")
+
+
+def _route_sort_key(label: str) -> tuple[int, int, str]:
+    if label.isdigit():
+        return (0, int(label), label)
+    return (1, 0, label)
+
+
+def _compute_trip_activity(
+    schedule: gk.Feed,
+    am_start_s: float,
+    pm_end_s: float,
+) -> tuple[dict[str, bool], dict[str, int]]:
+    """Return ``(trip_is_daytime, trip_expanded_count)`` expanding ``frequencies.txt``."""
+    stop_times = getattr(schedule, "stop_times", None)
+    time_spans: dict[str, tuple[float, float]] = {}
+    if stop_times is not None and not stop_times.empty:
+        has_dep = "departure_time" in stop_times.columns
+        has_arr = "arrival_time" in stop_times.columns
+        if has_dep or has_arr:
+            if has_dep and has_arr:
+                raw_times = stop_times["departure_time"].where(
+                    stop_times["departure_time"].notna(), stop_times["arrival_time"]
+                )
+            elif has_dep:
+                raw_times = stop_times["departure_time"]
+            else:
+                raw_times = stop_times["arrival_time"]
+            valid_mask = raw_times.notna()
+            if valid_mask.any():
+                cache: dict[str, float | None] = {}
+                vals = [_parse_gtfs_time_seconds(v, cache) for v in raw_times.loc[valid_mask]]
+                tmp = pd.DataFrame(
+                    {
+                        "trip_id": stop_times.loc[valid_mask, "trip_id"].astype(str).to_numpy(),
+                        "t": vals,
+                    }
+                ).dropna(subset=["t"])
+                if not tmp.empty:
+                    agg = tmp.groupby("trip_id", sort=False)["t"].agg(["min", "max"])
+                    for tid, row in agg.iterrows():
+                        time_spans[str(tid)] = (float(row["min"]), float(row["max"]))
+
+    trip_is_daytime: dict[str, bool] = {}
+    trip_counts: dict[str, int] = {}
+    for tid, (t_min, t_max) in time_spans.items():
+        # Closed-open intersection with [am_start_s, pm_end_s) catches both stop times
+        # and interpolated passing times between consecutive stops.
+        trip_is_daytime[tid] = t_min < pm_end_s and t_max >= am_start_s
+        trip_counts[tid] = 1
+
+    freq_df = getattr(schedule, "frequencies", None)
+    if freq_df is not None and not freq_df.empty:
+        freq_cols = ["trip_id", "start_time", "end_time", "headway_secs"]
+        if all(c in freq_df.columns for c in freq_cols):
+            cache = {}
+            freq_rows_by_trip: dict[str, list[tuple[float, float, float]]] = {}
+            for row in freq_df[freq_cols].itertuples(index=False, name=None):
+                tid = _clean_str(row[0])
+                if tid is None:
+                    continue
+                start_s = _parse_gtfs_time_seconds(row[1], cache)
+                end_s = _parse_gtfs_time_seconds(row[2], cache)
+                hw_val = row[3]
+                if start_s is None or end_s is None or hw_val is None or pd.isna(hw_val):
+                    continue
+                headway_s = float(hw_val)
+                if headway_s <= 0 or start_s >= end_s:
+                    continue
+                freq_rows_by_trip.setdefault(tid, []).append((start_s, end_s, headway_s))
+            for tid, rows in freq_rows_by_trip.items():
+                span = time_spans.get(tid)
+                duration_s = (span[1] - span[0]) if span is not None else 0.0
+                count = 0
+                has_daytime = False
+                for start_s, end_s, headway_s in rows:
+                    cur_t = start_s
+                    while cur_t < end_s - _TIME_EPS_S:
+                        count += 1
+                        if span is not None and cur_t < pm_end_s and (cur_t + duration_s) >= am_start_s:
+                            has_daytime = True
+                        cur_t += headway_s
+                trip_counts[tid] = count
+                trip_is_daytime[tid] = has_daytime
+
+    return trip_is_daytime, trip_counts
+
+
+def _filter_feed_to_trips(schedule: gk.Feed, kept_trips: pd.DataFrame) -> gk.Feed:
+    """Return a copy of *schedule* restricted to *kept_trips* and its referenced entities."""
+    out = schedule.copy()
+    trips_out = kept_trips.copy()
+    if _ALWAYS_ACTIVE_TRIP_COL in trips_out.columns:
+        trips_out = trips_out.drop(columns=[_ALWAYS_ACTIVE_TRIP_COL])
+    out.trips = trips_out
+
+    if trips_out.empty:
+        for name in ("routes", "stop_times", "shapes", "stops", "frequencies"):
+            df = getattr(out, name, None)
+            if df is not None:
+                setattr(out, name, df.iloc[0:0].copy())
+        return out
+
+    kept_trip_ids = set(trips_out["trip_id"].astype(str))
+    kept_route_ids = set(trips_out["route_id"].astype(str))
+    if getattr(out, "routes", None) is not None:
+        out.routes = out.routes[out.routes["route_id"].astype(str).isin(kept_route_ids)].copy()
+
+    if getattr(out, "stop_times", None) is not None and not out.stop_times.empty:
+        out.stop_times = out.stop_times[
+            out.stop_times["trip_id"].astype(str).isin(kept_trip_ids)
+        ].copy()
+
+    if getattr(out, "frequencies", None) is not None and not out.frequencies.empty:
+        out.frequencies = out.frequencies[
+            out.frequencies["trip_id"].astype(str).isin(kept_trip_ids)
+        ].copy()
+
+    if getattr(out, "shapes", None) is not None and not out.shapes.empty:
+        if "shape_id" in trips_out.columns:
+            kept_shape_ids = set(trips_out["shape_id"].dropna().astype(str))
+            out.shapes = out.shapes[
+                out.shapes["shape_id"].astype(str).isin(kept_shape_ids)
+            ].copy()
+
+    if (
+        getattr(out, "stops", None) is not None
+        and not out.stops.empty
+        and getattr(out, "stop_times", None) is not None
+    ):
+        kept_stop_ids = set(out.stop_times["stop_id"].dropna().astype(str))
+        stops_df = out.stops
+        if "parent_station" in stops_df.columns:
+            child_mask = stops_df["stop_id"].astype(str).isin(kept_stop_ids)
+            parent_ids = set(stops_df.loc[child_mask, "parent_station"].dropna().astype(str))
+            parent_ids.discard("")
+            kept_stop_ids.update(parent_ids)
+        out.stops = stops_df[stops_df["stop_id"].astype(str).isin(kept_stop_ids)].copy()
+
+    return out
+
+
+def filter_schedule_for_week(
+    schedule: gk.Feed,
+    week_info: WeekScheduleInfo,
+    classification_cfg: ClassificationConfig,
+    *,
+    manual_route_levels: Mapping[str, str] | None = None,
+) -> WeekFilterResult:
+    """Apply the four Mon–Sun route visibility rules and return a filtered feed.
+
+    Rules evaluated in exact order per route match key (``route_match_key``):
+    1. Daytime trips on ``service_date``: kept normally on ``service_date``.
+    2. Daytime trips on another weekday only: hidden unless given a manual ``service_level``.
+    3. Weekday trips, none daytime: late-night-only; hidden unless ``show_late_night`` or
+       manual ``service_level``.
+    4. Weekend trips only (Sat/Sun, no weekday trips): weekend-only; hidden unless
+       ``show_weekend_only`` or manual ``service_level``.
+
+    Restored routes without trips on ``service_date`` keep only the single day of the week
+    with the most trips (tie-break: earliest day Mon–Sun), marked with ``OFF_DAY_TRIP_COL``.
+    """
+    service_date = require_weekday_service_date(week_info.service_date)
+    week_days = week_info.week_days
+    weekdays = {d for d in week_days if d.weekday() < _FIRST_WEEKEND_WEEKDAY}
+    weekend_days = {d for d in week_days if d.weekday() >= _FIRST_WEEKEND_WEEKDAY}
+    manual_map = manual_route_levels if manual_route_levels is not None else {}
+
+    trips_df = getattr(schedule, "trips", None)
+    if trips_df is None or trips_df.empty:
+        return WeekFilterResult(
+            schedule=schedule.copy(),
+            hidden_routes=HiddenRoutesSummary(),
+        )
+
+    route_meta = get_route_metadata(schedule)
+    route_key_by_id: dict[str, tuple[str | None, str]] = {
+        rid: route_match_key(info) for rid, info in route_meta.items()
+    }
+    route_ids_by_key: dict[tuple[str | None, str], list[str]] = {}
+    for rid, rkey in route_key_by_id.items():
+        route_ids_by_key.setdefault(rkey, []).append(rid)
+
+    am_start_s = classification_cfg.windows.am_peak.start_s
+    pm_end_s = classification_cfg.windows.pm_peak.end_s
+    trip_is_daytime, trip_counts = _compute_trip_activity(schedule, am_start_s, pm_end_s)
+
+    trip_ids_col = trips_df["trip_id"].astype(str)
+    route_ids_col = trips_df["route_id"].astype(str)
+    service_ids_col = trips_df["service_id"].astype(str)
+    if _ALWAYS_ACTIVE_TRIP_COL in trips_df.columns:
+        always_mask = trips_df[_ALWAYS_ACTIVE_TRIP_COL].fillna(False).astype(bool)
+    else:
+        always_mask = pd.Series(False, index=trips_df.index)
+
+    # Precompute per-trip metadata arrays for fast daily aggregation.
+    trip_keys = [
+        route_key_by_id.get(rid, (None, rid))
+        for rid in route_ids_col
+    ]
+    trip_daytime_arr = [trip_is_daytime.get(tid, False) for tid in trip_ids_col]
+    trip_count_arr = [trip_counts.get(tid, 1) for tid in trip_ids_col]
+
+    active_sids_by_day: dict[datetime.date, set[str]] = {}
+    for day in week_days:
+        date_str = day.strftime(_GTFS_DATE_FMT)
+        active_sids_by_day[day] = set(schedule.get_active_services(date_str))
+
+    counts_by_key_day: dict[tuple[str | None, str], dict[datetime.date, int]] = {}
+    daytime_days_by_key: dict[tuple[str | None, str], set[datetime.date]] = {}
+    service_id_list = service_ids_col.tolist()
+    always_list = always_mask.tolist()
+
+    for day in week_days:
+        active_sids = active_sids_by_day[day]
+        for rkey, sid, is_always, is_daytime, count in zip(
+            trip_keys, service_id_list, always_list, trip_daytime_arr, trip_count_arr
+        ):
+            if not is_always and sid not in active_sids:
+                continue
+            day_counts = counts_by_key_day.setdefault(rkey, {})
+            day_counts[day] = day_counts.get(day, 0) + count
+            if is_daytime:
+                daytime_days_by_key.setdefault(rkey, set()).add(day)
+
+    hidden_other_weekday: list[str] = []
+    hidden_late_night: list[str] = []
+    hidden_weekend: list[str] = []
+    chosen_day_by_key: dict[tuple[str | None, str], tuple[datetime.date, bool]] = {}
+    restored_rule_by_key: dict[tuple[str | None, str], int] = {}
+    manual_level_by_key: dict[tuple[str | None, str], str] = {}
+    restored_days: dict[str, datetime.date] = {}
+
+    for rkey, day_counts in counts_by_key_day.items():
+        active_days = {d for d, cnt in day_counts.items() if cnt > 0}
+        if not active_days:
+            continue
+        daytime_days = daytime_days_by_key.get(rkey, set())
+        member_rids = route_ids_by_key.get(rkey, [])
+        manual_level = next(
+            (manual_map[rid] for rid in member_rids if rid in manual_map),
+            None,
+        )
+        has_manual = manual_level is not None
+        label = rkey[1]
+
+        # Rules 1–4 in exact priority order.
+        if service_date in daytime_days:
+            chosen_day_by_key[rkey] = (service_date, False)
+            continue
+
+        if daytime_days & weekdays:
+            if not has_manual:
+                hidden_other_weekday.append(label)
+                continue
+            rule = 2
+        elif active_days & weekdays:
+            if not has_manual and not classification_cfg.show_late_night:
+                hidden_late_night.append(label)
+                continue
+            rule = 3
+        elif active_days & weekend_days:
+            if not has_manual and not classification_cfg.show_weekend_only:
+                hidden_weekend.append(label)
+                continue
+            rule = 4
+        else:
+            continue
+
+        restored_rule_by_key[rkey] = rule
+        if manual_level is not None:
+            manual_level_by_key[rkey] = manual_level
+        if service_date in active_days:
+            chosen_day_by_key[rkey] = (service_date, False)
+        else:
+            best_day = min(active_days, key=lambda d: (-day_counts[d], d))
+            chosen_day_by_key[rkey] = (best_day, True)
+            restored_days[label] = best_day
+
+    keep_mask: list[bool] = []
+    off_day_flags: list[bool] = []
+    default_route_levels: dict[str, str] = {}
+    discovery_exclude_routes: set[str] = set()
+    propagated_manual_levels: dict[str, str] = {}
+
+    for rid, rkey, sid, is_always in zip(
+        route_ids_col.tolist(), trip_keys, service_id_list, always_list
+    ):
+        choice = chosen_day_by_key.get(rkey)
+        if choice is None:
+            keep_mask.append(False)
+            continue
+        chosen_day, is_off_day = choice
+        if not is_always and sid not in active_sids_by_day[chosen_day]:
+            keep_mask.append(False)
+            continue
+        keep_mask.append(True)
+        off_day_flags.append(is_off_day)
+        rule = restored_rule_by_key.get(rkey)
+        if rule is not None:
+            discovery_exclude_routes.add(rid)
+            if rkey in manual_level_by_key:
+                if rid not in manual_map:
+                    propagated_manual_levels[rid] = manual_level_by_key[rkey]
+            else:
+                default_route_levels[rid] = _INFREQUENT_LEVEL
+
+    kept_trips = trips_df.loc[keep_mask].copy()
+    kept_trips[OFF_DAY_TRIP_COL] = off_day_flags
+    filtered_schedule = _filter_feed_to_trips(schedule, kept_trips)
+
+    summary = HiddenRoutesSummary(
+        other_weekday=tuple(sorted(hidden_other_weekday, key=_route_sort_key)),
+        late_night_only=tuple(sorted(hidden_late_night, key=_route_sort_key)),
+        weekend_only=tuple(sorted(hidden_weekend, key=_route_sort_key)),
+        restored_days=restored_days,
+    )
+    return WeekFilterResult(
+        schedule=filtered_schedule,
+        hidden_routes=summary,
+        default_route_levels=default_route_levels,
+        discovery_exclude_routes=frozenset(discovery_exclude_routes),
+        propagated_manual_levels=propagated_manual_levels,
+    )
 
 
 def get_shape_points(feed: gk.Feed) -> dict[str, list[tuple[float, float]]]:
@@ -375,6 +987,7 @@ def get_route_metadata(feed: gk.Feed) -> dict[str, dict[str, object]]:
     if routes_df is None or routes_df.empty:
         return {}
     has_short = "route_short_name" in routes_df.columns
+    has_long = "route_long_name" in routes_df.columns
     has_type = "route_type" in routes_df.columns
     has_color = "route_color" in routes_df.columns
     has_orig_aid = _ORIG_AGENCY_ID_COL in routes_df.columns
@@ -394,6 +1007,7 @@ def get_route_metadata(feed: gk.Feed) -> dict[str, dict[str, object]]:
     for (_, row), (agency_id, agency_name) in zip(routes_df.iterrows(), agency_pairs):
         route_id = str(row["route_id"])
         short_name = _clean_str(row["route_short_name"]) if has_short else None
+        long_name = _clean_str(row["route_long_name"]) if has_long else None
         raw_type = row["route_type"] if has_type else None
         route_type: int | None = None
         if raw_type is not None and not pd.isna(raw_type):
@@ -406,6 +1020,7 @@ def get_route_metadata(feed: gk.Feed) -> dict[str, dict[str, object]]:
         meta[route_id] = {
             "route_id": route_id,
             "route_short_name": short_name,
+            "route_long_name": long_name,
             "route_type": route_type,
             "route_color": color,
             "agency_id": agency_id,
