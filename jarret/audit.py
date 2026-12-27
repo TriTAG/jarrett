@@ -35,6 +35,9 @@ AUDIT_CLUSTER_RADIUS_M = 150.0
 AUDIT_MIN_SELF_INTERSECT_M = 5.0
 AUDIT_MIN_ZERO_CHORD_PATH_M = 0.5
 AUDIT_MIN_CHORD_M = 2.0
+# Minimum path-to-chord ratio for a short junction to count as a zero-chord loop rather than
+# a flush straight connector between collinear Corridor edges.
+AUDIT_ZERO_CHORD_MIN_PATH_RATIO = 1.5
 AUDIT_MIN_TORTUOUS_PATH_M = 20.0
 AUDIT_MIN_SHARP_BEND_M = 5.0
 # Endpoint matching and deduplication tolerances for detecting unshifted interline handoffs.
@@ -778,6 +781,7 @@ def audit_geojson_data(
                 and chord_m > 0.0
                 and path_m <= chord_m * AUDIT_TAPER_STRAIGHT_RATIO
             )
+            and path_m > chord_m * AUDIT_ZERO_CHORD_MIN_PATH_RATIO
         ):
             reasons.append("zero_chord_loop")
             counts["zero_chord_loop"] += 1
