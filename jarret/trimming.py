@@ -74,6 +74,8 @@ _MIN_KEEP_LENGTH_SHARE = 0.1
 TRIM_MID_CURVE_PINCH_TRIGGER_FRACTION = 0.92
 # Target separation fraction that _mid_curve_pinch_extra_trim aims to reach before stopping.
 TRIM_MID_CURVE_PINCH_GOAL_FRACTION = 0.98
+# Rounds of lengthening S-curve chords; each round re-measures the curves after the last one.
+TRIM_SCURVE_CHORD_PASSES = 3
 # Fraction of the full bundle spacing below which a stub counts as crowding its sibling branch.
 TRIM_CROWDED_STUB_CLEARANCE_FRACTION = 0.9
 # Minimum setback on the thinner side of a straight degree-2 width-change joint, in
@@ -962,6 +964,41 @@ def resolve_mid_curve_pinches(graph, config: LayoutConfig, *, snap_cache=None):
             break
 
 
+def resolve_scurve_chords(graph, config: LayoutConfig, *, snap_cache=None):
+    """Trim both arms of a steep bi-arc S-curve so that its bundle turns more gently."""
+    fine_tol = TRIM_FINE_TOL_SLOTS * config.standard_slot
+    rem_margin = TRIM_REMNANT_MARGIN_SLOTS * config.standard_slot
+    for _ in range(TRIM_SCURVE_CHORD_PASSES):
+        node_points, node_dirs, _ = _trimmed_offset_snapshot(
+            graph, config, collect_segs=True, snap_cache=snap_cache
+        )
+        junc_curves = build_junction_curves(graph, node_points, node_dirs, config)
+
+        extra_trims = {}
+        for info in junc_curves.values():
+            if info["chord_shortfall"] <= fine_tol:
+                continue
+            for node in (info["A"], info["B"]):
+                need = _HALF_FACTOR * info["chord_shortfall"]
+                extra_trims[node] = max(extra_trims.get(node, 0.0), need)
+
+        applied = False
+        for node, extra in extra_trims.items():
+            fe = fullEdge(node)
+            other = fe[1] if node == fe[0] else fe[0]
+            free = (
+                graph.edges[fe]["geom"].length
+                - graph.nodes[node]["trim"]
+                - graph.nodes[other]["trim"]
+                - rem_margin
+            )
+            if min(extra, free) > fine_tol:
+                graph.nodes[node]["trim"] += min(extra, free)
+                applied = True
+        if not applied:
+            break
+
+
 def resolve_branch_clearances(graph, config: LayoutConfig, *, snap_cache=None):
     """Trim branch endpoints whose offset segment is crossed or pinched by a sibling junction."""
     slot_w = config.standard_slot
@@ -1662,6 +1699,7 @@ def trim_and_collapse_edges(graph, config: LayoutConfig):
     resolve_branch_clearances(graph, config, snap_cache=snap_cache)
     resolve_pinched_corners(graph, config, snap_cache=snap_cache)
     resolve_mid_curve_pinches(graph, config, snap_cache=snap_cache)
+    resolve_scurve_chords(graph, config, snap_cache=snap_cache)
     balance_t_stub_radii(graph, config)
     expand_width_step_taper_trims(graph, config)
 

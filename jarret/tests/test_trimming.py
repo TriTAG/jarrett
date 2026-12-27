@@ -13,6 +13,7 @@ from ..trimming import (
     _trimmed_offset_snapshot,
     resolve_corner_overshoots,
     resolve_mid_curve_pinches,
+    resolve_scurve_chords,
 )
 
 
@@ -256,6 +257,24 @@ def _min_radius(pts) -> float:
         if area > 1e-6:
             radii.append(math.dist(a, b) * math.dist(b, c) * math.dist(a, c) / (2.0 * area))
     return min(radii)
+
+
+def test_resolve_scurve_chords_eases_the_inner_lanes_of_a_wide_bundle():
+    routes = [str(i) for i in range(8)]
+    cfg = LayoutConfig(
+        thickness=3.0, spacing=1.0, pixel_size=1.7336, min_radius=2.9, max_angle=math.radians(20.0)
+    )
+    g = _wide_scurve_graph(46.0, routes, 7.8)
+    before = _curves(g, cfg)
+    assert all(info["chord_shortfall"] > 0.0 for info in before.values())
+
+    resolve_scurve_chords(g, cfg)
+    after = _curves(g, cfg)
+
+    assert all(info["chord_shortfall"] < 0.5 for info in after.values())
+    tightest_before = min(_min_radius(info["pts"]) for info in before.values())
+    tightest_after = min(_min_radius(info["pts"]) for info in after.values())
+    assert tightest_after > 2.0 * tightest_before
 
 
 def test_scurve_bundle_falls_back_rather_than_kink_an_inner_lane():

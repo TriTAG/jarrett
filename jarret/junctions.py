@@ -56,6 +56,10 @@ S_CURVE_MIN_ARC_STEPS = 4
 # lateral shifts never cusp or invert an inner lane. A lane tighter than an ordinary corner
 # (route 206 at Fairway was drawn with a ~3 m kink) falls back to Bezier curves instead.
 S_CURVE_MIN_INNER_RADIUS_FRAC = 1.0
+# Steepest angle between the chord of a bi-arc S-curve and its end tangents before the trim pass
+# asks for a longer chord. A steeper S leaves the inner lanes of a wide bundle turning hard; 25 deg
+# was tuned on the eight-route S-curve on the GRT street band.
+S_CURVE_TARGET_CHORD_ANGLE = math.radians(25.0)
 # Multiplier relating equal-radius bi-arc radius to centre-to-centre tangent distance (2 * r).
 _BIARC_CENTER_DIST_FACTOR = 2.0
 # Taper length (px at the band's Reference Zoom) over which a route shrinks on the thinner side
@@ -720,19 +724,23 @@ def _build_scurve_bundle(built, dA, dB, idxA, idxB, config: LayoutConfig):
     An equal-radius tangent bi-arc through the bundle midpoint yields exact concentric circular
     half-arcs with constant ~1.0x perpendicular spacing across every route, landing exactly on
     each route's endpoint even when *dA* and *dB* differ slightly or offsets shift modestly.
+
+    Return ``(built, chord_shortfall)``, where *chord_shortfall* is how much longer (measured
+    along the tangent) a synthesized S-curve's chord must be to reach
+    ``S_CURVE_TARGET_CHORD_ANGLE``, or 0 if it is long enough or nothing was synthesized.
     """
     if len(built) < 2 or not all(fb for _, _, _, _, _, _, _, fb in built):
-        return built
+        return built, 0.0
     if not all(rA in idxA and rB in idxB for rA, rB, _, _, _, _, _, _ in built):
-        return built
+        return built, 0.0
     for item1, item2 in combinations(built, 2):
         if (idxA[item1[0]] - idxA[item2[0]]) * (idxB[item1[1]] - idxB[item2[1]]) < 0:
-            return built
+            return built, 0.0
 
     tA = -np.asarray(dA, dtype=float)
     tB = np.asarray(dB, dtype=float)
     if float(np.dot(tA, tB)) < S_CURVE_MIN_TANGENT_DOT:
-        return built
+        return built, 0.0
 
     min_chord = JUNCTION_MIN_CHORD_SLOTS * config.standard_slot
     flatness_tol = JUNCTION_FLATNESS_TOL_SLOTS * config.standard_slot
@@ -746,22 +754,22 @@ def _build_scurve_bundle(built, dA, dB, idxA, idxB, config: LayoutConfig):
         ch = pB - pA
         ch_len = float(np.linalg.norm(ch))
         if ch_len < min_chord:
-            return built
+            return built, 0.0
         u_ch = ch / ch_len
         if (
             float(np.dot(tA, u_ch)) <= S_CURVE_MIN_CHORD_DOT
             or float(np.dot(tB, u_ch)) <= S_CURVE_MIN_CHORD_DOT
         ):
-            return built
+            return built, 0.0
 
     nA = np.array([-tA[1], tA[0]], dtype=float)
     nB = np.array([-tB[1], tB[0]], dtype=float)
     baseA = np.mean(ptAs, axis=0)
     baseB = np.mean(ptBs, axis=0)
     if any(abs(float(np.dot(pA - baseA, tA))) > endpoint_tol for pA in ptAs):
-        return built
+        return built, 0.0
     if any(abs(float(np.dot(pB - baseB, tB))) > endpoint_tol for pB in ptBs):
-        return built
+        return built, 0.0
 
     chord = baseB - baseA
     crossA = _cross2d(tA, chord)
@@ -770,7 +778,7 @@ def _build_scurve_bundle(built, dA, dB, idxA, idxB, config: LayoutConfig):
         abs(crossA) < flatness_tol
         and abs(crossB) < flatness_tol
     ) or crossA * crossB <= 0.0:
-        return built
+        return built, 0.0
 
     s0 = 1.0 if crossA > 0.0 else -1.0
     s1 = -s0
@@ -782,22 +790,22 @@ def _build_scurve_bundle(built, dA, dB, idxA, idxB, config: LayoutConfig):
     c = float(np.dot(chord, chord))
     if abs(a) < 1e-9:
         if b >= -1e-9:
-            return built
+            return built, 0.0
         radius_c = -c / b
     else:
         disc = b * b - (_BIARC_CENTER_DIST_FACTOR * _BIARC_CENTER_DIST_FACTOR) * a * c
         if disc < 0.0:
-            return built
+            return built, 0.0
         radius_c = (-b - math.sqrt(disc)) / (_BIARC_CENTER_DIST_FACTOR * a)
     if not math.isfinite(radius_c) or radius_c <= 1e-6:
-        return built
+        return built, 0.0
 
     c0 = baseA + radius_c * m0
     c1 = baseB + radius_c * m1
     diff_c = c1 - c0
     dist_c = float(np.linalg.norm(diff_c))
     if abs(dist_c - _BIARC_CENTER_DIST_FACTOR * radius_c) > 1e-4 * max(1.0, radius_c):
-        return built
+        return built, 0.0
     u_mid = diff_c / dist_c
 
     a0s = math.atan2(-m0[1], -m0[0])
@@ -810,7 +818,7 @@ def _build_scurve_bundle(built, dA, dB, idxA, idxB, config: LayoutConfig):
         0.0 < sweep0 <= S_CURVE_MAX_ARC_SWEEP
         and 0.0 < sweep1 <= S_CURVE_MAX_ARC_SWEEP
     ):
-        return built
+        return built, 0.0
 
     total_sweep = sweep0 + sweep1
     f_mid = sweep0 / total_sweep
@@ -830,7 +838,7 @@ def _build_scurve_bundle(built, dA, dB, idxA, idxB, config: LayoutConfig):
             radius_c - s1 * off_mid,
             radius_c - s1 * offB,
         ) < min_lane_r:
-            return built
+            return built, 0.0
 
     rebuilt = []
     for (rA, rB, is_il, radius, ptA, ptB, _, used_fallback), (offA, offB) in zip(
@@ -855,7 +863,9 @@ def _build_scurve_bundle(built, dA, dB, idxA, idxB, config: LayoutConfig):
         if len(pts) > 2 and _max_chord_deviation(pts) < flatness_tol:
             pts = [ptA, ptB]
         rebuilt.append((rA, rB, is_il, radius, ptA, ptB, pts, used_fallback))
-    return rebuilt
+    along = float(np.dot(chord, tA))
+    shortfall = abs(crossA) / math.tan(S_CURVE_TARGET_CHORD_ANGLE) - along
+    return rebuilt, max(0.0, shortfall)
 
 
 def build_junction_curves(graph, node_points, node_dirs, config: LayoutConfig):
@@ -918,7 +928,7 @@ def build_junction_curves(graph, node_points, node_dirs, config: LayoutConfig):
             if pts is None:
                 continue
             built.append((rA, rB, is_il, radius, ptA, ptB, pts, used_fallback))
-        built = _build_scurve_bundle(built, dA, dB, idxA, idxB, config)
+        built, chord_shortfall = _build_scurve_bundle(built, dA, dB, idxA, idxB, config)
         built = _expand_tortuous_bundle(
             built, dA, dB, angle, right, config.max_angle, slot_width=config.standard_slot
         )
@@ -941,6 +951,7 @@ def build_junction_curves(graph, node_points, node_dirs, config: LayoutConfig):
                 "edgeA": edgeA,
                 "edgeB": edgeB,
                 "n_routes": len(raw_pairs),
+                "chord_shortfall": chord_shortfall,
             }
     return junc_curves
 
