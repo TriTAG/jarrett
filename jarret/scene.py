@@ -335,10 +335,15 @@ def _find_head_to_head_hub(
             p_b = np.array(cg_opp.coords[0 if nb == fe_opp[0] else -1], dtype=float)
             gap = float(np.linalg.norm(p_b - p_a))
             eff_max_gap = max_gap
-            if term_a and term_b and max_two_sided_gap is not None and cpt is not None:
-                mid_pt = Point(0.5 * (p_a + p_b))
-                if float(mid_pt.distance(cpt)) <= d_anchor_cpt + two_sided_tol:
+            if term_a and term_b and max_two_sided_gap is not None:
+                # A colinear interline handoff between two of the station's own routes
+                # belongs at the hub midpoint even when trim shifts it farther from the stop.
+                if handoff:
                     eff_max_gap = max(eff_max_gap, max_two_sided_gap)
+                elif cpt is not None:
+                    mid_pt = Point(0.5 * (p_a + p_b))
+                    if float(mid_pt.distance(cpt)) <= d_anchor_cpt + two_sided_tol:
+                        eff_max_gap = max(eff_max_gap, max_two_sided_gap)
             if gap > eff_max_gap:
                 continue
             t_a = _tangent_at_dist(centre_geom, 0.0 if idx == 0 else centre_geom.length)

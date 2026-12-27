@@ -2739,3 +2739,69 @@ def test_station_sits_at_join_of_corridors_only_when_they_run_straight_on(bend, 
     scene = build_scene(g, cfg, _UTM17, station_catalog=catalog, stations=StationsConfig())
     distance = scene.stations[0].polygon.centroid.distance(Point(join))
     assert (distance < 1.0) == expect_at_join
+
+
+def test_head_to_head_interline_hub_centers_pill_even_when_stop_sits_near_one_arm():
+    """A trimmed colinear interline handoff hub still centers the pill when the GTFS stop lies closer to one arm.
+
+    Mirrors Fairway Station in the GRT urban band: the west bundle (10, 28, 301, 7)
+    meets the east bundle (27, 23, 1, 8, 302, 206) across a ~66 m trim gap driven by
+    the 28<->27 lateral lane shift, while the GTFS stop sits west of the west edge.
+    """
+    e_west, e_east = (1, 2, 0), (2, 3, 0)
+    n1, n2w, n2e, n3 = (1, e_west), (2, e_west), (2, e_east), (3, e_east)
+    y0 = 4807820.0
+    g = nx.Graph()
+    for node, order in ((n1, []), (n2w, [n2e]), (n2e, [n2w]), (n3, [])):
+        g.add_node(node, order=order, trim=0.0)
+    g.add_edge(
+        n1,
+        n2w,
+        junction=False,
+        geom=LineString([(545160.0, y0), (545210.0, y0)]),
+        sequence=["10", "28", "301", "7"],
+        offsets={"10": -45.0, "28": 0.0, "301": 24.0, "7": 48.0},
+        width=120.0,
+        routes={r: [("t", 1)] for r in ("10", "28", "301", "7")},
+    )
+    g.add_edge(
+        n2e,
+        n3,
+        junction=False,
+        geom=LineString([(545276.4, y0), (545340.0, y0)]),
+        sequence=["27", "23", "1", "8", "302", "206"],
+        offsets={"27": -48.0, "23": -34.0, "1": -20.0, "8": -2.0, "302": 24.0, "206": 48.0},
+        width=120.0,
+        routes={r: [("t", 1)] for r in ("27", "23", "1", "8", "302", "206")},
+    )
+    g.add_edge(
+        n2w,
+        n2e,
+        junction=True,
+        routes={},
+        interlines={
+            ((n2w, "28"), (n2e, "27")): [("il1", 1)],
+            ((n2w, "301"), (n2e, "302")): [("il2", 1)],
+        },
+    )
+    cfg = LayoutConfig(
+        thickness=3.0,
+        spacing=1.0,
+        pixel_size=3.467,
+        min_radius=10.0,
+        route_colors={r: "333333" for r in ("10", "28", "301", "7", "27", "23", "1", "8", "302", "206")},
+    )
+    # GTFS stop sits west of n1 (545160) so the hub midpoint (545243.2) is farther than d_anchor + two_sided_tol.
+    catalog = _make_direct_bus_station_catalog(
+        545105.0,
+        y0,
+        [("s_fw", "Fairway Station", 545105.0, y0)],
+        station_routes=["301", "302"],
+        trip_stops={r: ["s_fw"] for r in ("10", "28", "301", "7", "27", "23", "1", "8", "302", "206")},
+    )
+    scene = build_scene(g, cfg, _UTM17, station_catalog=catalog, stations=StationsConfig())
+    assert len(scene.stations) == 1
+    st = scene.stations[0]
+    assert set(st.routes) == {"10", "28", "301", "7", "27", "23", "1", "8", "302", "206"}
+    assert st.polygon.centroid.x == pytest.approx(545243.2, abs=2.0)
+    _assert_station_approaches_aligned(scene, "Fairway Station", max_angle_deg=5.0, min_entry_spacing=12.0)
