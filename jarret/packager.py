@@ -9,13 +9,14 @@ import shutil
 import struct
 import subprocess
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from .config import BandConfig
-from .scene import MapScene
+from .config import BandConfig, ServiceLevelConfig
+from .scene import JunctionCurve, MapScene, RouteStroke
+from .shields import chain_route_segments
 
 _PMTILES_MAGIC = b"PMTiles"
 _PMTILES_HEADER_SIZE = 127
@@ -24,6 +25,36 @@ _HEADER_STRUCT = struct.Struct("<BQQQQQQQQQQQBBBBBBiiiiBii")
 
 _COMPRESSION_NONE = 1
 _COMPRESSION_GZIP = 2
+
+# Endpoint clustering tolerance when joining dashed Service Level stretches into continuous lines.
+# Matches shields.py's 0.5 m floor and 0.04 * standard_slot scale at default all-day 3.5 px + 1.0 px spacing.
+_MIN_DASH_ENDPOINT_TOL_M = 0.5
+_DASH_ENDPOINT_TOL_PX = 0.18
+
+
+def dashed_service_levels(
+    service_levels: Sequence[ServiceLevelConfig] | None,
+    *,
+    classification_enabled: bool = True,
+) -> tuple[ServiceLevelConfig, ...]:
+    """Return active Service Levels configured with a dash pattern, in declaration order."""
+    if not classification_enabled or not service_levels:
+        return ()
+    return tuple(lvl for lvl in service_levels if lvl.dash is not None)
+
+
+def dashed_service_level_names(
+    service_levels: Sequence[ServiceLevelConfig] | None,
+    *,
+    classification_enabled: bool = True,
+) -> frozenset[str]:
+    """Return the set of active Service Level names that render with a dash pattern."""
+    return frozenset(
+        lvl.name
+        for lvl in dashed_service_levels(
+            service_levels, classification_enabled=classification_enabled
+        )
+    )
 
 
 @dataclass(frozen=True)
@@ -34,6 +65,7 @@ class BandArtifact:
     scene: MapScene
     tile_min_zoom: int
     tile_max_zoom: int
+    dashed_service_levels: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -156,64 +188,154 @@ def _pipe_delimited(values: Sequence[str]) -> str:
     return "|" + "|".join(str(v) for v in values) + "|"
 
 
-def _serialize_routes(scene: MapScene, band_name: str) -> list[dict[str, object]]:
+def _route_line_feature(
+    scene: MapScene,
+    coords_utm: Sequence[tuple[float, ...]],
+    props: dict[str, object],
+) -> dict[str, object]:
+    coords = [list(scene.utm(*c, inverse=True)) for c in coords_utm]
+    return {
+        "type": "Feature",
+        "properties": props,
+        "geometry": {"type": "LineString", "coordinates": coords},
+    }
+
+
+def _common_route_props(
+    *,
+    band_name: str,
+    route: str,
+    stroke_color: str,
+    stroke_color_dark: str | None,
+    stroke_width: float,
+    stroke_opacity: float,
+    service_level: str | None,
+    route_service_level: str | None,
+    stopping_pattern: str | None,
+    agency: str | None,
+) -> dict[str, object]:
+    props: dict[str, object] = {
+        "band": band_name,
+        "route": str(route),
+        "stroke": stroke_color,
+        "stroke-width": float(stroke_width),
+        "stroke-opacity": float(stroke_opacity),
+    }
+    if stroke_color_dark is not None:
+        props["stroke_dark"] = stroke_color_dark
+    if service_level is not None:
+        props["service_level"] = service_level
+    if route_service_level is not None:
+        props["route_service_level"] = route_service_level
+    if stopping_pattern is not None:
+        props["stopping_pattern"] = stopping_pattern
+    if agency is not None:
+        props["agency"] = agency
+    return props
+
+
+def _serialize_single_route_item(
+    scene: MapScene,
+    band_name: str,
+    item: RouteStroke | JunctionCurve,
+) -> dict[str, object]:
+    props = _common_route_props(
+        band_name=band_name,
+        route=item.route,
+        stroke_color=item.stroke_color,
+        stroke_color_dark=item.stroke_color_dark,
+        stroke_width=item.stroke_width,
+        stroke_opacity=item.stroke_opacity,
+        service_level=item.service_level,
+        route_service_level=item.route_service_level,
+        stopping_pattern=item.stopping_pattern,
+        agency=item.agency,
+    )
+    if isinstance(item, JunctionCurve):
+        props["kind"] = "junction"
+        props["junction"] = True
+        props["angles"] = item.angles
+        if item.interline is not None:
+            props["interline"] = f"{item.interline[0]}<->{item.interline[1]}"
+    else:
+        props["kind"] = "stroke"
+        props["junction"] = False
+        props["angles"] = ""
+    return _route_line_feature(scene, item.geometry.coords, props)
+
+
+def _is_cross_route_interline(curve: JunctionCurve) -> bool:
+    return curve.interline is not None and curve.interline[0] != curve.interline[1]
+
+
+def _serialize_routes(
+    scene: MapScene,
+    band_name: str,
+    *,
+    dashed_levels: Collection[str] | None = None,
+) -> list[dict[str, object]]:
     features: list[dict[str, object]] = []
+    active_dashed = frozenset(dashed_levels) if dashed_levels else frozenset()
+    dashed_groups: dict[
+        tuple[object, ...], list[RouteStroke | JunctionCurve]
+    ] = {}
+
+    def _group_key(item: RouteStroke | JunctionCurve) -> tuple[object, ...]:
+        return (
+            str(item.route),
+            item.service_level,
+            item.stroke_color,
+            item.stroke_color_dark,
+            float(item.stroke_width),
+            float(item.stroke_opacity),
+            item.route_service_level,
+            item.stopping_pattern,
+            item.agency,
+        )
+
     for stroke in scene.strokes:
-        coords = [list(scene.utm(*c, inverse=True)) for c in stroke.geometry.coords]
-        props: dict[str, object] = {
-            "kind": "stroke",
-            "band": band_name,
-            "route": str(stroke.route),
-            "stroke": stroke.stroke_color,
-            "stroke-width": float(stroke.stroke_width),
-            "stroke-opacity": float(stroke.stroke_opacity),
-            "junction": False,
-            "angles": "",
-        }
-        if stroke.service_level is not None:
-            props["service_level"] = stroke.service_level
-        if stroke.route_service_level is not None:
-            props["route_service_level"] = stroke.route_service_level
-        if stroke.stopping_pattern is not None:
-            props["stopping_pattern"] = stroke.stopping_pattern
-        if stroke.agency is not None:
-            props["agency"] = stroke.agency
-        features.append(
-            {
-                "type": "Feature",
-                "properties": props,
-                "geometry": {"type": "LineString", "coordinates": coords},
-            }
-        )
+        if stroke.service_level in active_dashed:
+            dashed_groups.setdefault(_group_key(stroke), []).append(stroke)
+        else:
+            features.append(_serialize_single_route_item(scene, band_name, stroke))
+
     for curve in scene.junctions:
-        coords = [list(scene.utm(*c, inverse=True)) for c in curve.geometry.coords]
-        props = {
-            "kind": "junction",
-            "band": band_name,
-            "route": str(curve.route),
-            "stroke": curve.stroke_color,
-            "stroke-width": float(curve.stroke_width),
-            "stroke-opacity": float(curve.stroke_opacity),
-            "junction": True,
-            "angles": curve.angles,
-        }
-        if curve.interline is not None:
-            props["interline"] = f"{curve.interline[0]}<->{curve.interline[1]}"
-        if curve.service_level is not None:
-            props["service_level"] = curve.service_level
-        if curve.route_service_level is not None:
-            props["route_service_level"] = curve.route_service_level
-        if curve.stopping_pattern is not None:
-            props["stopping_pattern"] = curve.stopping_pattern
-        if curve.agency is not None:
-            props["agency"] = curve.agency
-        features.append(
-            {
-                "type": "Feature",
-                "properties": props,
-                "geometry": {"type": "LineString", "coordinates": coords},
-            }
+        if curve.service_level in active_dashed and not _is_cross_route_interline(curve):
+            dashed_groups.setdefault(_group_key(curve), []).append(curve)
+        else:
+            features.append(_serialize_single_route_item(scene, band_name, curve))
+
+    if dashed_groups:
+        endpoint_tol = (
+            max(_MIN_DASH_ENDPOINT_TOL_M, _DASH_ENDPOINT_TOL_PX * float(scene.pixel_size))
+            if scene.pixel_size is not None
+            else _MIN_DASH_ENDPOINT_TOL_M
         )
+        for items in dashed_groups.values():
+            if len(items) == 1:
+                features.append(_serialize_single_route_item(scene, band_name, items[0]))
+                continue
+            sample = items[0]
+            for chain in chain_route_segments(
+                [item.geometry for item in items], endpoint_tol
+            ):
+                props = _common_route_props(
+                    band_name=band_name,
+                    route=sample.route,
+                    stroke_color=sample.stroke_color,
+                    stroke_color_dark=sample.stroke_color_dark,
+                    stroke_width=sample.stroke_width,
+                    stroke_opacity=sample.stroke_opacity,
+                    service_level=sample.service_level,
+                    route_service_level=sample.route_service_level,
+                    stopping_pattern=sample.stopping_pattern,
+                    agency=sample.agency,
+                )
+                props["kind"] = "stroke"
+                props["junction"] = False
+                props["angles"] = ""
+                features.append(_route_line_feature(scene, chain.coords, props))
+
     return features
 
 
@@ -314,12 +436,19 @@ LAYER_SERIALIZERS: dict[str, Callable[[MapScene, str], list[dict[str, object]]]]
 def serialize_scene_layers(
     scene: MapScene,
     band_name: str,
+    *,
+    dashed_levels: Collection[str] | None = None,
 ) -> dict[str, list[dict[str, object]]]:
     """Serialize *scene* into kind-split MVT-safe GeoJSON feature lists with scalar properties."""
-    return {
-        layer_name: serializer(scene, band_name)
-        for layer_name, serializer in LAYER_SERIALIZERS.items()
-    }
+    result: dict[str, list[dict[str, object]]] = {}
+    for layer_name, serializer in LAYER_SERIALIZERS.items():
+        if layer_name == "routes":
+            result[layer_name] = _serialize_routes(
+                scene, band_name, dashed_levels=dashed_levels
+            )
+        else:
+            result[layer_name] = serializer(scene, band_name)
+    return result
 
 
 def _default_run_command(cmd: Sequence[str]) -> None:
@@ -380,7 +509,11 @@ class TippecanoePackager:
         with tempfile.TemporaryDirectory(prefix="jarrett-pmtiles-") as tmp_dir_str:
             tmp_dir = Path(tmp_dir_str)
             for idx, artifact in enumerate(artifacts):
-                band_layers = serialize_scene_layers(artifact.scene, artifact.band.name)
+                band_layers = serialize_scene_layers(
+                    artifact.scene,
+                    artifact.band.name,
+                    dashed_levels=artifact.dashed_service_levels,
+                )
                 for buffer_px, layer_names in BUFFER_GROUPS:
                     layer_args: list[str] = []
                     for layer_name in layer_names:

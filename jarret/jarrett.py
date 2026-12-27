@@ -72,6 +72,7 @@ from .packager import (
     TippecanoePackager,
     build_band_metadata,
     compute_band_tile_zooms,
+    dashed_service_level_names,
 )
 from .route_groups import ResolvedRouteGroups
 from .stations import StationCatalog
@@ -833,6 +834,12 @@ def main(
             scenes_by_band[band.name] = scene
 
     if want_pmtiles:
+        dashed_levels = dashed_service_level_names(
+            service_level_result.resolved_levels
+            if service_level_result is not None
+            else None,
+            classification_enabled=cfg.classification.enabled,
+        )
         tile_zooms = compute_band_tile_zooms(cfg.bands, cfg.output.max_tile_zoom)
         artifacts = [
             BandArtifact(
@@ -840,6 +847,7 @@ def main(
                 scene=scenes_by_band[rb.band.name],
                 tile_min_zoom=tile_min,
                 tile_max_zoom=tile_max,
+                dashed_service_levels=dashed_levels,
             )
             for rb, (tile_min, tile_max) in zip(resolved_bands, tile_zooms)
         ]
