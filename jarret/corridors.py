@@ -1213,10 +1213,50 @@ CENTRELINE_OFFSET_MAX_SLOTS = 1.5
 # Corridor length (in standard Route Slots; ~1,560 m at z14) at which the centering penalty
 # equals one continuing route's straight-through jog weight, keeping long low-route roads centered.
 CENTRELINE_OFFSET_REF_LENGTH_SLOTS = 200.0
+# Minimum Corridor length (in standard Route Slots; ~31 m at street, ~55 m at urban) required
+# before a Corridor may shift off its road centreline; prevents short stubs from alternating.
+CENTRELINE_OFFSET_MIN_LENGTH_SLOTS = 4.0
+# Tangent dot-product ceiling for moderate bends (cos(120 deg) = -0.5, i.e. up to 60 deg deflection)
+# where centreline-offset discontinuities between connected Corridors are penalized.
+CENTRELINE_OFFSET_BEND_MAX_DOT = -0.5
+# Per-route penalty weight on |s1*delta1 + s2*delta2| across moderate bends (32-60 deg) so the LP
+# does not dump jogs into shallow curves or Y-merges.
+CENTRELINE_OFFSET_BEND_CONTINUITY_WEIGHT = 0.5
+# Distance from a configured station (in standard Route Slots, with a metre floor) within which
+# Corridors are pinned to centreline_offset = 0 so station approaches do not pull apart or skew.
+CENTRELINE_OFFSET_STATION_PIN_SLOTS = 5.0
+CENTRELINE_OFFSET_STATION_PIN_MIN_M = 40.0
 # Snap-to-zero tolerance (metres) for near-zero offsets and jogs.
 CENTRELINE_OFFSET_ZERO_EPS = 1e-9
 # Half-width multiplier used when centering routes around a Corridor's width.
 _HALF_WIDTH_FACTOR = 0.5
+
+
+def _station_pinned_edges(graph, config: LayoutConfig, station_catalog) -> set[CanonicalEdge]:
+    """Return Corridor edges ending near any configured station so station approaches stay centered."""
+    if station_catalog is None or not getattr(station_catalog, "stations", ()):
+        return set()
+    pin_radius = max(
+        CENTRELINE_OFFSET_STATION_PIN_MIN_M,
+        CENTRELINE_OFFSET_STATION_PIN_SLOTS * config.standard_slot,
+    )
+    pin_radius_sq = pin_radius * pin_radius
+    station_coords = [(float(st.x), float(st.y)) for st in station_catalog.stations]
+    pinned: set[CanonicalEdge] = set()
+    for edge in graph.edges:
+        ed = graph.edges[edge]
+        if ed["junction"] or not ed.get("offsets"):
+            continue
+        coords = ed["geom"].coords
+        end_pts = (coords[0], coords[-1])
+        for ex, ey in end_pts:
+            if any(
+                (ex - sx) * (ex - sx) + (ey - sy) * (ey - sy) <= pin_radius_sq
+                for sx, sy in station_coords
+            ):
+                pinned.add(fullEdge(edge[0]))
+                break
+    return pinned
 
 
 def _solve_centreline_offsets(
@@ -1225,6 +1265,7 @@ def _solve_centreline_offsets(
     *,
     max_offset_slots: float | None = None,
     ref_length_slots: float | None = None,
+    pinned_edges: Collection[CanonicalEdge] | None = None,
 ) -> dict[CanonicalEdge, float]:
     """Solve a sparse LP for per-Corridor centreline offsets minimizing straight-through jogs."""
     eff_max_slots = (
@@ -1249,8 +1290,11 @@ def _solve_centreline_offsets(
     if not edges:
         return {}
     edge_idx = {e: i for i, e in enumerate(edges)}
+    pinned_set = set(pinned_edges) if pinned_edges else set()
+    min_shift_len = CENTRELINE_OFFSET_MIN_LENGTH_SLOTS * slot
 
-    jog_terms: list[tuple[int, int, float, float, float]] = []
+    # (i1, i2, s1, s2, const_jog, weight)
+    jog_terms: list[tuple[int, int, float, float, float, float]] = []
     seen_junctions: set[tuple[object, object]] = set()
     has_nonzero_jog = False
     for edge in graph.edges:
@@ -1269,8 +1313,10 @@ def _solve_centreline_offsets(
         d2_data = graph.edges[e2]
         _, d1 = getDirection(d1_data["geom"], firstNode(end1))
         _, d2 = getDirection(d2_data["geom"], firstNode(end2))
-        if float(np.dot(d1, d2)) >= ILP_THROUGH_JUNCTION_MAX_DOT:
+        dot_val = float(np.dot(d1, d2))
+        if dot_val >= CENTRELINE_OFFSET_BEND_MAX_DOT:
             continue
+        is_straight = dot_val < ILP_THROUGH_JUNCTION_MAX_DOT
         s1 = 1.0 if firstNode(end1) else -1.0
         s2 = 1.0 if firstNode(end2) else -1.0
         o1 = d1_data["offsets"]
@@ -1280,10 +1326,17 @@ def _solve_centreline_offsets(
         for r1, r2, _ in junction_route_pairs(graph.edges[end1, end2], end1, end2):
             if r1 not in o1 or r2 not in o2:
                 continue
-            const_jog = s1 * o1[r1] + s2 * o2[r2]
-            if abs(const_jog) > CENTRELINE_OFFSET_ZERO_EPS:
-                has_nonzero_jog = True
-            jog_terms.append((i1, i2, s1, s2, const_jog))
+            if is_straight:
+                const_jog = s1 * o1[r1] + s2 * o2[r2]
+                if abs(const_jog) > CENTRELINE_OFFSET_ZERO_EPS:
+                    has_nonzero_jog = True
+                jog_terms.append((i1, i2, s1, s2, const_jog, 1.0))
+            else:
+                # Penalize artificial centreline-offset jumps across moderate bends (32-60 deg)
+                # without trying to shift bundles to cancel geometric corner offsets.
+                jog_terms.append(
+                    (i1, i2, s1, s2, 0.0, CENTRELINE_OFFSET_BEND_CONTINUITY_WEIGHT)
+                )
 
     if not has_nonzero_jog:
         return {}
@@ -1294,12 +1347,19 @@ def _solve_centreline_offsets(
     c = np.zeros(n_vars, dtype=float)
     max_off = eff_max_slots * slot
     ref_len_m = eff_ref_slots * slot
-    bounds: list[tuple[float | None, float | None]] = [(-max_off, max_off)] * n_e
+    bounds: list[tuple[float | None, float | None]] = []
+    for i, e in enumerate(edges):
+        edge_len = float(graph.edges[e]["geom"].length)
+        c[n_e + i] = edge_len / ref_len_m
+        if e in pinned_set or edge_len < min_shift_len:
+            bounds.append((0.0, 0.0))
+        else:
+            bounds.append((-max_off, max_off))
     bounds.extend((0.0, None) for _ in range(n_e + n_j))
 
-    for i, e in enumerate(edges):
-        c[n_e + i] = float(graph.edges[e]["geom"].length) / ref_len_m
-    c[n_e + n_e :] = 1.0
+    jog_col_base = n_e + n_e
+    for k, (_, _, _, _, _, weight) in enumerate(jog_terms):
+        c[jog_col_base + k] = weight
 
     rows: list[int] = []
     cols: list[int] = []
@@ -1317,8 +1377,7 @@ def _solve_centreline_offsets(
         vals.extend((-1.0, -1.0))
         row += 1
 
-    jog_col_base = n_e + n_e
-    for k, (i1, i2, s1, s2, const_jog) in enumerate(jog_terms):
+    for k, (i1, i2, s1, s2, const_jog, _) in enumerate(jog_terms):
         j_col = jog_col_base + k
         rows.extend((row, row, row))
         cols.extend((i1, i2, j_col))
@@ -1343,7 +1402,13 @@ def _solve_centreline_offsets(
     return deltas
 
 
-def find_offsets(graph, config: LayoutConfig, *, optimize_centreline: bool = True):
+def find_offsets(
+    graph,
+    config: LayoutConfig,
+    *,
+    optimize_centreline: bool = True,
+    station_catalog=None,
+):
     """Compute signed transverse offsets for every route along each corridor edge."""
     for edge in graph.edges:
         if not graph.edges[edge]["junction"]:
@@ -1362,7 +1427,8 @@ def find_offsets(graph, config: LayoutConfig, *, optimize_centreline: bool = Tru
     if not optimize_centreline:
         return
 
-    deltas = _solve_centreline_offsets(graph, config)
+    pinned = _station_pinned_edges(graph, config, station_catalog)
+    deltas = _solve_centreline_offsets(graph, config, pinned_edges=pinned)
     for fe, delta in deltas.items():
         if delta == 0.0:
             continue
@@ -1950,9 +2016,10 @@ def layout_corridors(
     time_limit=30,
     *,
     order_priors: OrderingPriors | None = None,
+    station_catalog=None,
 ):
     """Run full corridor layout: route ordering, transverse offsets, and parallel separation."""
     sort_routes(graph, config, time_limit=time_limit, order_priors=order_priors)
-    find_offsets(graph, config)
+    find_offsets(graph, config, station_catalog=station_catalog)
     separate_linked_parallel_blocks(graph, config)
     separate_parallel_corridors(graph, config)

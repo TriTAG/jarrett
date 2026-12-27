@@ -1532,3 +1532,34 @@ def test_corridor_side_reach_accounts_for_centreline_offset():
     assert _corridor_side_reach(ed, tangent, np.array([0.0, -1.0])) == pytest.approx(2.0)
 
 
+def test_centreline_offset_pins_station_ending_corridors_but_not_mid_corridor_stations():
+    """Corridors ending at a station stay centered; mid-corridor through-stations stay free to align."""
+    tg, cfg = _make_straight_trunk_with_side_route(west_len=300.0, mid_len=300.0, east_len=300.0)
+    sort_routes(tg.graph, cfg)
+
+    # Place a station at the middle of the 300 m middle corridor (x=450, y=0) -> not near either end.
+    mid_station = SimpleNamespace(stations=(SimpleNamespace(x=450.0, y=0.0),))
+    g_mid = copy.deepcopy(tg.graph)
+    find_offsets(g_mid, cfg, optimize_centreline=True, station_catalog=mid_station)
+    e_mid = ((2, edgeKey(2, 3, 0)), (3, edgeKey(2, 3, 0)))
+    assert abs(g_mid.edges[e_mid]["centreline_offset"]) == pytest.approx(0.5 * cfg.standard_slot, abs=1e-6)
+
+    # Place a station right at the corridor endpoint (x=300, y=0) -> both incident corridors pinned.
+    end_station = SimpleNamespace(stations=(SimpleNamespace(x=300.0, y=0.0),))
+    g_end = copy.deepcopy(tg.graph)
+    find_offsets(g_end, cfg, optimize_centreline=True, station_catalog=end_station)
+    e_west = ((1, edgeKey(1, 2, 0)), (2, edgeKey(1, 2, 0)))
+    assert g_end.edges[e_west]["centreline_offset"] == pytest.approx(0.0, abs=1e-6)
+    assert g_end.edges[e_mid]["centreline_offset"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_centreline_offset_pins_short_corridor_stubs():
+    """Corridors shorter than CENTRELINE_OFFSET_MIN_LENGTH_SLOTS stay at centreline_offset = 0."""
+    # cfg.standard_slot == 4.0 -> min shift length == 16.0 m; 10 m middle stub must stay pinned.
+    tg, cfg = _make_straight_trunk_with_side_route(west_len=300.0, mid_len=10.0, east_len=300.0)
+    sort_routes(tg.graph, cfg)
+    find_offsets(tg.graph, cfg, optimize_centreline=True)
+    e_mid = ((2, edgeKey(2, 3, 0)), (3, edgeKey(2, 3, 0)))
+    assert tg.graph.edges[e_mid]["centreline_offset"] == pytest.approx(0.0, abs=1e-6)
+
+
