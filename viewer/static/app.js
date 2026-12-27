@@ -104,6 +104,8 @@
   const STOP_DOT_OUTER_PADDING_PX = 4.0;
   const STOP_DOT_RING_WIDTH_PX = 1.4;
   const STOP_DOT_RADIUS_OFFSET_PX = (STOP_DOT_OUTER_PADDING_PX - STOP_DOT_RING_WIDTH_PX) / 2;
+  const STOP_DOT_PILL_INNER_PADDING_PX =
+    Math.round((STOP_DOT_OUTER_PADDING_PX - 2 * STOP_DOT_RING_WIDTH_PX) * 100) / 100;
   const STOP_DOT_LIGHT_FILL_COLOR = "#ffffff";
   const STOP_DOT_DARK_FILL_COLOR = "#0f172a";
   const DEFAULT_GLYPHS = "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf";
@@ -557,6 +559,14 @@
     return ["+", ["/", ["coalesce", ["get", "line_width"], 3], 2], STOP_DOT_RADIUS_OFFSET_PX];
   }
 
+  function buildStopDotPillOuterWidthExpression() {
+    return ["+", ["coalesce", ["get", "line_width"], 3], STOP_DOT_OUTER_PADDING_PX];
+  }
+
+  function buildStopDotPillInnerWidthExpression() {
+    return ["+", ["coalesce", ["get", "line_width"], 3], STOP_DOT_PILL_INNER_PADDING_PX];
+  }
+
   function buildStopDotCirclePaint(radiusExpr, strokeWidthExpr) {
     return {
       "circle-radius": radiusExpr,
@@ -753,7 +763,7 @@
               type: "circle",
               source: "jarrett",
               "source-layer": "stop_dots",
-              filter,
+              filter: ["all", filter, ["==", ["geometry-type"], "Point"]],
               paint: buildStopDotCirclePaint(
                 buildLineWidthExpression(
                   minZ,
@@ -771,6 +781,52 @@
                 )
               ),
               metadata: { "jarrett:kind": "stop_dots", "jarrett:band": band.name },
+            },
+            zoomBounds
+          ),
+          Object.assign(
+            {
+              id: `jarrett-stop-dots-pills-outline-${band.name}`,
+              type: "line",
+              source: "jarrett",
+              "source-layer": "stop_dots",
+              filter: ["all", filter, ["==", ["geometry-type"], "LineString"]],
+              layout: { "line-cap": "round", "line-join": "round" },
+              paint: {
+                "line-color": ["coalesce", ["get", "stroke"], "#2563eb"],
+                "line-width": buildLineWidthExpression(
+                  minZ,
+                  band.reference_zoom,
+                  hasMaxZ ? maxZ : null,
+                  isTop || !hasMaxZ,
+                  buildStopDotPillOuterWidthExpression()
+                ),
+                "line-opacity": 1,
+              },
+              metadata: { "jarrett:kind": "stop_dots-outline", "jarrett:band": band.name },
+            },
+            zoomBounds
+          ),
+          Object.assign(
+            {
+              id: `jarrett-stop-dots-pills-fill-${band.name}`,
+              type: "line",
+              source: "jarrett",
+              "source-layer": "stop_dots",
+              filter: ["all", filter, ["==", ["geometry-type"], "LineString"]],
+              layout: { "line-cap": "round", "line-join": "round" },
+              paint: {
+                "line-color": STOP_DOT_LIGHT_FILL_COLOR,
+                "line-width": buildLineWidthExpression(
+                  minZ,
+                  band.reference_zoom,
+                  hasMaxZ ? maxZ : null,
+                  isTop || !hasMaxZ,
+                  buildStopDotPillInnerWidthExpression()
+                ),
+                "line-opacity": 1,
+              },
+              metadata: { "jarrett:kind": "stop_dots-fill", "jarrett:band": band.name },
             },
             zoomBounds
           )
@@ -851,11 +907,40 @@
           type: "circle",
           source: "jarrett",
           "source-layer": "stop_dots",
+          filter: ["==", ["geometry-type"], "Point"],
           paint: buildStopDotCirclePaint(
             buildStopDotBaseRadiusExpression(),
             STOP_DOT_RING_WIDTH_PX
           ),
           metadata: { "jarrett:kind": "stop_dots", "jarrett:band": null },
+        },
+        {
+          id: "jarrett-stop-dots-pills-outline-all",
+          type: "line",
+          source: "jarrett",
+          "source-layer": "stop_dots",
+          filter: ["==", ["geometry-type"], "LineString"],
+          layout: { "line-cap": "round", "line-join": "round" },
+          paint: {
+            "line-color": ["coalesce", ["get", "stroke"], "#2563eb"],
+            "line-width": buildStopDotPillOuterWidthExpression(),
+            "line-opacity": 1,
+          },
+          metadata: { "jarrett:kind": "stop_dots-outline", "jarrett:band": null },
+        },
+        {
+          id: "jarrett-stop-dots-pills-fill-all",
+          type: "line",
+          source: "jarrett",
+          "source-layer": "stop_dots",
+          filter: ["==", ["geometry-type"], "LineString"],
+          layout: { "line-cap": "round", "line-join": "round" },
+          paint: {
+            "line-color": STOP_DOT_LIGHT_FILL_COLOR,
+            "line-width": buildStopDotPillInnerWidthExpression(),
+            "line-opacity": 1,
+          },
+          metadata: { "jarrett:kind": "stop_dots-fill", "jarrett:band": null },
         },
         {
           id: "jarrett-stations-fill-all",
@@ -909,6 +994,10 @@
             "circle-color": STOP_DOT_LIGHT_FILL_COLOR,
             "circle-stroke-color": ["coalesce", ["get", "stroke"], "#2563eb"],
           },
+          "stop_dots-outline": {
+            "line-color": ["coalesce", ["get", "stroke"], "#2563eb"],
+          },
+          "stop_dots-fill": { "line-color": STOP_DOT_LIGHT_FILL_COLOR },
           "stations-fill": { "fill-color": "#ffffff" },
           "stations-outline": { "line-color": "#1e293b" },
           labels: { "text-color": "#0f172a", "text-halo-color": "#ffffff" },
@@ -926,6 +1015,15 @@
               "#2563eb",
             ],
           },
+          "stop_dots-outline": {
+            "line-color": [
+              "coalesce",
+              ["get", "stroke_dark"],
+              ["get", "stroke"],
+              "#2563eb",
+            ],
+          },
+          "stop_dots-fill": { "line-color": STOP_DOT_DARK_FILL_COLOR },
           "stations-fill": { "fill-color": "#0f172a" },
           "stations-outline": { "line-color": "#e2e8f0" },
           labels: { "text-color": "#f1f5f9", "text-halo-color": "#0f172a" },
@@ -970,12 +1068,46 @@
             id: "jarrett-stop-dots-geojson",
             type: "circle",
             source: "jarrett",
-            filter: ["==", ["get", "kind"], "stop_dot"],
+            filter: ["all", ["==", ["get", "kind"], "stop_dot"], ["==", ["geometry-type"], "Point"]],
             paint: buildStopDotCirclePaint(
               buildStopDotBaseRadiusExpression(),
               STOP_DOT_RING_WIDTH_PX
             ),
             metadata: { "jarrett:kind": "stop_dots", "jarrett:band": bandName || null },
+          },
+          {
+            id: "jarrett-stop-dots-pills-outline-geojson",
+            type: "line",
+            source: "jarrett",
+            filter: [
+              "all",
+              ["==", ["get", "kind"], "stop_dot"],
+              ["==", ["geometry-type"], "LineString"],
+            ],
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: {
+              "line-color": ["coalesce", ["get", "stroke"], "#2563eb"],
+              "line-width": buildStopDotPillOuterWidthExpression(),
+              "line-opacity": 1,
+            },
+            metadata: { "jarrett:kind": "stop_dots-outline", "jarrett:band": bandName || null },
+          },
+          {
+            id: "jarrett-stop-dots-pills-fill-geojson",
+            type: "line",
+            source: "jarrett",
+            filter: [
+              "all",
+              ["==", ["get", "kind"], "stop_dot"],
+              ["==", ["geometry-type"], "LineString"],
+            ],
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: {
+              "line-color": STOP_DOT_LIGHT_FILL_COLOR,
+              "line-width": buildStopDotPillInnerWidthExpression(),
+              "line-opacity": 1,
+            },
+            metadata: { "jarrett:kind": "stop_dots-fill", "jarrett:band": bandName || null },
           },
           {
             id: "jarrett-stations-fill-geojson",
@@ -1052,6 +1184,10 @@
             "circle-color": STOP_DOT_LIGHT_FILL_COLOR,
             "circle-stroke-color": ["coalesce", ["get", "stroke"], "#2563eb"],
           },
+          "stop_dots-outline": {
+            "line-color": ["coalesce", ["get", "stroke"], "#2563eb"],
+          },
+          "stop_dots-fill": { "line-color": STOP_DOT_LIGHT_FILL_COLOR },
           "stations-fill": { "fill-color": "#ffffff" },
           "stations-outline": { "line-color": "#1e293b" },
           labels: { "text-color": "#0f172a", "text-halo-color": "#ffffff" },
@@ -1069,6 +1205,15 @@
               "#2563eb",
             ],
           },
+          "stop_dots-outline": {
+            "line-color": [
+              "coalesce",
+              ["get", "stroke_dark"],
+              ["get", "stroke"],
+              "#2563eb",
+            ],
+          },
+          "stop_dots-fill": { "line-color": STOP_DOT_DARK_FILL_COLOR },
           "stations-fill": { "fill-color": "#0f172a" },
           "stations-outline": { "line-color": "#e2e8f0" },
           labels: { "text-color": "#f1f5f9", "text-halo-color": "#0f172a" },
@@ -1184,6 +1329,11 @@
       if (kind === "station" || kind === "label") {
         if (kind === "station") stationCount += 1;
         normProps.routes_pipe = normProps.routes_pipe || pipeList(getFeatureRoutesArray(origProps));
+      } else if (kind === "stop_dot") {
+        const dotRoutes = getFeatureRoutesArray(origProps);
+        normProps.routes_pipe =
+          normProps.routes_pipe ||
+          pipeList(dotRoutes.length ? dotRoutes : routeId !== null ? [routeId] : []);
       } else if (kind === "stroke" || kind === "junction") {
         if (isJunction) {
           junctionCount += 1;
@@ -1459,7 +1609,7 @@
       return combineFilters(...clauses);
     }
 
-    if (kind === "stop_dots") {
+    if (kind === "stop_dots" || kind === "stop_dots-outline" || kind === "stop_dots-fill") {
       const clauses = [];
       if (state.mode === "geojson") {
         clauses.push(["==", ["get", "kind"], "stop_dot"]);
@@ -1468,7 +1618,16 @@
         if (!enabled.length) {
           clauses.push(["==", 1, 0]);
         } else {
-          clauses.push(["in", ["to-string", ["coalesce", ["get", "route"], ""]], ["literal", enabled]]);
+          const pipeMatchers = enabled.map((rid) => [
+            "in",
+            `|${rid}|`,
+            ["coalesce", ["get", "routes_pipe"], ""],
+          ]);
+          clauses.push([
+            "any",
+            ...pipeMatchers,
+            ["in", ["to-string", ["coalesce", ["get", "route"], ""]], ["literal", enabled]],
+          ]);
         }
       }
       return combineFilters(...clauses);
@@ -1541,6 +1700,32 @@
         map.setPaintProperty(layer.id, "circle-stroke-width", scaleWidthExpression(baseStrokeWidth, state.widthScale));
         map.setPaintProperty(layer.id, "circle-opacity", state.opacityScale);
         map.setPaintProperty(layer.id, "circle-stroke-opacity", state.opacityScale);
+      } else if (kind === "stop_dots-outline") {
+        const baseWidth =
+          (layer.paint && layer.paint["line-width"]) || buildStopDotPillOuterWidthExpression();
+        const baseStrokeColor =
+          state.theme === "dark"
+            ? ["coalesce", ["get", "stroke_dark"], ["get", "stroke"], "#2563eb"]
+            : ["coalesce", ["get", "stroke"], "#2563eb"];
+        let strokeColor = baseStrokeColor;
+        if (state.colorMode === "route" && state.routeColorMap.size > 0) {
+          const expr = ["match", ["to-string", ["coalesce", ["get", "route"], ""]]];
+          for (const [rid, color] of state.routeColorMap.entries()) {
+            expr.push(rid, color);
+          }
+          expr.push(baseStrokeColor);
+          strokeColor = expr;
+        }
+        map.setPaintProperty(layer.id, "line-color", strokeColor);
+        map.setPaintProperty(layer.id, "line-width", scaleWidthExpression(baseWidth, state.widthScale));
+        map.setPaintProperty(layer.id, "line-opacity", state.opacityScale);
+      } else if (kind === "stop_dots-fill") {
+        const baseWidth =
+          (layer.paint && layer.paint["line-width"]) || buildStopDotPillInnerWidthExpression();
+        const fillColor = state.theme === "dark" ? STOP_DOT_DARK_FILL_COLOR : STOP_DOT_LIGHT_FILL_COLOR;
+        map.setPaintProperty(layer.id, "line-color", fillColor);
+        map.setPaintProperty(layer.id, "line-width", scaleWidthExpression(baseWidth, state.widthScale));
+        map.setPaintProperty(layer.id, "line-opacity", state.opacityScale);
       } else if (kind === "stations-fill") {
         map.setLayoutProperty(layer.id, "visibility", state.showStations ? "visible" : "none");
         map.setPaintProperty(layer.id, "fill-opacity", [
@@ -1949,7 +2134,11 @@
         sourceLayer = stored.sourceLayer;
       } else if (!sourceLayer && f.layer && f.layer.metadata) {
         const k = f.layer.metadata["jarrett:kind"] || "";
-        sourceLayer = k.startsWith("stations") ? "stations" : k;
+        sourceLayer = k.startsWith("stations")
+          ? "stations"
+          : k.startsWith("stop_dots")
+            ? "stop_dots"
+            : k;
       }
 
       const rProps = resolvedFeature.properties || {};
@@ -1961,6 +2150,7 @@
               rProps.kind || "",
               rProps.band || "",
               rProps.route || "",
+              rProps.routes_pipe || "",
               rProps.name || "",
               rProps.stop_name || "",
               rProps.label || "",
@@ -2102,7 +2292,14 @@
       const routes = getFeatureRoutesArray(props);
       if (routes.length) sub = `Routes: ${routes.join(", ")}`;
     } else if (info.sourceLayer === "stop_dots" || info.kind === "stop_dot") {
-      if (info.route !== null) sub = `Route: ${info.route}`;
+      const routes = getFeatureRoutesArray(props);
+      if (routes.length > 1) {
+        sub = `Routes: ${routes.join(", ")}`;
+      } else if (routes.length === 1) {
+        sub = `Route: ${routes[0]}`;
+      } else if (info.route !== null) {
+        sub = `Route: ${info.route}`;
+      }
     } else if (props.route_long_name) {
       sub = String(props.route_long_name);
     } else if (props.band) {

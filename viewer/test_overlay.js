@@ -802,36 +802,92 @@ function testStopDotsOverlayAndAppSupport() {
     },
     metadata: { "jarrett:kind": "routes", "jarrett:band": "local" },
   });
-  overlay.layers.under_labels.splice(2, 0, {
-    id: "jarrett-stop-dots-local",
-    type: "circle",
-    source: "jarrett",
-    "source-layer": "stop_dots",
-    paint: {
-      "circle-radius": ["+", ["/", ["get", "line_width"], 2], 1.3],
-      "circle-color": "#ffffff",
-      "circle-stroke-width": 1.4,
-      "circle-stroke-color": ["get", "stroke"],
+  overlay.layers.under_labels.splice(
+    2,
+    0,
+    {
+      id: "jarrett-stop-dots-local",
+      type: "circle",
+      source: "jarrett",
+      "source-layer": "stop_dots",
+      filter: ["all", ["==", ["get", "band"], "local"], ["==", ["geometry-type"], "Point"]],
+      paint: {
+        "circle-radius": ["+", ["/", ["get", "line_width"], 2], 1.3],
+        "circle-color": "#ffffff",
+        "circle-stroke-width": 1.4,
+        "circle-stroke-color": ["get", "stroke"],
+      },
+      metadata: { "jarrett:kind": "stop_dots", "jarrett:band": "local" },
     },
-    metadata: { "jarrett:kind": "stop_dots", "jarrett:band": "local" },
-  });
+    {
+      id: "jarrett-stop-dots-pills-outline-local",
+      type: "line",
+      source: "jarrett",
+      "source-layer": "stop_dots",
+      filter: ["all", ["==", ["get", "band"], "local"], ["==", ["geometry-type"], "LineString"]],
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: {
+        "line-color": ["get", "stroke"],
+        "line-width": ["+", ["get", "line_width"], 4.0],
+      },
+      metadata: { "jarrett:kind": "stop_dots-outline", "jarrett:band": "local" },
+    },
+    {
+      id: "jarrett-stop-dots-pills-fill-local",
+      type: "line",
+      source: "jarrett",
+      "source-layer": "stop_dots",
+      filter: ["all", ["==", ["get", "band"], "local"], ["==", ["geometry-type"], "LineString"]],
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: {
+        "line-color": "#ffffff",
+        "line-width": ["+", ["get", "line_width"], 1.2],
+      },
+      metadata: { "jarrett:kind": "stop_dots-fill", "jarrett:band": "local" },
+    }
+  );
   overlay.theme_overrides.light.stop_dots = {
     "circle-color": "#ffffff",
     "circle-stroke-color": ["get", "stroke"],
   };
+  overlay.theme_overrides.light["stop_dots-outline"] = {
+    "line-color": ["get", "stroke"],
+  };
+  overlay.theme_overrides.light["stop_dots-fill"] = {
+    "line-color": "#ffffff",
+  };
   overlay.theme_overrides.dark.stop_dots = {
     "circle-color": "#0f172a",
     "circle-stroke-color": ["coalesce", ["get", "stroke_dark"], ["get", "stroke"]],
+  };
+  overlay.theme_overrides.dark["stop_dots-outline"] = {
+    "line-color": ["coalesce", ["get", "stroke_dark"], ["get", "stroke"]],
+  };
+  overlay.theme_overrides.dark["stop_dots-fill"] = {
+    "line-color": "#0f172a",
   };
 
   const lightComposed = JarrettOverlay.composeStyle(basemap, overlay, { theme: "light" });
   const lightIds = lightComposed.layers.map((l) => l.id);
   assert.ok(lightIds.indexOf("jarrett-routes-local-peak-only") < lightIds.indexOf("jarrett-stop-dots-local"));
   assert.ok(lightIds.indexOf("jarrett-routes-local") < lightIds.indexOf("jarrett-stop-dots-local"));
-  assert.ok(lightIds.indexOf("jarrett-stop-dots-local") < lightIds.indexOf("jarrett-stations-fill-local"));
+  assert.ok(
+    lightIds.indexOf("jarrett-stop-dots-local") <
+      lightIds.indexOf("jarrett-stop-dots-pills-outline-local")
+  );
+  assert.ok(
+    lightIds.indexOf("jarrett-stop-dots-pills-outline-local") <
+      lightIds.indexOf("jarrett-stop-dots-pills-fill-local")
+  );
+  assert.ok(
+    lightIds.indexOf("jarrett-stop-dots-pills-fill-local") <
+      lightIds.indexOf("jarrett-stations-fill-local")
+  );
   const lightDot = lightComposed.layers.find((l) => l.id === "jarrett-stop-dots-local");
   assert.strictEqual(lightDot.paint["circle-color"], "#ffffff");
   assert.deepStrictEqual(lightDot.paint["circle-stroke-color"], ["get", "stroke"]);
+  const lightPillFill = lightComposed.layers.find((l) => l.id === "jarrett-stop-dots-pills-fill-local");
+  assert.strictEqual(lightPillFill.paint["line-color"], "#ffffff");
 
   const darkComposed = JarrettOverlay.composeStyle(basemap, overlay, { theme: "dark" });
   const darkDot = darkComposed.layers.find((l) => l.id === "jarrett-stop-dots-local");
@@ -841,8 +897,18 @@ function testStopDotsOverlayAndAppSupport() {
     ["get", "stroke_dark"],
     ["get", "stroke"],
   ]);
+  const darkPillOutline = darkComposed.layers.find(
+    (l) => l.id === "jarrett-stop-dots-pills-outline-local"
+  );
+  const darkPillFill = darkComposed.layers.find((l) => l.id === "jarrett-stop-dots-pills-fill-local");
+  assert.deepStrictEqual(darkPillOutline.paint["line-color"], [
+    "coalesce",
+    ["get", "stroke_dark"],
+    ["get", "stroke"],
+  ]);
+  assert.strictEqual(darkPillFill.paint["line-color"], "#0f172a");
 
-  // 2. app.js helpers: inferFeatureKind, route filter, width slider, theme, and inspector display.
+  // 2. app.js helpers: inferFeatureKind, route filter, width slider, theme, dedup, and inspector display.
   const src = fs.readFileSync(APP_SCRIPT, "utf8");
   const paintCalls = [];
   const filterCalls = [];
@@ -864,6 +930,20 @@ function testStopDotsOverlayAndAppSupport() {
     },
     metadata: { "jarrett:kind": "stop_dots", "jarrett:band": "street" },
   };
+  const pillOutlineLayer = {
+    id: "jarrett-stop-dots-pills-outline-street",
+    type: "line",
+    "source-layer": "stop_dots",
+    paint: { "line-width": ["+", ["get", "line_width"], 4.0] },
+    metadata: { "jarrett:kind": "stop_dots-outline", "jarrett:band": "street" },
+  };
+  const pillFillLayer = {
+    id: "jarrett-stop-dots-pills-fill-street",
+    type: "line",
+    "source-layer": "stop_dots",
+    paint: { "line-width": ["+", ["get", "line_width"], 1.2] },
+    metadata: { "jarrett:kind": "stop_dots-fill", "jarrett:band": "street" },
+  };
   const state = {
     theme: "dark",
     colorMode: "original",
@@ -878,11 +958,12 @@ function testStopDotsOverlayAndAppSupport() {
     showShields: true,
     routes: [{ id: "201" }, { id: "202" }],
     enabledRoutes: new Set(["201"]),
-    overlayLayers: [stopDotLayer],
+    overlayLayers: [stopDotLayer, pillOutlineLayer, pillFillLayer],
   };
   const fakeMap = {
     isStyleLoaded: () => true,
-    getLayer: (id) => id === stopDotLayer.id,
+    getLayer: (id) =>
+      id === stopDotLayer.id || id === pillOutlineLayer.id || id === pillFillLayer.id,
     setFilter: (id, filter) => filterCalls.push([id, JSON.parse(JSON.stringify(filter))]),
     setPaintProperty: (id, prop, val) => paintCalls.push([id, prop, JSON.parse(JSON.stringify(val))]),
     setLayoutProperty: () => {},
@@ -893,6 +974,7 @@ function testStopDotsOverlayAndAppSupport() {
     "const STOP_DOT_OUTER_PADDING_PX = 4.0;",
     "const STOP_DOT_RING_WIDTH_PX = 1.4;",
     "const STOP_DOT_RADIUS_OFFSET_PX = (STOP_DOT_OUTER_PADDING_PX - STOP_DOT_RING_WIDTH_PX) / 2;",
+    "const STOP_DOT_PILL_INNER_PADDING_PX = Math.round((STOP_DOT_OUTER_PADDING_PX - 2 * STOP_DOT_RING_WIDTH_PX) * 100) / 100;",
     'const STOP_DOT_LIGHT_FILL_COLOR = "#ffffff";',
     'const STOP_DOT_DARK_FILL_COLOR = "#0f172a";',
     "const HEX_COLOR_RE = /^#?([0-9a-fA-F]{6})$/;",
@@ -903,12 +985,15 @@ function testStopDotsOverlayAndAppSupport() {
     extractFunctionSource(src, "wcagTextColor"),
     extractFunctionSource(src, "buildShieldColorExpressions"),
     extractFunctionSource(src, "buildStopDotBaseRadiusExpression"),
+    extractFunctionSource(src, "buildStopDotPillOuterWidthExpression"),
+    extractFunctionSource(src, "buildStopDotPillInnerWidthExpression"),
     extractFunctionSource(src, "scaleWidthExpression"),
     extractFunctionSource(src, "combineFilters"),
     extractFunctionSource(src, "buildRouteMatchFilter"),
     extractFunctionSource(src, "applyDynamicLayerState"),
     extractFunctionSource(src, "getMatchDisplayInfo"),
-    "({ inferFeatureKind, buildRouteMatchFilter, applyDynamicLayerState, getMatchDisplayInfo })",
+    extractFunctionSource(src, "deduplicateMatches"),
+    "({ inferFeatureKind, buildRouteMatchFilter, applyDynamicLayerState, getMatchDisplayInfo, deduplicateMatches })",
   ].join("\n");
   const app = vm.runInNewContext(snippet, { state, map: fakeMap, console });
 
@@ -924,38 +1009,56 @@ function testStopDotsOverlayAndAppSupport() {
   assert.strictEqual(
     app.inferFeatureKind({
       type: "Feature",
+      geometry: { type: "LineString", coordinates: [[-80.5, 43.45], [-80.5001, 43.45]] },
+      properties: { kind: "stop_dot", route: "203", routes_pipe: "|203|206|", stop_name: "Gateway" },
+    }),
+    "stop_dot"
+  );
+  assert.strictEqual(
+    app.inferFeatureKind({
+      type: "Feature",
       geometry: { type: "Point", coordinates: [-80.5, 43.45] },
       properties: { kind: "station", name: "Fairway" },
     }),
     "label"
   );
 
-  // Route filter in PMTiles & GeoJSON modes.
+  // Route filter matches multi-route routes_pipe with scalar route fallback in PMTiles & GeoJSON modes.
   assert.deepStrictEqual(JSON.parse(JSON.stringify(app.buildRouteMatchFilter("stop_dots"))), [
-    "in",
-    ["to-string", ["coalesce", ["get", "route"], ""]],
-    ["literal", ["201"]],
+    "any",
+    ["in", "|201|", ["coalesce", ["get", "routes_pipe"], ""]],
+    ["in", ["to-string", ["coalesce", ["get", "route"], ""]], ["literal", ["201"]]],
   ]);
+  assert.deepStrictEqual(
+    JSON.parse(JSON.stringify(app.buildRouteMatchFilter("stop_dots-outline"))),
+    JSON.parse(JSON.stringify(app.buildRouteMatchFilter("stop_dots")))
+  );
   state.mode = "geojson";
-  assert.deepStrictEqual(JSON.parse(JSON.stringify(app.buildRouteMatchFilter("stop_dots"))), [
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(app.buildRouteMatchFilter("stop_dots-fill"))), [
     "all",
     ["==", ["get", "kind"], "stop_dot"],
-    ["in", ["to-string", ["coalesce", ["get", "route"], ""]], ["literal", ["201"]]],
+    [
+      "any",
+      ["in", "|201|", ["coalesce", ["get", "routes_pipe"], ""]],
+      ["in", ["to-string", ["coalesce", ["get", "route"], ""]], ["literal", ["201"]]],
+    ],
   ]);
   state.mode = "pmtiles";
 
-  // applyDynamicLayerState scales BOTH circle-radius and circle-stroke-width proportionally and switches theme.
+  // applyDynamicLayerState scales circle and mini-pill layers proportionally and switches theme.
   app.applyDynamicLayerState();
-  assert.strictEqual(filterCalls.length, 1);
-  const paintByProp = Object.fromEntries(paintCalls.map(([, prop, val]) => [prop, val]));
-  assert.strictEqual(paintByProp["circle-color"], "#0f172a");
-  assert.deepStrictEqual(paintByProp["circle-stroke-color"], [
+  assert.strictEqual(filterCalls.length, 3);
+  const circlePaint = Object.fromEntries(
+    paintCalls.filter(([id]) => id === stopDotLayer.id).map(([, prop, val]) => [prop, val])
+  );
+  assert.strictEqual(circlePaint["circle-color"], "#0f172a");
+  assert.deepStrictEqual(circlePaint["circle-stroke-color"], [
     "coalesce",
     ["get", "stroke_dark"],
     ["get", "stroke"],
     "#2563eb",
   ]);
-  assert.deepStrictEqual(paintByProp["circle-radius"], [
+  assert.deepStrictEqual(circlePaint["circle-radius"], [
     "interpolate",
     ["exponential", 2],
     ["zoom"],
@@ -964,7 +1067,7 @@ function testStopDotsOverlayAndAppSupport() {
     17,
     ["max", 0.5, ["*", ["*", ["+", ["/", ["get", "line_width"], 2], 1.3], 4], 2]],
   ]);
-  assert.deepStrictEqual(paintByProp["circle-stroke-width"], [
+  assert.deepStrictEqual(circlePaint["circle-stroke-width"], [
     "interpolate",
     ["exponential", 2],
     ["zoom"],
@@ -973,6 +1076,39 @@ function testStopDotsOverlayAndAppSupport() {
     17,
     ["max", 0.5, ["*", 5.6, 2]],
   ]);
+  const pillOutPaint = Object.fromEntries(
+    paintCalls.filter(([id]) => id === pillOutlineLayer.id).map(([, prop, val]) => [prop, val])
+  );
+  const pillFillPaint = Object.fromEntries(
+    paintCalls.filter(([id]) => id === pillFillLayer.id).map(([, prop, val]) => [prop, val])
+  );
+  assert.deepStrictEqual(pillOutPaint["line-width"], [
+    "max",
+    0.5,
+    ["*", ["+", ["get", "line_width"], 4], 2],
+  ]);
+  assert.deepStrictEqual(pillFillPaint["line-width"], [
+    "max",
+    0.5,
+    ["*", ["+", ["get", "line_width"], 1.2], 2],
+  ]);
+  assert.strictEqual(pillFillPaint["line-color"], "#0f172a");
+
+  // deduplicateMatches collapses stop_dots-outline and stop_dots-fill hits into one inspector item.
+  const deduped = app.deduplicateMatches([
+    {
+      layer: { metadata: { "jarrett:kind": "stop_dots-outline" } },
+      geometry: { type: "LineString", coordinates: [[-80.5, 43.45], [-80.5001, 43.45]] },
+      properties: { kind: "stop_dot", band: "street", route: "203", routes_pipe: "|203|206|", stop_name: "Gateway" },
+    },
+    {
+      layer: { metadata: { "jarrett:kind": "stop_dots-fill" } },
+      geometry: { type: "LineString", coordinates: [[-80.5, 43.45], [-80.5001, 43.45]] },
+      properties: { kind: "stop_dot", band: "street", route: "203", routes_pipe: "|203|206|", stop_name: "Gateway" },
+    },
+  ]);
+  assert.strictEqual(deduped.length, 1);
+  assert.strictEqual(deduped[0].sourceLayer, "stop_dots");
 
   // Inspector displays stop_name in both PMTiles and GeoJSON modes.
   const pmtilesInfo = app.getMatchDisplayInfo({

@@ -213,7 +213,7 @@ def test_build_overlay_spec_emits_half_open_bands_and_shared_source_layers():
             assert lbl_paint["text-halo-width"] == 1.5
     assert [layer["source-layer"] for layer in under] == [
         *(["routes"] * 6),
-        "stop_dots",
+        *(["stop_dots"] * 3),
         *(["stations"] * 6),
     ]
     assert [layer["id"] for layer in under[:6]] == [
@@ -409,7 +409,12 @@ def test_line_width_expression_avoids_degenerate_stops_at_reference_zoom():
     spec = build_overlay_spec(cfg, [cfg.resolve_band("flat")], [], (-80.5, 43.4, -80.4, 43.5))
     for layer in spec["layers"]["under_labels"]:
         if "line-width" in layer["paint"]:
-            assert layer["paint"]["line-width"] == ["get", "stroke-width"]
+            if layer["metadata"]["jarrett:kind"] == "stop_dots-outline":
+                assert layer["paint"]["line-width"] == ["+", ["get", "line_width"], 4.0]
+            elif layer["metadata"]["jarrett:kind"] == "stop_dots-fill":
+                assert layer["paint"]["line-width"] == ["+", ["get", "line_width"], 1.2]
+            else:
+                assert layer["paint"]["line-width"] == ["get", "stroke-width"]
 
 
 def test_build_overlay_spec_scales_every_band_and_stops_top_band_at_zoom_17():
@@ -682,20 +687,56 @@ def test_overlay_stop_dots_sizing_z_order_gating_and_themes():
         i for i, layer in enumerate(under) if layer["metadata"]["jarrett:kind"] == "routes"
     )
     stop_dot_idx = ids.index("jarrett-stop-dots-street")
+    pill_outline_idx = ids.index("jarrett-stop-dots-pills-outline-street")
+    pill_fill_idx = ids.index("jarrett-stop-dots-pills-fill-street")
     first_station_idx = min(
         i
         for i, layer in enumerate(under)
         if layer["metadata"]["jarrett:kind"].startswith("stations")
     )
-    assert last_route_idx < stop_dot_idx < first_station_idx
+    assert last_route_idx < stop_dot_idx < pill_outline_idx < pill_fill_idx < first_station_idx
 
     dot_layer = under[stop_dot_idx]
     assert dot_layer["type"] == "circle"
     assert dot_layer["source-layer"] == "stop_dots"
+    assert dot_layer["filter"] == [
+        "all",
+        ["==", ["get", "band"], "street"],
+        ["==", ["geometry-type"], "Point"],
+    ]
     assert dot_layer["minzoom"] == 15
     assert "maxzoom" not in dot_layer
     assert dot_layer["paint"]["circle-color"] == "#ffffff"
     assert dot_layer["paint"]["circle-stroke-color"] == ["get", "stroke"]
+
+    pill_outline = under[pill_outline_idx]
+    pill_fill = under[pill_fill_idx]
+    assert pill_outline["type"] == "line"
+    assert pill_fill["type"] == "line"
+    assert pill_outline["source-layer"] == "stop_dots"
+    assert pill_fill["source-layer"] == "stop_dots"
+    assert pill_outline["filter"] == [
+        "all",
+        ["==", ["get", "band"], "street"],
+        ["==", ["geometry-type"], "LineString"],
+    ]
+    assert pill_fill["filter"] == pill_outline["filter"]
+    assert pill_outline["layout"]["line-cap"] == "round"
+    assert pill_fill["layout"]["line-cap"] == "round"
+    assert pill_outline["metadata"]["jarrett:kind"] == "stop_dots-outline"
+    assert pill_fill["metadata"]["jarrett:kind"] == "stop_dots-fill"
+    pill_outer_expr = pill_outline["paint"]["line-width"]
+    pill_inner_expr = pill_fill["paint"]["line-width"]
+    for line_w in (6.0, 3.5, 2.5, 1.5):
+        outer_w = _eval_stop_dot_expr(pill_outer_expr, line_w, 15.0)
+        inner_w = _eval_stop_dot_expr(pill_inner_expr, line_w, 15.0)
+        assert outer_w == pytest.approx(line_w + 4.0)
+        assert inner_w == pytest.approx(line_w + 1.2)
+        assert (outer_w - inner_w) / 2.0 == pytest.approx(1.4)
+    assert _eval_stop_dot_expr(pill_outer_expr, 6.0, 17.0) == pytest.approx(40.0)
+    assert _eval_stop_dot_expr(pill_outer_expr, 6.0, 18.0) == pytest.approx(40.0)
+    assert _eval_stop_dot_expr(pill_inner_expr, 6.0, 17.0) == pytest.approx(28.8)
+    assert _eval_stop_dot_expr(pill_inner_expr, 6.0, 18.0) == pytest.approx(28.8)
 
     radius_expr = dot_layer["paint"]["circle-radius"]
     stroke_expr = dot_layer["paint"]["circle-stroke-width"]
@@ -726,9 +767,21 @@ def test_overlay_stop_dots_sizing_z_order_gating_and_themes():
         "circle-color": "#ffffff",
         "circle-stroke-color": ["get", "stroke"],
     }
+    assert spec["theme_overrides"]["light"]["stop_dots-outline"] == {
+        "line-color": ["get", "stroke"],
+    }
+    assert spec["theme_overrides"]["light"]["stop_dots-fill"] == {
+        "line-color": "#ffffff",
+    }
     assert spec["theme_overrides"]["dark"]["stop_dots"] == {
         "circle-color": "#0f172a",
         "circle-stroke-color": ["coalesce", ["get", "stroke_dark"], ["get", "stroke"]],
+    }
+    assert spec["theme_overrides"]["dark"]["stop_dots-outline"] == {
+        "line-color": ["coalesce", ["get", "stroke_dark"], ["get", "stroke"]],
+    }
+    assert spec["theme_overrides"]["dark"]["stop_dots-fill"] == {
+        "line-color": "#0f172a",
     }
 
     # Explicit stop_dots overrides work per band.
