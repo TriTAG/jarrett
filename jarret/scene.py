@@ -656,6 +656,9 @@ def apply_width_tapers(
     if not seeds:
         return list(line_items)
 
+    # Index seed endpoints so we never push two competing tapers onto the same Route Stroke.
+    seed_item_indices = {idx_start for idx_start, _, _ in seeds}
+
     # Walk each seed forward along same-route, same-width segments (stopping at branches or
     # width changes), looking ahead far enough to detect an opposing taper on a short stretch.
     lookahead_len = _OPPOSING_TAPER_LOOKAHEAD_FACTOR * target_len
@@ -693,9 +696,26 @@ def apply_width_tapers(
                     cont_same.append((nxt_idx, nxt_end))
                 else:
                     hit_other_width = True
-            if hit_other_width or len(cont_same) != 1:
+            if hit_other_width:
                 break
-            cur_idx, nxt_end = cont_same[0]
+            if len(cont_same) == 1:
+                next_pair = cont_same[0]
+            elif isinstance(cur_item, JunctionCurve):
+                # At a wye split, a thin-to-thin sibling Junction Curve shares the branch
+                # endpoint; continue onto the sole Route Stroke unless another taper meets here.
+                cont_strokes = [
+                    pair for pair in cont_same if isinstance(line_items[pair[0]], RouteStroke)
+                ]
+                has_competing_taper = any(
+                    pair[0] in seed_item_indices for pair in cont_same
+                )
+                if len(cont_strokes) == 1 and not has_competing_taper:
+                    next_pair = cont_strokes[0]
+                else:
+                    break
+            else:
+                break
+            cur_idx, nxt_end = next_pair
             forward = nxt_end == 0
             visited.add(cur_idx)
         eff_len = min(target_len, cum_s)

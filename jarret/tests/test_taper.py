@@ -429,3 +429,36 @@ def test_taper_under_station_marker_is_preserved():
         pixel_size=cfg.pixel_size,
     ).to_geojson()
     assert sum(1 for f in geo["features"] if f["properties"].get("taper") is True) == TAPER_PIECE_COUNT
+
+
+def test_wye_split_continues_past_thin_sibling_junction_but_stops_at_competing_taper():
+    """At a Y-split, taper continues past a thin-to-thin wye link onto the branch stroke;
+    when two wide-to-thin junctions merge into one thin stroke, both stop at the merge."""
+    cfg = _make_config({})
+    # Case 1: thick trunk -> 2 thin branches with a thin-to-thin wye connector between branches.
+    trunk = RouteStroke("51", LineString([(0.0, 0.0), (100.0, 0.0)]), "#c8102e", 6.0)
+    j_up = JunctionCurve("51", LineString([(100.0, 0.0), (110.0, 5.0)]), "#c8102e", 3.5)
+    j_dn = JunctionCurve("51", LineString([(100.0, 0.0), (110.0, -5.0)]), "#c8102e", 3.5)
+    j_wye = JunctionCurve("51", LineString([(110.0, 5.0), (110.0, -5.0)]), "#c8102e", 3.5)
+    s_up = RouteStroke("51", LineString([(110.0, 5.0), (250.0, 5.0)]), "#c8102e", 3.5)
+    s_dn = RouteStroke("51", LineString([(110.0, -5.0), (250.0, -5.0)]), "#c8102e", 3.5)
+    res_split = apply_width_tapers([trunk, j_up, j_dn, j_wye, s_up, s_dn], cfg)
+    up_tapers = [i for i in res_split if i.taper and i.geometry.coords[-1][1] > 0.0]
+    dn_tapers = [i for i in res_split if i.taper and i.geometry.coords[-1][1] < 0.0]
+    assert sum(i.geometry.length for i in up_tapers) == pytest.approx(_TAPER_LEN_M, abs=1e-3)
+    assert sum(i.geometry.length for i in dn_tapers) == pytest.approx(_TAPER_LEN_M, abs=1e-3)
+    assert any(isinstance(i, RouteStroke) for i in up_tapers)
+    assert any(isinstance(i, RouteStroke) for i in dn_tapers)
+
+    # Case 2: two wide trunks merging via two curves into one thin peak-only stroke.
+    t1 = RouteStroke("5", LineString([(0.0, 5.0), (100.0, 5.0)]), "#00529b", 3.5)
+    t2 = RouteStroke("5", LineString([(0.0, -5.0), (100.0, -5.0)]), "#00529b", 3.5)
+    m1 = JunctionCurve("5", LineString([(100.0, 5.0), (110.0, 0.0)]), "#00529b", 2.5)
+    m2 = JunctionCurve("5", LineString([(100.0, -5.0), (110.0, 0.0)]), "#00529b", 2.5)
+    thin = RouteStroke("5", LineString([(110.0, 0.0), (250.0, 0.0)]), "#00529b", 2.5)
+    res_merge = apply_width_tapers([t1, t2, m1, m2, thin], cfg)
+    thin_after = [i for i in res_merge if isinstance(i, RouteStroke) and i.stroke_width == 2.5]
+    assert len(thin_after) == 1
+    assert not thin_after[0].taper
+    assert thin_after[0].geometry.coords[0] == (110.0, 0.0)
+    assert sum(1 for i in res_merge if i.taper) == 2 * TAPER_PIECE_COUNT
