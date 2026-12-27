@@ -509,6 +509,9 @@ def load_feeds_for_week(
     Requires *service_date* to be Monday–Friday (raises :class:`ServiceDateError` on weekends).
     Feeds that do not cover all 7 days of the week emit a :class:`UserWarning` and treat
     missing days as having no service.
+
+    With *fallback_to_nearest_weekday* and several feeds, a feed that falls back to another
+    date supplies the week around that date, re-dated onto the returned week.
     """
     if not fallback_to_nearest_weekday:
         require_weekday_service_date(service_date)
@@ -520,6 +523,8 @@ def load_feeds_for_week(
         fallback_to_nearest_weekday=fallback_to_nearest_weekday,
     )
     effective_date = shared_cand if shared_cand is not None else target
+    # Feeds that fell back to a date of their own while other feeds stay on *target*.
+    own_dates: dict[str, datetime.date] = {}
     if shared_cand is None and fallback_to_nearest_weekday:
         cal_feed_count = sum(1 for _, feed in raw_feeds if feed.get_dates(as_date_obj=True))
         for source_str, feed in raw_feeds:
@@ -530,8 +535,11 @@ def load_feeds_for_week(
                 source_label=source_str,
                 warning_stacklevel=3,
             )
-            if cand != target and cal_feed_count == 1:
-                effective_date = cand
+            if cand != target:
+                if cal_feed_count == 1:
+                    effective_date = cand
+                else:
+                    own_dates[source_str] = cand
     elif shared_cand is None:
         for source_str, feed in raw_feeds:
             _resolve_single_feed_date(
@@ -552,7 +560,15 @@ def load_feeds_for_week(
             week_feeds.append(_mark_always_active_trips(feed))
             continue
         feed_start, feed_end = feed_dates[0], feed_dates[-1]
-        missing = tuple(d for d in week_days if d < feed_start or d > feed_end)
+        own_date = own_dates.get(source_str)
+        source_days = (
+            {day: day for day in week_days}
+            if own_date is None
+            else _fallback_week(week_days, effective_date, own_date, feed_start, feed_end)
+        )
+        missing = tuple(
+            day for day, source in source_days.items() if not feed_start <= source <= feed_end
+        )
         if missing:
             missing_by_feed[source_str] = missing
             missing_iso = ", ".join(d.isoformat() for d in missing)
@@ -564,11 +580,16 @@ def load_feeds_for_week(
                 UserWarning,
                 stacklevel=2,
             )
-        covered = [d.strftime(_GTFS_DATE_FMT) for d in week_days if feed_start <= d <= feed_end]
-        if covered:
-            week_feeds.append(feed.restrict_to_dates(covered))
-        else:
+        covered = {day: src for day, src in source_days.items() if day not in missing}
+        if not covered:
             week_feeds.append(_empty_feed_like(feed))
+            continue
+        restricted = feed.restrict_to_dates(
+            sorted({src.strftime(_GTFS_DATE_FMT) for src in covered.values()})
+        )
+        if own_date is not None:
+            restricted = _redate_feed(restricted, covered)
+        week_feeds.append(restricted)
 
     combined = _combine_resolved_feeds(week_feeds)
     info = WeekScheduleInfo(
@@ -577,6 +598,44 @@ def load_feeds_for_week(
         missing_days_by_feed=missing_by_feed,
     )
     return combined, info
+
+
+def _fallback_week(
+    week_days: Sequence[datetime.date],
+    target: datetime.date,
+    own_date: datetime.date,
+    feed_start: datetime.date,
+    feed_end: datetime.date,
+) -> dict[datetime.date, datetime.date]:
+    """Return ``{week day: date in the feed}`` for a feed that fell back to *own_date*.
+
+    Each day comes from the week of *own_date*, or from the adjacent week where the feed starts
+    or ends part way through it. The *target* weekday always uses *own_date* itself.
+    """
+    week = datetime.timedelta(days=_DAYS_PER_WEEK)
+    own_week = week_dates_for(own_date)
+    source_days: dict[datetime.date, datetime.date] = {}
+    for day, source in zip(week_days, own_week):
+        if source < feed_start:
+            source += week
+        elif source > feed_end:
+            source -= week
+        source_days[day] = source
+    source_days[target] = own_date
+    return source_days
+
+
+def _redate_feed(feed: gk.Feed, source_days: Mapping[datetime.date, datetime.date]) -> gk.Feed:
+    """Return a copy of *feed* that runs each source date's services on the mapped day."""
+    rows = [
+        {"service_id": sid, "date": day.strftime(_GTFS_DATE_FMT), "exception_type": 1}
+        for day, source in source_days.items()
+        for sid in feed.get_active_services(source.strftime(_GTFS_DATE_FMT))
+    ]
+    out = feed.copy()
+    out.calendar = None
+    out.calendar_dates = pd.DataFrame(rows, columns=["service_id", "date", "exception_type"])
+    return out
 
 
 def _empty_feed_like(feed: gk.Feed) -> gk.Feed:
@@ -636,8 +695,9 @@ def route_match_key(info: Mapping[str, object]) -> tuple[str | None, str]:
 
 
 def _route_sort_key(label: str) -> tuple[int, int, str]:
-    if label.isdigit():
-        return (0, int(label), label)
+    number = label.split(" (", 1)[0]
+    if number.isdigit():
+        return (0, int(number), label)
     return (1, 0, label)
 
 
@@ -858,6 +918,11 @@ def filter_schedule_for_week(
             if is_daytime:
                 daytime_days_by_key.setdefault(rkey, set()).add(day)
 
+    # Report labels name the agency only where two agencies share a route name.
+    label_counts: dict[str, int] = {}
+    for _, name in counts_by_key_day:
+        label_counts[name] = label_counts.get(name, 0) + 1
+
     hidden_other_weekday: list[str] = []
     hidden_late_night: list[str] = []
     hidden_weekend: list[str] = []
@@ -877,7 +942,9 @@ def filter_schedule_for_week(
             None,
         )
         has_manual = manual_level is not None
-        label = rkey[1]
+        agency_key, label = rkey
+        if label_counts[label] > 1 and agency_key is not None:
+            label = f"{label} ({agency_key})"
 
         # Rules 1–4 in exact priority order.
         if service_date in daytime_days:

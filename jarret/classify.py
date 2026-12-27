@@ -1199,8 +1199,9 @@ def _route_display_name(
 
 
 def _route_sort_key(label: str) -> tuple[int, int, str]:
-    if label.isdigit():
-        return (0, int(label), label)
+    number = label.split(" (", 1)[0]
+    if number.isdigit():
+        return (0, int(number), label)
     return (1, 0, label)
 
 

@@ -28,6 +28,7 @@ from ..gtfs import (
     OFF_DAY_TRIP_COL,
     ServiceDateError,
     WeekScheduleInfo,
+    _fallback_week,
     filter_schedule_for_week,
     get_route_metadata,
     load_feeds_for_week,
@@ -402,7 +403,8 @@ def test_route_matching_priority_short_long_id_and_agency():
     info = WeekScheduleInfo(service_date=_WED, week_days=_WEEK)
     res = filter_schedule_for_week(feed, info, ClassificationConfig())
     assert list(res.schedule.routes["route_id"]) == ["other_90"]
-    assert set(res.hidden_routes.other_weekday) == {"90", "Express Shuttle"}
+    # UP also has a "90" (still shown), so the hidden one is named with its agency.
+    assert set(res.hidden_routes.other_weekday) == {"90 (GO)", "Express Shuttle"}
     assert res.hidden_routes.late_night_only == ("id_only",)
 
 
@@ -808,3 +810,68 @@ routes = ["all"]
         if feat["properties"].get("kind") == "stroke"
     }
     assert manual_levels["r_night_offday"] == "all-day"
+
+
+def _make_agency_feed(tmp_path, agency: str, short_name: str, start: str, end: str, times=("10:00:00", "10:30:00")) -> str:
+    name = f"{agency}_{short_name}"
+    feed = _make_visibility_feed(
+        agency_rows=[
+            {
+                "agency_id": agency,
+                "agency_name": agency,
+                "agency_url": "https://agency.example",
+                "agency_timezone": "America/Toronto",
+            }
+        ],
+        routes_rows=[{"route_id": name, "agency_id": agency, "route_short_name": short_name, "route_type": 3}],
+        calendar_rows=[_cal_row(f"svc_{name}", (1, 1, 1, 1, 1, 0, 0), start=start, end=end)],
+        trips_rows=[{"route_id": name, "service_id": f"svc_{name}", "trip_id": f"t_{name}", "shape_id": "sh_main"}],
+        stop_times_rows=_pair_stop_times(f"t_{name}", *times),
+    )
+    return _write_feed_zip(feed, tmp_path / f"{name}.zip")
+
+
+def test_defaulted_date_keeps_routes_of_a_stale_feed_among_several(tmp_path):
+    fresh = _make_agency_feed(tmp_path, "A", "1", "20270104", "20270430")
+    stale = _make_agency_feed(tmp_path, "B", "2", "20261102", "20261231")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        combined, info = load_feeds_for_week(
+            [fresh, stale], service_date=_WED, fallback_to_nearest_weekday=True
+        )
+    res = filter_schedule_for_week(combined, info, ClassificationConfig())
+
+    assert info.service_date == _WED
+    assert sorted(res.schedule.routes["route_short_name"]) == ["1", "2"]
+    assert not res.hidden_routes.has_hidden
+    messages = [str(w.message) for w in caught]
+    assert any("falling back to nearest active weekday 2026-12-31" in m for m in messages)
+    assert not any("as no service" in m for m in messages)
+
+
+def test_report_labels_name_the_agency_when_short_names_clash(tmp_path):
+    night = ("23:00:00", "23:30:00")
+    feeds = [
+        _make_agency_feed(tmp_path, agency, "90", "20270118", "20270124", times=night)
+        for agency in ("A", "B")
+    ]
+    combined, info = load_feeds_for_week(feeds, service_date=_WED)
+
+    res = filter_schedule_for_week(combined, info, ClassificationConfig())
+
+    assert res.hidden_routes.late_night_only == ("90 (A)", "90 (B)")
+
+
+def test_fallback_week_fills_days_past_the_feed_end_from_the_week_before():
+    # The feed ends Thursday 2026-12-31, so its Friday to Sunday come from the previous week.
+    source_days = _fallback_week(
+        _WEEK,
+        _WED,
+        datetime.date(2026, 12, 31),
+        datetime.date(2026, 11, 2),
+        datetime.date(2026, 12, 31),
+    )
+
+    expected = [28, 29, 31, 31, 25, 26, 27]
+    assert [source_days[day] for day in _WEEK] == [datetime.date(2026, 12, d) for d in expected]
