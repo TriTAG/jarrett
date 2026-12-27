@@ -10,6 +10,7 @@ from jarret.scene import JunctionCurve, MapScene, RouteStroke, StationMarker
 from jarret.stations import StationCatalog, StationRecord
 from jarret.stop_dots import (
     STOP_DOT_MERGE_RADIUS_M,
+    STOP_DOT_SNAP_DIST_M,
     StopRecord,
     build_stop_dots,
     excluded_stop_ids_for_stations,
@@ -337,4 +338,20 @@ def test_same_line_stops_across_adjacent_segments_merge_into_one_dot():
     )
     assert len(dots) == 1
     assert dots[0].point.x == pytest.approx(500.0)
+    assert dots[0].point.y == pytest.approx(0.0)
+
+
+def test_default_snap_dist_keeps_186m_stop_and_drops_300m_stop():
+    """Default 250 m cap keeps campus spur stops (186 m) and drops distant un-drawn stops (300 m)."""
+    line = _stroke("203", [(0.0, 0.0), (500.0, 0.0)])
+    stops = [
+        StopRecord("s_near", "Cambridge Campus", 250.0, 186.0, ("203",)),
+        StopRecord("s_far", "Far Undrawn Stop", 250.0, 300.0, ("203",)),
+    ]
+    assert STOP_DOT_SNAP_DIST_M == 250.0
+    dots = build_stop_dots(
+        [line], [], None, stops, {"203": "limited-stop-express"}, band_name="street"
+    )
+    assert [d.stop_name for d in dots] == ["Cambridge Campus"]
+    assert dots[0].point.x == pytest.approx(250.0)
     assert dots[0].point.y == pytest.approx(0.0)

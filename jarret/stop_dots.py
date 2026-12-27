@@ -22,6 +22,10 @@ from .util import tangent_at_dist
 # Maximum separation (metres) for merging opposite-direction stops sharing a route and normalized
 # name into a single Stop Dot. Matches GTFS_CONNECTING_STOP_RADIUS_M / CONNECTING_ROUTE_RADIUS_M.
 STOP_DOT_MERGE_RADIUS_M = CONNECTING_ROUTE_RADIUS_M
+# Maximum snap distance (metres) from a stop to its route's drawn geometry. Keeps legitimate
+# spur/campus stops (e.g. GRT route 203 Conestoga College Cambridge Campus at 186 m) while
+# dropping stops on un-drawn branches farther away than STOP_DOT_MERGE_RADIUS_M (250 m).
+STOP_DOT_SNAP_DIST_M = STOP_DOT_MERGE_RADIUS_M
 # Endpoint-matching tolerance (metres) for linking adjacent Route Stroke / Junction Curve pieces
 # belonging to one route's continuous drawn line.
 STOP_DOT_ENDPOINT_TOL_M = 1.0
@@ -283,7 +287,7 @@ def build_stop_dots(
     band_name: str = "",
     directional_suffix_pattern: str | re.Pattern[str] | None = None,
     merge_radius_m: float = STOP_DOT_MERGE_RADIUS_M,
-    max_snap_dist: float | None = None,
+    max_snap_dist: float | None = STOP_DOT_SNAP_DIST_M,
     endpoint_tol: float = STOP_DOT_ENDPOINT_TOL_M,
 ) -> list[StopDot]:
     """Build Stop Dots for drawn Limited Stop Express routes from *stops* and *line_items*.

@@ -36,7 +36,13 @@ from .labels import StationLabel, build_station_labels
 from .route_groups import match_route_pattern, route_identifiers
 from .shields import RouteShield, build_route_shields
 from .stations import StationCatalog, StationRecord
-from .stop_dots import STOP_DOT_ENDPOINT_TOL_M, StopDot, StopRecord, build_stop_dots
+from .stop_dots import (
+    STOP_DOT_ENDPOINT_TOL_M,
+    STOP_DOT_SNAP_DIST_M,
+    StopDot,
+    StopRecord,
+    build_stop_dots,
+)
 from .topology import CanonicalEdge, canonical_edge
 from .util import cubic_bezier_points as _cubic_bezier_points
 from .util import (
@@ -3902,12 +3908,7 @@ def build_scene(
     final_strokes = [item for item in line_items if isinstance(item, RouteStroke)]
     final_junctions = [item for item in line_items if isinstance(item, JunctionCurve)]
     stop_dot_snap_dist = (
-        float(max_snap_dist)
-        if max_snap_dist is not None
-        else max(
-            DEFAULT_STATION_SNAP_DIST_M,
-            max(STATION_SEARCH_DIST_FLOOR_M, STATION_SEARCH_DIST_SLOTS * total_thickness),
-        )
+        float(max_snap_dist) if max_snap_dist is not None else STOP_DOT_SNAP_DIST_M
     )
     stop_dots = (
         build_stop_dots(
