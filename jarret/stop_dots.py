@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import heapq
 import math
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
-import heapq
 
 from shapely.geometry import Point
 
