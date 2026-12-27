@@ -35,7 +35,7 @@ from .junctions import (
 from .labels import StationLabel, build_station_labels
 from .route_groups import match_route_pattern, route_identifiers
 from .shields import RouteShield, build_route_shields
-from .stations import StationCatalog, StationRecord
+from .stations import StationCatalog, StationRecord, _gtfs_order_key
 from .stop_dots import (
     STOP_DOT_ENDPOINT_TOL_M,
     STOP_DOT_SNAP_DIST_M,
@@ -107,6 +107,11 @@ STATION_TRUNK_DETOUR_SLOTS = 1.0
 DEFAULT_STATION_SNAP_DIST_M = 500.0
 # Fixed physical walking-transfer radius for GTFS connecting-stop lookup (never scaled with zoom).
 GTFS_CONNECTING_STOP_RADIUS_M = 250.0
+# Minimum fraction of the smaller polygon's area that two rendered Station Markers sharing
+# at least one station_route must overlap before merging into a single combined marker.
+# Set well below the ~57% overlap observed between unfolded King St and Charles St pills in
+# the city Zoom Band while ignoring minor grazes between distinct nearby stations.
+STATION_MARKER_OVERLAP_MERGE_FRAC = 0.25
 
 # Theme canvas colours used when fading Service Level strokes.
 # #f4f4f1 is the light canvas background from issue #100 / the prototype; DARK_THEME_BG_COLOR is shared with overlay.py.
@@ -2788,6 +2793,187 @@ def _turned_station_spine(
     return None if best is None else best[1]
 
 
+def _bounds_overlap(
+    bounds_a: tuple[float, float, float, float],
+    bounds_b: tuple[float, float, float, float],
+) -> bool:
+    """Return True if two axis-aligned ``(minx, miny, maxx, maxy)`` bounds touch or overlap."""
+    minx_a, miny_a, maxx_a, maxy_a = bounds_a
+    minx_b, miny_b, maxx_b, maxy_b = bounds_b
+    return not (maxx_a < minx_b or maxx_b < minx_a or maxy_a < miny_b or maxy_b < miny_a)
+
+
+def _merge_overlapping_station_markers(
+    station_markers: list[StationMarker],
+    station_catalog: StationCatalog | None,
+    gtfs_connecting_by_station: dict[str, set[str]],
+    line_items: Sequence[RouteStroke | JunctionCurve],
+) -> list[StationMarker]:
+    """Merge rendered Station Markers that share a station route and overlap significantly.
+
+    Catches unfolded parallel-corridor pairs (e.g. King St and Charles St in the ``city``
+    Zoom Band) whose rendered pills bridge onto the same strokes after corridor layout even
+    though ``merge_couplet_stations`` and ``thin_stations`` kept them separate.
+    """
+    n_markers = len(station_markers)
+    if n_markers <= 1:
+        return station_markers
+
+    marker_bounds = [m.polygon.bounds for m in station_markers]
+    areas = [float(m.polygon.area) for m in station_markers]
+    route_sets = [set(m.station_routes) for m in station_markers]
+
+    parent = list(range(n_markers))
+
+    def _find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    for i in range(n_markers):
+        area_a = areas[i]
+        if area_a <= 0.0:
+            continue
+        bounds_a = marker_bounds[i]
+        for j in range(i + 1, n_markers):
+            if not (route_sets[i] & route_sets[j]):
+                continue
+            if not _bounds_overlap(bounds_a, marker_bounds[j]):
+                continue
+            min_area = min(area_a, areas[j])
+            if min_area <= 0.0:
+                continue
+            poly_a = station_markers[i].polygon
+            poly_b = station_markers[j].polygon
+            if not poly_a.intersects(poly_b):
+                continue
+            inter_area = float(poly_a.intersection(poly_b).area)
+            if inter_area / min_area >= STATION_MARKER_OVERLAP_MERGE_FRAC:
+                _union(i, j)
+
+    groups: dict[int, list[int]] = {}
+    for idx in range(n_markers):
+        groups.setdefault(_find(idx), []).append(idx)
+
+    if len(groups) == n_markers:
+        return station_markers
+
+    records_by_name = (
+        {rec.name: rec for rec in station_catalog.stations}
+        if station_catalog is not None
+        else {}
+    )
+    records_by_stops = (
+        {frozenset(rec.stop_ids): rec for rec in station_catalog.stations if rec.stop_ids}
+        if station_catalog is not None
+        else {}
+    )
+    item_bounds = [item.geometry.bounds for item in line_items]
+
+    def _member_order_key(marker: StationMarker, shared_routes: set[str]):
+        rec = records_by_name.get(marker.name) or records_by_stops.get(
+            frozenset(marker.stop_ids)
+        )
+        if rec is not None:
+            return (
+                0,
+                _gtfs_order_key(
+                    rec, shared_routes, allow_unrelated_fallback=bool(shared_routes)
+                ),
+                marker.sort_key,
+            )
+        return (
+            1,
+            (
+                marker.sort_key,
+                marker.name.lower(),
+                marker.stop_ids[0] if marker.stop_ids else "",
+            ),
+            marker.sort_key,
+        )
+
+    merged_markers: list[StationMarker] = []
+    for root in sorted(groups):
+        idxs = groups[root]
+        if len(idxs) == 1:
+            merged_markers.append(station_markers[idxs[0]])
+            continue
+        members = [station_markers[idx] for idx in idxs]
+        shared_comp = set.intersection(*(set(m.station_routes) for m in members))
+        members.sort(key=lambda m: _member_order_key(m, shared_comp))
+
+        parts: list[str] = []
+        for m in members:
+            for part in (m.merged_names if m.merged_names else (m.name,)):
+                if part not in parts:
+                    parts.append(part)
+        merged_name = " / ".join(parts)
+        merged_stop_ids = sorted({sid for m in members for sid in m.stop_ids})
+        merged_station_routes = sorted({r for m in members for r in m.station_routes})
+        merged_routes = sorted({r for m in members for r in m.routes})
+        merged_route_set = set(merged_routes)
+
+        # Keep a clean pill/circle polygon: pick the member whose polygon covers the most
+        # merged routes, then prefer hubs, lower sort_key, larger area, and GTFS order.
+        def _rep_score(entry: tuple[int, StationMarker]):
+            order_idx, m = entry
+            m_bounds = m.polygon.bounds
+            covered = {
+                item.route
+                for item, ib in zip(line_items, item_bounds)
+                if item.route in merged_route_set
+                and _bounds_overlap(m_bounds, ib)
+                and item.geometry.intersects(m.polygon)
+            }
+            return (
+                -len(covered),
+                not m.is_hub,
+                m.sort_key,
+                -float(m.polygon.area),
+                order_idx,
+            )
+
+        rep = min(enumerate(members), key=_rep_score)[1]
+
+        combined_gtfs: set[str] = set()
+        for m in members:
+            combined_gtfs.update(gtfs_connecting_by_station.get(m.name, ()))
+        if combined_gtfs:
+            gtfs_connecting_by_station[merged_name] = combined_gtfs
+
+        merged_markers.append(
+            StationMarker(
+                name=merged_name,
+                polygon=rep.polygon,
+                stop_ids=merged_stop_ids,
+                station_routes=merged_station_routes,
+                routes=merged_routes,
+                stroke_color=rep.stroke_color,
+                stroke_width=rep.stroke_width,
+                stroke_opacity=rep.stroke_opacity,
+                fill_color=rep.fill_color,
+                fill_opacity=rep.fill_opacity,
+                marker_kind=rep.marker_kind,
+                corridor_angle_deg=rep.corridor_angle_deg,
+                pill_half_len_m=rep.pill_half_len_m,
+                is_hub=any(m.is_hub for m in members),
+                sort_key=min(m.sort_key for m in members),
+                merged_names=tuple(parts),
+            )
+        )
+
+    return merged_markers
+
+
 def _make_station_marker(
     *,
     name,
@@ -3957,6 +4143,12 @@ def build_scene(
                     )
                 )
 
+        station_markers = _merge_overlapping_station_markers(
+            station_markers,
+            station_catalog,
+            gtfs_connecting_by_station,
+            line_items,
+        )
         _shift_nearby_interlines_to_stations(
             line_items,
             station_markers,

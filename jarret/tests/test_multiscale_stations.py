@@ -860,7 +860,9 @@ min_spacing = 100.0
 
     assert {s.name for s in by_band["urban"].stations} == {"S0", "S2", "S3"}
     assert {s.name for s in by_band["city"].stations} == {"S0", "S2", "S3"}
-    assert {s.name for s in by_band["manual_region"].stations} == {"S0", "S1", "S2", "S3"}
+    # S1 bypasses nesting in manual_region; at z10 (55.5 m/px) S0's margin-clamped circle
+    # overlaps S1 by ~50%, so the rendered overlap merge combines them into "S0 / S1".
+    assert {s.name for s in by_band["manual_region"].stations} == {"S0 / S1", "S2", "S3"}
 
     # Single-band GeoJSON-only run for "city" must match the archive identically!
     single_geo = tmp_path / "out" / "single_city.geojson"
@@ -1319,3 +1321,77 @@ def test_interchange_routes_for_merged_station_uses_constituent_positions():
         name="A / B", stop_ids=["a", "b"], station_routes=["301"], x=400.0, y=0.0, merged_names=("A", "B")
     )
     assert catalog.interchange_routes_for(merged) == {"301", "7", "8"}
+
+
+def test_build_scene_merges_overlapping_unfolded_corridor_station_pills():
+    """Unfolded parallel-corridor stations whose rendered pills overlap collapse into one merged marker."""
+    e_top = (0, 1, 0)
+    e_bot = (2, 3, 0)
+    g = nx.Graph()
+    g.add_node((0, e_top), order=[])
+    g.add_node((1, e_top), order=[])
+    g.add_node((2, e_bot), order=[])
+    g.add_node((3, e_bot), order=[])
+    g.add_edge(
+        (0, e_top),
+        (1, e_top),
+        junction=False,
+        geom=LineString([(540000.0, 4810020.0), (541000.0, 4810020.0)]),
+        sequence=["204", "301", "7"],
+        offsets={"204": -45.0, "301": 0.0, "7": 45.0},
+        width=90.0,
+    )
+    g.add_edge(
+        (2, e_bot),
+        (3, e_bot),
+        junction=False,
+        geom=LineString([(540000.0, 4809940.0), (541000.0, 4809940.0)]),
+        sequence=["301"],
+        offsets={"301": 0.0},
+        width=0.0,
+    )
+    cfg = LayoutConfig(
+        thickness=3.0,
+        spacing=1.0,
+        pixel_size=13.87,
+        route_colors={"204": "0066CC", "301": "006BB7", "7": "DC2626"},
+    )
+    # List Station B (seq 7) before Station A (seq 6) to verify GTFS stop-order merging.
+    catalog = StationCatalog(
+        stations=(
+            StationRecord(
+                name="Victoria Park Station",
+                stop_ids=["6010"],
+                station_routes=["301"],
+                x=540480.0,
+                y=4809940.0,
+                stop_sequence_by_route={"301": 7},
+                sort_key=22.0,
+            ),
+            StationRecord(
+                name="Kitchener City Hall Station",
+                stop_ids=["6114"],
+                station_routes=["301"],
+                x=540520.0,
+                y=4810020.0,
+                stop_sequence_by_route={"301": 6},
+                sort_key=14.0,
+            ),
+        ),
+        _stops_by_key={},
+    )
+    scene = build_scene(g, cfg, _UTM17, station_catalog=catalog)
+    assert len(scene.stations) == 1
+    merged = scene.stations[0]
+    assert merged.name == "Kitchener City Hall Station / Victoria Park Station"
+    assert merged.merged_names == (
+        "Kitchener City Hall Station",
+        "Victoria Park Station",
+    )
+    assert merged.stop_ids == ["6010", "6114"]
+    assert merged.station_routes == ["301"]
+    assert merged.routes == ["204", "301", "7"]
+    assert merged.sort_key == 14.0
+    assert merged.marker_kind == "pill"
+    assert merged.polygon.geom_type == "Polygon"
+
