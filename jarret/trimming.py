@@ -58,8 +58,15 @@ TRIM_MAX_EXTRA_RADIUS_SLOTS = 8.5
 # Longest branch stub that may be absorbed into its fork when it runs too close to a sibling branch
 # (~60 m at z14). Matches PARALLEL_CORRIDOR_MIN_LENGTH_SLOTS, above which a branch counts as a corridor.
 TRIM_CROWDED_STUB_MAX_SLOTS = 4.3
+# Fraction of an edge's length preserved when clamping trim at a terminating endpoint.
+_MIN_KEEP_LENGTH_SHARE = 0.1
 # Fraction of the full bundle spacing below which a stub counts as crowding its sibling branch.
 TRIM_CROWDED_STUB_CLEARANCE_FRACTION = 0.9
+
+
+def _is_level_split_node(graph, node) -> bool:
+    """Return True if half-edge node *node* lies on a Service Level split joint."""
+    return bool(graph.nodes[node].get("level_split", False))
 
 
 def slice_edge_geom(geom, trim_start, trim_end, *, simplify_tol: float = 1.0):
@@ -236,6 +243,7 @@ def apply_edge_collapses(graph, to_kill):
                 for tid, crossings in trip_passes.items():
                     for (farA, visitA), (farB, visitB) in crossings:
                         add_junction_pass(merged_junc, r, tid, farA, visitA, farB, visitB)
+        was_split = {n: _is_level_split_node(graph, n) for n in (*orderA, *orderB)}
         for endA in orderA:
             order = graph.nodes[endA]["order"]
             i = order.index(A)
@@ -246,6 +254,14 @@ def apply_edge_collapses(graph, to_kill):
             i = order.index(B)
             replacement = [n for n in orderA if n != endB and n not in order]
             graph.nodes[endB]["order"] = order[0:i] + replacement + order[i + 1 :]
+        for end in {*orderA, *orderB}:
+            if not was_split.get(end):
+                continue
+            new_order = graph.nodes[end]["order"]
+            if len(new_order) != 1 or any(
+                not was_split.get(n, _is_level_split_node(graph, n)) for n in new_order
+            ):
+                graph.nodes[end].pop("level_split", None)
         graph.remove_nodes_from(edge)
         touched.update([A, B, *orderA, *orderB])
 
@@ -452,13 +468,15 @@ def run_trim_collapses(graph, config: LayoutConfig):
                 graph.nodes[A]["trim"] = trimA
                 graph.nodes[B]["trim"] = trimB
                 length = current_edge["geom"].length
+                splitA = _is_level_split_node(graph, A)
+                splitB = _is_level_split_node(graph, B)
                 if trimA + trimB > length:
                     ab_routes = set(current_edge["routes"])
                     contA = continuing_routes_at_node(graph, A, ab_routes)
                     contB = continuing_routes_at_node(graph, B, ab_routes)
                     termA = ab_routes - contA
                     termB = ab_routes - contB
-                    min_keep = min(min_keep_cap, 0.1 * length)
+                    min_keep = min(min_keep_cap, _MIN_KEEP_LENGTH_SHARE * length)
                     if termB and (termB & contA) and not termA and trimA + min_keep < length:
                         graph.nodes[B]["trim"] = max(0.0, length - trimA - min_keep)
                         continue
@@ -467,6 +485,8 @@ def run_trim_collapses(graph, config: LayoutConfig):
                         continue
                     to_kill.append(edge)
                 elif length - (trimA + trimB) < remnant_tol:
+                    if (splitA or splitB) and length - (trimA + trimB) >= min_keep_cap:
+                        continue
                     ordA = graph.nodes[A].get("order", ())
                     ordB = graph.nodes[B].get("order", ())
                     if ordA and ordB and (len(ordA) == 1 or len(ordB) == 1):
@@ -476,6 +496,8 @@ def run_trim_collapses(graph, config: LayoutConfig):
                         if ab_routes <= contA and ab_routes <= contB:
                             to_kill.append(edge)
                 elif _is_short_s_curve_bridge(graph, A, B, current_edge, trimA, trimB, config):
+                    if splitA or splitB:
+                        continue
                     to_kill.append(edge)
         if not to_kill:
             break
@@ -539,7 +561,10 @@ def collapse_crowded_branch_stubs(graph, config: LayoutConfig):
         to_kill = [
             edge
             for edge in graph.edges
-            if not graph.edges[edge]["junction"] and _is_crowded_branch_stub(graph, edge, config)
+            if not graph.edges[edge]["junction"]
+            and not _is_level_split_node(graph, edge[0])
+            and not _is_level_split_node(graph, edge[1])
+            and _is_crowded_branch_stub(graph, edge, config)
         ]
         if not to_kill:
             break

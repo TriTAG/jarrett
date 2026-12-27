@@ -1041,3 +1041,661 @@ def test_classification_overrides_do_not_shift_auto_discovery():
     assert res_hw.discovered_headway == 15.0
     assert res_hw.route_levels == {"r_a": "frequent", "r_b": "frequent"}
     assert res_hw.manual_routes == frozenset()
+
+def _make_service_level_result(corridor_levels, route_levels, level_rank=None):
+    from jarret.classify import ServiceLevelResult
+
+    levels = _fixed_frequent_levels(15.0)
+    ranks = (
+        {lvl.name: idx for idx, lvl in enumerate(levels)}
+        if level_rank is None
+        else level_rank
+    )
+    return ServiceLevelResult(
+        resolved_levels=levels,
+        level_rank=ranks,
+        auto_level_name=None,
+        discovered_headway=None,
+        route_levels=route_levels,
+        corridor_levels=corridor_levels,
+        route_level_lengths_m={},
+    )
+
+
+def test_carry_service_levels_unprojected_band_returns_unchanged():
+    from jarret.classify import carry_service_levels_to_band
+    from jarret.multiscale import BandTopology
+
+    g = _edge_graph({0: (0.0, 0.0), 1: (1000.0, 0.0)}, [(0, 1, 0)])
+    bt = BandTopology(band_name="urban", graph=g, paths={"s": [(0, 1, 0)]}, provenance=None)
+    levels = {(canonical_edge(0, 1, 0), "r1"): "frequent"}
+    res = _make_service_level_result(levels, {"r1": "frequent"})
+
+    out_bt, out_levels = carry_service_levels_to_band(g, res, bt, ["r1"])
+    assert out_bt is bt
+    assert out_levels is levels
+
+
+def test_carry_service_levels_splits_corridor_and_preserves_original():
+    from jarret.classify import carry_service_levels_to_band
+    from jarret.multiscale import BandTopology, ProvenanceMap, ProvenanceTarget
+
+    fine_nodes = {0: (0.0, 0.0), 1: (400.0, 0.0), 2: (1000.0, 0.0)}
+    fine_g = _edge_graph(fine_nodes, [(0, 1, 0), (1, 2, 0)])
+    fe0 = canonical_edge(0, 1, 0)
+    fe1 = canonical_edge(1, 2, 0)
+
+    coarse_g = _edge_graph({10: (0.0, 0.0), 20: (1000.0, 0.0)}, [(10, 20, 0)])
+    ce = canonical_edge(10, 20, 0)
+    prov = ProvenanceMap(
+        {
+            fe0: [ProvenanceTarget(coarse_edge=ce, orientation=1, overlap_m=400.0)],
+            fe1: [ProvenanceTarget(coarse_edge=ce, orientation=1, overlap_m=600.0)],
+        }
+    )
+    bt = BandTopology(
+        band_name="city",
+        graph=coarse_g,
+        paths={"fwd": [(10, 20, 0)], "rev": [(20, 10, 0)]},
+        provenance=prov,
+    )
+    res = _make_service_level_result(
+        {(fe0, "r1"): "frequent", (fe1, "r1"): "all-day"},
+        {"r1": "frequent"},
+    )
+
+    out_bt, out_levels = carry_service_levels_to_band(fine_g, res, bt, ["r1"])
+
+    # Original cached BandTopology must not be mutated.
+    assert set(coarse_g.nodes) == {10, 20}
+    assert coarse_g.has_edge(10, 20, key=0)
+    assert bt.paths["fwd"] == [(10, 20, 0)]
+    assert bt.provenance is prov
+
+    # New graph splits (10, 20, 0) at x=400 with level_split=True.
+    split_nodes = [n for n, d in out_bt.graph.nodes(data=True) if d.get("level_split")]
+    assert len(split_nodes) == 1
+    sn = split_nodes[0]
+    assert out_bt.graph.nodes[sn]["x"] == pytest.approx(400.0)
+    assert out_bt.graph.nodes[sn]["y"] == pytest.approx(0.0)
+    assert not out_bt.graph.has_edge(10, 20, key=0)
+    assert out_bt.paths["fwd"] == [(10, sn, 0), (sn, 20, 0)]
+    assert out_bt.paths["rev"] == [(20, sn, 0), (sn, 10, 0)]
+    assert out_bt.graph[10][sn][0]["length"] == pytest.approx(400.0)
+    assert out_bt.graph[sn][20][0]["length"] == pytest.approx(600.0)
+
+    # Provenance and per-piece levels point to the right fine edges with exact signed orientations.
+    assert out_bt.provenance is not None
+    p0 = canonical_edge(10, sn, 0)
+    p1 = canonical_edge(sn, 20, 0)
+    assert out_bt.provenance.fine_sources(p0) == ((fe0, 1, 400.0),)
+    # sn > 20 so canonical edge p1 is (20, sn, 0), flipping orientation to -1.
+    assert out_bt.provenance.fine_sources(p1) == ((fe1, -1, 600.0),)
+    assert out_levels[(p0, "r1")] == "frequent"
+    assert out_levels[(p1, "r1")] == "all-day"
+
+
+def test_carry_service_levels_merges_close_splits_and_handles_zero_overlap_fallback():
+    from jarret.classify import carry_service_levels_to_band
+    from jarret.multiscale import BandTopology, ProvenanceMap, ProvenanceTarget
+
+    # Two routes switch level 0.5 m apart (within _SPLIT_MERGE_TOL_M=1.0) -> single split.
+    # Also include a fine edge near x=0.5 (within _SPLIT_END_MARGIN_M=1.0) -> ignored.
+    # Also include a perpendicular stub projecting to a single point x=750 -> midpoint fallback.
+    fine_nodes = {
+        0: (0.0, 0.0),
+        1: (0.5, 0.0),
+        2: (500.0, 0.0),
+        3: (500.5, 0.0),
+        4: (1000.0, 0.0),
+        5: (750.0, 0.0),
+        6: (750.0, 10.0),
+    }
+    fine_g = _edge_graph(
+        fine_nodes,
+        [(0, 1, 0), (1, 2, 0), (2, 3, 0), (3, 4, 0), (5, 6, 0)],
+    )
+    fe_margin = canonical_edge(0, 1, 0)
+    fe_a = canonical_edge(1, 2, 0)
+    fe_mid = canonical_edge(2, 3, 0)
+    fe_b = canonical_edge(3, 4, 0)
+    fe_perp = canonical_edge(5, 6, 0)
+
+    coarse_g = _edge_graph({10: (0.0, 0.0), 20: (1000.0, 0.0)}, [(10, 20, 0)])
+    ce = canonical_edge(10, 20, 0)
+    prov = ProvenanceMap(
+        {
+            fe_margin: [ProvenanceTarget(ce, 1, 0.5)],
+            fe_a: [ProvenanceTarget(ce, 1, 499.5)],
+            fe_mid: [ProvenanceTarget(ce, 1, 0.5)],
+            fe_b: [ProvenanceTarget(ce, 1, 499.5)],
+            fe_perp: [ProvenanceTarget(ce, 1, 10.0)],
+        }
+    )
+    bt = BandTopology("city", coarse_g, {"s": [(10, 20, 0)]}, prov)
+    res = _make_service_level_result(
+        {
+            (fe_margin, "r1"): "peak-only",
+            (fe_a, "r1"): "frequent",
+            (fe_mid, "r1"): "frequent",
+            (fe_b, "r1"): "all-day",
+            (fe_a, "r2"): "frequent",
+            (fe_mid, "r2"): "all-day",
+            (fe_b, "r2"): "all-day",
+            (fe_perp, "r3"): "infrequent",
+        },
+        {"r1": "frequent", "r2": "frequent", "r3": "infrequent"},
+    )
+    out_bt, out_levels = carry_service_levels_to_band(fine_g, res, bt, ["r1", "r2", "r3"])
+    split_nodes = [n for n, d in out_bt.graph.nodes(data=True) if d.get("level_split")]
+    assert len(split_nodes) == 1
+    sn = split_nodes[0]
+    assert out_bt.graph.nodes[sn]["x"] == pytest.approx(500.25)
+    p1 = canonical_edge(sn, 20, 0)
+    assert out_levels[(p1, "r3")] == "infrequent"
+    assert any(src.fine_edge == fe_perp and src.overlap_m == pytest.approx(10.0) for src in out_bt.provenance.fine_sources(p1))
+
+
+def test_carry_service_levels_dominant_overlap_and_higher_level_tie_break():
+    from jarret.classify import carry_service_levels_to_band
+    from jarret.multiscale import BandTopology, ProvenanceMap, ProvenanceTarget
+
+    # Two separate parallel fine edges mapped to the same coarse edge (no level change at a shared node).
+    fine_g = _edge_graph(
+        {0: (0.0, 0.0), 1: (300.0, 0.0), 2: (0.0, 20.0), 3: (700.0, 20.0), 4: (0.0, 40.0), 5: (500.0, 40.0), 6: (0.0, 60.0), 7: (500.0, 60.0)},
+        [(0, 1, 0), (2, 3, 0), (4, 5, 0), (6, 7, 0)],
+    )
+    ce = canonical_edge(10, 20, 0)
+    coarse_g = _edge_graph({10: (0.0, 0.0), 20: (1000.0, 0.0)}, [(10, 20, 0)])
+    prov = ProvenanceMap(
+        {
+            canonical_edge(0, 1, 0): [ProvenanceTarget(ce, 1, 300.0)],
+            canonical_edge(2, 3, 0): [ProvenanceTarget(ce, 1, 700.0)],
+            canonical_edge(4, 5, 0): [ProvenanceTarget(ce, 1, 500.0)],
+            canonical_edge(6, 7, 0): [ProvenanceTarget(ce, 1, 500.0)],
+        }
+    )
+    bt = BandTopology("city", coarse_g, {"s": [(10, 20, 0)]}, prov)
+    res = _make_service_level_result(
+        {
+            (canonical_edge(0, 1, 0), "maj"): "frequent",
+            (canonical_edge(2, 3, 0), "maj"): "all-day",
+            (canonical_edge(4, 5, 0), "tie"): "all-day",
+            (canonical_edge(6, 7, 0), "tie"): "frequent",
+        },
+        {"maj": "frequent", "tie": "frequent"},
+    )
+    _, out_levels = carry_service_levels_to_band(fine_g, res, bt, ["maj", "tie"])
+    assert out_levels[(ce, "maj")] == "all-day"
+    assert out_levels[(ce, "tie")] == "frequent"
+
+
+def test_sort_routes_identical_with_and_without_level_split():
+    from jarret.config import StyleConfig
+    from jarret.corridors import LayoutConfig, sort_routes
+    from jarret.graph import TransitGraph
+
+    def _build_layout(split: bool):
+        nodes = {0: (0.0, 0.0), 1: (1000.0, 0.0), 2: (1500.0, 400.0), 3: (1500.0, -400.0)}
+        edges = [(0, 1, 0), (1, 2, 0), (1, 3, 0)]
+        trunk_fwd = [(0, 1, 0)]
+        if split:
+            nodes[10] = (400.0, 0.0)
+            edges = [(0, 10, 0), (10, 1, 0), (1, 2, 0), (1, 3, 0)]
+            trunk_fwd = [(0, 10, 0), (10, 1, 0)]
+        g = _edge_graph(nodes, edges)
+        if split:
+            g.nodes[10]["level_split"] = True
+        paths = {"pA": trunk_fwd + [(1, 2, 0)], "pB": trunk_fwd + [(1, 3, 0)]}
+        sched = SimpleNamespace(
+            trips=pd.DataFrame(
+                [
+                    {"trip_id": "tA", "route_id": "rA", "shape_id": "pA"},
+                    {"trip_id": "tB", "route_id": "rB", "shape_id": "pB"},
+                ]
+            )
+        )
+        tg = TransitGraph(g, paths, sched)
+        cfg = LayoutConfig.from_style(
+            StyleConfig(),
+            {"rA": {"route_color": "FF0000"}, "rB": {"route_color": "0000FF"}},
+            latitude=43.45,
+            reference_zoom=10.0,
+        )
+        sort_routes(tg.graph, cfg)
+        seqs = [
+            list(tg.graph.edges[e]["sequence"])
+            if tg.graph.edges[e]["geom"].coords[0][0]
+            < tg.graph.edges[e]["geom"].coords[-1][0]
+            else list(reversed(tg.graph.edges[e]["sequence"]))
+            for e in tg.graph.edges
+            if not tg.graph.edges[e]["junction"] and set(tg.graph.edges[e]["routes"]) == {"rA", "rB"}
+        ]
+        return seqs
+
+    unsplit = _build_layout(split=False)
+    split = _build_layout(split=True)
+    assert len(unsplit) == 1
+    assert len(split) == 2
+    assert split[0] == unsplit[0]
+    assert split[1] == unsplit[0]
+
+
+def test_short_level_split_piece_not_trimmed_or_collapsed_and_separates_parallel():
+    from jarret.config import StyleConfig
+    from jarret.corridors import (
+        PARALLEL_CORRIDOR_MIN_LENGTH_SLOTS,
+        LayoutConfig,
+        separate_linked_parallel_blocks,
+        separate_parallel_corridors,
+    )
+    from jarret.graph import TransitGraph
+    from jarret.trimming import (
+        calc_edge_trim,
+        collapse_crowded_branch_stubs,
+        run_trim_collapses,
+    )
+
+    # At z=10, slot ≈ 222 m so min_corridor_len (4.3 slots) ≈ 956 m.
+    # A 300 m split piece is far below that threshold, while the full corridor is 2000 m.
+    cfg = LayoutConfig.from_style(
+        StyleConfig(),
+        {"r1": {"route_color": "FF0000"}, "r2": {"route_color": "0000FF"}},
+        latitude=43.45,
+        reference_zoom=10.0,
+    )
+    assert 300.0 < PARALLEL_CORRIDOR_MIN_LENGTH_SLOTS * cfg.standard_slot < 2000.0
+
+    # 1. Trimming & collapse behavior on a 300 m split piece at a 90-degree turn at node 0.
+    g_trim = _edge_graph(
+        {0: (0.0, 0.0), 1: (0.0, 2000.0), 2: (300.0, 0.0), 3: (2000.0, 0.0)},
+        [(1, 0, 0), (0, 2, 0), (2, 3, 0)],
+    )
+    g_trim.nodes[2]["level_split"] = True
+    sched = SimpleNamespace(
+        trips=pd.DataFrame([{"trip_id": "t1", "route_id": "r1", "shape_id": "s1"}])
+    )
+    tg = TransitGraph(g_trim, {"s1": [(1, 0, 0), (0, 2, 0), (2, 3, 0)]}, sched)
+    for e in tg.graph.edges:
+        if not tg.graph.edges[e]["junction"]:
+            tg.graph.edges[e]["sequence"] = ["r1"]
+            tg.graph.edges[e]["offsets"] = {"r1": 0.0}
+            tg.graph.edges[e]["width"] = cfg.standard_slot
+            tg.graph.edges[e]["trim"] = 0.0
+    # 1a. A level change close to a junction (piece shorter than required junction trim)
+    # collapses cleanly so the junction gets its full trim instead of doubling back,
+    # and clears level_split on the reconnected non-split endpoint.
+    big_cfg = LayoutConfig.from_style(
+        StyleConfig(min_radius=20.0),
+        {"r1": {"route_color": "FF0000"}},
+        latitude=43.45,
+        reference_zoom=10.0,
+    )
+    ek_piece = (0, 2, 0)
+    ek_rest = (2, 3, 0)
+    assert (
+        calc_edge_trim(
+            tg.graph, (2, ek_piece), tg.graph.edges[(0, ek_piece), (2, ek_piece)], big_cfg
+        )
+        == 0.0
+    )
+    run_trim_collapses(tg.graph, big_cfg)
+    assert not tg.graph.has_edge((0, ek_piece), (2, ek_piece))
+    assert tg.graph.has_edge((2, ek_rest), (3, ek_rest))
+    assert not tg.graph.nodes[(2, ek_rest)].get("level_split")
+    assert tg.graph.nodes[(2, ek_rest)]["trim"] > 300.0
+
+    # 1b. A surviving straight split piece (where trimA + trimB <= length) is kept
+    # intact by run_trim_collapses and collapse_crowded_branch_stubs.
+    g_survive = _edge_graph(
+        {0: (0.0, 0.0), 1: (0.0, 1000.0), 2: (300.0, 0.0), 3: (2000.0, 0.0)},
+        [(1, 0, 0), (0, 2, 0), (2, 3, 0)],
+    )
+    g_survive.nodes[2]["level_split"] = True
+    tg_survive = TransitGraph(g_survive, {"s1": [(1, 0, 0), (0, 2, 0), (2, 3, 0)]}, sched)
+    for e in tg_survive.graph.edges:
+        if not tg_survive.graph.edges[e]["junction"]:
+            tg_survive.graph.edges[e]["sequence"] = ["r1"]
+            tg_survive.graph.edges[e]["offsets"] = {"r1": 0.0}
+            tg_survive.graph.edges[e]["width"] = cfg.standard_slot
+            tg_survive.graph.edges[e]["trim"] = 0.0
+    small_cfg = LayoutConfig.from_style(
+        StyleConfig(min_radius=0.5),
+        {"r1": {"route_color": "FF0000"}},
+        latitude=43.45,
+        reference_zoom=10.0,
+    )
+    run_trim_collapses(tg_survive.graph, small_cfg)
+    collapse_crowded_branch_stubs(tg_survive.graph, small_cfg)
+    assert tg_survive.graph.has_edge((0, ek_piece), (2, ek_piece))
+    assert tg_survive.graph.nodes[(2, ek_piece)]["trim"] == 0.0
+
+    # 2. Parallel separation uses unsplit corridor length (2000 m), pushing the 300 m piece away.
+    g_par = _edge_graph(
+        {
+            0: (0.0, 0.0),
+            1: (300.0, 0.0),
+            2: (2000.0, 0.0),
+            10: (0.0, 50.0),
+            11: (2000.0, 50.0),
+        },
+        [(0, 1, 0), (1, 2, 0), (10, 11, 0)],
+    )
+    g_par.nodes[1]["level_split"] = True
+    tg_par = TransitGraph(
+        g_par,
+        {"s1": [(0, 1, 0), (1, 2, 0)], "s2": [(10, 11, 0)]},
+        SimpleNamespace(
+            trips=pd.DataFrame(
+                [
+                    {"trip_id": "t1", "route_id": "r1", "shape_id": "s1"},
+                    {"trip_id": "t2", "route_id": "r2", "shape_id": "s2"},
+                ]
+            )
+        ),
+    )
+    for e in tg_par.graph.edges:
+        if tg_par.graph.edges[e]["junction"]:
+            continue
+        is_wide = "r2" in tg_par.graph.edges[e]["routes"]
+        tg_par.graph.edges[e]["sequence"] = ["r1", "r2"] if is_wide else ["r1"]
+        tg_par.graph.edges[e]["width"] = (
+            cfg.standard_slot * 3.0 if is_wide else cfg.standard_slot
+        )
+    separate_linked_parallel_blocks(tg_par.graph, cfg)
+    separate_parallel_corridors(tg_par.graph, cfg)
+    piece_geom = tg_par.graph.edges[(0, (0, 1, 0)), (1, (0, 1, 0))]["geom"]
+    # Split joint at x=300 must have been pushed in -y away from the wide corridor at y=50.
+    assert piece_geom.coords[-1][1] < -1.0
+
+
+def test_curved_mid_corridor_split_computes_bend_trim_without_reversal():
+    from jarret.config import StyleConfig
+    from jarret.corridors import LayoutConfig
+    from jarret.graph import TransitGraph
+    from jarret.trimming import calc_edge_trim
+
+    cfg = LayoutConfig.from_style(
+        StyleConfig(min_radius=5.0),
+        {
+            "r1": {"route_color": "FF0000"},
+            "r2": {"route_color": "00FF00"},
+            "r3": {"route_color": "0000FF"},
+        },
+        latitude=43.45,
+        reference_zoom=12.0,
+    )
+    # 45-degree mid-corridor bend with a level_split node carrying a 3-route bundle.
+    nodes = {0: (0.0, 0.0), 1: (1000.0, 0.0), 2: (1707.1, 707.1)}
+    g = _edge_graph(nodes, [(0, 1, 0), (1, 2, 0)])
+    g.nodes[1]["level_split"] = True
+    tg = TransitGraph(
+        g,
+        {
+            "s1": [(0, 1, 0), (1, 2, 0)],
+            "s2": [(0, 1, 0), (1, 2, 0)],
+            "s3": [(0, 1, 0), (1, 2, 0)],
+        },
+        SimpleNamespace(
+            trips=pd.DataFrame(
+                [
+                    {"trip_id": "t1", "route_id": "r1", "shape_id": "s1"},
+                    {"trip_id": "t2", "route_id": "r2", "shape_id": "s2"},
+                    {"trip_id": "t3", "route_id": "r3", "shape_id": "s3"},
+                ]
+            )
+        ),
+    )
+    slot = cfg.standard_slot
+    for e in tg.graph.edges:
+        if tg.graph.edges[e]["junction"]:
+            continue
+        tg.graph.edges[e]["sequence"] = ["r1", "r2", "r3"]
+        tg.graph.edges[e]["offsets"] = {"r1": -slot, "r2": 0.0, "r3": slot}
+        tg.graph.edges[e]["width"] = 3.0 * slot
+    e_in = ((0, (0, 1, 0)), (1, (0, 1, 0)))
+    e_out = ((1, (1, 2, 0)), (2, (1, 2, 0)))
+    trim_in = calc_edge_trim(tg.graph, (1, (0, 1, 0)), tg.graph.edges[e_in], cfg)
+    trim_out = calc_edge_trim(tg.graph, (1, (1, 2, 0)), tg.graph.edges[e_out], cfg)
+    # 45-degree bend setback is positive (not zeroed out) and matches on both sides.
+    assert trim_in > 0.5 * slot
+    assert trim_out > 0.5 * slot
+    assert trim_in == pytest.approx(trim_out, rel=1e-3)
+
+
+def test_carry_service_levels_prunes_noop_splits_and_boundary_spillovers():
+    from jarret.classify import carry_service_levels_to_band
+    from jarret.multiscale import BandTopology, ProvenanceMap, ProvenanceTarget
+
+    # 1. No-op split pruning: two fine edges with different levels exist on ce, but
+    # a third dominant parallel edge gives BOTH sides the same voted level ("all-day").
+    fine_noop = _edge_graph(
+        {
+            0: (0.0, 0.0),
+            1: (500.0, 0.0),
+            2: (1000.0, 0.0),
+            3: (0.0, 10.0),
+            4: (1000.0, 10.0),
+        },
+        [(0, 1, 0), (1, 2, 0), (3, 4, 0)],
+    )
+    ce = canonical_edge(10, 20, 0)
+    coarse_g = _edge_graph({10: (0.0, 0.0), 20: (1000.0, 0.0)}, [(10, 20, 0)])
+    prov_noop = ProvenanceMap(
+        {
+            canonical_edge(0, 1, 0): [ProvenanceTarget(ce, 1, 100.0)],
+            canonical_edge(1, 2, 0): [ProvenanceTarget(ce, 1, 100.0)],
+            canonical_edge(3, 4, 0): [ProvenanceTarget(ce, 1, 1000.0)],
+        }
+    )
+    bt_noop = BandTopology("city", coarse_g, {"s": [(10, 20, 0)]}, prov_noop)
+    res_noop = _make_service_level_result(
+        {
+            (canonical_edge(0, 1, 0), "r1"): "frequent",
+            (canonical_edge(1, 2, 0), "r1"): "all-day",
+            (canonical_edge(3, 4, 0), "r1"): "all-day",
+        },
+        {"r1": "all-day"},
+    )
+    out_noop, out_levels = carry_service_levels_to_band(fine_noop, res_noop, bt_noop, ["r1"])
+    assert not any(d.get("level_split") for _, d in out_noop.graph.nodes(data=True))
+    assert out_levels[(ce, "r1")] == "all-day"
+
+    # 2. Boundary spillover: fe_spill spans 10 m on ce and 500 m on adjacent ce_next (2% on ce).
+    # Must NOT create a spurious near-end split on ce.
+    fine_spill = _edge_graph(
+        {0: (0.0, 0.0), 1: (990.0, 0.0), 2: (1500.0, 0.0)},
+        [(0, 1, 0), (1, 2, 0)],
+    )
+    coarse_spill = _edge_graph(
+        {10: (0.0, 0.0), 20: (1000.0, 0.0), 30: (1500.0, 0.0)},
+        [(10, 20, 0), (20, 30, 0)],
+    )
+    ce_next = canonical_edge(20, 30, 0)
+    prov_spill = ProvenanceMap(
+        {
+            canonical_edge(0, 1, 0): [ProvenanceTarget(ce, 1, 990.0)],
+            canonical_edge(1, 2, 0): [
+                ProvenanceTarget(ce, 1, 10.0),
+                ProvenanceTarget(ce_next, 1, 500.0),
+            ],
+        }
+    )
+    bt_spill = BandTopology(
+        "city", coarse_spill, {"s": [(10, 20, 0), (20, 30, 0)]}, prov_spill
+    )
+    res_spill = _make_service_level_result(
+        {
+            (canonical_edge(0, 1, 0), "r1"): "frequent",
+            (canonical_edge(1, 2, 0), "r1"): "all-day",
+        },
+        {"r1": "frequent"},
+    )
+    out_spill, spill_levels = carry_service_levels_to_band(
+        fine_spill, res_spill, bt_spill, ["r1"]
+    )
+    assert not any(d.get("level_split") for _, d in out_spill.graph.nodes(data=True))
+    assert spill_levels[(ce, "r1")] == "frequent"
+    assert spill_levels[(ce_next, "r1")] == "all-day"
+
+    # 3. Distance floor on long multi-target fine edges: 200 m on ce_short is only 2% of
+    # a 10,000 m fine edge (< 20% share), yet >= 100 m, so it must still split ce_short.
+    # A 20 m sliver (< 20% and < 100 m) is still ignored.
+    fine_long = _edge_graph(
+        {0: (0.0, 0.0), 1: (1000.0, 0.0), 2: (11000.0, 0.0)},
+        [(0, 1, 0), (1, 2, 0)],
+    )
+    coarse_long = _edge_graph(
+        {10: (0.0, 0.0), 20: (1200.0, 0.0), 30: (11000.0, 0.0)},
+        [(10, 20, 0), (20, 30, 0)],
+    )
+    ce_short = canonical_edge(10, 20, 0)
+    ce_far = canonical_edge(20, 30, 0)
+    prov_long = ProvenanceMap(
+        {
+            canonical_edge(0, 1, 0): [ProvenanceTarget(ce_short, 1, 1000.0)],
+            canonical_edge(1, 2, 0): [
+                ProvenanceTarget(ce_short, 1, 200.0),
+                ProvenanceTarget(ce_far, 1, 9800.0),
+            ],
+        }
+    )
+    bt_long = BandTopology(
+        "region", coarse_long, {"s": [(10, 20, 0), (20, 30, 0)]}, prov_long
+    )
+    out_long, long_levels = carry_service_levels_to_band(
+        fine_long, res_spill, bt_long, ["r1"]
+    )
+    split_nodes = [n for n, d in out_long.graph.nodes(data=True) if d.get("level_split")]
+    assert len(split_nodes) == 1
+    sn = split_nodes[0]
+    assert long_levels[(canonical_edge(10, sn, 0), "r1")] == "frequent"
+    assert long_levels[(canonical_edge(sn, 20, 0), "r1")] == "all-day"
+    assert long_levels[(ce_far, "r1")] == "all-day"
+
+    # With only 20 m on ce_short (< 20% and < 100 m), no split is created.
+    prov_sliver = ProvenanceMap(
+        {
+            canonical_edge(0, 1, 0): [ProvenanceTarget(ce_short, 1, 1000.0)],
+            canonical_edge(1, 2, 0): [
+                ProvenanceTarget(ce_short, 1, 20.0),
+                ProvenanceTarget(ce_far, 1, 9980.0),
+            ],
+        }
+    )
+    bt_sliver = BandTopology(
+        "region", coarse_long, {"s": [(10, 20, 0), (20, 30, 0)]}, prov_sliver
+    )
+    out_sliver, _ = carry_service_levels_to_band(
+        fine_long, res_spill, bt_sliver, ["r1"]
+    )
+    assert not any(d.get("level_split") for _, d in out_sliver.graph.nodes(data=True))
+
+
+def test_separate_linked_parallel_blocks_with_level_split_cross_street():
+    from jarret.config import StyleConfig
+    from jarret.corridors import LayoutConfig, separate_linked_parallel_blocks
+    from jarret.graph import TransitGraph
+
+    cfg = LayoutConfig.from_style(
+        StyleConfig(),
+        {"r1": {"route_color": "FF0000"}, "r2": {"route_color": "0000FF"}},
+        latitude=43.45,
+        reference_zoom=10.0,
+    )
+
+    def _run(split_link: bool):
+        nodes = {
+            0: (0.0, 0.0),
+            1: (300.0, 0.0),
+            2: (600.0, 0.0),
+            10: (0.0, 50.0),
+            11: (300.0, 50.0),
+            12: (600.0, 50.0),
+        }
+        edges = [(0, 1, 0), (1, 2, 0), (10, 11, 0), (11, 12, 0)]
+        if split_link:
+            nodes[20] = (300.0, 25.0)
+            edges.extend([(1, 20, 0), (20, 11, 0)])
+        else:
+            edges.append((1, 11, 0))
+        g = _edge_graph(nodes, edges)
+        if split_link:
+            g.nodes[20]["level_split"] = True
+        tg = TransitGraph(
+            g,
+            {"s1": [(0, 1, 0), (1, 2, 0)], "s2": [(10, 11, 0), (11, 12, 0)]},
+            SimpleNamespace(
+                trips=pd.DataFrame(
+                    [
+                        {"trip_id": "t1", "route_id": "r1", "shape_id": "s1"},
+                        {"trip_id": "t2", "route_id": "r2", "shape_id": "s2"},
+                    ]
+                )
+            ),
+        )
+        for e in tg.graph.edges:
+            if tg.graph.edges[e]["junction"]:
+                continue
+            is_top = "r2" in tg.graph.edges[e]["routes"]
+            tg.graph.edges[e]["sequence"] = ["r2"] if is_top else ["r1"]
+            tg.graph.edges[e]["width"] = cfg.standard_slot
+        separate_linked_parallel_blocks(tg.graph, cfg)
+        y_bot = tg.graph.edges[(0, (0, 1, 0)), (1, (0, 1, 0))]["geom"].coords[0][1]
+        y_top = tg.graph.edges[(10, (10, 11, 0)), (11, (10, 11, 0))]["geom"].coords[0][1]
+        y_mid = (
+            tg.graph.edges[(1, (1, 20, 0)), (20, (1, 20, 0))]["geom"].coords[-1][1]
+            if split_link
+            else None
+        )
+        return y_bot, y_top, y_mid
+
+    bot_u, top_u, _ = _run(split_link=False)
+    bot_s, top_s, mid_s = _run(split_link=True)
+    # Blocks must actually separate identically whether or not the cross street is split.
+    assert bot_u < -1.0
+    assert top_u > 51.0
+    assert bot_s == pytest.approx(bot_u)
+    assert top_s == pytest.approx(top_u)
+    assert mid_s == pytest.approx(0.5 * (bot_s + top_s))
+
+
+def test_couplet_stations_still_merge_across_split_corridor():
+    from jarret.classify import carry_service_levels_to_band
+    from jarret.multiscale import BandTopology, ProvenanceMap, ProvenanceTarget
+    from jarret.stations import StationCatalog, StationRecord, merge_couplet_stations
+
+    # Couplet: fe_east on y=0 (dir +1), fe_west on y=20 (dir -1), folded onto ce (y=10).
+    fine_g = _edge_graph(
+        {0: (0.0, 0.0), 1: (400.0, 0.0), 2: (1000.0, 0.0), 3: (0.0, 20.0), 4: (1000.0, 20.0)},
+        [(0, 1, 0), (1, 2, 0), (3, 4, 0)],
+    )
+    fe_e0 = canonical_edge(0, 1, 0)
+    fe_e1 = canonical_edge(1, 2, 0)
+    fe_w = canonical_edge(3, 4, 0)
+    ce = canonical_edge(10, 20, 0)
+    coarse_g = _edge_graph({10: (0.0, 10.0), 20: (1000.0, 10.0)}, [(10, 20, 0)])
+    prov = ProvenanceMap(
+        {
+            fe_e0: [ProvenanceTarget(ce, 1, 400.0)],
+            fe_e1: [ProvenanceTarget(ce, 1, 600.0)],
+            fe_w: [ProvenanceTarget(ce, -1, 1000.0)],
+        }
+    )
+    bt = BandTopology("city", coarse_g, {"s": [(10, 20, 0)]}, prov)
+    res = _make_service_level_result(
+        {(fe_e0, "r1"): "frequent", (fe_e1, "r1"): "all-day", (fe_w, "r1"): "frequent"},
+        {"r1": "frequent"},
+    )
+    split_bt, _ = carry_service_levels_to_band(fine_g, res, bt, ["r1"])
+
+    cat = StationCatalog(
+        stations=(
+            StationRecord(name="King", stop_ids=["a"], station_routes=["r1"], x=200.0, y=0.0),
+            StationRecord(name="Queen", stop_ids=["b"], station_routes=["r1"], x=200.0, y=20.0),
+        ),
+        _stops_by_key={},
+    )
+    merged = merge_couplet_stations(cat, fine_g, split_bt.graph, split_bt.provenance, marker_len_m=50.0)
+    assert len(merged.stations) == 1
+    assert set(merged.stations[0].stop_ids) == {"a", "b"}
