@@ -24,6 +24,15 @@ gtfs_dir = ".gtfs_cache"
 [route_groups.rail]
 route_types = [2]
 
+[route_groups.go]
+agencies = ["GO"]
+
+# Flag all GO Transit routes as inter-city (covers bus routes whose spacing falls
+# near or below the automatic inter-city threshold, such as routes 38 and 68).
+[[classification_overrides]]
+groups = ["go"]
+stopping_pattern = "inter-city"
+
 # Scaled in px at Reference Zoom (turn_threshold in degrees).
 [topology]
 thickness = 3.6

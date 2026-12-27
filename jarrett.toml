@@ -40,11 +40,17 @@ routes = ["3011"]
 [route_groups.regular]
 none_of = ["shuttle"]
 
+[route_groups.express]
+stopping_patterns = ["limited-stop-express"]
+
+[route_groups.regular_express]
+all_of = ["regular", "express"]
+
 [route_groups.rapid_buses]
-routes = ["7", "200-299"]
+routes = ["7"]
 
 [route_groups.rapid]
-any_of = ["ion", "rapid_buses"]
+any_of = ["ion", "rapid_buses", "regular_express"]
 
 # Spatial parameters are authored in px at Reference Zoom (turn_threshold in degrees).
 [topology]
