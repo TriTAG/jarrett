@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import combinations, product
@@ -868,6 +869,12 @@ class _MilpModel:
             constraints=constraints,
             options={"time_limit": float(time_limit)},
         )
+        if res.status != 0:
+            fallback = "the default route order" if res.x is None else "the best order found"
+            print(
+                f"Warning: route-order solver did not finish ({res.message}); using {fallback}.",
+                file=sys.stderr,
+            )
         if res.x is None:
             return None, None
         obj = float(res.fun) + self.obj_const if res.fun is not None else None
