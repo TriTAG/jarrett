@@ -680,93 +680,20 @@ def _merge_cross_route_candidates(
 
         return _find, _union
 
-    # Pass 3A: Crossing / head-to-head handoff merges (single Point dot at intersection).
-    crossing_edges: dict[tuple[int, int], Point] = {}
-    best_per_route: dict[tuple[int, str], tuple[float, int, Point]] = {}
-    for i in range(n):
-        cand_i = candidates[i]
-        for j in range(n):
-            if i == j:
-                continue
-            cand_j = candidates[j]
-            if not _logically_same_cross_route_stop(cand_i, cand_j, merge_radius_m):
-                continue
-            mid = Point(
-                (cand_i.point.x + cand_j.point.x) * _HALF_FACTOR,
-                (cand_i.point.y + cand_j.point.y) * _HALF_FACTOR,
-            )
-            hit = _nearest_route_intersection(
-                cand_i.route,
-                cand_j.route,
-                mid,
-                bounded_items_by_route,
-                crossing_max_dist_m,
-            )
-            if hit is None:
-                continue
-            dist, pt = hit
-            key = (i, cand_j.route)
-            prev = best_per_route.get(key)
-            if prev is None or (dist, cand_j.stop_name, j) < (
-                prev[0],
-                candidates[prev[1]].stop_name,
-                prev[1],
-            ):
-                best_per_route[key] = (dist, j, pt)
-
-    for (i, _), (_, j, pt) in sorted(best_per_route.items()):
-        pair = (min(i, j), max(i, j))
-        crossing_edges.setdefault(pair, pt)
-
-    find_x, union_x = _make_union_find(range(n))
-    used_crossing_edges: list[tuple[int, int, Point]] = []
-    for (i, j), pt in sorted(
-        crossing_edges.items(),
-        key=lambda kv: (
-            math.hypot(
-                kv[1].x - (candidates[kv[0][0]].point.x + candidates[kv[0][1]].point.x) * _HALF_FACTOR,
-                kv[1].y - (candidates[kv[0][0]].point.y + candidates[kv[0][1]].point.y) * _HALF_FACTOR,
-            ),
-            kv[0][0],
-            kv[0][1],
-        ),
-    ):
-        if union_x(i, j):
-            used_crossing_edges.append((i, j, pt))
-
-    cross_comps: dict[int, list[int]] = {}
-    for i in range(n):
-        cross_comps.setdefault(find_x(i), []).append(i)
-
     dots: list[StopDot] = []
     remaining_indices: list[int] = []
-    for root in sorted(cross_comps):
-        idxs = cross_comps[root]
-        if len(idxs) == 1:
-            remaining_indices.append(idxs[0])
-            continue
-        members = [candidates[i] for i in idxs]
-        idx_set = set(idxs)
-        cx = sum(m.point.x for m in members) / len(members)
-        cy = sum(m.point.y for m in members) / len(members)
-        comp_pts = [pt for i, j, pt in used_crossing_edges if i in idx_set and j in idx_set]
-        chosen_pt = min(
-            comp_pts,
-            key=lambda p: (
-                math.hypot(p.x - cx, p.y - cy),
-                round(p.x, _INTERSECTION_TIE_DECIMALS),
-                round(p.y, _INTERSECTION_TIE_DECIMALS),
-            ),
-        )
-        dots.append(_dot_from_members(members, chosen_pt, band_name=band_name, pill_line=None))
 
-    # Pass 3B: Adjacent-only parallel merges (mini-pill LineString spanning extreme strokes).
+    # Pass 3A: Adjacent-only parallel merges (mini-pill LineString spanning extreme strokes).
+    # Run before crossing matching so a parallel stop on a straight corridor near a junction
+    # (e.g. GRT 203/206 King / Limerick, 50 m from a lane-swap corner) stays a mini-pill on its
+    # corridor rather than snapping onto the nearby crossing.
+    all_indices = list(range(n))
     parallel_pairs: list[tuple[float, int, int]] = []
-    for pos_a in range(len(remaining_indices)):
-        idx_a = remaining_indices[pos_a]
+    for pos_a in range(len(all_indices)):
+        idx_a = all_indices[pos_a]
         cand_a = candidates[idx_a]
-        for pos_b in range(pos_a + 1, len(remaining_indices)):
-            idx_b = remaining_indices[pos_b]
+        for pos_b in range(pos_a + 1, len(all_indices)):
+            idx_b = all_indices[pos_b]
             cand_b = candidates[idx_b]
             if not _logically_same_cross_route_stop(cand_a, cand_b, merge_radius_m):
                 continue
@@ -809,19 +736,18 @@ def _merge_cross_route_candidates(
             parallel_pairs.append((sep, idx_a, idx_b))
 
     parallel_pairs.sort()
-    find_p, union_p = _make_union_find(remaining_indices)
+    find_p, union_p = _make_union_find(all_indices)
     for _, idx_a, idx_b in parallel_pairs:
         union_p(idx_a, idx_b)
 
     par_comps: dict[int, list[int]] = {}
-    for idx in remaining_indices:
+    for idx in all_indices:
         par_comps.setdefault(find_p(idx), []).append(idx)
 
     for root in sorted(par_comps):
         idxs = par_comps[root]
         if len(idxs) == 1:
-            m = candidates[idxs[0]]
-            dots.append(_dot_from_members([m], m.point, band_name=band_name, pill_line=None))
+            remaining_indices.append(idxs[0])
             continue
         members = [candidates[i] for i in idxs]
         primary = _primary_candidate(members)
@@ -846,14 +772,94 @@ def _merge_cross_route_candidates(
         pill = LineString([(p_min.x, p_min.y), (p_max.x, p_max.y)])
         route_set = {m.route for m in members}
         if _has_intervening_route(pill, route_set, all_bounded_items):
-            for m in members:
-                dots.append(_dot_from_members([m], m.point, band_name=band_name, pill_line=None))
+            remaining_indices.extend(idxs)
             continue
         mid = Point(
             (p_min.x + p_max.x) * _HALF_FACTOR,
             (p_min.y + p_max.y) * _HALF_FACTOR,
         )
         dots.append(_dot_from_members(members, mid, band_name=band_name, pill_line=pill))
+
+    # Pass 3B: Crossing / head-to-head handoff merges (single Point dot at intersection).
+    crossing_edges: dict[tuple[int, int], Point] = {}
+    best_per_route: dict[tuple[int, str], tuple[float, int, Point]] = {}
+    for pos_i in range(len(remaining_indices)):
+        i = remaining_indices[pos_i]
+        cand_i = candidates[i]
+        for pos_j in range(len(remaining_indices)):
+            if pos_i == pos_j:
+                continue
+            j = remaining_indices[pos_j]
+            cand_j = candidates[j]
+            if not _logically_same_cross_route_stop(cand_i, cand_j, merge_radius_m):
+                continue
+            mid = Point(
+                (cand_i.point.x + cand_j.point.x) * _HALF_FACTOR,
+                (cand_i.point.y + cand_j.point.y) * _HALF_FACTOR,
+            )
+            hit = _nearest_route_intersection(
+                cand_i.route,
+                cand_j.route,
+                mid,
+                bounded_items_by_route,
+                crossing_max_dist_m,
+            )
+            if hit is None:
+                continue
+            dist, pt = hit
+            key = (i, cand_j.route)
+            prev = best_per_route.get(key)
+            if prev is None or (dist, cand_j.stop_name, j) < (
+                prev[0],
+                candidates[prev[1]].stop_name,
+                prev[1],
+            ):
+                best_per_route[key] = (dist, j, pt)
+
+    for (i, _), (_, j, pt) in sorted(best_per_route.items()):
+        pair = (min(i, j), max(i, j))
+        crossing_edges.setdefault(pair, pt)
+
+    find_x, union_x = _make_union_find(remaining_indices)
+    used_crossing_edges: list[tuple[int, int, Point]] = []
+    for (i, j), pt in sorted(
+        crossing_edges.items(),
+        key=lambda kv: (
+            math.hypot(
+                kv[1].x - (candidates[kv[0][0]].point.x + candidates[kv[0][1]].point.x) * _HALF_FACTOR,
+                kv[1].y - (candidates[kv[0][0]].point.y + candidates[kv[0][1]].point.y) * _HALF_FACTOR,
+            ),
+            kv[0][0],
+            kv[0][1],
+        ),
+    ):
+        if union_x(i, j):
+            used_crossing_edges.append((i, j, pt))
+
+    cross_comps: dict[int, list[int]] = {}
+    for i in remaining_indices:
+        cross_comps.setdefault(find_x(i), []).append(i)
+
+    for root in sorted(cross_comps):
+        idxs = cross_comps[root]
+        if len(idxs) == 1:
+            m = candidates[idxs[0]]
+            dots.append(_dot_from_members([m], m.point, band_name=band_name, pill_line=None))
+            continue
+        members = [candidates[i] for i in idxs]
+        idx_set = set(idxs)
+        cx = sum(m.point.x for m in members) / len(members)
+        cy = sum(m.point.y for m in members) / len(members)
+        comp_pts = [pt for i, j, pt in used_crossing_edges if i in idx_set and j in idx_set]
+        chosen_pt = min(
+            comp_pts,
+            key=lambda p: (
+                math.hypot(p.x - cx, p.y - cy),
+                round(p.x, _INTERSECTION_TIE_DECIMALS),
+                round(p.y, _INTERSECTION_TIE_DECIMALS),
+            ),
+        )
+        dots.append(_dot_from_members(members, chosen_pt, band_name=band_name, pill_line=None))
 
     return dots
 

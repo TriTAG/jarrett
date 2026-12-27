@@ -683,3 +683,50 @@ def test_coincident_parallel_shared_stop_collapses_to_point():
     assert dots[0].pill_line is None
     assert dots[0].routes == ("203", "206")
 
+
+def test_adjacent_parallel_stop_near_junction_stays_mini_pill():
+    """A parallel stop 50 m from a lane-swap junction stays a mini-pill instead of snapping to the corner."""
+    items = [
+        _stroke("203", [(0.0, 0.0), (1000.0, 0.0)], width=3.5, color="#00857c"),
+        _stroke("206", [(0.0, 7.8), (1000.0, 7.8)], width=3.5, color="#00857c"),
+        # Lane-swap / crossing junction 50 m away at x=450.
+        JunctionCurve(
+            geometry=LineString([(450.0, 0.0), (450.0, 100.0)]),
+            route="203",
+            stroke_width=3.5,
+            stroke_color="#00857c",
+            stroke_color_dark=None,
+            stroke_opacity=1.0,
+            angles="turn",
+            service_level="all-day",
+            stopping_pattern="limited-stop-express",
+        ),
+        JunctionCurve(
+            geometry=LineString([(442.0, 7.8), (458.0, 7.8)]),
+            route="206",
+            stroke_width=3.5,
+            stroke_color="#00857c",
+            stroke_color_dark=None,
+            stroke_opacity=1.0,
+            angles="turn",
+            service_level="all-day",
+            stopping_pattern="limited-stop-express",
+        ),
+    ]
+    stops = [StopRecord("4223", "King / Limerick", 500.0, 3.9, ("203", "206"))]
+    dots = build_stop_dots(
+        items,
+        [],
+        None,
+        stops,
+        {"203": "limited-stop-express", "206": "limited-stop-express"},
+        band_name="street",
+        pixel_size=1.7336,
+    )
+    assert len(dots) == 1
+    dot = dots[0]
+    assert dot.routes == ("203", "206")
+    assert dot.pill_line is not None
+    assert dot.point.x == pytest.approx(500.0)
+    assert sorted(c[1] for c in dot.pill_line.coords) == [pytest.approx(0.0), pytest.approx(7.8)]
+
