@@ -465,6 +465,7 @@ class RouteShieldStyle:
     casing_width: float = 1.0
     padding: float = 2.0
     station_clearance_px: float = 4.0
+    rotate: bool = True
 
 
 @dataclass(frozen=True)
@@ -1171,6 +1172,7 @@ def _parse_route_shield_style(raw: Mapping[str, object]) -> RouteShieldStyle:
             "casing_width",
             "padding",
             "station_clearance_px",
+            "rotate",
         },
         f"[{sec}]",
     )
@@ -1188,6 +1190,7 @@ def _parse_route_shield_style(raw: Mapping[str, object]) -> RouteShieldStyle:
         station_clearance_px=_expect_nonneg_float(
             raw.get("station_clearance_px", 4.0), f"{sec}.station_clearance_px"
         ),
+        rotate=_expect_bool(raw.get("rotate", True), f"{sec}.rotate"),
     )
 
 

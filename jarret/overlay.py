@@ -345,6 +345,7 @@ def _build_band_layers(
             shield_style = rb.style.route_shield
             font_size = float(shield_style.font_size)
             padding = float(shield_style.padding)
+            alignment = "map" if shield_style.rotate else "viewport"
             shield_layers.append(
                 _apply_zoom_bounds(
                     {
@@ -365,8 +366,8 @@ def _build_band_layers(
                                 padding,
                                 padding * 2.0,
                             ],
-                            "icon-rotation-alignment": "map",
-                            "icon-keep-upright": True,
+                            "icon-rotation-alignment": alignment,
+                            "icon-keep-upright": shield_style.rotate,
                             "icon-pitch-alignment": "viewport",
                             "icon-allow-overlap": False,
                             "icon-ignore-placement": False,
@@ -386,7 +387,7 @@ def _build_band_layers(
                                 if int(band.min_zoom) < int(band.max_zoom)
                                 else font_size
                             ),
-                            "text-rotation-alignment": "map",
+                            "text-rotation-alignment": alignment,
                             "text-pitch-alignment": "viewport",
                             "text-allow-overlap": False,
                             "text-ignore-placement": False,

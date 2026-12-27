@@ -376,6 +376,7 @@ class MapScene:
     pixel_size: float | None = None
     shields: list[RouteShield] = field(default_factory=list)
     labels: list[StationLabel] = field(default_factory=list)
+    shield_rotate: bool = True
 
     def to_geojson(self):
         """Project this planar scene to WGS84 and return a GeoJSON FeatureCollection dict."""
@@ -507,6 +508,7 @@ class MapScene:
                 "band": self.band_name,
                 "reference_zoom": self.reference_zoom,
                 "pixel_size": self.pixel_size,
+                "shield_rotate": self.shield_rotate,
             }
         return collection
 
@@ -3153,4 +3155,5 @@ def build_scene(
         band_name=band_name,
         shields=shields,
         labels=labels,
+        shield_rotate=shield_style.rotate if shield_style is not None else True,
     )

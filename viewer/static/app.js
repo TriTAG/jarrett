@@ -895,7 +895,8 @@
     }));
   }
 
-  function buildGeojsonOverlaySpec(bandName, bounds, referenceZoom = null) {
+  function buildGeojsonOverlaySpec(bandName, bounds, referenceZoom = null, rotateShields = true) {
+    const shieldAlignment = rotateShields ? "map" : "viewport";
     const refZoom = Number.isFinite(Number(referenceZoom)) && referenceZoom !== null
       ? Number(referenceZoom)
       : null;
@@ -957,8 +958,8 @@
               "icon-image": window.JarrettOverlay.SHIELD_SPRITE_ID,
               "icon-text-fit": "both",
               "icon-text-fit-padding": [2, 4, 2, 4],
-              "icon-rotation-alignment": "map",
-              "icon-keep-upright": true,
+              "icon-rotation-alignment": shieldAlignment,
+              "icon-keep-upright": rotateShields,
               "icon-pitch-alignment": "viewport",
               "icon-allow-overlap": false,
               "icon-ignore-placement": false,
@@ -966,7 +967,7 @@
               "text-field": ["coalesce", ["get", "label"], ["get", "route"], ""],
               "text-font": ["Noto Sans Bold"],
               "text-size": 10,
-              "text-rotation-alignment": "map",
+              "text-rotation-alignment": shieldAlignment,
               "text-pitch-alignment": "viewport",
               "text-allow-overlap": false,
               "text-ignore-placement": false,
@@ -2170,7 +2171,8 @@
     state.overlaySpec = buildGeojsonOverlaySpec(
       state.geojsonBand,
       processed.bounds,
-      jarrettMeta.reference_zoom ?? null
+      jarrettMeta.reference_zoom ?? null,
+      jarrettMeta.shield_rotate !== false
     );
     state.routesFromFallbackQuery = false;
 

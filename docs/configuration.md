@@ -311,6 +311,7 @@ Controls **Station Catalog** discovery, marker shapes, stop-name normalization, 
 | `casing_width` | `float` | `1.0` | Shield halo/casing width in px (non-negative). |
 | `padding` | `float` | `2.0` | Shield padding in px (non-negative). |
 | `station_clearance_px` | `float` | `4.0` | Buffer around **Station Marker** polygons where **Route Shield** lines are clipped (non-negative). |
+| `rotate` | `bool` | `true` | Rotate each **Route Shield** to follow its line, kept upright. `false` keeps shields horizontal. |
 
 ### `[[style.route_rules]]`
 
