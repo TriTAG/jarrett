@@ -1538,6 +1538,59 @@ def test_carry_service_levels_prunes_noop_splits_and_boundary_spillovers():
     assert spill_levels[(ce, "r1")] == "frequent"
     assert spill_levels[(ce_next, "r1")] == "all-day"
 
+    # 3. Distance floor on long multi-target fine edges: 200 m on ce_short is only 2% of
+    # a 10,000 m fine edge (< 20% share), yet >= 100 m, so it must still split ce_short.
+    # A 20 m sliver (< 20% and < 100 m) is still ignored.
+    fine_long = _edge_graph(
+        {0: (0.0, 0.0), 1: (1000.0, 0.0), 2: (11000.0, 0.0)},
+        [(0, 1, 0), (1, 2, 0)],
+    )
+    coarse_long = _edge_graph(
+        {10: (0.0, 0.0), 20: (1200.0, 0.0), 30: (11000.0, 0.0)},
+        [(10, 20, 0), (20, 30, 0)],
+    )
+    ce_short = canonical_edge(10, 20, 0)
+    ce_far = canonical_edge(20, 30, 0)
+    prov_long = ProvenanceMap(
+        {
+            canonical_edge(0, 1, 0): [ProvenanceTarget(ce_short, 1, 1000.0)],
+            canonical_edge(1, 2, 0): [
+                ProvenanceTarget(ce_short, 1, 200.0),
+                ProvenanceTarget(ce_far, 1, 9800.0),
+            ],
+        }
+    )
+    bt_long = BandTopology(
+        "region", coarse_long, {"s": [(10, 20, 0), (20, 30, 0)]}, prov_long
+    )
+    out_long, long_levels = carry_service_levels_to_band(
+        fine_long, res_spill, bt_long, ["r1"]
+    )
+    split_nodes = [n for n, d in out_long.graph.nodes(data=True) if d.get("level_split")]
+    assert len(split_nodes) == 1
+    sn = split_nodes[0]
+    assert long_levels[(canonical_edge(10, sn, 0), "r1")] == "frequent"
+    assert long_levels[(canonical_edge(sn, 20, 0), "r1")] == "all-day"
+    assert long_levels[(ce_far, "r1")] == "all-day"
+
+    # With only 20 m on ce_short (< 20% and < 100 m), no split is created.
+    prov_sliver = ProvenanceMap(
+        {
+            canonical_edge(0, 1, 0): [ProvenanceTarget(ce_short, 1, 1000.0)],
+            canonical_edge(1, 2, 0): [
+                ProvenanceTarget(ce_short, 1, 20.0),
+                ProvenanceTarget(ce_far, 1, 9980.0),
+            ],
+        }
+    )
+    bt_sliver = BandTopology(
+        "region", coarse_long, {"s": [(10, 20, 0), (20, 30, 0)]}, prov_sliver
+    )
+    out_sliver, _ = carry_service_levels_to_band(
+        fine_long, res_spill, bt_sliver, ["r1"]
+    )
+    assert not any(d.get("level_split") for _, d in out_sliver.graph.nodes(data=True))
+
 
 def test_separate_linked_parallel_blocks_with_level_split_cross_street():
     from jarret.config import StyleConfig

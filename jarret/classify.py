@@ -57,6 +57,10 @@ _SPLIT_END_MARGIN_M = 1.0
 # Minimum share of a multi-target fine edge's total overlap required on a coarse Corridor
 # to trigger a split there, suppressing boundary spillovers from shifted coarse nodes.
 _SPLIT_MIN_OVERLAP_SHARE = 0.2
+# Minimum absolute overlap (m) on a coarse Corridor that always counts as a real
+# presence (not a boundary spillover) even when it is below _SPLIT_MIN_OVERLAP_SHARE
+# on a very long multi-target fine edge.
+_SPLIT_MIN_OVERLAP_M = 100.0
 # Distance tolerance (m) for merging nearby candidate split positions on the same Corridor.
 _SPLIT_MERGE_TOL_M = 1.0
 # Numerical epsilon (m) separating non-zero interval overlap when apportioning provenance.
@@ -1353,7 +1357,9 @@ def _significant_coarse_targets(
     if total_ov <= _ZERO_OVERLAP_EPS:
         return set(by_ce)
     min_ov = _SPLIT_MIN_OVERLAP_SHARE * total_ov
-    return {ce for ce, ov in by_ce.items() if ov >= min_ov}
+    return {
+        ce for ce, ov in by_ce.items() if ov >= min_ov or ov >= _SPLIT_MIN_OVERLAP_M
+    }
 
 
 def _collect_split_positions(
