@@ -2463,38 +2463,40 @@ def test_build_scene_fades_per_stretch_and_keeps_shields_unfaded_and_continuous(
         service_levels=levels,
     )
 
-    by_level = {s.service_level: s for s in scene.strokes}
-    assert set(by_level.keys()) == {"all-day", "custom-fade"}
-    assert by_level["all-day"].stroke_color == "#0055aa"
-    assert by_level["all-day"].stroke_color_dark is None
-    assert by_level["custom-fade"].stroke_color == fade_hex_color(
+    # Taper spans the shorter junction curve and continues onto the custom-fade stroke;
+    # all taper pieces stay solid and unfaded until fade begins after the taper ends.
+    assert scene.junctions
+    assert all(j.service_level == "custom-fade" for j in scene.junctions)
+    assert all(j.taper for j in scene.junctions)
+    assert all(j.stroke_color == "#0055aa" and j.stroke_color_dark is None for j in scene.junctions)
+    faded_strokes = [s for s in scene.strokes if s.service_level == "custom-fade" and not s.taper]
+    assert len(faded_strokes) == 1
+    assert faded_strokes[0].stroke_color == fade_hex_color(
         "#0055aa", LIGHT_THEME_BG_COLOR, 0.5
     )
-    assert by_level["custom-fade"].stroke_color_dark == fade_hex_color(
+    assert faded_strokes[0].stroke_color_dark == fade_hex_color(
         "#0055aa", DARK_THEME_BG_COLOR, 0.5
     )
+    all_day_strokes = [s for s in scene.strokes if s.service_level == "all-day"]
+    assert len(all_day_strokes) == 1
+    assert all_day_strokes[0].stroke_color == "#0055aa"
+    assert all_day_strokes[0].stroke_color_dark is None
 
-    # Junction connecting all-day and custom-fade takes worse level -> also faded.
-    assert len(scene.junctions) == 1
-    assert scene.junctions[0].service_level == "custom-fade"
-    assert scene.junctions[0].stroke_color == fade_hex_color(
-        "#0055aa", LIGHT_THEME_BG_COLOR, 0.5
-    )
-    assert scene.junctions[0].stroke_color_dark == fade_hex_color(
-        "#0055aa", DARK_THEME_BG_COLOR, 0.5
-    )
-
-    # GeoJSON keeps separate strokes & junctions and omits stroke_dark on unfaded features.
+    # GeoJSON keeps separate strokes & junctions and omits stroke_dark on unfaded/taper features.
     gj = scene.to_geojson()
     stroke_feats = [f for f in gj["features"] if f["properties"].get("kind") == "stroke"]
     junc_feats = [f for f in gj["features"] if f["properties"].get("kind") == "junction"]
-    assert len(stroke_feats) == 2
-    assert len(junc_feats) == 1
+    assert len(junc_feats) == len(scene.junctions)
     unfaded = next(f for f in stroke_feats if f["properties"]["service_level"] == "all-day")
-    faded = next(f for f in stroke_feats if f["properties"]["service_level"] == "custom-fade")
+    faded = next(
+        f
+        for f in stroke_feats
+        if f["properties"]["service_level"] == "custom-fade" and not f["properties"].get("taper")
+    )
     assert "stroke_dark" not in unfaded["properties"]
-    assert faded["properties"]["stroke_dark"] == by_level["custom-fade"].stroke_color_dark
-    assert junc_feats[0]["properties"]["stroke_dark"] == scene.junctions[0].stroke_color_dark
+    assert faded["properties"]["stroke_dark"] == faded_strokes[0].stroke_color_dark
+    assert all("stroke_dark" not in f["properties"] for f in junc_feats)
+    assert all(f["properties"].get("taper") is True for f in junc_feats)
 
     # Route Shield keeps full unfaded colour and chains continuously across the level split.
     assert len(scene.shields) == 1
