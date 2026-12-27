@@ -33,7 +33,7 @@ This installs two CLI commands into the virtual environment: `jarrett` and `jarr
 
 ### 1. Generate a map
 
-With a `jarrett.toml` file in the current directory (one is included for Grand River Transit), running `jarrett` builds the configured `[output]` targets (`grt.pmtiles`, `grt.overlay.json`, and `test.geojson`):
+With a `jarrett.toml` file in the current directory (one is included for Grand River Transit), running `jarrett` builds the configured `[output]` targets (`grt.pmtiles`, `grt.overlay.json`, and `test.geojson`). These are generated files that git ignores, so build them before viewing or auditing:
 
 ```bash
 jarrett
