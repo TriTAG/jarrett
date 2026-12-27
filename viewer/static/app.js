@@ -1651,6 +1651,37 @@
     return null;
   }
 
+  // A merged Stop Dot takes its primary route's color. When the route filter hides that route,
+  // use the color of a route that is still shown.
+  function buildStopDotColorExpression(baseColor) {
+    const byRoute = state.colorMode === "route" && state.routeColorMap.size > 0;
+    let color = baseColor;
+    if (byRoute) {
+      color = ["match", ["to-string", ["coalesce", ["get", "route"], ""]]];
+      for (const [rid, routeColor] of state.routeColorMap.entries()) {
+        color.push(rid, routeColor);
+      }
+      color.push(baseColor);
+    }
+    const enabled = state.routes.filter((r) => state.enabledRoutes.has(r.id));
+    if (!enabled.length || enabled.length === state.routes.length) return color;
+    const expr = [
+      "case",
+      ["in", ["to-string", ["coalesce", ["get", "route"], ""]], ["literal", enabled.map((r) => r.id)]],
+      color,
+    ];
+    for (const r of enabled) {
+      const routeColor = byRoute ? r.color : r.originalColor;
+      if (routeColor) {
+        expr.push(["in", `|${r.id}|`, ["coalesce", ["get", "routes_pipe"], ""]], routeColor);
+      }
+    }
+    // No shown route has a color of its own to fall back to.
+    if (expr.length === 3) return color;
+    expr.push(color);
+    return expr;
+  }
+
   function applyDynamicLayerState() {
     if (!map.isStyleLoaded() && !state.overlayLayers.length) return;
     const colorExpr = buildColorExpression();
@@ -1685,15 +1716,7 @@
           state.theme === "dark"
             ? ["coalesce", ["get", "stroke_dark"], ["get", "stroke"], "#2563eb"]
             : ["coalesce", ["get", "stroke"], "#2563eb"];
-        let strokeColor = baseStrokeColor;
-        if (state.colorMode === "route" && state.routeColorMap.size > 0) {
-          const expr = ["match", ["to-string", ["coalesce", ["get", "route"], ""]]];
-          for (const [rid, color] of state.routeColorMap.entries()) {
-            expr.push(rid, color);
-          }
-          expr.push(baseStrokeColor);
-          strokeColor = expr;
-        }
+        const strokeColor = buildStopDotColorExpression(baseStrokeColor);
         map.setPaintProperty(layer.id, "circle-color", fillColor);
         map.setPaintProperty(layer.id, "circle-stroke-color", strokeColor);
         map.setPaintProperty(layer.id, "circle-radius", scaleWidthExpression(baseRadius, state.widthScale));
@@ -1707,15 +1730,7 @@
           state.theme === "dark"
             ? ["coalesce", ["get", "stroke_dark"], ["get", "stroke"], "#2563eb"]
             : ["coalesce", ["get", "stroke"], "#2563eb"];
-        let strokeColor = baseStrokeColor;
-        if (state.colorMode === "route" && state.routeColorMap.size > 0) {
-          const expr = ["match", ["to-string", ["coalesce", ["get", "route"], ""]]];
-          for (const [rid, color] of state.routeColorMap.entries()) {
-            expr.push(rid, color);
-          }
-          expr.push(baseStrokeColor);
-          strokeColor = expr;
-        }
+        const strokeColor = buildStopDotColorExpression(baseStrokeColor);
         map.setPaintProperty(layer.id, "line-color", strokeColor);
         map.setPaintProperty(layer.id, "line-width", scaleWidthExpression(baseWidth, state.widthScale));
         map.setPaintProperty(layer.id, "line-opacity", state.opacityScale);

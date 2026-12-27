@@ -640,6 +640,54 @@ def _dot_from_members(
     )
 
 
+def _crossing_dots(
+    indices: Sequence[int],
+    candidates: Sequence[_RouteStopCandidate],
+    crossing_edges: Sequence[tuple[int, int, Point]],
+    bounded_items_by_route: Mapping[str, Sequence[tuple[object, tuple[float, float, float, float]]]],
+    *,
+    band_name: str,
+) -> list[StopDot]:
+    """Place dots for one crossing group so that each dot sits on every route it lists.
+
+    Routes that cross pairwise in different places have no shared point, so the crossing that
+    lies on the most routes takes those, and the rest are placed again among themselves.
+    """
+
+    def _on_route(idx: int, pt: Point) -> bool:
+        return any(
+            geom.distance(pt) <= STOP_DOT_ENDPOINT_TOL_M
+            for geom, _ in bounded_items_by_route[candidates[idx].route]
+        )
+
+    dots: list[StopDot] = []
+    remaining = sorted(indices)
+    while remaining:
+        points = [pt for i, j, pt in crossing_edges if i in remaining and j in remaining]
+        if not points:
+            break
+        cx = sum(candidates[i].point.x for i in remaining) / len(remaining)
+        cy = sum(candidates[i].point.y for i in remaining) / len(remaining)
+        chosen_pt = min(
+            points,
+            key=lambda p: (
+                -sum(_on_route(i, p) for i in remaining),
+                math.hypot(p.x - cx, p.y - cy),
+                round(p.x, _INTERSECTION_TIE_DECIMALS),
+                round(p.y, _INTERSECTION_TIE_DECIMALS),
+            ),
+        )
+        served = [i for i in remaining if _on_route(i, chosen_pt)]
+        members = [candidates[i] for i in served]
+        dots.append(_dot_from_members(members, chosen_pt, band_name=band_name))
+        remaining = [i for i in remaining if i not in served]
+    dots.extend(
+        _dot_from_members([candidates[i]], candidates[i].point, band_name=band_name)
+        for i in remaining
+    )
+    return dots
+
+
 def _merge_cross_route_candidates(
     candidates: Sequence[_RouteStopCandidate],
     bounded_items_by_route: Mapping[str, Sequence[tuple[object, tuple[float, float, float, float]]]],
@@ -653,6 +701,10 @@ def _merge_cross_route_candidates(
     n = len(candidates)
     if n == 0:
         return []
+
+    # Pairs that 3A finds side by side with another route between them. Never merge these,
+    # even where their lines cross further on.
+    separated_pairs: set[tuple[int, int]] = set()
 
     def _make_union_find(indices: Sequence[int]):
         parent = {i: i for i in indices}
@@ -669,6 +721,8 @@ def _merge_cross_route_candidates(
             if ra == rb:
                 return False
             if not comp_routes[ra].isdisjoint(comp_routes[rb]):
+                return False
+            if any({_find(x), _find(y)} == {ra, rb} for x, y in separated_pairs):
                 return False
             if ra < rb:
                 parent[rb] = ra
@@ -722,8 +776,6 @@ def _merge_cross_route_candidates(
                 ) * float(pixel_size)
             else:
                 max_adj_sep = STOP_DOT_PARALLEL_FALLBACK_MAX_DIST_M
-            if sep > max_adj_sep:
-                continue
             if sep > _CHORD_ZERO_EPS_M:
                 ux, uy = dx / sep, dy / sep
                 dot_a = abs(ux * cand_a.tangent[0] + uy * cand_a.tangent[1])
@@ -731,8 +783,12 @@ def _merge_cross_route_candidates(
                 if max(dot_a, dot_b) > STOP_DOT_PARALLEL_MAX_CHORD_DOT:
                     continue
                 seg = LineString([(float(pa.x), float(pa.y)), (float(pb.x), float(pb.y))])
+                # Checked at any separation, so that 3B also sees pairs too far apart for a pill.
                 if _has_intervening_route(seg, {cand_a.route, cand_b.route}, all_bounded_items):
+                    separated_pairs.add((idx_a, idx_b))
                     continue
+            if sep > max_adj_sep:
+                continue
             parallel_pairs.append((sep, idx_a, idx_b))
 
     parallel_pairs.sort()
@@ -846,20 +902,15 @@ def _merge_cross_route_candidates(
             m = candidates[idxs[0]]
             dots.append(_dot_from_members([m], m.point, band_name=band_name, pill_line=None))
             continue
-        members = [candidates[i] for i in idxs]
-        idx_set = set(idxs)
-        cx = sum(m.point.x for m in members) / len(members)
-        cy = sum(m.point.y for m in members) / len(members)
-        comp_pts = [pt for i, j, pt in used_crossing_edges if i in idx_set and j in idx_set]
-        chosen_pt = min(
-            comp_pts,
-            key=lambda p: (
-                math.hypot(p.x - cx, p.y - cy),
-                round(p.x, _INTERSECTION_TIE_DECIMALS),
-                round(p.y, _INTERSECTION_TIE_DECIMALS),
-            ),
+        dots.extend(
+            _crossing_dots(
+                idxs,
+                candidates,
+                used_crossing_edges,
+                bounded_items_by_route,
+                band_name=band_name,
+            )
         )
-        dots.append(_dot_from_members(members, chosen_pt, band_name=band_name, pill_line=None))
 
     return dots
 

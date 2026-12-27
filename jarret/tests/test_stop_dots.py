@@ -663,6 +663,41 @@ def test_parallel_shared_stop_with_intervening_route_stays_separate():
     assert all(d.pill_line is None for d in dots)
 
 
+@pytest.mark.parametrize("gap", [8.0, 20.0])
+def test_parallel_stop_with_intervening_route_stays_separate_despite_later_crossing(gap):
+    """Lines swapping sides further on must not merge a pair that has a route between it."""
+    items = [
+        _stroke("a", [(0.0, 0.0), (100.0, 0.0), (120.0, gap), (300.0, gap)], width=3.5),
+        _stroke(
+            "x",
+            [(0.0, gap / 2), (90.0, gap / 2)],
+            width=3.5,
+            stopping_pattern="conventional",
+        ),
+        _stroke("b", [(0.0, gap), (100.0, gap), (120.0, 0.0), (300.0, 0.0)], width=3.5),
+    ]
+    stops = [StopRecord("s", "King / Main", 30.0, gap / 2, ("a", "b"))]
+    patterns = {"a": "limited-stop-express", "b": "limited-stop-express", "x": "conventional"}
+    dots = build_stop_dots(items, [], None, stops, patterns, pixel_size=1.7336)
+    assert sorted(d.routes for d in dots) == [("a",), ("b",)]
+
+
+def test_routes_crossing_in_different_places_keep_every_dot_on_its_routes():
+    """A route that misses the chosen crossing gets its own dot instead of being listed there."""
+    items = [
+        _stroke("a", [(-200.0, 0.0), (200.0, 0.0)]),
+        _stroke("b", [(0.0, -200.0), (0.0, 200.0)]),
+        _stroke("c", [(-200.0, -160.0), (200.0, 240.0)]),
+    ]
+    stops = [StopRecord("s", "King / Main", 0.0, 10.0, ("a", "b", "c"))]
+    patterns = dict.fromkeys("abc", "limited-stop-express")
+    dots = build_stop_dots(items, [], None, stops, patterns)
+    assert sorted(r for d in dots for r in d.routes) == ["a", "b", "c"]
+    geometry = {item.route: item.geometry for item in items}
+    for dot in dots:
+        assert all(geometry[r].distance(dot.point) <= 1.0 for r in dot.routes)
+
+
 def test_coincident_parallel_shared_stop_collapses_to_point():
     """Two routes sharing the exact same drawn centerline emit a Point dot instead of a zero-length pill."""
     items = [
