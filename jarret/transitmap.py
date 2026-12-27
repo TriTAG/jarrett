@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import time
 from collections.abc import Collection, Mapping, Sequence
 from typing import TYPE_CHECKING
 
@@ -28,6 +30,7 @@ from .gtfs import (
     get_stop_bounding_box,
     resolve_route_ids,
 )
+from .log import format_duration
 from .route_groups import ResolvedRouteGroups
 from .scene import (
     MapScene,
@@ -40,6 +43,8 @@ from .util import utm_projector_for_schedule as make_utm_projector
 
 if TYPE_CHECKING:
     from .multiscale import ProvenanceMap
+
+logger = logging.getLogger(__name__)
 
 
 # Fraction of the pre-classification Route Slot used as the Douglas-Peucker tolerance
@@ -363,7 +368,12 @@ class SimpleMap():
             station_catalog=self.station_catalog,
         )
         self.corridor_orders = extract_corridor_orders(self.graph)
+        t_trim = time.perf_counter()
         trim_and_collapse_edges(self.graph, self.config)
+        logger.debug(
+            "Trimmed and collapsed edges (%s)",
+            format_duration(time.perf_counter() - t_trim),
+        )
 
     def record_fine_orders(
         self,
@@ -403,6 +413,7 @@ class SimpleMap():
 
     def build_scene(self, preferred_label_sides: Mapping[str, str] | None = None) -> MapScene:
         """Build the planar (UTM) MapScene with strokes, junctions, stations, shields, and labels."""
+        t_scene = time.perf_counter()
         stop_records = None
         if self.stop_dots and self.route_stopping_patterns:
             from .config import LIMITED_STOP_EXPRESS_PATTERN
@@ -442,6 +453,15 @@ class SimpleMap():
         scene.band_name = self.band_name
         scene.reference_zoom = self.reference_zoom
         scene.pixel_size = self.config.pixel_size
+        logger.debug(
+            "Built scene: %d strokes, %d junctions, %d stations, %d labels, %d shields (%s)",
+            len(scene.strokes),
+            len(scene.junctions),
+            len(scene.stations),
+            len(scene.labels),
+            len(scene.shields),
+            format_duration(time.perf_counter() - t_scene),
+        )
         return scene
 
     def renderAsJson(self, filename):

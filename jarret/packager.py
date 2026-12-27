@@ -4,19 +4,24 @@ from __future__ import annotations
 
 import gzip
 import json
+import logging
 import os
 import shutil
 import struct
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 from .config import BandConfig, ServiceLevelConfig
+from .log import format_duration
 from .scene import JunctionCurve, MapScene, RouteStroke
 from .shields import chain_route_segments
+
+logger = logging.getLogger(__name__)
 
 _PMTILES_MAGIC = b"PMTiles"
 _PMTILES_HEADER_SIZE = 127
@@ -554,6 +559,7 @@ class TippecanoePackager:
         tippecanoe_bin = self._require_binary("tippecanoe")
         tile_join_bin = self._require_binary("tile-join")
 
+        t_pkg = time.perf_counter()
         out_path = Path(output_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         part_paths: list[Path] = []
@@ -595,6 +601,13 @@ class TippecanoePackager:
                         f"--output={part_path}",
                         *layer_args,
                     ]
+                    logger.info(
+                        "Running tippecanoe for band '%s' (z%d-%d, buffer=%d)",
+                        artifact.band.name,
+                        artifact.tile_min_zoom,
+                        artifact.tile_max_zoom,
+                        buffer_px,
+                    )
                     self._runner(cmd)
                     part_paths.append(part_path)
 
@@ -616,6 +629,11 @@ class TippecanoePackager:
                     f"--output={tmp_joined}",
                     *(str(p) for p in part_paths),
                 ]
+                logger.info(
+                    "Running tile-join for %d part archive(s) -> %s",
+                    len(part_paths),
+                    out_path,
+                )
                 self._runner(join_cmd)
                 inject_pmtiles_metadata(tmp_joined, metadata.to_metadata_dict())
                 os.replace(tmp_joined, out_path)
@@ -624,6 +642,11 @@ class TippecanoePackager:
                     tmp_joined.unlink()
                 raise
 
+        logger.debug(
+            "Packaged %s (%s)",
+            out_path,
+            format_duration(time.perf_counter() - t_pkg),
+        )
         return out_path
 
 
