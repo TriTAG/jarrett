@@ -62,7 +62,7 @@ AUDIT_PILL_ASPECT_RATIO = 1.3
 # Outward tangents on opposite sides of a marker point away from each other, so never qualify.
 AUDIT_PARALLEL_APPROACH_MIN_DOT = 0.85
 # Fraction of combined stroke half-widths below which parallel same-side routes visually merge.
-AUDIT_CRAMMED_HALF_WIDTH_FRAC = 0.7
+AUDIT_CRAMMED_HALF_WIDTH_FRAC = 0.85
 # How far outside a Station Marker (in layout px) an approach is checked for merged routes.
 AUDIT_APPROACH_REACH_PX = 24.0
 # Length, in combined stroke half-widths, two approaches may overlap before they count as merged.
