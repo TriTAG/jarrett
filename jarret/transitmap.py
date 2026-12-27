@@ -116,11 +116,13 @@ class SimpleMap():
                  map_routes: Collection[str] | None = None,
                  corridor_service_levels: Mapping[tuple[CanonicalEdge, str], str] | None = None,
                  route_service_levels: Mapping[str, str] | None = None,
-                 service_level_rank: Mapping[str, int] | None = None):
+                 service_level_rank: Mapping[str, int] | None = None,
+                 route_stopping_patterns: Mapping[str, str] | None = None):
         self.graph = transitGraph.clone_graph()
         self.corridor_service_levels = corridor_service_levels
         self.route_service_levels = route_service_levels
         self.service_level_rank = service_level_rank
+        self.route_stopping_patterns = route_stopping_patterns
         self.schedule = transitGraph.schedule
         if style is None:
             style = StyleConfig(
@@ -322,6 +324,7 @@ class SimpleMap():
             corridor_service_levels=self.corridor_service_levels,
             route_service_levels=self.route_service_levels,
             service_level_rank=self.service_level_rank,
+            route_stopping_patterns=self.route_stopping_patterns,
         )
         scene.band_name = self.band_name
         scene.reference_zoom = self.reference_zoom

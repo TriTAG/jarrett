@@ -12,8 +12,11 @@ from shapely.geometry import LineString
 
 from jarret.classify import (
     classify_service_levels,
+    detect_stopping_patterns,
     format_service_level_report,
+    format_stopping_pattern_report,
     resolve_classification_overrides,
+    resolve_stopping_pattern_overrides,
 )
 from jarret.config import (
     DEFAULT_SERVICE_LEVELS,
@@ -21,6 +24,7 @@ from jarret.config import (
     ClassificationOverrideConfig,
     ClassificationWindowsConfig,
     ServiceLevelConfig,
+    StoppingPatternsConfig,
     TimeWindow,
 )
 from jarret.route_groups import ResolvedRouteGroups, RouteGroupConfig
@@ -1699,3 +1703,364 @@ def test_couplet_stations_still_merge_across_split_corridor():
     merged = merge_couplet_stations(cat, fine_g, split_bt.graph, split_bt.provenance, marker_len_m=50.0)
     assert len(merged.stations) == 1
     assert set(merged.stations[0].stop_ids) == {"a", "b"}
+
+
+def _make_corridor_fixture(
+    stop_xs: list[float],
+    length_m: float,
+    route_stops_and_types: list[tuple[str, int, list[int], bool]],
+):
+    """Build a single straight corridor (0 -> 1, optional reverse 1 -> 0) for Stopping Pattern tests.
+
+    Each entry in *route_stops_and_types* is ``(route_id, route_type, stop_indices, reverse)``.
+    """
+    g = _edge_graph({0: (0.0, 0.0), 1: (length_m, 0.0)}, [(0, 1, 0)])
+    stops = {f"s{i}": (x, 0.0) for i, x in enumerate(stop_xs)}
+    fine_paths = {}
+    trips = []
+    routes_meta = {}
+    for route_id, route_type, idxs, reverse in route_stops_and_types:
+        sh = f"sh_{route_id}"
+        fine_paths[sh] = [(1, 0, 0)] if reverse else [(0, 1, 0)]
+        stop_ids = [f"s{i}" for i in idxs]
+        trips.append(
+            _TripSpec(
+                trip_id=f"t_{route_id}",
+                route_id=route_id,
+                shape_id=sh,
+                stop_ids=stop_ids,
+                times_s=[300.0 * k for k in range(len(stop_ids))],
+            )
+        )
+        routes_meta[route_id] = {
+            "route_id": route_id,
+            "route_short_name": route_id,
+            "route_type": route_type,
+        }
+    sched = _make_schedule(stops, trips)
+    return sched, g, fine_paths, routes_meta
+
+
+def test_detect_stopping_patterns_lse_vs_conventional_and_mode_direction():
+    # 13 stops spaced 300 m apart along a 3600 m corridor (x = 0, 300, ..., 3600).
+    stop_xs = [300.0 * i for i in range(13)]
+    sched, g, fine_paths, meta = _make_corridor_fixture(
+        stop_xs,
+        3600.0,
+        [
+            # Local bus stops everywhere (0..12): spacing 300 m -> conventional.
+            ("local", 3, list(range(13)), False),
+            # Express bus stops at 0, 3, 6, 9, 12: spacing 900 m, passes 8/11 = 73% -> LSE.
+            ("express", 3, [0, 3, 6, 9, 12], False),
+            # Frequent-stop express skips only 4 stops (passes 4 < 5): -> conventional.
+            ("almost_lse", 3, [0, 2, 4, 5, 7, 9, 11, 12], False),
+            # Light rail (route_type=0) stops at 0, 6, 12: no same-mode peer -> conventional!
+            ("tram", 0, [0, 6, 12], False),
+            # Opposite-direction bus (1 -> 0) stops at 12, 6, 0: no same-direction peer -> conventional!
+            ("opp_bus", 3, [12, 6, 0], True),
+        ],
+    )
+    res = detect_stopping_patterns(
+        sched, g, fine_paths, _IdentityUTM(), StoppingPatternsConfig(), route_metadata=meta
+    )
+    assert res.route_patterns == {
+        "almost_lse": "conventional",
+        "express": "limited-stop-express",
+        "local": "conventional",
+        "opp_bus": "conventional",
+        "tram": "conventional",
+    }
+    assert res.manual_routes == frozenset()
+
+    # Raising min_spacing_m above 900 m drops 'express' to conventional.
+    tight = detect_stopping_patterns(
+        sched,
+        g,
+        fine_paths,
+        _IdentityUTM(),
+        StoppingPatternsConfig(min_spacing_m=1000.0),
+        route_metadata=meta,
+    )
+    assert tight.route_patterns["express"] == "conventional"
+
+    # Lowering min_passed_stops to 4 promotes 'almost_lse' (passes 4, wait avg spacing 3600/7=514m)
+    # when min_spacing_m is also lowered to 500 m.
+    relaxed = detect_stopping_patterns(
+        sched,
+        g,
+        fine_paths,
+        _IdentityUTM(),
+        StoppingPatternsConfig(
+            min_spacing_m=500.0, min_passed_stops=4, min_passed_share=0.30
+        ),
+        route_metadata=meta,
+    )
+    assert relaxed.route_patterns["almost_lse"] == "limited-stop-express"
+
+
+def test_detect_stopping_patterns_lse_checked_before_intercity():
+    # Corridor of 12 km: local bus stops every 300 m in first 2100 m (x = 0..2100) -> 8 stops.
+    # Route 'r302' stops at 0, 2100, and 12000 (passes 6 interior stops in [0, 2100],
+    # avg spacing = 6000 m, and 9900/12000 = 82.5% in a gap > 3000 m).
+    # Must be limited-stop-express, NOT inter-city!
+    # Route 'coach' stops only at 0, 4000, 8000, 12000 (passes 0 shared? Wait: passes 0..2100 too!).
+    # So give 'coach' its own corridor to test pure inter-city.
+    stop_xs = [300.0 * i for i in range(8)] + [4000.0, 8000.0, 12000.0]
+    g = _edge_graph(
+        {0: (0.0, 0.0), 1: (12000.0, 0.0), 2: (0.0, 1000.0), 3: (12000.0, 1000.0)},
+        [(0, 1, 0), (2, 3, 0)],
+    )
+    stops = {f"s{i}": (x, 0.0) for i, x in enumerate(stop_xs)}
+    stops.update({"c0": (0.0, 1000.0), "c1": (4000.0, 1000.0), "c2": (12000.0, 1000.0)})
+    fine_paths = {
+        "sh_local": [(0, 1, 0)],
+        "sh_r302": [(0, 1, 0)],
+        "sh_coach": [(2, 3, 0)],
+        "sh_suburban": [(2, 3, 0)],
+    }
+    trips = [
+        _TripSpec("t_local", "local", "sh_local", [f"s{i}" for i in range(8)], [60.0 * i for i in range(8)]),
+        _TripSpec("t_r302", "r302", "sh_r302", ["s0", "s7", "s10"], [0.0, 300.0, 900.0]),
+        _TripSpec("t_coach", "coach", "sh_coach", ["c0", "c1", "c2"], [0.0, 300.0, 900.0]),
+    ]
+    # Add a mixed-gap route on a third corridor: 3000 m gap (NOT > 3000 m) + 2000 m gap -> conventional.
+    g.add_node(4, x=0.0, y=2000.0)
+    g.add_node(5, x=5000.0, y=2000.0)
+    g.add_edge(4, 5, key=0, geom=LineString([(0.0, 2000.0), (5000.0, 2000.0)]), length=5000.0)
+    stops.update({"m0": (0.0, 2000.0), "m1": (3000.0, 2000.0), "m2": (5000.0, 2000.0)})
+    fine_paths["sh_mixed"] = [(4, 5, 0)]
+    trips.append(_TripSpec("t_mixed", "mixed", "sh_mixed", ["m0", "m1", "m2"], [0.0, 300.0, 600.0]))
+    meta = {
+        rid: {"route_id": rid, "route_short_name": rid, "route_type": 3}
+        for rid in ("local", "r302", "coach", "mixed")
+    }
+    sched = _make_schedule(stops, trips)
+
+    res = detect_stopping_patterns(
+        sched, g, fine_paths, _IdentityUTM(), StoppingPatternsConfig(), route_metadata=meta
+    )
+    assert res.route_patterns == {
+        "coach": "inter-city",
+        "local": "conventional",
+        "mixed": "conventional",
+        "r302": "limited-stop-express",
+    }
+
+    # Lowering intercity_gap_m below 3000 m turns 'mixed' (60% in 3000 m gap) into inter-city.
+    res_ic = detect_stopping_patterns(
+        sched,
+        g,
+        fine_paths,
+        _IdentityUTM(),
+        StoppingPatternsConfig(intercity_gap_m=2500.0, intercity_share=0.5),
+        route_metadata=meta,
+    )
+    assert res_ic.route_patterns["mixed"] == "inter-city"
+
+    # Raising intercity_share above 0.6 drops 'mixed' back to conventional.
+    res_ic_strict = detect_stopping_patterns(
+        sched,
+        g,
+        fine_paths,
+        _IdentityUTM(),
+        StoppingPatternsConfig(intercity_gap_m=2500.0, intercity_share=0.7),
+        route_metadata=meta,
+    )
+    assert res_ic_strict.route_patterns["mixed"] == "conventional"
+
+
+def test_detect_stopping_patterns_manual_override_detect_false_and_report():
+    stop_xs = [300.0 * i for i in range(13)]
+    sched, g, fine_paths, meta = _make_corridor_fixture(
+        stop_xs,
+        3600.0,
+        [
+            ("local", 3, list(range(13)), False),
+            ("express", 3, [0, 3, 6, 9, 12], False),
+            ("solo", 3, [0, 6, 12], False),
+        ],
+    )
+    groups = {
+        "local_g": RouteGroupConfig(routes=("local",)),
+        "solo_g": RouteGroupConfig(routes=("solo",)),
+        "all_bus": RouteGroupConfig(route_types=(3,)),
+    }
+    partial = ResolvedRouteGroups.partial_from_metadata(groups, meta)
+    # Later override entry wins per route.
+    manual = resolve_stopping_pattern_overrides(
+        (
+            ClassificationOverrideConfig(groups=("all_bus",), stopping_pattern="inter-city"),
+            ClassificationOverrideConfig(groups=("local_g",), stopping_pattern="conventional"),
+        ),
+        partial,
+    )
+    assert manual == {
+        "local": "conventional",
+        "express": "inter-city",
+        "solo": "inter-city",
+    }
+
+    # detect = False: only manually overridden routes appear.
+    manual_only = resolve_stopping_pattern_overrides(
+        (ClassificationOverrideConfig(groups=("solo_g",), stopping_pattern="inter-city"),),
+        partial,
+    )
+    res_off = detect_stopping_patterns(
+        sched,
+        g,
+        fine_paths,
+        _IdentityUTM(),
+        StoppingPatternsConfig(detect=False),
+        route_metadata=meta,
+        manual_stopping_patterns=manual_only,
+    )
+    assert res_off.route_patterns == {"solo": "inter-city"}
+    assert res_off.manual_routes == frozenset({"solo"})
+
+    # detect = True: manual override wins over detected pattern.
+    res_on = detect_stopping_patterns(
+        sched,
+        g,
+        fine_paths,
+        _IdentityUTM(),
+        StoppingPatternsConfig(detect=True),
+        route_metadata=meta,
+        manual_stopping_patterns=manual_only,
+    )
+    assert res_on.route_patterns == {
+        "express": "limited-stop-express",
+        "local": "conventional",
+        "solo": "inter-city",
+    }
+    assert res_on.manual_routes == frozenset({"solo"})
+
+    report = format_stopping_pattern_report(res_on, meta)
+    assert report.startswith("Stopping Patterns:")
+    assert "limited-stop-express (1): express" in report
+    assert "inter-city (1): solo (manual)" in report
+    assert "conventional (1): local" in report
+
+
+def test_detect_stopping_patterns_uses_restored_off_day_trips():
+    # Simulate a schedule where route 'wknd' carries restored off-day trips
+    # (_jarrett_off_day = True) running on the same corridor with long inter-city gaps.
+    g = _edge_graph({0: (0.0, 0.0), 1: (10000.0, 0.0)}, [(0, 1, 0)])
+    stops = {
+        "s0": (0.0, 0.0),
+        "s1": (5000.0, 0.0),
+        "s2": (10000.0, 0.0),
+    }
+    sched = _make_schedule(
+        stops,
+        [
+            _TripSpec("t_wknd", "wknd", "sh_wknd", ["s0", "s1", "s2"], [0.0, 300.0, 600.0]),
+        ],
+    )
+    sched.trips["_jarrett_off_day"] = True
+    meta = {"wknd": {"route_id": "wknd", "route_short_name": "wknd", "route_type": 3}}
+    res = detect_stopping_patterns(
+        sched,
+        g,
+        {"sh_wknd": [(0, 1, 0)]},
+        _IdentityUTM(),
+        StoppingPatternsConfig(),
+        route_metadata=meta,
+    )
+    assert res.route_patterns == {"wknd": "inter-city"}
+
+
+def test_detect_stopping_patterns_excludes_terminal_stops_outside_trip_span():
+    # Reproduces GRT route 62: a local bus stops at terminal stub stops s0 (x=0) and
+    # s1 (x=50) outside route 'r62's first/last stop (x=200..3000), while 'r62' serves
+    # every shared stop within its own span -> 0 passed stops -> conventional.
+    stop_xs = [0.0, 50.0, 200.0, 1000.0, 1800.0, 2600.0, 3000.0]
+    sched, g, fine_paths, meta = _make_corridor_fixture(
+        stop_xs,
+        3000.0,
+        [
+            ("feeder", 3, list(range(len(stop_xs))), False),
+            ("r62", 3, [2, 3, 4, 5, 6], False),
+        ],
+    )
+    res = detect_stopping_patterns(
+        sched,
+        g,
+        fine_paths,
+        _IdentityUTM(),
+        StoppingPatternsConfig(min_spacing_m=550.0, min_passed_stops=1, min_passed_share=0.1),
+        route_metadata=meta,
+    )
+    assert res.route_patterns["r62"] == "conventional"
+
+
+def test_detect_stopping_patterns_ignores_route_absent_from_fine_topology():
+    # AC 9: passed stops are compared only among routes present in fine_paths.
+    stop_xs = [300.0 * i for i in range(13)]
+    sched, g, fine_paths, meta = _make_corridor_fixture(
+        stop_xs,
+        3600.0,
+        [
+            ("excluded_local", 3, list(range(13)), False),
+            ("expr", 3, [0, 3, 6, 9, 12], False),
+        ],
+    )
+    # Remove 'excluded_local' from fine_paths: 'expr' now has no peers in G_fine.
+    del fine_paths["sh_excluded_local"]
+    res = detect_stopping_patterns(
+        sched, g, fine_paths, _IdentityUTM(), StoppingPatternsConfig(), route_metadata=meta
+    )
+    assert res.route_patterns == {"expr": "conventional"}
+
+
+def test_detect_stopping_patterns_treats_twin_stops_within_60m_as_served():
+    # Twin bays 20 m away from stops served by 'local_b' must count as served (not passed),
+    # while genuinely skipped stops > 60 m away still count as passed.
+    base_xs = [600.0 * i for i in range(9)]  # 0..4800 m (spacing = 600 m >= 550 m)
+    twin_xs = [x + 20.0 for x in base_xs[1:-1]]  # 7 twin bays 20 m past served stops
+    skipped_xs = [300.0, 900.0]  # 2 genuinely skipped stops (> 60 m away)
+    stop_xs = base_xs + twin_xs + skipped_xs
+    local_a_idxs = list(range(len(base_xs)))
+    # local_a serves 0..8 plus the 7 twin bays and the 2 skipped stops.
+    local_a_stops = [0, 16, 9, 17, 10, 11, 12, 13, 14, 15, 8]
+    local_b_stops = local_a_idxs  # serves 0..8 (600 m spacing)
+    sched, g, fine_paths, meta = _make_corridor_fixture(
+        stop_xs,
+        4800.0,
+        [
+            ("local_a", 3, local_a_stops, False),
+            ("local_b", 3, local_b_stops, False),
+        ],
+    )
+    # Without the 60 m radius, local_b would appear to pass 7 twin bays + 2 real skips = 9 stops.
+    # With it, only the 2 skipped stops (> 60 m away) count as passed (2/9 = 22% < 35%).
+    res = detect_stopping_patterns(
+        sched,
+        g,
+        fine_paths,
+        _IdentityUTM(),
+        StoppingPatternsConfig(min_spacing_m=550.0, min_passed_stops=5, min_passed_share=0.35),
+        route_metadata=meta,
+    )
+    assert res.route_patterns["local_b"] == "conventional"
+
+    # With min_passed_stops=2 and min_passed_share=0.20, the 2 genuinely skipped stops qualify.
+    res_relaxed = detect_stopping_patterns(
+        sched,
+        g,
+        fine_paths,
+        _IdentityUTM(),
+        StoppingPatternsConfig(min_spacing_m=550.0, min_passed_stops=2, min_passed_share=0.20),
+        route_metadata=meta,
+    )
+    assert res_relaxed.route_patterns["local_b"] == "limited-stop-express"
+
+    # With min_passed_stops=3, only 2 real skips exist (twin bays do NOT push it to 9).
+    res_three = detect_stopping_patterns(
+        sched,
+        g,
+        fine_paths,
+        _IdentityUTM(),
+        StoppingPatternsConfig(min_spacing_m=550.0, min_passed_stops=3, min_passed_share=0.20),
+        route_metadata=meta,
+    )
+    assert res_three.route_patterns["local_b"] == "conventional"

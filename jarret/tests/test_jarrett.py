@@ -1962,3 +1962,332 @@ shields = ["frequent"]
     assert len(urban_layers["stations"]) >= 1
     assert len(urban_layers["shields"]) >= 1
     assert {f["properties"]["route"] for f in urban_layers["shields"]} <= {"r7", "r301"}
+
+
+def test_main_stopping_patterns_with_classification_disabled_and_detect_false(
+    tmp_path, monkeypatch, capsys
+):
+    import json
+
+    from .. import jarrett as cli_mod
+    from ..jarrett import main
+    from ..multiscale import build_fine_topology as real_build_fine
+    from ..packager import FakePackager, serialize_scene_layers
+    from ..util import utm_projector_for_schedule
+
+    # 13 stops spaced ~300 m apart horizontally along 43.45 N (~3.6 km corridor).
+    n_stops = 13
+    d_lon = 0.0037  # ~300 m at 43.45 N
+    lon0, lat0 = -80.52, 43.45
+    stops = pd.DataFrame(
+        [
+            {
+                "stop_id": f"s{i}",
+                "stop_name": f"Stop {i}",
+                "stop_lat": lat0,
+                "stop_lon": lon0 + i * d_lon,
+            }
+            for i in range(n_stops)
+        ]
+    )
+    routes = pd.DataFrame(
+        [
+            {"route_id": "r_local", "route_short_name": "1", "route_type": 3, "route_color": "0000FF", "agency_id": "grt"},
+            {"route_id": "r_expr", "route_short_name": "201", "route_type": 3, "route_color": "00AA00", "agency_id": "grt"},
+            {"route_id": "r_shuttle", "route_short_name": "3011", "route_type": 3, "route_color": "999999", "agency_id": "grt"},
+        ]
+    )
+    agencies = pd.DataFrame([{"agency_id": "grt", "agency_name": "GRT"}])
+    trip_rows = []
+    st_rows = []
+    for rid, sid, idxs in (
+        ("r_local", "sh_local", list(range(n_stops))),
+        ("r_expr", "sh_expr", [0, 3, 6, 9, 12]),
+        ("r_shuttle", "sh_shuttle", [0, 3, 6, 9, 12]),
+    ):
+        tid = f"t_{rid}"
+        trip_rows.append({"trip_id": tid, "route_id": rid, "shape_id": sid, "direction_id": 0})
+        for seq, stop_i in enumerate(idxs):
+            t = f"08:{seq * 2:02d}:00"
+            st_rows.append({"trip_id": tid, "stop_id": f"s{stop_i}", "stop_sequence": seq + 1, "arrival_time": t, "departure_time": t})
+
+    shape_rows = []
+    for sid in ("sh_local", "sh_expr", "sh_shuttle"):
+        shape_rows.append({"shape_id": sid, "shape_pt_lat": lat0, "shape_pt_lon": lon0, "shape_pt_sequence": 1})
+        shape_rows.append({"shape_id": sid, "shape_pt_lat": lat0, "shape_pt_lon": lon0 + (n_stops - 1) * d_lon, "shape_pt_sequence": 2})
+
+    feed = SimpleNamespace(
+        agency=agencies,
+        routes=routes,
+        stops=stops,
+        trips=pd.DataFrame(trip_rows),
+        stop_times=pd.DataFrame(st_rows),
+        shapes=pd.DataFrame(shape_rows),
+    )
+    utm = utm_projector_for_schedule(feed)
+    ls = LineString([utm(lon0, lat0), utm(lon0 + (n_stops - 1) * d_lon, lat0)])
+    raw_lines = {"sh_local": ls, "sh_expr": ls, "sh_shuttle": ls}
+
+    seen_union_routes: list[frozenset[str]] = []
+
+    def fake_get_schedule(**_kwargs):
+        return feed, dict(raw_lines), [], []
+
+    def spy_build_fine(*args, **kwargs):
+        seen_union_routes.append(frozenset(kwargs["union_routes"]))
+        return real_build_fine(*args, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "getScheduleAndShapes", fake_get_schedule)
+    monkeypatch.setattr(cli_mod, "build_fine_topology", spy_build_fine)
+
+    cache_dir = tmp_path / "cache"
+    pmtiles_on = tmp_path / "on" / "map.pmtiles"
+    geojson_on = tmp_path / "on" / "map.geojson"
+    cfg_on = tmp_path / "on.toml"
+    cfg_on.write_text(
+        f"""
+[inputs]
+feeds = ["local.zip"]
+
+[classification]
+enabled = false
+
+[output]
+pmtiles = "{pmtiles_on.as_posix()}"
+geojson = "{geojson_on.as_posix()}"
+max_tile_zoom = 14
+
+[cache]
+topology_dir = "{cache_dir.as_posix()}"
+
+[route_groups.shuttle]
+routes = ["3011"]
+
+[route_groups.regular]
+none_of = ["shuttle"]
+
+[route_groups.express]
+stopping_patterns = ["limited-stop-express"]
+
+[route_groups.regular_express]
+all_of = ["regular", "express"]
+
+[[bands]]
+name = "city"
+min_zoom = 11
+max_zoom = 13
+reference_zoom = 12
+routes = ["regular_express"]
+
+[[bands]]
+name = "urban"
+min_zoom = 13
+max_zoom = 17
+reference_zoom = 14
+routes = ["regular"]
+""",
+        encoding="utf-8",
+    )
+
+    pk_on = FakePackager()
+    main(["--config", str(cfg_on)], packager=pk_on)
+    stdout_on = capsys.readouterr().out
+    assert "Service Levels:" not in stdout_on
+    assert "Stopping Patterns:" in stdout_on
+    assert "limited-stop-express (1): 201" in stdout_on
+    assert "conventional (1): 1" in stdout_on
+
+    # Shuttle 3011 excluded from G_fine before detection runs!
+    assert seen_union_routes == [frozenset({"r_local", "r_expr"})]
+
+    city_routes = serialize_scene_layers(pk_on.artifacts[0].scene, "city")["routes"]
+    assert {f["properties"]["route"] for f in city_routes} == {"r_expr"}
+    assert all(f["properties"]["stopping_pattern"] == "limited-stop-express" for f in city_routes)
+
+    geo_on = json.loads(geojson_on.read_text(encoding="utf-8"))
+    by_route = {}
+    for feat in geo_on["features"]:
+        props = feat["properties"]
+        if props.get("kind") in ("stroke", "junction"):
+            by_route.setdefault(props["route"], set()).add(props.get("stopping_pattern"))
+    assert by_route == {
+        "r_local": {"conventional"},
+        "r_expr": {"limited-stop-express"},
+    }
+
+    # Now set detect = false with one manual override: only the overridden route carries
+    # stopping_pattern; other routes omit the property completely.
+    pmtiles_off = tmp_path / "off" / "map.pmtiles"
+    geojson_off = tmp_path / "off" / "map.geojson"
+    cfg_off = tmp_path / "off.toml"
+    cfg_off.write_text(
+        f"""
+[inputs]
+feeds = ["local.zip"]
+
+[classification]
+enabled = false
+
+[stopping_patterns]
+detect = false
+
+[output]
+pmtiles = "{pmtiles_off.as_posix()}"
+geojson = "{geojson_off.as_posix()}"
+max_tile_zoom = 14
+
+[cache]
+topology_dir = "{cache_dir.as_posix()}"
+
+[route_groups.shuttle]
+routes = ["3011"]
+
+[route_groups.regular]
+none_of = ["shuttle"]
+
+[route_groups.expr_static]
+routes = ["201"]
+
+[[classification_overrides]]
+groups = ["expr_static"]
+stopping_pattern = "inter-city"
+
+[[bands]]
+name = "urban"
+min_zoom = 13
+max_zoom = 17
+reference_zoom = 14
+routes = ["regular"]
+""",
+        encoding="utf-8",
+    )
+
+    pk_off = FakePackager()
+    main(["--config", str(cfg_off)], packager=pk_off)
+    stdout_off = capsys.readouterr().out
+    assert "Stopping Patterns:" in stdout_off
+    assert "inter-city (1): 201 (manual)" in stdout_off
+
+    geo_off = json.loads(geojson_off.read_text(encoding="utf-8"))
+    for feat in geo_off["features"]:
+        props = feat["properties"]
+        if props.get("kind") not in ("stroke", "junction"):
+            continue
+        if props["route"] == "r_expr":
+            assert props["stopping_pattern"] == "inter-city"
+        else:
+            assert "stopping_pattern" not in props
+
+    # When detect = false AND no manual overrides exist, report is omitted and no line
+    # carries stopping_pattern.
+    geojson_none = tmp_path / "none" / "map.geojson"
+    cfg_none = tmp_path / "none.toml"
+    cfg_none.write_text(
+        f"""
+[inputs]
+feeds = ["local.zip"]
+
+[classification]
+enabled = false
+
+[stopping_patterns]
+detect = false
+
+[output]
+geojson = "{geojson_none.as_posix()}"
+
+[cache]
+topology_dir = "{cache_dir.as_posix()}"
+
+[route_groups.shuttle]
+routes = ["3011"]
+
+[route_groups.regular]
+none_of = ["shuttle"]
+
+[[bands]]
+name = "urban"
+min_zoom = 13
+max_zoom = 17
+reference_zoom = 14
+routes = ["regular"]
+""",
+        encoding="utf-8",
+    )
+    main(["--config", str(cfg_none)], packager=FakePackager())
+    stdout_none = capsys.readouterr().out
+    assert "Stopping Patterns:" not in stdout_none
+    geo_none = json.loads(geojson_none.read_text(encoding="utf-8"))
+    for feat in geo_none["features"]:
+        if feat["properties"].get("kind") in ("stroke", "junction"):
+            assert "stopping_pattern" not in feat["properties"]
+
+
+def test_build_scene_carries_stopping_pattern_on_strokes_and_junctions():
+    from ..config import StyleConfig
+    from ..corridors import LayoutConfig
+    from ..scene import build_scene
+    from ..util import utm_projector_for_lon
+
+    ek1 = (0, 1, 0)
+    ek2 = (1, 2, 0)
+    a1, b1 = (0, ek1), (1, ek1)
+    a2, b2 = (1, ek2), (2, ek2)
+    g = nx.Graph()
+    g.add_edge(
+        a1,
+        b1,
+        junction=False,
+        geom=LineString([(0.0, 0.0), (100.0, 0.0)]),
+        sequence=["r1", "r2"],
+        offsets={"r1": 0.0, "r2": 10.0},
+    )
+    g.add_edge(
+        a2,
+        b2,
+        junction=False,
+        geom=LineString([(120.0, 0.0), (220.0, 100.0)]),
+        sequence=["r1", "r3"],
+        offsets={"r1": 0.0, "r3": 10.0},
+    )
+    g.add_edge(
+        b1,
+        a2,
+        junction=True,
+        routes={"r1": [("t1", 1)]},
+        interlines={((b1, "r2"), (a2, "r3")): 1},
+    )
+    g.nodes[b1]["order"] = [a2]
+    g.nodes[a2]["order"] = [b1]
+
+    cfg = LayoutConfig.from_style(
+        StyleConfig(), {"r1": {}, "r2": {}, "r3": {}}, latitude=43.45, reference_zoom=14.0
+    )
+    utm = utm_projector_for_lon(-80.5, 43.45)
+    scene = build_scene(
+        g,
+        cfg,
+        utm,
+        route_stopping_patterns={
+            "r1": "limited-stop-express",
+            "r2": "conventional",
+            "r3": "inter-city",
+        },
+    )
+    expected = {
+        "r1": "limited-stop-express",
+        "r2": "conventional",
+        "r3": "inter-city",
+    }
+    assert len(scene.strokes) == 4
+    assert all(s.stopping_pattern == expected[s.route] for s in scene.strokes)
+    # 1 same-route junction (r1) + 2 interline halves (r2, r3)
+    assert len(scene.junctions) == 3
+    assert {j.route for j in scene.junctions} == {"r1", "r2", "r3"}
+    assert all(j.stopping_pattern == expected[j.route] for j in scene.junctions)
+
+    geojson = scene.to_geojson()
+    for feat in geojson["features"]:
+        props = feat["properties"]
+        if props.get("kind") in ("stroke", "junction"):
+            assert props["stopping_pattern"] == expected[props["route"]]

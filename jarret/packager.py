@@ -174,6 +174,8 @@ def _serialize_routes(scene: MapScene, band_name: str) -> list[dict[str, object]
             props["service_level"] = stroke.service_level
         if stroke.route_service_level is not None:
             props["route_service_level"] = stroke.route_service_level
+        if stroke.stopping_pattern is not None:
+            props["stopping_pattern"] = stroke.stopping_pattern
         if stroke.agency is not None:
             props["agency"] = stroke.agency
         features.append(
@@ -201,6 +203,8 @@ def _serialize_routes(scene: MapScene, band_name: str) -> list[dict[str, object]
             props["service_level"] = curve.service_level
         if curve.route_service_level is not None:
             props["route_service_level"] = curve.route_service_level
+        if curve.stopping_pattern is not None:
+            props["stopping_pattern"] = curve.stopping_pattern
         if curve.agency is not None:
             props["agency"] = curve.agency
         features.append(

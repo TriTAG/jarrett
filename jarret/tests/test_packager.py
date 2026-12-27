@@ -525,6 +525,7 @@ def test_serialize_routes_emits_service_level_and_agency_when_present():
                 stroke_width=3.0,
                 service_level="all-day",
                 route_service_level="frequent",
+                stopping_pattern="limited-stop-express",
                 agency="GRT",
             ),
             RouteStroke(
@@ -542,6 +543,7 @@ def test_serialize_routes_emits_service_level_and_agency_when_present():
                 stroke_width=3.0,
                 service_level="frequent",
                 route_service_level="frequent",
+                stopping_pattern="limited-stop-express",
                 agency="GRT",
             ),
             JunctionCurve(
@@ -559,13 +561,17 @@ def test_serialize_routes_emits_service_level_and_agency_when_present():
     s1, s2, j1, j2 = (f["properties"] for f in feats)
     assert s1["service_level"] == "all-day"
     assert s1["route_service_level"] == "frequent"
+    assert s1["stopping_pattern"] == "limited-stop-express"
     assert s1["agency"] == "GRT"
     assert "service_level" not in s2
     assert "route_service_level" not in s2
+    assert "stopping_pattern" not in s2
     assert "agency" not in s2
     assert j1["service_level"] == "frequent"
     assert j1["route_service_level"] == "frequent"
+    assert j1["stopping_pattern"] == "limited-stop-express"
     assert j1["agency"] == "GRT"
     assert "service_level" not in j2
     assert "route_service_level" not in j2
+    assert "stopping_pattern" not in j2
     assert "agency" not in j2

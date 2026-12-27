@@ -334,3 +334,66 @@ def test_partial_route_groups_bounds_and_classification_dependencies():
     assert group_classification_dependencies(groups, ("not_not_frequent",)) == frozenset({"service_levels"})
     with pytest.raises(ConfigError, match="Unknown Route Group"):
         group_classification_dependencies(groups, ("missing",))
+
+
+def test_route_groups_stopping_patterns_selector_bounds_and_dependencies():
+    metadata = {
+        "301": {"route_id": "301", "route_short_name": "301", "route_type": 0},
+        "201": {"route_id": "201", "route_short_name": "201", "route_type": 3},
+        "302": {"route_id": "302", "route_short_name": "302", "route_type": 3},
+        "7": {"route_id": "7", "route_short_name": "7", "route_type": 3},
+        "3011": {"route_id": "3011", "route_short_name": "3011", "route_type": 3},
+    }
+    all_r = frozenset(metadata.keys())
+    groups = {
+        "shuttle": RouteGroupConfig(routes=("3011",)),
+        "regular": RouteGroupConfig(none_of=("shuttle",)),
+        "express": RouteGroupConfig(stopping_patterns=("limited-stop-express",)),
+        "intercity": RouteGroupConfig(stopping_patterns=("inter-city",)),
+        "regular_express": RouteGroupConfig(all_of=("regular", "express")),
+        "not_express": RouteGroupConfig(none_of=("express",)),
+        "not_not_express": RouteGroupConfig(none_of=("not_express",)),
+        "fast_or_ic": RouteGroupConfig(any_of=("regular_express", "intercity")),
+    }
+
+    with pytest.raises(ConfigError, match="without Stopping Pattern detection"):
+        ResolvedRouteGroups.from_metadata(groups, metadata)
+
+    partial = ResolvedRouteGroups.partial_from_metadata(groups, metadata)
+    assert partial.certain(("express",)) == frozenset()
+    assert partial.possible(("express",)) == all_r
+    assert partial.certain(("regular_express",)) == frozenset()
+    assert partial.possible(("regular_express",)) == all_r - {"3011"}
+    with pytest.raises(ConfigError, match="depends on classification"):
+        partial.resolve_static(("express",))
+    with pytest.raises(ConfigError, match="depends on classification"):
+        partial.resolve_static(("regular_express",))
+
+    assert group_classification_dependencies(groups, ("express",)) == frozenset(
+        {"stopping_patterns"}
+    )
+    assert group_classification_dependencies(groups, ("regular_express",)) == frozenset(
+        {"stopping_patterns"}
+    )
+    assert group_classification_dependencies(groups, ("not_not_express",)) == frozenset(
+        {"stopping_patterns"}
+    )
+    assert group_classification_dependencies(groups, ("fast_or_ic",)) == frozenset(
+        {"stopping_patterns"}
+    )
+
+    resolved = ResolvedRouteGroups.from_metadata(
+        groups,
+        metadata,
+        route_stopping_patterns={
+            "301": "conventional",
+            "201": "limited-stop-express",
+            "302": "limited-stop-express",
+            "3011": "limited-stop-express",
+            # Route "7" omitted (e.g. detect=false and no manual override): matches nothing.
+        },
+    )
+    assert resolved.members(("express",)) == frozenset({"201", "302", "3011"})
+    assert resolved.members(("regular_express",)) == frozenset({"201", "302"})
+    assert resolved.members(("intercity",)) == frozenset()
+    assert resolved.members(("not_express",)) == frozenset({"301", "7"})

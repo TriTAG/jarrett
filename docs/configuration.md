@@ -35,7 +35,8 @@ Legacy keys are rejected with descriptive `ConfigError` messages:
 | [`[cache]`](#cache) | Local cache directories for content-addressed **Road Topology** pickles and GTFS downloads |
 | [`[route_groups.<name>]`](#route_groupsname) | Named, composable **Route Groups** shared by bands, rules, stations, and shields |
 | [`[classification]`](#classification) | Schedule-based **Service Level** classification thresholds, discovery candidates, and weekday windows |
-| [`[[classification_overrides]]`](#classification_overrides) | Manual **Service Level** assignments and per-group `max_headway` overrides |
+| [`[stopping_patterns]`](#stopping_patterns) | **Stopping Pattern** detection toggle and spacing/passed-stop cutoffs |
+| [`[[classification_overrides]]`](#classification_overrides) | Manual **Service Level**, **Stopping Pattern**, and per-group `max_headway` overrides |
 | [`[[service_levels]]`](#service_levels) | Ranked **Service Level** definitions (headway levels plus `all-day`, `peak-only`, and `infrequent`) |
 | [`[topology]`](#topology) | **Road Topology** simplification and map-matching parameters (px at **Reference Zoom** or `_m` overrides) |
 | [`[graph]`](#graph) | Manual **Interline** pairs between routes |
@@ -109,7 +110,7 @@ Controls the basemap-agnostic MapLibre overlay spec JSON written alongside `outp
 
 ## `[route_groups.<name>]`
 
-Named, composable **Route Groups** evaluated in topological order. Each group must specify **exactly one** non-empty selector key (`routes`, `route_types`, `agencies`, `service_levels`, `any_of`, `all_of`, or `none_of`). The built-in group `all` contains every route in the GTFS schedule and cannot be redefined.
+Named, composable **Route Groups** evaluated in topological order. Each group must specify **exactly one** non-empty selector key (`routes`, `route_types`, `agencies`, `service_levels`, `stopping_patterns`, `any_of`, `all_of`, or `none_of`). The built-in group `all` contains every route in the GTFS schedule and cannot be redefined.
 
 | Key | Type | Description |
 | --- | --- | --- |
@@ -117,13 +118,14 @@ Named, composable **Route Groups** evaluated in topological order. Each group mu
 | `route_types` | `list[int]` | GTFS `route_type` integers (e.g., `0` tram/light rail, `1` subway, `2` rail, `3` bus). |
 | `agencies` | `list[str]` | Exact pre-merge GTFS `agency_id` or `agency_name` strings (blank `routes.agency_id` in single-agency feeds is resolved before merging; ID prefixing from `combine_feeds` does not alter matched values). |
 | `service_levels` | `list[str]` | Routes whose overall classified **Service Level** matches any listed level name (must exist in resolved **Service Levels**; raises `ConfigError` when `classification.enabled = false`). |
+| `stopping_patterns` | `list[str]` | Routes whose **Stopping Pattern** matches any listed name (`"conventional"`, `"limited-stop-express"`, or `"inter-city"`). Continues to work when `classification.enabled = false`; when `stopping_patterns.detect = false`, only manually overridden routes can match. |
 | `any_of` | `list[str]` | Union of the listed **Route Groups** (or `"all"`). |
 | `all_of` | `list[str]` | Intersection of the listed **Route Groups** (or `"all"`). |
 | `none_of` | `list[str]` | Complement of the union of the listed **Route Groups** (i.e., `all` minus those groups). |
 
-**Tip — keeping excluded routes out of `G_fine`:** Before classification runs, Jarrett evaluates `(certain, possible)` bounds for every **Route Group** (`service_levels` alone has bounds `(∅, all)`). If a **Zoom Band** selects a `service_levels` group directly, every route must enter `G_fine` so it can be classified. Combine the level group with a static exclusion group via `all_of` (for example, `all_of = ["regular", "frequent"]` where `regular` excludes shuttle route `3011`) so unwanted routes never enter `G_fine`.
+**Tip — keeping excluded routes out of `G_fine`:** Before classification runs, Jarrett evaluates `(certain, possible)` bounds for every **Route Group** (`service_levels` and `stopping_patterns` alone each have bounds `(∅, all)`). If a **Zoom Band** selects a `service_levels` or `stopping_patterns` group directly, every route must enter `G_fine` so it can be classified. Combine the dynamic group with a static exclusion group via `all_of` (for example, `all_of = ["regular", "frequent"]` or `all_of = ["regular", "express"]` where `regular` excludes shuttle route `3011`) so unwanted routes never enter `G_fine`.
 
-**Validation rules:** Every group must define exactly one non-empty selector key; removed keys (`include`, `exclude`, `exclude_routes`, `exclude_route_types`), empty lists, unknown group references, unknown **Service Level** names, `service_levels` selectors while `classification.enabled = false`, inverted numeric ranges, and `any_of`/`all_of`/`none_of` cycles raise `ConfigError`. Non-nested **Zoom Band** route sets emit a `UserWarning`.
+**Validation rules:** Every group must define exactly one non-empty selector key; removed keys (`include`, `exclude`, `exclude_routes`, `exclude_route_types`), empty lists, unknown group references, unknown **Service Level** or **Stopping Pattern** names, `service_levels` selectors while `classification.enabled = false`, inverted numeric ranges, and `any_of`/`all_of`/`none_of` cycles raise `ConfigError`. Non-nested **Zoom Band** route sets emit a `UserWarning`.
 
 ```toml
 [route_groups.ion]
@@ -178,17 +180,37 @@ Defines the three ordered, non-overlapping half-open (`[start, end)`) weekday wi
 
 ---
 
+## `[stopping_patterns]`
+
+Controls automatic **Stopping Pattern** detection (`conventional`, `limited-stop-express`, or `inter-city`) on the finest **Road Topology**, independent of `classification.enabled`. Manual `stopping_pattern` overrides always win; when `detect = false`, only manually overridden routes carry the `stopping_pattern` property and it is omitted for all other routes.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `detect` | `bool` | `true` | Automatically detect each route's **Stopping Pattern** from its loaded schedule trips (including restored off-day trips) on the finest **Road Topology**. |
+| `min_spacing_m` | `float` | `550.0` | Minimum average consecutive stop spacing in metres required for `limited-stop-express` (`>= 0`). |
+| `min_passed_stops` | `int` | `5` | Minimum average number of passed stops per trip (served by parallel same-mode routes in the same direction between the trip's first and last stop) required for `limited-stop-express` (`>= 0`). |
+| `min_passed_share` | `float` | `0.35` | Minimum share of parallel same-mode routes' stops on shared directed **Corridors** passed without stopping required for `limited-stop-express` (`0 <= x <= 1`). |
+| `intercity_gap_m` | `float` | `3000.0` | Inter-stop gap threshold in metres counted toward `inter-city` distance (`>= 0`). Gaps strictly greater than this value qualify. |
+| `intercity_share` | `float` | `0.5` | Minimum share of a route's inter-stop distance spent in gaps `> intercity_gap_m` required for `inter-city` (`0 <= x <= 1`). |
+
+Detection evaluates **Limited Stop Express** before **Inter-city** (so express routes with a long highway stretch, such as GRT `302`, remain `limited-stop-express`), comparing passed stops only among routes of the same GTFS `route_type` traveling the same directed finest **Corridor** and present in `G_fine`. The `min_passed_share` denominator counts stops served by parallel same-mode routes on those shared directed **Corridors** (excluding stops exclusive to the route being tested), and any candidate stop within 60 m of a stop served by the trip counts as served rather than passed so adjacent terminal bays and platforms do not inflate passed-stop counts.
+
+**When to set a Stopping Pattern by hand:** Use `[[classification_overrides]]` with `stopping_pattern` when automatic detection cannot observe the right comparison—for example, when a route runs on its own without parallel same-mode routes in `G_fine` (so passed stops cannot be counted), when an agency's entire network should share one pattern (as in `examples/metrolinx.toml`, flagging all of GO Transit as `"inter-city"` because routes like `38` and `68` sit near the automatic gap-share cutoff), or when a short local route's stop spacing is unusually wide without passing other routes.
+
+---
+
 ## `[[classification_overrides]]`
 
-Optional ordered list overriding **Service Level** classification for static **Route Groups**. Later entries win per route for `service_level` and per `(route, level_name)` for `max_headway`.
+Optional ordered list overriding **Service Level** classification and/or **Stopping Pattern** assignment for static **Route Groups**. Later entries win per route for `service_level` and `stopping_pattern`, and per `(route, level_name)` for `max_headway`.
 
 | Key | Type | Description |
 | --- | --- | --- |
-| `groups` | `list[str]` | Required non-empty list of **Route Group** names (or `"all"`). Groups cannot depend on **Service Level** or **Stopping Pattern**, directly or through `any_of`/`all_of`/`none_of` (`ConfigError`). |
+| `groups` | `list[str]` | Required non-empty list of **Route Group** names (or `"all"`). Groups cannot depend on **Service Level** or **Stopping Pattern**, directly or through `any_of`/`all_of`/`none_of` (`ConfigError`), whichever override field is set. |
 | `service_level` | `str` (optional) | Forces matching routes and all of their **Corridors** to this **Service Level** name (marked `(manual)` in the build report). Also restores routes hidden by the Monday–Sunday visibility rules (resolved against static **Route Groups** before dropping). |
 | `max_headway` | `table[str, float]` (optional) | Non-empty table mapping **headway** level names (not `all-day`/`peak-only`/`infrequent`) to positive custom headway thresholds in minutes for matching routes only. Does **not** restore hidden routes. |
+| `stopping_pattern` | `str` (optional) | Forces matching routes to `"conventional"`, `"limited-stop-express"`, or `"inter-city"` (marked `(manual)` in the **Stopping Patterns** report). Still applied when `classification.enabled = false` or `stopping_patterns.detect = false`. Does **not** restore hidden routes. |
 
-At least one of `service_level` or `max_headway` must be specified on each entry. When `classification.enabled = false`, overrides are included in the single ignored-level-settings `UserWarning` and ignored.
+At least one of `service_level`, `max_headway`, or `stopping_pattern` must be specified on each entry. When `classification.enabled = false`, `service_level` and `max_headway` settings are included in the single ignored-level-settings `UserWarning` and ignored, while `stopping_pattern` overrides continue to be validated and applied.
 
 ```toml
 [[classification_overrides]]
@@ -198,6 +220,10 @@ service_level = "frequent"
 [[classification_overrides]]
 groups = ["rural_express"]
 max_headway = { frequent = 20 }
+
+[[classification_overrides]]
+groups = ["go"]
+stopping_pattern = "inter-city"
 ```
 
 ---

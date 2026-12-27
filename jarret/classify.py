@@ -6,7 +6,7 @@ import bisect
 import math
 import statistics
 import warnings
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 
@@ -18,12 +18,15 @@ from shapely.ops import substring
 
 from .config import (
     AUTO_HEADWAY,
+    STOPPING_PATTERNS,
     ClassificationConfig,
     ClassificationOverrideConfig,
     ServiceLevelConfig,
+    StoppingPatternsConfig,
     TimeWindow,
 )
 from .multiscale import BandTopology, ProvenanceMap, ProvenanceTarget
+from .route_groups import _route_type_int
 from .topology import CanonicalEdge, canonical_edge, directed_orientation
 from .util import tangent_at_dist
 
@@ -50,6 +53,23 @@ _DRIFT_MIN_LENGTH_SHARE = 0.10
 
 # Percentage scale factor for human-readable report formatting.
 _PERCENT_SCALE = 100.0
+# Floating-point tolerance for share threshold comparisons (e.g. 0.3 + 0.2 vs 0.5).
+_SHARE_EPS = 1e-9
+
+# Canonical Stopping Pattern identifiers matching STOPPING_PATTERNS.
+_CONVENTIONAL_PATTERN = "conventional"
+_LIMITED_STOP_EXPRESS_PATTERN = "limited-stop-express"
+_INTERCITY_PATTERN = "inter-city"
+_STOPPING_PATTERN_SET = frozenset(STOPPING_PATTERNS)
+_STOPPING_REPORT_ORDER: tuple[str, ...] = (
+    _LIMITED_STOP_EXPRESS_PATTERN,
+    _INTERCITY_PATTERN,
+    _CONVENTIONAL_PATTERN,
+)
+
+# Maximum Euclidean distance (m) from a stop served by a trip within which a
+# parallel route's nearby bay or platform still counts as served rather than passed.
+_STOP_SERVED_RADIUS_M = 60.0
 
 # Coarse Corridor splitting thresholds when carrying Service Levels to coarser Zoom Bands.
 # Minimum distance (m) from either end of a coarse Corridor before inserting a split node.
@@ -84,6 +104,32 @@ class ServiceLevelResult:
     corridor_levels: dict[tuple[CanonicalEdge, str], str]
     route_level_lengths_m: dict[str, dict[str, float]]
     manual_routes: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class StoppingPatternResult:
+    """Resolved Stopping Patterns across routes in the finest Road Topology."""
+
+    route_patterns: dict[str, str]
+    manual_routes: frozenset[str] = frozenset()
+
+
+def resolve_stopping_pattern_overrides(
+    overrides: Sequence[ClassificationOverrideConfig],
+    static_groups,
+) -> dict[str, str]:
+    """Resolve ordered ``[[classification_overrides]]`` ``stopping_pattern`` entries.
+
+    Later entries win per route.
+    """
+    manual_patterns: dict[str, str] = {}
+    for override in overrides:
+        if override.stopping_pattern is None:
+            continue
+        matched = static_groups.resolve_static(override.groups)
+        for route_id in matched:
+            manual_patterns[route_id] = override.stopping_pattern
+    return manual_patterns
 
 
 def resolve_classification_overrides(
@@ -1221,6 +1267,247 @@ def _route_sort_key(label: str) -> tuple[int, int, str]:
     if number.isdigit():
         return (0, int(number), label)
     return (1, 0, label)
+
+
+def _edge_index_for_dist(cum_s: Sequence[float], dist_s: float) -> int:
+    idx = bisect.bisect_right(cum_s, dist_s) - 1
+    max_idx = len(cum_s) - 2
+    if idx < 0:
+        return 0
+    if idx > max_idx:
+        return max_idx
+    return idx
+
+
+def _route_types_from_metadata(
+    schedule,
+    route_metadata: Mapping[str, Mapping[str, object]] | None,
+) -> dict[str, int | None]:
+    if route_metadata is not None:
+        return {str(rid): _route_type_int(info) for rid, info in route_metadata.items()}
+    routes_df = getattr(schedule, "routes", None)
+    if routes_df is None or routes_df.empty or "route_type" not in routes_df.columns:
+        return {}
+    result: dict[str, int | None] = {}
+    for row in routes_df[["route_id", "route_type"]].itertuples(index=False, name=None):
+        rid = _clean_id(row[0])
+        if rid is not None:
+            result[rid] = _route_type_int({"route_type": row[1]})
+    return result
+
+
+def detect_stopping_patterns(
+    schedule,
+    fine_graph,
+    fine_paths: Mapping[str, Sequence[tuple[int, int, int]]],
+    utm,
+    stopping_patterns_cfg: StoppingPatternsConfig,
+    *,
+    route_metadata: Mapping[str, Mapping[str, object]] | None = None,
+    manual_stopping_patterns: Mapping[str, str] | None = None,
+) -> StoppingPatternResult:
+    """Detect each route's Stopping Pattern on the finest Road Topology (Decision #24).
+
+    Manual overrides always win. When ``stopping_patterns_cfg.detect`` is ``False``,
+    only manually overridden routes are returned.
+    """
+    manual_map: dict[str, str] = {}
+    if manual_stopping_patterns:
+        for route_id, pattern in manual_stopping_patterns.items():
+            if pattern not in _STOPPING_PATTERN_SET:
+                raise ValueError(
+                    f"Unknown manual Stopping Pattern {pattern!r} for route {route_id!r}"
+                )
+            manual_map[str(route_id)] = pattern
+
+    if not stopping_patterns_cfg.detect:
+        return StoppingPatternResult(
+            route_patterns=manual_map,
+            manual_routes=frozenset(manual_map),
+        )
+
+    shape_infos, _, _ = _build_shape_infos(fine_graph, fine_paths)
+    stop_points = _build_stop_coords(schedule, utm)
+    trips = _expand_trips(schedule, set(shape_infos))
+    route_types = _route_types_from_metadata(schedule, route_metadata)
+
+    # Group concrete trips by (route_id, shape_id, stop_ids) so stop projection and
+    # passed-stop counts run once per unique stopping pattern, weighted by trip count.
+    pattern_counts: Counter[tuple[str, str, tuple[str, ...]]] = Counter()
+    for trip in trips:
+        pattern_counts[(trip.route_id, trip.shape_id, trip.stop_ids)] += 1
+
+    stop_edge_cache: dict[tuple[str, str], tuple[list[float], list[float]]] = {}
+    seq_cache: dict[tuple[str, tuple[str, ...]], tuple[float | None, ...]] = {}
+    dir_edge_stops: dict[tuple[int, tuple[CanonicalEdge, int]], dict[str, set[str]]] = {}
+    projected_patterns: list[
+        tuple[str, _ShapePathInfo, int | None, list[tuple[str, float]], int]
+    ] = []
+    routes_seen: set[str] = set()
+
+    for (route_id, shape_id, stop_ids), weight in pattern_counts.items():
+        info = shape_infos.get(shape_id)
+        if info is None or not info.edges:
+            continue
+        proj_s = _project_stop_sequence(
+            info, stop_ids, stop_points, stop_edge_cache, seq_cache
+        )
+        valid = [
+            (sid, s_val)
+            for sid, s_val in zip(stop_ids, proj_s)
+            if s_val is not None
+        ]
+        if not valid:
+            continue
+        routes_seen.add(route_id)
+        mode = route_types.get(route_id)
+        projected_patterns.append((route_id, info, mode, valid, weight))
+        if mode is None:
+            continue
+        for sid, s_val in valid:
+            eidx = _edge_index_for_dist(info.cum_s, s_val)
+            ce, ori, _length = info.edges[eidx]
+            dir_edge_stops.setdefault((mode, (ce, ori)), {}).setdefault(sid, set()).add(
+                route_id
+            )
+
+    stop_pos_cache: dict[tuple[str, int, str], float] = {}
+    # Per-route weighted accumulators:
+    # [trip_weight, avg_spacing_sum, total_dist_sum, intercity_dist_sum, passed_sum, shared_total_sum]
+    stats_by_route: dict[str, list[float]] = {}
+    ic_gap_m = stopping_patterns_cfg.intercity_gap_m
+
+    for route_id, info, mode, valid, weight in projected_patterns:
+        if len(valid) < _MIN_COORDS:
+            continue
+        gaps = [
+            max(0.0, valid[i][1] - valid[i - 1][1])
+            for i in range(1, len(valid))
+        ]
+        trip_dist = sum(gaps)
+        trip_avg_spacing = trip_dist / len(gaps)
+        trip_ic_dist = sum(g for g in gaps if g > ic_gap_m)
+
+        passed_stops: set[str] = set()
+        served_shared: set[str] = set()
+        if mode is not None:
+            s_first = valid[0][1]
+            s_last = valid[-1][1]
+            served_in_trip = {sid for sid, _ in valid}
+            served_xy = [
+                (stop_points[sid].x, stop_points[sid].y)
+                for sid in served_in_trip
+                if sid in stop_points
+            ]
+            served_r_sq = _STOP_SERVED_RADIUS_M * _STOP_SERVED_RADIUS_M
+            for eidx, (ce, ori, _length) in enumerate(info.edges):
+                e0 = info.cum_s[eidx]
+                e1 = info.cum_s[eidx + 1]
+                if e1 <= s_first + _DIST_EPS_M or e0 >= s_last - _DIST_EPS_M:
+                    continue
+                smap = dir_edge_stops.get((mode, (ce, ori)))
+                if not smap:
+                    continue
+                geom = info.edge_geoms[eidx]
+                for sid, serving_routes in smap.items():
+                    if not (serving_routes - {route_id}):
+                        continue
+                    cand_pt = stop_points[sid]
+                    pos_key = (info.shape_id, eidx, sid)
+                    s_pos = stop_pos_cache.get(pos_key)
+                    if s_pos is None:
+                        s_pos = e0 + float(geom.project(cand_pt))
+                        stop_pos_cache[pos_key] = s_pos
+                    if s_pos <= s_first + _DIST_EPS_M or s_pos >= s_last - _DIST_EPS_M:
+                        continue
+                    is_served = sid in served_in_trip
+                    if not is_served:
+                        cx = cand_pt.x
+                        cy = cand_pt.y
+                        for sx, sy in served_xy:
+                            dx = cx - sx
+                            dy = cy - sy
+                            if dx * dx + dy * dy <= served_r_sq:
+                                is_served = True
+                                break
+                    if is_served:
+                        served_shared.add(sid)
+                    else:
+                        passed_stops.add(sid)
+
+        acc = stats_by_route.get(route_id)
+        if acc is None:
+            acc = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            stats_by_route[route_id] = acc
+        n_passed = len(passed_stops)
+        acc[0] += weight
+        acc[1] += weight * trip_avg_spacing
+        acc[2] += weight * trip_dist
+        acc[3] += weight * trip_ic_dist
+        acc[4] += weight * n_passed
+        acc[5] += weight * (n_passed + len(served_shared))
+
+    route_patterns: dict[str, str] = {}
+    all_routes = sorted(routes_seen | manual_map.keys())
+    for route_id in all_routes:
+        if route_id in manual_map:
+            route_patterns[route_id] = manual_map[route_id]
+            continue
+        acc = stats_by_route.get(route_id)
+        if acc is None or acc[0] <= 0:
+            route_patterns[route_id] = _CONVENTIONAL_PATTERN
+            continue
+        trip_weight, avg_sp_sum, tot_dist_sum, ic_dist_sum, passed_sum, shared_sum = acc
+        avg_spacing = avg_sp_sum / trip_weight
+        avg_passed = passed_sum / trip_weight
+        passed_share = passed_sum / shared_sum if shared_sum > 0 else 0.0
+        ic_share = ic_dist_sum / tot_dist_sum if tot_dist_sum > _DIST_EPS_M else 0.0
+
+        # Limited Stop Express is checked before Inter-city so express routes with
+        # long highway stretches (e.g. GRT 302) stay Limited Stop Express.
+        if (
+            shared_sum > 0
+            and avg_spacing >= stopping_patterns_cfg.min_spacing_m - _DIST_EPS_M
+            and avg_passed >= stopping_patterns_cfg.min_passed_stops - _SHARE_EPS
+            and passed_share >= stopping_patterns_cfg.min_passed_share - _SHARE_EPS
+        ):
+            route_patterns[route_id] = _LIMITED_STOP_EXPRESS_PATTERN
+        elif (
+            tot_dist_sum > _DIST_EPS_M
+            and ic_share >= stopping_patterns_cfg.intercity_share - _SHARE_EPS
+        ):
+            route_patterns[route_id] = _INTERCITY_PATTERN
+        else:
+            route_patterns[route_id] = _CONVENTIONAL_PATTERN
+
+    return StoppingPatternResult(
+        route_patterns=route_patterns,
+        manual_routes=frozenset(manual_map),
+    )
+
+
+def format_stopping_pattern_report(
+    result: StoppingPatternResult,
+    route_metadata: Mapping[str, Mapping[str, object]] | None = None,
+) -> str:
+    """Format a human-readable Stopping Pattern summary report."""
+    meta = route_metadata if route_metadata is not None else {}
+    by_pattern: dict[str, list[tuple[tuple[int, int, str], str]]] = {
+        pattern: [] for pattern in _STOPPING_REPORT_ORDER
+    }
+    for route_id, pattern in result.route_patterns.items():
+        base_label = _route_display_name(route_id, meta)
+        display = (
+            f"{base_label} (manual)" if route_id in result.manual_routes else base_label
+        )
+        by_pattern.setdefault(pattern, []).append((_route_sort_key(base_label), display))
+
+    lines: list[str] = ["Stopping Patterns:"]
+    for pattern in _STOPPING_REPORT_ORDER:
+        entries = sorted(by_pattern.get(pattern, ()), key=lambda item: item[0])
+        joined = ", ".join(display for _, display in entries) if entries else "(none)"
+        lines.append(f"  {pattern} ({len(entries)}): {joined}")
+    return "\n".join(lines)
 
 
 def format_service_level_report(
