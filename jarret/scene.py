@@ -10,6 +10,7 @@ import numpy as np
 import pyproj
 from shapely.geometry import LineString, MultiLineString, Point, Polygon
 from shapely.ops import linemerge, nearest_points, substring
+from shapely.strtree import STRtree
 
 from .config import (
     ROUTE_ORDER_FREQUENT_FIRST,
@@ -528,6 +529,13 @@ _MIN_TAPER_PIECES = 1
 # Multiplier on taper length used when walking ahead to detect an opposing taper on a short
 # thin stretch so both tapers can be shortened symmetrically to fit.
 _OPPOSING_TAPER_LOOKAHEAD_FACTOR = 2.0
+# Minimum |cosine| between two strokes' directions (about 25 degrees) for one to count as running
+# alongside a taper piece; strokes crossing at a steeper angle do not limit its width.
+_TAPER_NEIGHBOUR_MIN_COS = 0.9
+# Where along each taper piece the room beside it is measured (start, middle, end).
+_TAPER_CLEARANCE_SAMPLES = (0.0, 0.5, 1.0)
+# Arc distance (m) either side of a point used to measure a stroke's direction there.
+_TAPER_TANGENT_STEP_M = 0.5
 
 
 def _cluster_line_endpoints(
@@ -614,6 +622,56 @@ def _is_cross_route_interline_item(item: RouteStroke | JunctionCurve) -> bool:
         and item.interline is not None
         and item.interline[0] != item.interline[1]
     )
+
+
+def _unit_tangent(geom: LineString, s: float) -> tuple[float, float]:
+    """Return the unit direction of *geom* at arc length *s*."""
+    a = geom.interpolate(max(0.0, s - _TAPER_TANGENT_STEP_M))
+    b = geom.interpolate(min(float(geom.length), s + _TAPER_TANGENT_STEP_M))
+    norm = math.hypot(b.x - a.x, b.y - a.y) or 1.0
+    return (b.x - a.x) / norm, (b.y - a.y) / norm
+
+
+def _width_with_room(
+    item: RouteStroke | JunctionCurve,
+    loc0: float,
+    loc1: float,
+    width: float,
+    line_items: Sequence[RouteStroke | JunctionCurve],
+    tree: STRtree,
+    max_width: float,
+    pixel_size: float,
+) -> float:
+    """Limit a taper piece's *width* (px) to the room beside other routes running alongside.
+
+    Route Slots are spaced for the untapered widths, so widening a piece can draw it over a
+    neighbour. Both lines' widths are scaled by the same factor at most, which keeps two
+    tapers running side by side apart as well.
+    """
+    own = float(item.stroke_width)
+    if width <= own:
+        return width
+    geom = item.geometry
+    for share in _TAPER_CLEARANCE_SAMPLES:
+        s = loc0 + share * (loc1 - loc0)
+        point = geom.interpolate(s)
+        tx, ty = _unit_tangent(geom, s)
+        reach = _HALF_WIDTH_FACTOR * (width + max_width) * pixel_size
+        for idx in tree.query(point.buffer(reach)):
+            other = line_items[idx]
+            if other.route == item.route:
+                continue
+            other_s = float(other.geometry.project(point))
+            # A nearest point at an end means the other stroke is not alongside here.
+            if not _MIN_TAPER_SEG_M < other_s < float(other.geometry.length) - _MIN_TAPER_SEG_M:
+                continue
+            ox, oy = _unit_tangent(other.geometry, other_s)
+            if abs(tx * ox + ty * oy) < _TAPER_NEIGHBOUR_MIN_COS:
+                continue
+            gap_px = float(point.distance(other.geometry)) / pixel_size
+            room = gap_px / (_HALF_WIDTH_FACTOR * (own + float(other.stroke_width)))
+            width = min(width, own * max(1.0, room))
+    return width
 
 
 @dataclass
@@ -784,6 +842,8 @@ def apply_width_tapers(
 
     # Collect taper slices in each item's own arc-length coordinate frame.
     item_slices: dict[int, list[tuple[float, float, float]]] = {}
+    tree = STRtree([item.geometry for item in line_items])
+    max_width = max(float(item.stroke_width) for item in line_items)
     for walk in walks:
         if walk.eff_len <= _MIN_TAPER_SEG_M:
             continue
@@ -807,7 +867,17 @@ def apply_width_tapers(
                 else:
                     loc0 = seg_len - (ov1 - s0)
                     loc1 = seg_len - (ov0 - s0)
-                item_slices.setdefault(item_idx, []).append((loc0, loc1, w_piece))
+                width = _width_with_room(
+                    line_items[item_idx],
+                    loc0,
+                    loc1,
+                    w_piece,
+                    line_items,
+                    tree,
+                    max_width,
+                    config.pixel_size,
+                )
+                item_slices.setdefault(item_idx, []).append((loc0, loc1, width))
 
     if not item_slices:
         return list(line_items)

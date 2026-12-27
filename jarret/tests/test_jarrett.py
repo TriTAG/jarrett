@@ -1777,8 +1777,9 @@ routes = ["all"]
         assert "route_service_level" not in p_off
         assert p_off["agency"] == "a1"
         assert p_off["stroke"] == p_on["stroke"]
-        # Classification on draws peak-only routes at 2.5 px; off uses style.thickness (3.0 px).
-        assert p_on["stroke-width"] == 2.5
+        # Classification on draws peak-only one-way synthetic trips at max(1.0, 2.5 * 0.5) = 1.25 px;
+        # off uses style.thickness (3.0 px).
+        assert p_on["stroke-width"] == pytest.approx(1.25)
         assert p_off["stroke-width"] == 3.0
         assert p_off["stroke-opacity"] == p_on["stroke-opacity"]
 
@@ -2018,10 +2019,11 @@ shields = ["frequent"]
     drawn_routes = {f["properties"]["route"] for f in urban_layers["routes"]}
     assert drawn_routes == {"r7", "r301"}
     assert "r3011" not in drawn_routes
-    # Route Style Rule targeting the service_levels group applied color & width.
+    # Route Style Rule targeting the service_levels group applied color & width
+    # (scaled to 4.0 px because the synthetic fixture trips are one-way).
     for feat in urban_layers["routes"]:
         assert feat["properties"]["stroke"] == "#c8102e"
-        assert feat["properties"]["stroke-width"] == pytest.approx(8.0)
+        assert feat["properties"]["stroke-width"] == pytest.approx(4.0)
     # Stations and shields targeting the service_levels group were populated.
     assert len(urban_layers["stations"]) >= 1
     assert len(urban_layers["shields"]) >= 1

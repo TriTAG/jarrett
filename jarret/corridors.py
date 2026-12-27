@@ -523,6 +523,11 @@ def corridor_edge_key(corridor: object) -> object:
     return corridor
 
 
+def _scale_one_way_width(width: float, scale: float, min_width: float) -> float:
+    """Scale *width* by *scale* with floor *min_width*, never widening a thinner line."""
+    return min(width, max(min_width, width * scale))
+
+
 @dataclass(frozen=True)
 class LayoutConfig:
     """Resolved visual and geometric parameters shared across all layout and scene stages."""
@@ -561,6 +566,7 @@ class LayoutConfig:
         service_levels: Sequence[ServiceLevelConfig] | None = None,
         route_service_levels: Mapping[str, str] | None = None,
         corridor_service_levels: Mapping[tuple[object, str], str] | None = None,
+        corridor_one_way: Collection[tuple[object, str]] | None = None,
     ) -> "LayoutConfig":
         """Resolve *style* and *route_metadata* into ground-metre layout parameters."""
         pixel_size = pixel_size_for_zoom(latitude, reference_zoom)
@@ -607,6 +613,16 @@ class LayoutConfig:
                     corridor_route_widths[(corridor_edge_key(ce), r_key)] = (
                         _apply_width_rule(base_w, width_rules.get(r_key))
                     )
+        if corridor_one_way and style.one_way_width_scale != 1.0:
+            for ce, route_id in corridor_one_way:
+                r_key = str(route_id)
+                key = (corridor_edge_key(ce), r_key)
+                base_w = corridor_route_widths.get(
+                    key, route_widths.get(r_key, float(thickness))
+                )
+                corridor_route_widths[key] = _scale_one_way_width(
+                    base_w, style.one_way_width_scale, style.one_way_min_width
+                )
         return cls(
             thickness=thickness,
             spacing=style.spacing,

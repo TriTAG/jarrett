@@ -194,6 +194,7 @@ class SimpleMap():
                  route_weights: Mapping[str, float] | None = None,
                  map_routes: Collection[str] | None = None,
                  corridor_service_levels: Mapping[tuple[CanonicalEdge, str], str] | None = None,
+                 corridor_one_way: Collection[tuple[CanonicalEdge, str]] | None = None,
                  route_service_levels: Mapping[str, str] | None = None,
                  service_level_rank: Mapping[str, int] | None = None,
                  route_stopping_patterns: Mapping[str, str] | None = None,
@@ -243,6 +244,7 @@ class SimpleMap():
             service_levels=service_levels,
             route_service_levels=route_service_levels,
             corridor_service_levels=corridor_service_levels,
+            corridor_one_way=corridor_one_way,
         )
         if stations is None:
             stations = StationsConfig(

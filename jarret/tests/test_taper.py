@@ -488,3 +488,29 @@ def test_wye_split_and_merge_continue_onto_stem_keeping_wider_slice():
     assert len(stem_rest) == 1
     assert stem_rest[0].stroke_width == 2.5
     assert stem_rest[0].geometry.coords[0][0] == pytest.approx(110.0 + expected_stem_taper, abs=1e-3)
+
+
+def test_taper_widens_only_into_the_room_beside_parallel_routes():
+    """Two routes side by side that both widen must not be drawn over each other, while a
+    route crossing the taper does not limit it."""
+    cfg = _make_config({}, pixel_size=1.0)
+    spacing_px = 1.0
+    thin_w, wide_w = 3.0, 8.0
+    gap = thin_w + spacing_px  # centre distance of two thin Route Slots at 1 m per px
+
+    def _pair(route: str, y: float) -> list[RouteStroke]:
+        return [
+            RouteStroke(route, LineString([(0.0, y), (100.0, y)]), "#00529b", wide_w),
+            RouteStroke(route, LineString([(100.0, y), (250.0, y)]), "#00529b", thin_w),
+        ]
+
+    crossing = RouteStroke("x", LineString([(105.0, -50.0), (105.0, 50.0)]), "#000000", thin_w)
+
+    alone = apply_width_tapers([*_pair("a", 0.0), crossing], cfg)
+    assert max(i.stroke_width for i in alone if i.taper) > gap
+
+    beside = apply_width_tapers([*_pair("a", 0.0), *_pair("b", gap)], cfg)
+    for route in ("a", "b"):
+        widths = [i.stroke_width for i in beside if i.taper and i.route == route]
+        assert widths
+        assert all(thin_w <= w <= gap for w in widths)

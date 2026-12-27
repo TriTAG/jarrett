@@ -1594,3 +1594,74 @@ def test_centreline_offset_does_not_dump_jog_into_moderate_bend():
     assert tg.graph.edges[e_mid]["centreline_offset"] == pytest.approx(0.0, abs=1e-6)
 
 
+def test_layout_config_scales_one_way_corridor_widths_with_floor():
+    from jarret.config import ServiceLevelConfig, StyleConfig
+
+    levels = (
+        ServiceLevelConfig(name="frequent", kind="headway", max_headway=15.0, width=6.0, color="c8102e"),
+        ServiceLevelConfig(name="all-day", kind="all-day", max_gap=180.0, width=3.5, color="00857c"),
+        ServiceLevelConfig(name="peak-only", kind="peak-only", width=2.5, color="7a5195"),
+        ServiceLevelConfig(name="infrequent", kind="infrequent", width=1.5, color="6b7280"),
+    )
+    style = StyleConfig(one_way_width_scale=0.5, one_way_min_width=1.0)
+    e_two = (0, 1, 0)
+    e_one = (1, 2, 0)
+    corridor_levels = {
+        (e_two, "r_freq"): "frequent",
+        (e_one, "r_freq"): "frequent",
+        (e_one, "r_all"): "all-day",
+        (e_one, "r_peak"): "peak-only",
+        (e_one, "r_inf"): "infrequent",
+    }
+    corridor_one_way = {
+        (e_one, "r_freq"),
+        (e_one, "r_all"),
+        (e_one, "r_peak"),
+        (e_one, "r_inf"),
+    }
+    cfg = LayoutConfig.from_style(
+        style,
+        {},
+        latitude=43.5,
+        reference_zoom=14.0,
+        service_levels=levels,
+        route_service_levels={
+            "r_freq": "frequent",
+            "r_all": "all-day",
+            "r_peak": "peak-only",
+            "r_inf": "infrequent",
+        },
+        corridor_service_levels=corridor_levels,
+        corridor_one_way=corridor_one_way,
+    )
+    assert cfg.corridor_route_line_thickness(e_two, "r_freq") == pytest.approx(6.0)
+    assert cfg.corridor_route_line_thickness(e_one, "r_freq") == pytest.approx(3.0)
+    assert cfg.corridor_route_line_thickness(e_one, "r_all") == pytest.approx(1.75)
+    assert cfg.corridor_route_line_thickness(e_one, "r_peak") == pytest.approx(1.25)
+    # Clamped at the 1.0 px floor instead of 0.75 px.
+    assert cfg.corridor_route_line_thickness(e_one, "r_inf") == pytest.approx(1.0)
+
+    # Disabling via one_way_width_scale=1.0 leaves one-way corridors at full width.
+    cfg_off = LayoutConfig.from_style(
+        StyleConfig(one_way_width_scale=1.0, one_way_min_width=1.0),
+        {},
+        latitude=43.5,
+        reference_zoom=14.0,
+        service_levels=levels,
+        route_service_levels={"r_freq": "frequent"},
+        corridor_service_levels={(e_one, "r_freq"): "frequent"},
+        corridor_one_way={(e_one, "r_freq")},
+    )
+    assert cfg_off.corridor_route_line_thickness(e_one, "r_freq") == pytest.approx(6.0)
+
+    # Floor never widens a line whose two-way width is already below the floor.
+    cfg_thin = LayoutConfig.from_style(
+        StyleConfig(thickness=0.8, one_way_width_scale=0.5, one_way_min_width=1.0),
+        {},
+        latitude=43.5,
+        reference_zoom=14.0,
+        corridor_one_way={(e_one, "r_thin")},
+    )
+    assert cfg_thin.corridor_route_line_thickness(e_one, "r_thin") == pytest.approx(0.8)
+
+
