@@ -13,13 +13,17 @@ SELECTOR_KEYS: tuple[str, ...] = (
     "route_types",
     "agencies",
     "service_levels",
+    "stopping_patterns",
     "any_of",
     "all_of",
     "none_of",
 )
 # Selector keys whose membership depends on schedule-based classification rather
-# than static GTFS metadata (extend with "stopping_patterns" in #111).
-CLASSIFICATION_SELECTOR_KEYS: tuple[str, ...] = ("service_levels",)
+# than static GTFS metadata.
+CLASSIFICATION_SELECTOR_KEYS: tuple[str, ...] = (
+    "service_levels",
+    "stopping_patterns",
+)
 _DFS_UNVISITED = 0
 _DFS_VISITING = 1
 _DFS_VISITED = 2
@@ -57,13 +61,15 @@ class RouteGroupConfig:
     """Declarative definition of a named Route Group.
 
     Exactly one selector field must be non-empty: ``routes``, ``route_types``,
-    ``agencies``, ``service_levels``, ``any_of``, ``all_of``, or ``none_of``.
+    ``agencies``, ``service_levels``, ``stopping_patterns``, ``any_of``,
+    ``all_of``, or ``none_of``.
     """
 
     routes: tuple[str, ...] = ()
     route_types: tuple[int, ...] = ()
     agencies: tuple[str, ...] = ()
     service_levels: tuple[str, ...] = ()
+    stopping_patterns: tuple[str, ...] = ()
     any_of: tuple[str, ...] = ()
     all_of: tuple[str, ...] = ()
     none_of: tuple[str, ...] = ()
@@ -308,7 +314,7 @@ class ResolvedRouteGroups:
             if group.routes or group.route_types or group.agencies:
                 matched = _match_static_selector(group, route_index)
                 bounds[name] = (matched, matched)
-            elif group.service_levels:
+            elif group.service_levels or group.stopping_patterns:
                 bounds[name] = (frozenset(), all_routes)
             elif group.any_of:
                 cert = frozenset().union(*(bounds[ref][0] for ref in group.any_of))
@@ -331,6 +337,7 @@ class ResolvedRouteGroups:
         route_metadata: Mapping[str, Mapping[str, object]],
         *,
         route_service_levels: Mapping[str, str] | None = None,
+        route_stopping_patterns: Mapping[str, str] | None = None,
     ) -> ResolvedRouteGroups:
         """Validate *groups* and evaluate every group's membership over *route_metadata*."""
         order = validate_route_groups(groups)
@@ -350,6 +357,18 @@ class ResolvedRouteGroups:
                 level_set = set(group.service_levels)
                 resolved[name] = frozenset(
                     rid for rid in all_routes if route_service_levels.get(rid) in level_set
+                )
+            elif group.stopping_patterns:
+                if route_stopping_patterns is None:
+                    raise _config_error(
+                        f"Route Group {name!r} selects by 'stopping_patterns', which cannot "
+                        "be resolved without Stopping Pattern detection"
+                    )
+                pattern_set = set(group.stopping_patterns)
+                resolved[name] = frozenset(
+                    rid
+                    for rid in all_routes
+                    if route_stopping_patterns.get(rid) in pattern_set
                 )
             elif group.any_of:
                 resolved[name] = frozenset().union(*(resolved[ref] for ref in group.any_of))
