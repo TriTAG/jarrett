@@ -359,9 +359,25 @@ def test_topology_dimensions_mutual_exclusion_and_px_defaults():
         "299": {"route_id": "299", "route_short_name": "299", "route_type": 3},
         "6": {"route_id": "6", "route_short_name": "6", "route_type": 3},
     }
-    grt_resolved = ResolvedRouteGroups.from_metadata(grt.route_groups, grt_meta)
+    grt_partial = ResolvedRouteGroups.partial_from_metadata(grt.route_groups, grt_meta)
+    assert "3011" not in frozenset().union(*(grt_partial.possible(b.routes) for b in grt.bands))
+    grt_resolved = ResolvedRouteGroups.from_metadata(
+        grt.route_groups,
+        grt_meta,
+        route_stopping_patterns={
+            "301": "conventional",
+            "302": "limited-stop-express",
+            "3011": "limited-stop-express",
+            "7": "conventional",
+            "201": "limited-stop-express",
+            "299": "limited-stop-express",
+            "6": "conventional",
+        },
+    )
     assert grt_resolved.members(("ion",)) == frozenset({"301", "302"})
     assert grt_resolved.members(("regular",)) == frozenset({"301", "302", "7", "201", "299", "6"})
+    assert grt_resolved.members(("express",)) == frozenset({"302", "3011", "201", "299"})
+    assert grt_resolved.members(("regular_express",)) == frozenset({"302", "201", "299"})
     assert grt_resolved.members(("rapid",)) == frozenset({"301", "302", "7", "201", "299"})
     assert grt.output.max_tile_zoom == 16
     grt_bands = {b.name: b for b in grt.bands}
@@ -372,12 +388,15 @@ def test_topology_dimensions_mutual_exclusion_and_px_defaults():
     ml = load_config(repo_root / "examples" / "metrolinx.toml")
     assert ml.topology.thickness == Dimension(3.6, "px")
     ml_meta = {
-        "LW": {"route_id": "LW", "route_short_name": "LW", "route_type": 2},
-        "UP": {"route_id": "UP", "route_short_name": "UP", "route_type": 2},
-        "40": {"route_id": "40", "route_short_name": "40", "route_type": 3},
+        "LW": {"route_id": "LW", "route_short_name": "LW", "route_type": 2, "agency_id": "GO"},
+        "UP": {"route_id": "UP", "route_short_name": "UP", "route_type": 2, "agency_id": "UPExpress"},
+        "40": {"route_id": "40", "route_short_name": "40", "route_type": 3, "agency_id": "GO"},
     }
     ml_resolved = ResolvedRouteGroups.from_metadata(ml.route_groups, ml_meta)
     assert ml_resolved.members(("rail",)) == frozenset({"LW", "UP"})
+    assert ml_resolved.members(("go",)) == frozenset({"LW", "40"})
+    assert ml.classification_overrides[0].groups == ("go",)
+    assert ml.classification_overrides[0].stopping_pattern == "inter-city"
     assert ml.output.max_tile_zoom == 16
     ml_bands = {b.name: b for b in ml.bands}
     assert (ml_bands["urban"].min_zoom, ml_bands["urban"].max_zoom, ml_bands["urban"].reference_zoom) == (13, 15, 14)
