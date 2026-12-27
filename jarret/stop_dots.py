@@ -593,20 +593,19 @@ def _nearest_route_intersection(
     return (best_key[0], best_pt)
 
 
-def _has_intervening_route(
+def _intervening_routes(
     seg: LineString,
     allowed_routes: Collection[str],
     all_bounded_items: Sequence[tuple[str, object, tuple[float, float, float, float]]],
-) -> bool:
+) -> frozenset[str]:
     seg_bounds = seg.bounds
-    for route, geom, bnds in all_bounded_items:
-        if route in allowed_routes:
-            continue
-        if not _bounds_overlap(seg_bounds, bnds):
-            continue
-        if geom.intersects(seg):
-            return True
-    return False
+    return frozenset(
+        route
+        for route, geom, bnds in all_bounded_items
+        if route not in allowed_routes
+        and _bounds_overlap(seg_bounds, bnds)
+        and geom.intersects(seg)
+    )
 
 
 def _dot_from_members(
@@ -702,9 +701,10 @@ def _merge_cross_route_candidates(
     if n == 0:
         return []
 
-    # Pairs that 3A finds side by side with another route between them. Never merge these,
-    # even where their lines cross further on.
-    separated_pairs: set[tuple[int, int]] = set()
+    # Pairs that 3A finds side by side with other routes between them, and which routes those
+    # are. They share a dot only if every route between them shares it too, even where their
+    # lines cross further on.
+    separated_pairs: dict[tuple[int, int], frozenset[str]] = {}
 
     def _make_union_find(indices: Sequence[int]):
         parent = {i: i for i in indices}
@@ -722,7 +722,11 @@ def _merge_cross_route_candidates(
                 return False
             if not comp_routes[ra].isdisjoint(comp_routes[rb]):
                 return False
-            if any({_find(x), _find(y)} == {ra, rb} for x, y in separated_pairs):
+            joined = comp_routes[ra] | comp_routes[rb]
+            if any(
+                {_find(x), _find(y)} == {ra, rb} and not between <= joined
+                for (x, y), between in separated_pairs.items()
+            ):
                 return False
             if ra < rb:
                 parent[rb] = ra
@@ -784,8 +788,9 @@ def _merge_cross_route_candidates(
                     continue
                 seg = LineString([(float(pa.x), float(pa.y)), (float(pb.x), float(pb.y))])
                 # Checked at any separation, so that 3B also sees pairs too far apart for a pill.
-                if _has_intervening_route(seg, {cand_a.route, cand_b.route}, all_bounded_items):
-                    separated_pairs.add((idx_a, idx_b))
+                between = _intervening_routes(seg, {cand_a.route, cand_b.route}, all_bounded_items)
+                if between:
+                    separated_pairs[(idx_a, idx_b)] = between
                     continue
             if sep > max_adj_sep:
                 continue
@@ -827,7 +832,7 @@ def _merge_cross_route_candidates(
             continue
         pill = LineString([(p_min.x, p_min.y), (p_max.x, p_max.y)])
         route_set = {m.route for m in members}
-        if _has_intervening_route(pill, route_set, all_bounded_items):
+        if _intervening_routes(pill, route_set, all_bounded_items):
             remaining_indices.extend(idxs)
             continue
         mid = Point(

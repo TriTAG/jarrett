@@ -698,6 +698,19 @@ def test_routes_crossing_in_different_places_keep_every_dot_on_its_routes():
         assert all(geometry[r].distance(dot.point) <= 1.0 for r in dot.routes)
 
 
+def test_three_adjacent_express_routes_share_one_mini_pill():
+    """The middle route is not an obstacle to the outer two when it shares the stop."""
+    items = [
+        _stroke(route, [(0.0, y), (1000.0, y)], width=3.5)
+        for route, y in (("a", 0.0), ("b", 7.8), ("c", 15.6))
+    ]
+    stops = [StopRecord("s", "King / Main", 500.0, 7.8, ("a", "b", "c"))]
+    patterns = dict.fromkeys("abc", "limited-stop-express")
+    dots = build_stop_dots(items, [], None, stops, patterns, pixel_size=1.7336)
+    assert [d.routes for d in dots] == [("a", "b", "c")]
+    assert dots[0].pill_line is not None
+
+
 def test_coincident_parallel_shared_stop_collapses_to_point():
     """Two routes sharing the exact same drawn centerline emit a Point dot instead of a zero-length pill."""
     items = [
