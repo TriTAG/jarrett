@@ -15,6 +15,10 @@ from .util import cubic_bezier_points, firstNode, fullEdge, intersection
 # Multipliers preserve legacy GRT z_ML=14 behaviour (S ≈ 13.87 m) across Zoom Bands.
 # Minimum chord, fillet setback, or excess length to synthesize/expand a curve (~1 m at z14).
 JUNCTION_MIN_CHORD_SLOTS = 0.08
+# Maximum lateral deviation from the chord below which a multi-point junction collapses to a
+# straight 2-point chord (~0.11 px / ~2 MVT grid units at tile_max_zoom with detail=12; ~0.35 m at z14).
+JUNCTION_FLATNESS_TOL_SLOTS = 0.025
+JUNCTION_FLATNESS_TOL_LEGACY_M = 0.35
 # Minimum cubic Bezier handle length for sharp-turn fallbacks (~5 m at z14).
 JUNCTION_HANDLE_FLOOR_SLOTS = 0.35
 # Endpoint-coincidence tolerance for crossing checks and min corner-rounding setback (~0.5 m at z14).
@@ -36,6 +40,19 @@ HAIRPIN_MIN_LATERAL = 0.25
 def _cross2d(a, b):
     """Return 2D scalar cross product of vectors *a* and *b*."""
     return float(a[0] * b[1] - a[1] * b[0])
+
+
+def _max_chord_deviation(pts):
+    """Return max perpendicular distance of interior points from the chord ``pts[0] -> pts[-1]``."""
+    if len(pts) <= 2:
+        return 0.0
+    start = np.asarray(pts[0], dtype=float)
+    chord = np.asarray(pts[-1], dtype=float) - start
+    chord_len = float(np.linalg.norm(chord))
+    if chord_len < 1e-9:
+        return max(float(np.linalg.norm(np.asarray(p, dtype=float) - start)) for p in pts[1:-1])
+    u_chord = chord / chord_len
+    return max(abs(_cross2d(np.asarray(p, dtype=float) - start, u_chord)) for p in pts[1:-1])
 
 
 def split_polyline_midpoint(pts):
@@ -73,6 +90,11 @@ def build_junction_points(
     Returns ``(pts, used_fallback)`` or ``(None, False)`` when endpoints coincide.
     """
     min_chord = 1.0 if slot_width is None else JUNCTION_MIN_CHORD_SLOTS * slot_width
+    flatness_tol = (
+        JUNCTION_FLATNESS_TOL_LEGACY_M
+        if slot_width is None
+        else JUNCTION_FLATNESS_TOL_SLOTS * slot_width
+    )
     handle_floor = 5.0 if slot_width is None else JUNCTION_HANDLE_FLOOR_SLOTS * slot_width
     chord = ptB - ptA
     chord_len = float(np.linalg.norm(chord))
@@ -80,6 +102,11 @@ def build_junction_points(
         return None, False
     if chord_len < min_chord:
         return [ptA, ptB], False
+
+    def _finish(pts, used_fallback):
+        if len(pts) > 2 and _max_chord_deviation(pts) < flatness_tol:
+            return [ptA, ptB], used_fallback
+        return pts, used_fallback
 
     sin_angle = abs(np.sin(angle))
     tan_half = np.tan(angle / 2.0)
@@ -123,7 +150,7 @@ def build_junction_points(
                     pts.append(ptB)
                 else:
                     pts[-1] = ptB
-                return pts, False
+                return _finish(pts, False)
 
     u_chord = chord / chord_len
     tA = -dA
@@ -132,15 +159,15 @@ def build_junction_points(
     dotB = float(np.dot(tB, u_chord))
     if dotA > 0.1 and dotB > 0.1:
         handle = chord_len * 0.35
-        return cubic_bezier_points(ptA, ptA + handle * tA, ptB - handle * tB, ptB), True
+        return _finish(cubic_bezier_points(ptA, ptA + handle * tA, ptB - handle * tB, ptB), True)
     if dotA >= -0.2 and dotB >= -0.2 and np.dot(tA, tB) < 0.2:
         handle = min(chord_len * 0.6, max(radius, handle_floor))
-        return cubic_bezier_points(ptA, ptA + handle * tA, ptB - handle * tB, ptB), True
+        return _finish(cubic_bezier_points(ptA, ptA + handle * tA, ptB - handle * tB, ptB), True)
     lateral = min(abs(_cross2d(tA, u_chord)), abs(_cross2d(tB, u_chord)))
     if is_hairpin(dA, dB) and lateral >= HAIRPIN_MIN_LATERAL:
         # Skewed hairpin: a straight chord would cut across the turn and kink at both ends.
         handle = chord_len * HAIRPIN_HANDLE_CHORDS
-        return cubic_bezier_points(ptA, ptA + handle * tA, ptB - handle * tB, ptB), True
+        return _finish(cubic_bezier_points(ptA, ptA + handle * tA, ptB - handle * tB, ptB), True)
     return [ptA, ptB], True
 
 
