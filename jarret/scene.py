@@ -47,6 +47,9 @@ from .util import tangent_at_dist as _tangent_at_dist
 # Multipliers preserve legacy GRT z_ML=14 behaviour (S ≈ 13.87 m) across Zoom Bands.
 # Factor for computing half-width from full stroke thickness.
 _HALF_WIDTH_FACTOR = 0.5
+# Fraction of pairwise required centerline spacing below which a straight dangling-tip snap
+# searches the station pill boundary for a better-separated landing point.
+STATION_SNAP_CLEARANCE_FRAC = 0.85
 # Endpoint coincidence tolerance for matching touching strokes/junctions (~1 m at z14).
 STATION_ENDPOINT_TOL_SLOTS = 0.08
 # Minimum extension inside a station pill boundary when snapping dangling tips (~2 m at z14).
@@ -335,10 +338,15 @@ def _find_head_to_head_hub(
             p_b = np.array(cg_opp.coords[0 if nb == fe_opp[0] else -1], dtype=float)
             gap = float(np.linalg.norm(p_b - p_a))
             eff_max_gap = max_gap
-            if term_a and term_b and max_two_sided_gap is not None and cpt is not None:
-                mid_pt = Point(0.5 * (p_a + p_b))
-                if float(mid_pt.distance(cpt)) <= d_anchor_cpt + two_sided_tol:
+            if term_a and term_b and max_two_sided_gap is not None:
+                # A colinear interline handoff between two of the station's own routes
+                # belongs at the hub midpoint even when trim shifts it farther from the stop.
+                if handoff:
                     eff_max_gap = max(eff_max_gap, max_two_sided_gap)
+                elif cpt is not None:
+                    mid_pt = Point(0.5 * (p_a + p_b))
+                    if float(mid_pt.distance(cpt)) <= d_anchor_cpt + two_sided_tol:
+                        eff_max_gap = max(eff_max_gap, max_two_sided_gap)
             if gap > eff_max_gap:
                 continue
             t_a = _tangent_at_dist(centre_geom, 0.0 if idx == 0 else centre_geom.length)
@@ -1838,26 +1846,35 @@ def _snap_station_dangling_tips(
             if ext_pts is None:
                 continue
 
+            item_thick = line_items[idx].stroke_width
             other_geoms = []
             for item in line_items:
                 if item.route == r or item.geometry.distance(poly) > max_snap_gap:
                     continue
                 og_vis = item.geometry.difference(poly)
                 if not og_vis.is_empty:
-                    other_geoms.append(og_vis)
+                    req_clear = (
+                        _HALF_WIDTH_FACTOR * (item_thick + item.stroke_width)
+                        + config.spacing
+                    ) * config.pixel_size
+                    other_geoms.append((og_vis, req_clear))
             ext_ls = LineString([(float(p[0]), float(p[1])) for p in [p_tip] + ext_pts])
             ext_vis = ext_ls.difference(poly)
             if ext_vis.is_empty:
                 ext_vis = ext_ls
-            n_cross = sum(1 for og in other_geoms if ext_vis.crosses(og))
-            init_clear = min(
-                (ext_vis.distance(og) for og in other_geoms),
-                default=config.standard_slot,
+            n_cross = sum(1 for og, _ in other_geoms if ext_vis.crosses(og))
+            init_deficits = [
+                max(0.0, req - ext_vis.distance(og)) for og, req in other_geoms
+            ]
+            needs_search = n_cross > 0 or any(
+                ext_vis.distance(og) < STATION_SNAP_CLEARANCE_FRAC * req
+                for og, req in other_geoms
             )
-            if n_cross > 0 or init_clear < config.standard_slot * 0.85:
+            if needs_search:
                 best_cand = (
                     n_cross,
-                    max(0.0, config.standard_slot - init_clear),
+                    max(init_deficits, default=0.0),
+                    sum(init_deficits),
                     ext_ls.length,
                     ext_pts,
                 )
@@ -1884,19 +1901,20 @@ def _snap_station_dangling_tips(
                         cand_vis = cand_ls.difference(poly)
                         if cand_vis.is_empty:
                             cand_vis = cand_ls
-                        cand_cross = sum(1 for og in other_geoms if cand_vis.crosses(og))
-                        cand_clear = min(
-                            (cand_vis.distance(og) for og in other_geoms),
-                            default=config.standard_slot,
-                        )
+                        cand_cross = sum(1 for og, _ in other_geoms if cand_vis.crosses(og))
+                        cand_deficits = [
+                            max(0.0, req - cand_vis.distance(og))
+                            for og, req in other_geoms
+                        ]
                         cand_score = (
                             cand_cross,
-                            max(0.0, config.standard_slot - cand_clear),
+                            max(cand_deficits, default=0.0),
+                            sum(cand_deficits),
                             cand_ls.length,
                         )
-                        if cand_score < best_cand[:3]:
+                        if cand_score < best_cand[:4]:
                             best_cand = (*cand_score, cand_ext)
-                ext_pts = best_cand[3]
+                ext_pts = best_cand[4]
 
             if end_i == 0:
                 new_pts = list(reversed(ext_pts)) + pts

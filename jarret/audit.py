@@ -40,6 +40,28 @@ AUDIT_MIN_SHARP_BEND_M = 5.0
 AUDIT_HANDOFF_MATCH_TOL_M = 1.5
 AUDIT_HANDOFF_MATCH_FLOOR_M = 0.5
 AUDIT_HANDOFF_DEDUP_TOL_M = 5.0
+# Station-approach thresholds expressed in layout px / angles so checks scale across Zoom Bands.
+# Matches default RouteStroke width when GeoJSON omits stroke-width.
+AUDIT_DEFAULT_STROKE_WIDTH_PX = 3.0
+# Factor converting full stroke width to half-width.
+AUDIT_HALF_WIDTH_FACTOR = 0.5
+# Minimum exterior segment length and boundary match tolerance (in layout px).
+AUDIT_STATION_MIN_STUB_PX = 0.5
+AUDIT_STATION_MIN_STUB_FLOOR_M = 0.5
+AUDIT_STATION_BOUNDARY_TOL_PX = 0.5
+AUDIT_STATION_BOUNDARY_TOL_FLOOR_M = 0.5
+# Distance outside a Station Marker boundary over which outward tangent direction is measured.
+AUDIT_STATION_DIR_WINDOW_PX = 4.0
+# Minimum length/width ratio of a minimum rotated rectangle to treat a Station Marker as a pill.
+AUDIT_PILL_ASPECT_RATIO = 1.3
+# Minimum cosine between two exiting route tangents (~32 deg) to treat them as parallel approaches.
+AUDIT_PARALLEL_APPROACH_MIN_DOT = 0.85
+# Fraction of combined stroke half-widths below which parallel same-side routes visually merge.
+AUDIT_CRAMMED_HALF_WIDTH_FRAC = 0.7
+# Angle off perpendicular (deg) above which a Route Stroke on a pill's flat edge is flagged skewed.
+AUDIT_SKEWED_APPROACH_MAX_DEG = 45.0
+# Minimum vector norm before trusting a computed direction.
+_DIR_EPS = 1e-6
 
 
 @dataclass(frozen=True)
@@ -67,6 +89,7 @@ class FeatureAnomaly:
                     "endpoint_reversal",
                     "asymmetric_y_radius",
                     "unshifted_station_interline",
+                    "crammed_station_approach",
                 )
             )
             for r in self.reasons
@@ -243,6 +266,170 @@ def _audit_overlay_metadata(
     return meta_anomalies, meta_counts
 
 
+def _pill_frame(
+    poly: Polygon,
+) -> tuple[bool, float, float, tuple[float, float], tuple[float, float], tuple[float, float]]:
+    """Return ``(is_pill, long_len, short_len, axis_u, normal_u, centroid)`` for *poly*."""
+    mrr = poly.minimum_rotated_rectangle
+    rc = list(mrr.exterior.coords)
+    e0 = (rc[1][0] - rc[0][0], rc[1][1] - rc[0][1])
+    e1 = (rc[2][0] - rc[1][0], rc[2][1] - rc[1][1])
+    l0 = math.hypot(*e0)
+    l1 = math.hypot(*e1)
+    if l0 >= l1:
+        long_len, short_len = l0, l1
+        axis_u = (e0[0] / l0, e0[1] / l0) if l0 > _DIR_EPS else (1.0, 0.0)
+    else:
+        long_len, short_len = l1, l0
+        axis_u = (e1[0] / l1, e1[1] / l1) if l1 > _DIR_EPS else (1.0, 0.0)
+    is_pill = short_len > _DIR_EPS and long_len > AUDIT_PILL_ASPECT_RATIO * short_len
+    normal_u = (-axis_u[1], axis_u[0])
+    return is_pill, long_len, short_len, axis_u, normal_u, (poly.centroid.x, poly.centroid.y)
+
+
+def _parse_interline_pair(props: dict[str, Any]) -> frozenset[str] | None:
+    il_raw = props.get("interline")
+    if isinstance(il_raw, str) and "<->" in il_raw:
+        ra, rb = il_raw.split("<->", 1)
+        return frozenset((ra, rb))
+    return None
+
+
+def _audit_station_approaches(
+    station_polys: list[tuple[str, Polygon, set[str]]],
+    line_features: list[tuple[int, dict[str, Any]]],
+    projected: list[list[tuple[float, float]] | None],
+    px: float,
+) -> tuple[dict[int, list[str]], dict[int, list[str]], dict[str, int]]:
+    """Detect crammed parallel routes and skewed flat-edge approaches at Station Markers.
+
+    Returns ``(crammed_by_idx, skewed_by_idx, approach_counts)``.
+    """
+    crammed_by_idx: dict[int, list[str]] = {}
+    skewed_by_idx: dict[int, list[str]] = {}
+    approach_counts = {"crammed_station_approach": 0, "skewed_station_approach": 0}
+    if not station_polys:
+        return crammed_by_idx, skewed_by_idx, approach_counts
+
+    min_stub_m = max(AUDIT_STATION_MIN_STUB_FLOOR_M, AUDIT_STATION_MIN_STUB_PX * px)
+    bdry_tol_m = max(AUDIT_STATION_BOUNDARY_TOL_FLOOR_M, AUDIT_STATION_BOUNDARY_TOL_PX * px)
+    dir_window_m = AUDIT_STATION_DIR_WINDOW_PX * px
+
+    line_records: list[tuple[int, dict[str, Any], LineString, float, frozenset[str] | None]] = []
+    for (idx, feat), pts in zip(line_features, projected):
+        if pts is None or len(pts) < 2:
+            continue
+        props = feat.get("properties") or {}
+        sw_raw = props.get("stroke-width", AUDIT_DEFAULT_STROKE_WIDTH_PX)
+        sw_px = (
+            float(sw_raw)
+            if isinstance(sw_raw, (int, float)) and not isinstance(sw_raw, bool) and sw_raw > 0
+            else AUDIT_DEFAULT_STROKE_WIDTH_PX
+        )
+        line_records.append((idx, props, LineString(pts), sw_px * px, _parse_interline_pair(props)))
+
+    for st_name, poly, _ in station_polys:
+        is_pill, long_len, short_len, axis_u, normal_u, cen = _pill_frame(poly)
+        half_straight = max(0.0, AUDIT_HALF_WIDTH_FACTOR * (long_len - short_len))
+        entries: list[dict[str, Any]] = []
+        for idx, props, ls, sw_m, il_pair in line_records:
+            if not ls.intersects(poly):
+                continue
+            ext = ls.difference(poly)
+            if ext.is_empty:
+                continue
+            parts = list(ext.geoms) if hasattr(ext, "geoms") else [ext]
+            is_junc = _is_junction_feature(props)
+            route = str(props.get("route") or "")
+            for part in parts:
+                if part.geom_type != "LineString" or part.length < min_stub_m:
+                    continue
+                for end_i in (0, -1):
+                    pe = part.coords[end_i]
+                    if poly.boundary.distance(Point(pe)) > bdry_tol_m:
+                        continue
+                    s_far = (
+                        min(dir_window_m, part.length)
+                        if end_i == 0
+                        else max(0.0, part.length - dir_window_m)
+                    )
+                    pf = part.interpolate(s_far)
+                    vx, vy = pf.x - pe[0], pf.y - pe[1]
+                    vl = math.hypot(vx, vy)
+                    if vl <= _DIR_EPS:
+                        continue
+                    vu = (vx / vl, vy / vl)
+                    dx, dy = pe[0] - cen[0], pe[1] - cen[1]
+                    along = dx * axis_u[0] + dy * axis_u[1]
+                    side = 1 if (dx * normal_u[0] + dy * normal_u[1]) >= 0.0 else -1
+                    perp_cos = min(1.0, abs(vu[0] * normal_u[0] + vu[1] * normal_u[1]))
+                    off_perp_deg = math.degrees(math.acos(perp_cos))
+                    entries.append(
+                        {
+                            "idx": idx,
+                            "route": route,
+                            "is_junc": is_junc,
+                            "il_pair": il_pair,
+                            "pt": pe,
+                            "vu": vu,
+                            "sw_m": sw_m,
+                            "side": side,
+                            "off_perp_deg": off_perp_deg,
+                            "on_flat": is_pill and abs(along) <= half_straight,
+                        }
+                    )
+
+        # Keep the worst (smallest ratio) overlapping parallel pair per (station, route pair).
+        worst_by_pair: dict[tuple[str, str], tuple[float, int, str]] = {}
+        for i, a in enumerate(entries):
+            for b in entries[i + 1 :]:
+                if not a["route"] or not b["route"] or a["route"] == b["route"]:
+                    continue
+                if a["side"] != b["side"]:
+                    continue
+                pair_set = frozenset((a["route"], b["route"]))
+                if a["il_pair"] == pair_set or b["il_pair"] == pair_set:
+                    continue
+                if (
+                    a["vu"][0] * b["vu"][0] + a["vu"][1] * b["vu"][1]
+                    <= AUDIT_PARALLEL_APPROACH_MIN_DOT
+                ):
+                    continue
+                dist_m = math.hypot(a["pt"][0] - b["pt"][0], a["pt"][1] - b["pt"][1])
+                half_widths_m = AUDIT_HALF_WIDTH_FACTOR * (a["sw_m"] + b["sw_m"])
+                if dist_m >= AUDIT_CRAMMED_HALF_WIDTH_FRAC * half_widths_m:
+                    continue
+                ratio = dist_m / half_widths_m if half_widths_m > _DIR_EPS else 0.0
+                pair_key = tuple(sorted((a["route"], b["route"])))
+                prev = worst_by_pair.get(pair_key)
+                if prev is None or ratio < prev[0]:
+                    msg = (
+                        f"crammed_station_approach({a['route']},{b['route']} "
+                        f"{dist_m:.1f}m/{half_widths_m:.1f}m at {st_name})"
+                    )
+                    worst_by_pair[pair_key] = (ratio, a["idx"], msg)
+        for _, flag_idx, msg in worst_by_pair.values():
+            crammed_by_idx.setdefault(flag_idx, []).append(msg)
+            approach_counts["crammed_station_approach"] += 1
+
+        # Flag non-junction Route Strokes crossing a pill's flat edge far off perpendicular.
+        seen_skewed: set[int] = set()
+        for entry in entries:
+            if (
+                entry["on_flat"]
+                and not entry["is_junc"]
+                and entry["off_perp_deg"] > AUDIT_SKEWED_APPROACH_MAX_DEG
+                and entry["idx"] not in seen_skewed
+            ):
+                seen_skewed.add(entry["idx"])
+                skewed_by_idx.setdefault(entry["idx"], []).append(
+                    f"skewed_station_approach({entry['off_perp_deg']:.0f}deg at {st_name})"
+                )
+                approach_counts["skewed_station_approach"] += 1
+
+    return crammed_by_idx, skewed_by_idx, approach_counts
+
+
 def audit_geojson_data(
     geojson: dict[str, Any],
     *,
@@ -332,6 +519,8 @@ def audit_geojson_data(
         "endpoint_reversal": 0,
         "asymmetric_y_radius": 0,
         "unshifted_station_interline": 0,
+        "crammed_station_approach": 0,
+        "skewed_station_approach": 0,
         "zero_chord_loop": 0,
         "long_junction": 0,
     }
@@ -434,6 +623,12 @@ def audit_geojson_data(
                             f"unshifted_station_interline({r1}<->{r2} {dist_m:.1f}m from {st_name})"
                         )
 
+    crammed_by_idx, skewed_by_idx, approach_counts = _audit_station_approaches(
+        station_polys, line_features, projected, px
+    )
+    counts["crammed_station_approach"] = approach_counts["crammed_station_approach"]
+    counts["skewed_station_approach"] = approach_counts["skewed_station_approach"]
+
     for (idx, feat), pts in zip(line_features, projected):
         coords = feat["geometry"]["coordinates"]
         props = feat.get("properties", {})
@@ -491,6 +686,10 @@ def audit_geojson_data(
         if idx in unshifted_interline_by_idx:
             reasons.append(unshifted_interline_by_idx[idx])
             counts["unshifted_station_interline"] += 1
+        if idx in crammed_by_idx:
+            reasons.extend(crammed_by_idx[idx])
+        if idx in skewed_by_idx:
+            reasons.extend(skewed_by_idx[idx])
         if is_junc and path_m > eff_long_junction_m:
             reasons.append(f"long_junction({path_m:.0f}m)")
             counts["long_junction"] += 1
