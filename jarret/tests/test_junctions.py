@@ -1348,6 +1348,171 @@ def test_branch_that_bends_before_clearing_its_sibling_does_not_overlap_it():
     assert drawn["A"].distance(drawn["B"]) >= 6.0 * cfg.pixel_size
 
 
+def test_build_junction_curves_scurve_bundle_preserves_parallel_spacing():
+    """An 8-route angled S-curve bundle (mirroring issue 94354d) keeps ~1.0x spacing mid-curve."""
+    e_a = (1, 2, 0)
+    e_b = (2, 3, 0)
+    n1, n_a = (1, e_a), (2, e_a)
+    n_b, n3 = (2, e_b), (3, e_b)
+
+    # Mirror the 8-route S-curve: widths [6, 6, 6, 2.5, 3.5, 3.5, 6, 3.5] px at 1.7336 m/px.
+    px = 1.73357863311037
+    routes = ["201", "10", "16", "76", "36", "57", "61", "203"]
+    widths_px = {"201": 6.0, "10": 6.0, "16": 6.0, "76": 2.5, "36": 3.5, "57": 3.5, "61": 6.0, "203": 3.5}
+    gap_m = 1.0 * px
+    offsets = {}
+    pos = 0.0
+    for r in routes:
+        w = widths_px[r] * px
+        offsets[r] = pos + 0.5 * w
+        pos += w + gap_m
+    center_shift = 0.5 * (offsets[routes[0]] + offsets[routes[-1]])
+    offsets = {r: v - center_shift for r, v in offsets.items()}
+
+    ang_a = math.radians(13.36)
+    ang_b = math.radians(5.83)
+    t_a = np.array([math.cos(ang_a), math.sin(ang_a)])
+    t_b = np.array([math.cos(ang_b), math.sin(ang_b)])
+    d_a = -t_a
+    d_b = t_b
+    n_a_vec = np.array([-t_a[1], t_a[0]])
+    n_b_vec = np.array([-t_b[1], t_b[0]])
+    p_a0 = np.array([0.0, 0.0])
+    p_b0 = np.array([83.36, -27.42])
+
+    g = nx.Graph()
+    g.add_node(n1, order=[])
+    g.add_node(n_a, order=[n_b])
+    g.add_node(n_b, order=[n_a])
+    g.add_node(n3, order=[])
+    g.add_edge(n1, n_a, junction=False, sequence=routes, offsets=offsets)
+    g.add_edge(n_b, n3, junction=False, sequence=routes, offsets=offsets)
+    g.add_edge(n_a, n_b, junction=True, routes={r: [("t", 1)] for r in routes})
+
+    node_points = {
+        n_a: {r: tuple(p_a0 + offsets[r] * n_a_vec) for r in routes},
+        n_b: {r: tuple(p_b0 + offsets[r] * n_b_vec) for r in routes},
+    }
+    node_dirs = {n_a: d_a, n_b: d_b}
+    cfg = LayoutConfig(
+        thickness=3.5,
+        standard_thickness=3.5,
+        spacing=1.0,
+        pixel_size=px,
+        min_radius=5.027,
+        max_angle=math.radians(20.0),
+        route_widths=widths_px,
+    )
+
+    curves = build_junction_curves(g, node_points, node_dirs, cfg)
+    assert len(curves) == len(routes)
+    by_r = {info["routeA"]: info for info in curves.values()}
+    for r in routes:
+        info = by_r[r]
+        assert info["ls"].is_simple
+        assert np.allclose(info["pts"][0], node_points[n_a][r], atol=1e-6)
+        assert np.allclose(info["pts"][-1], node_points[n_b][r], atol=1e-6)
+        assert _min_polyline_dot(info["pts"]) >= 0.9
+
+    # Independent cubic Beziers pinch to ~0.74-0.77x; shared bi-arc stays ~1.0x.
+    for r1, r2 in zip(routes[:-1], routes[1:]):
+        expected = abs(offsets[r2] - offsets[r1])
+        actual = by_r[r1]["ls"].distance(by_r[r2]["ls"])
+        assert actual >= expected * 0.98, (
+            f"Pair {r1}-{r2} pinched to {actual:.2f}m vs {expected:.2f}m expected"
+        )
+
+
+def test_build_junction_curves_scurve_bundle_handles_equal_tangents():
+    """Parallel equal-tangent S-curve bundle (mirroring 13/29) preserves ~1.0x spacing."""
+    e_a = (1, 2, 0)
+    e_b = (2, 3, 0)
+    n1, n_a = (1, e_a), (2, e_a)
+    n_b, n3 = (2, e_b), (3, e_b)
+
+    routes = ["13", "29"]
+    sep = 7.801
+    offsets = {"13": -0.5 * sep, "29": 0.5 * sep}
+    d_a = np.array([-1.0, 0.0])
+    d_b = np.array([1.0, 0.0])
+
+    g = nx.Graph()
+    g.add_node(n1, order=[])
+    g.add_node(n_a, order=[n_b])
+    g.add_node(n_b, order=[n_a])
+    g.add_node(n3, order=[])
+    g.add_edge(n1, n_a, junction=False, sequence=routes, offsets=offsets)
+    g.add_edge(n_b, n3, junction=False, sequence=routes, offsets=offsets)
+    g.add_edge(n_a, n_b, junction=True, routes={r: [("t", 1)] for r in routes})
+
+    node_points = {
+        n_a: {r: (0.0, offsets[r]) for r in routes},
+        n_b: {r: (24.0, 5.89 + offsets[r]) for r in routes},
+    }
+    node_dirs = {n_a: d_a, n_b: d_b}
+    cfg = LayoutConfig(
+        thickness=3.5,
+        standard_thickness=3.5,
+        spacing=1.0,
+        pixel_size=1.7336,
+        min_radius=5.027,
+        max_angle=math.radians(20.0),
+    )
+
+    curves = build_junction_curves(g, node_points, node_dirs, cfg)
+    by_r = {info["routeA"]: info for info in curves.values()}
+    actual = by_r["13"]["ls"].distance(by_r["29"]["ls"])
+    assert actual >= sep * 0.99, f"Expected ~{sep:.2f}m spacing, got {actual:.2f}m"
+    for r in routes:
+        assert by_r[r]["ls"].is_simple
+        assert np.allclose(by_r[r]["pts"][0], node_points[n_a][r], atol=1e-6)
+        assert np.allclose(by_r[r]["pts"][-1], node_points[n_b][r], atol=1e-6)
+
+
+def test_build_junction_curves_scurve_bundle_falls_back_when_inner_radius_too_tight():
+    """Tight multi-route S-curves whose bi-arc inner radius collapses fall back cleanly without inversions."""
+    e_a = (1, 2, 0)
+    e_b = (2, 3, 0)
+    n1, n_a = (1, e_a), (2, e_a)
+    n_b, n3 = (2, e_b), (3, e_b)
+
+    routes = ["A", "B", "C", "D"]
+    sep = 8.0
+    offsets = {r: -1.5 * sep + i * sep for i, r in enumerate(routes)}
+    d_a = np.array([-1.0, 0.0])
+    d_b = np.array([1.0, 0.0])
+
+    g = nx.Graph()
+    g.add_node(n1, order=[])
+    g.add_node(n_a, order=[n_b])
+    g.add_node(n_b, order=[n_a])
+    g.add_node(n3, order=[])
+    g.add_edge(n1, n_a, junction=False, sequence=routes, offsets=offsets)
+    g.add_edge(n_b, n3, junction=False, sequence=routes, offsets=offsets)
+    g.add_edge(n_a, n_b, junction=True, routes={r: [("t", 1)] for r in routes})
+
+    # Very short horizontal run with lateral shift: equal-R bi-arc R = (10^2 + 10^2)/(4*10) = 5m < half-width (12m).
+    node_points = {
+        n_a: {r: (0.0, offsets[r]) for r in routes},
+        n_b: {r: (10.0, 10.0 + offsets[r]) for r in routes},
+    }
+    node_dirs = {n_a: d_a, n_b: d_b}
+    cfg = LayoutConfig(
+        thickness=3.5,
+        standard_thickness=3.5,
+        spacing=1.0,
+        pixel_size=1.7336,
+        min_radius=5.0,
+        max_angle=math.radians(20.0),
+    )
+
+    curves = build_junction_curves(g, node_points, node_dirs, cfg)
+    assert len(curves) == len(routes)
+    for info in curves.values():
+        assert info["ls"].is_simple
+        assert _min_polyline_dot(info["pts"]) >= 0.0
+
+
 def test_branch_stub_that_clears_its_sibling_is_kept():
     g, cfg = _fork_with_short_branch_stub(bend=(20.0, -200.0), far=(421.0, -492.0))
     trim_and_collapse_edges(g, cfg)
