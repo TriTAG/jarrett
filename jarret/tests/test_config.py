@@ -1464,3 +1464,41 @@ def test_band_stop_dots_defaults_and_overrides():
                 ]
             }
         )
+
+
+def test_one_way_width_config_defaults_and_band_override():
+    cfg = parse_config({})
+    assert cfg.style.one_way_width_scale == pytest.approx(0.5)
+    assert cfg.style.one_way_min_width == pytest.approx(1.0)
+
+    parsed = parse_config(
+        {
+            "style": {"one_way_width_scale": 0.6, "one_way_min_width": 1.2},
+            "bands": [
+                {
+                    "name": "city",
+                    "min_zoom": 11,
+                    "max_zoom": 13,
+                    "reference_zoom": 12,
+                },
+                {
+                    "name": "urban",
+                    "min_zoom": 13,
+                    "max_zoom": 17,
+                    "reference_zoom": 14,
+                    "style": {"one_way_width_scale": 0.5, "one_way_min_width": 0.8},
+                },
+            ],
+        }
+    )
+    city = parsed.resolve_band("city")
+    urban = parsed.resolve_band("urban")
+    assert city.style.one_way_width_scale == pytest.approx(0.6)
+    assert city.style.one_way_min_width == pytest.approx(1.2)
+    assert urban.style.one_way_width_scale == pytest.approx(0.5)
+    assert urban.style.one_way_min_width == pytest.approx(0.8)
+
+    with pytest.raises(ConfigError, match="one_way_width_scale"):
+        parse_config({"style": {"one_way_width_scale": 0.0}})
+    with pytest.raises(ConfigError, match="one_way_min_width"):
+        parse_config({"style": {"one_way_min_width": -0.5}})

@@ -105,6 +105,9 @@ _DEFAULT_PEAK_ONLY_DASH: tuple[float, ...] = (2.6, 1.4)
 _DEFAULT_INFREQUENT_WIDTH = 1.5
 _DEFAULT_INFREQUENT_COLOR = "6b7280"
 _DEFAULT_INFREQUENT_FADE = 0.4
+# Default multiplier and floor (px) applied to single-direction route stretches.
+_DEFAULT_ONE_WAY_WIDTH_SCALE = 0.5
+_DEFAULT_ONE_WAY_MIN_WIDTH = 1.0
 
 
 class ConfigError(ValueError):
@@ -659,6 +662,8 @@ class StyleConfig:
     route_rules: tuple[RouteStyleRule, ...] = ()
     level_widths: Mapping[str, float] = field(default_factory=dict)
     route_order: str | tuple[str, ...] = ROUTE_ORDER_FREQUENT_FIRST
+    one_way_width_scale: float = _DEFAULT_ONE_WAY_WIDTH_SCALE
+    one_way_min_width: float = _DEFAULT_ONE_WAY_MIN_WIDTH
 
 
 @dataclass(frozen=True)
@@ -682,6 +687,8 @@ class BandStyleOverride:
     max_angle: float | None = None
     station_marker: BandStationMarkerOverride | None = None
     level_widths: Mapping[str, float] = field(default_factory=dict)
+    one_way_width_scale: float | None = None
+    one_way_min_width: float | None = None
 
 
 @dataclass(frozen=True)
@@ -802,7 +809,18 @@ class JarrettConfig:
         if target.style.level_widths:
             merged_level_widths.update(target.style.level_widths)
         resolved_style = replace(
-            _apply_overrides(self.style, target.style, ("thickness", "spacing", "min_radius", "max_angle")),
+            _apply_overrides(
+                self.style,
+                target.style,
+                (
+                    "thickness",
+                    "spacing",
+                    "min_radius",
+                    "max_angle",
+                    "one_way_width_scale",
+                    "one_way_min_width",
+                ),
+            ),
             station_marker=marker,
             level_widths=merged_level_widths,
         )
@@ -1333,6 +1351,8 @@ def _parse_style(raw: Mapping[str, object]) -> StyleConfig:
             "max_angle",
             "fallback_color",
             "route_order",
+            "one_way_width_scale",
+            "one_way_min_width",
             "station_marker",
             "station_label",
             "route_shield",
@@ -1375,6 +1395,14 @@ def _parse_style(raw: Mapping[str, object]) -> StyleConfig:
         route_shield=route_shield,
         route_rules=route_rules,
         route_order=route_order,
+        one_way_width_scale=_expect_positive_float(
+            raw.get("one_way_width_scale", _DEFAULT_ONE_WAY_WIDTH_SCALE),
+            "style.one_way_width_scale",
+        ),
+        one_way_min_width=_expect_nonneg_float(
+            raw.get("one_way_min_width", _DEFAULT_ONE_WAY_MIN_WIDTH),
+            "style.one_way_min_width",
+        ),
     )
 
 
@@ -1761,6 +1789,8 @@ def _parse_band_style(
         "spacing": _expect_nonneg_float,
         "min_radius": _expect_nonneg_float,
         "max_angle": _expect_positive_float,
+        "one_way_width_scale": _expect_positive_float,
+        "one_way_min_width": _expect_nonneg_float,
         "station_marker": lambda v, n: BandStationMarkerOverride(
             **_parse_optional_fields(_expect_table(v, n), n, marker_parsers)
         ),
