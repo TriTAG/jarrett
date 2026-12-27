@@ -3421,6 +3421,9 @@ def build_scene(
                             continue
                         if fe_nb in branch_edges:
                             continue
+                        # A long Junction Curve can join corridors that are far apart.
+                        if edge_centres[fe_nb].distance(cpt) > station_search_dist:
+                            continue
                         seq_nb = graph.edges[fe_nb]["sequence"]
                         if len(seq_nb) > len(seq) and (sroutes & set(seq_nb)):
                             cand = (len(seq_nb), -d_end, fe_nb, edge_centres[fe_nb])

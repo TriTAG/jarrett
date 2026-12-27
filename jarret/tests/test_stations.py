@@ -427,6 +427,50 @@ def test_single_route_spur_promotes_to_adjacent_corridor_at_corner():
     assert (maxx - minx) > (maxy - miny)
 
 
+def test_single_route_spur_does_not_promote_across_a_long_junction_curve():
+    """A stop must stay put when the wider corridor past its junction is far away."""
+    e_spur = (0, 1, 0)
+    e_trunk = (2, 3, 0)
+    g = nx.Graph()
+    g.add_node((0, e_spur), order=[])
+    g.add_node((1, e_spur), order=[(2, e_trunk)])
+    g.add_node((2, e_trunk), order=[(1, e_spur)])
+    g.add_node((3, e_trunk), order=[])
+    g.add_edge(
+        (0, e_spur),
+        (1, e_spur),
+        junction=False,
+        geom=LineString([(530000.0, 4810000.0), (531000.0, 4810000.0)]),
+        sequence=["MI"],
+        offsets={"MI": 0.0},
+        width=0.0,
+    )
+    g.add_edge(
+        (2, e_trunk),
+        (3, e_trunk),
+        junction=False,
+        geom=LineString([(541000.0, 4810000.0), (542000.0, 4810000.0)]),
+        sequence=["MI", "LW"],
+        offsets={"MI": -8.0, "LW": 8.0},
+        width=16.0,
+    )
+    stop = Point(531000.0, 4810000.0)
+    catalog = StationCatalog(
+        stations=(
+            StationRecord(
+                name="Kipling", stop_ids=["KP"], station_routes=["MI"], x=stop.x, y=stop.y
+            ),
+        ),
+        _stops_by_key={},
+    )
+    scene = build_scene(
+        g, LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=10.0), _UTM17, station_catalog=catalog
+    )
+
+    assert len(scene.stations) == 1
+    assert scene.stations[0].polygon.distance(stop) < 100.0
+
+
 def test_circular_station_encompasses_four_way_intersection():
     # 4-way intersection at (540000, 4810000): E-W carries 301 & 7; N-S carries 20 & 34.
     G = nx.MultiDiGraph()
