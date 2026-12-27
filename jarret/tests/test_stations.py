@@ -2984,16 +2984,20 @@ def test_snap_fallback_never_cuts_through_pill_to_far_side():
         station_routes=["A"],
         routes=["B"],
     )
-    # Route B blocks the entire east approach at y = y0, forcing the 32-point fallback search.
-    blocker = RouteStroke("B", LineString([(x0 + 10.0, y0), (x0 + 100.0, y0)]), "#000", 30.0)
-    loose = RouteStroke("A", LineString([(x0 + 30.0, y0), (x0 + 80.0, y0)]), "#000", 3.5)
+    # Route B crowds the east approach, so the 32-point fallback search runs and, without the
+    # chord check, prefers a landing point on the west side. Each tuple is (start x, y, width).
+    blockers = [
+        RouteStroke("B", LineString([(x0 + xa, y0 + y), (x0 + 100.0, y0 + y)]), "#000", width)
+        for xa, y, width in ((20.0, 20.0, 12.0), (10.0, 26.0, 6.0), (10.0, -14.0, 30.0))
+    ]
+    loose = RouteStroke(
+        "A", LineString([(x0 + 15.0, y0 + 15.0), (x0 + 65.0, y0 + 15.0)]), "#000", 3.5
+    )
     cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=1.7)
-    _snap_station_dangling_tips([blocker, loose], [st], {}, cfg, max_snap_gap=80.0)
+    _snap_station_dangling_tips([*blockers, loose], [st], {}, cfg, max_snap_gap=80.0)
 
-    # Every segment outside the pill must stay on the east (near) side rather than crossing through.
-    vis = loose.geometry.difference(poly)
-    parts = list(vis.geoms) if hasattr(vis, "geoms") else [vis]
-    assert all(min(c[0] for c in p.coords) >= x0 for p in parts if p.geom_type == "LineString")
+    # The snapped stroke must stay on the east (near) side rather than crossing the pill.
+    assert min(x for x, _ in loose.geometry.coords) >= x0
 
 
 def test_connecting_stop_ids_for_matches_station_and_bus_stops():
