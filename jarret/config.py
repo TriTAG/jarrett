@@ -74,9 +74,10 @@ _DEFAULT_MIN_STRETCH_M = 300.0
 _MIN_DASH_ELEMENTS = 2
 
 # Valid Stopping Pattern names (from issue #100 / GLOSSARY.md).
+LIMITED_STOP_EXPRESS_PATTERN = "limited-stop-express"
 STOPPING_PATTERNS: tuple[str, ...] = (
     "conventional",
-    "limited-stop-express",
+    LIMITED_STOP_EXPRESS_PATTERN,
     "inter-city",
 )
 _STOPPING_PATTERN_SET = frozenset(STOPPING_PATTERNS)
@@ -720,6 +721,7 @@ class BandConfig:
     labels: str = "all"
     shields: str | tuple[str, ...] = "all"
     topology_from: str | None = None
+    stop_dots: bool | None = None
     style: BandStyleOverride = field(default_factory=BandStyleOverride)
     stations: BandStationsOverride = field(default_factory=BandStationsOverride)
     topology: BandTopologyOverride = field(default_factory=BandTopologyOverride)
@@ -727,6 +729,13 @@ class BandConfig:
     def __post_init__(self) -> None:
         if not self.name:
             object.__setattr__(self, "name", f"z{self.min_zoom}-{self.max_zoom}")
+
+
+def band_stop_dots_enabled(band: BandConfig, *, is_top: bool) -> bool:
+    """Return whether Stop Dots are drawn for *band* (defaulting on only for the most zoomed-in band)."""
+    if band.stop_dots is not None:
+        return bool(band.stop_dots)
+    return bool(is_top)
 
 
 @dataclass(frozen=True)
@@ -811,6 +820,18 @@ class JarrettConfig:
             stations=resolved_stations,
             topology=resolved_topo,
         )
+
+    def stop_dots_enabled(self, band: BandConfig | str) -> bool:
+        """Return whether Stop Dots are enabled for *band* (defaulting on only for ``bands[-1]``)."""
+        if isinstance(band, str):
+            target = next((b for b in self.bands if b.name == band), None)
+            if target is None:
+                available = ", ".join(b.name for b in self.bands)
+                raise ConfigError(f"Unknown band {band!r}. Configured bands: {available}")
+        else:
+            target = band
+        is_top = bool(self.bands) and target.name == self.bands[-1].name
+        return band_stop_dots_enabled(target, is_top=is_top)
 
 
 def _parse_matcher_list(value: object, name: str) -> tuple[dict[str, object], ...]:
@@ -1765,7 +1786,8 @@ def _parse_bands(
 
     allowed = {
         "name", "min_zoom", "max_zoom", "reference_zoom",
-        "routes", "labels", "shields", "topology_from", "style", "stations", "topology",
+        "routes", "labels", "shields", "topology_from", "stop_dots",
+        "style", "stations", "topology",
     }
     bands: list[BandConfig] = []
     for idx, entry in enumerate(raw):
@@ -1811,6 +1833,11 @@ def _parse_bands(
                 labels=labels,
                 shields=_parse_shields_selector(table.get("shields", "all"), f"{sec}.shields"),
                 topology_from=topology_from,
+                stop_dots=(
+                    _expect_bool(table["stop_dots"], f"{sec}.stop_dots")
+                    if "stop_dots" in table
+                    else None
+                ),
                 style=_parse_band_style(
                     _expect_table(table["style"], f"{sec}.style"),
                     f"{sec}.style",

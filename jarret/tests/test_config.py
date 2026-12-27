@@ -1405,3 +1405,62 @@ def test_parse_route_order_modes_and_validation():
         parse_config({"style": {"route_order": [301, 7]}})
     with pytest.raises(ConfigError, match="numeric range"):
         parse_config({"style": {"route_order": ["299-200"]}})
+
+
+def test_band_stop_dots_defaults_and_overrides():
+    cfg = parse_config(
+        {
+            "bands": [
+                {"name": "city", "min_zoom": 11, "max_zoom": 13, "reference_zoom": 12},
+                {"name": "urban", "min_zoom": 13, "max_zoom": 15, "reference_zoom": 14},
+                {"name": "street", "min_zoom": 15, "max_zoom": 18, "reference_zoom": 15},
+            ]
+        }
+    )
+    assert [b.stop_dots for b in cfg.bands] == [None, None, None]
+    assert cfg.stop_dots_enabled("city") is False
+    assert cfg.stop_dots_enabled("urban") is False
+    assert cfg.stop_dots_enabled("street") is True
+
+    overridden = parse_config(
+        {
+            "bands": [
+                {
+                    "name": "city",
+                    "min_zoom": 11,
+                    "max_zoom": 13,
+                    "reference_zoom": 12,
+                    "stop_dots": True,
+                },
+                {
+                    "name": "urban",
+                    "min_zoom": 13,
+                    "max_zoom": 15,
+                    "reference_zoom": 14,
+                    "stop_dots": False,
+                },
+            ]
+        }
+    )
+    assert overridden.stop_dots_enabled("city") is True
+    assert overridden.stop_dots_enabled("urban") is False
+
+    # Unknown band name raises ConfigError.
+    with pytest.raises(ConfigError, match="Unknown band"):
+        overridden.stop_dots_enabled("missing")
+
+    # Non-boolean stop_dots is rejected.
+    with pytest.raises(ConfigError, match="stop_dots"):
+        parse_config(
+            {
+                "bands": [
+                    {
+                        "name": "urban",
+                        "min_zoom": 13,
+                        "max_zoom": 17,
+                        "reference_zoom": 14,
+                        "stop_dots": "yes",
+                    }
+                ]
+            }
+        )
