@@ -1932,27 +1932,53 @@ def _dangling_tip_other_hits(
     With *midway_joins_attach*, a tip also counts as attached where it meets another segment of
     *route* partway along, as a branch fillet does when it leaves its sibling junction curve.
     """
-    tip = Point(p_tip)
+    px = float(p_tip[0])
+    py = float(p_tip[1])
+    tol_sq = endpoint_tol * endpoint_tol
+    tip = None
     for idx2, pts2, ls2 in by_route.get(route, ()):
         if idx2 == idx or idx2 in removed_indices:
             continue
-        if (
-            float(np.linalg.norm(pts2[0] - p_tip)) <= endpoint_tol
-            or float(np.linalg.norm(pts2[-1] - p_tip)) <= endpoint_tol
-            or (midway_joins_attach and ls2.distance(tip) <= endpoint_tol)
-        ):
+        p0 = pts2[0]
+        dx0 = float(p0[0]) - px
+        dy0 = float(p0[1]) - py
+        if dx0 * dx0 + dy0 * dy0 <= tol_sq:
             return False, []
-    other_hits = [
-        (r2, idx2)
-        for r2, segs2 in by_route.items()
-        if r2 != route
-        for idx2, pts2, _ in segs2
-        if idx2 not in removed_indices
-        and (
-            float(np.linalg.norm(pts2[0] - p_tip)) <= endpoint_tol
-            or float(np.linalg.norm(pts2[-1] - p_tip)) <= endpoint_tol
-        )
-    ]
+        p1 = pts2[-1]
+        dx1 = float(p1[0]) - px
+        dy1 = float(p1[1]) - py
+        if dx1 * dx1 + dy1 * dy1 <= tol_sq:
+            return False, []
+        if midway_joins_attach:
+            b0, b1, b2, b3 = ls2.bounds
+            if (
+                px >= b0 - endpoint_tol
+                and px <= b2 + endpoint_tol
+                and py >= b1 - endpoint_tol
+                and py <= b3 + endpoint_tol
+            ):
+                if tip is None:
+                    tip = Point(px, py)
+                if ls2.distance(tip) <= endpoint_tol:
+                    return False, []
+    other_hits = []
+    for r2, segs2 in by_route.items():
+        if r2 == route:
+            continue
+        for idx2, pts2, _ in segs2:
+            if idx2 in removed_indices:
+                continue
+            p0 = pts2[0]
+            dx0 = float(p0[0]) - px
+            dy0 = float(p0[1]) - py
+            if dx0 * dx0 + dy0 * dy0 <= tol_sq:
+                other_hits.append((r2, idx2))
+                continue
+            p1 = pts2[-1]
+            dx1 = float(p1[0]) - px
+            dy1 = float(p1[1]) - py
+            if dx1 * dx1 + dy1 * dy1 <= tol_sq:
+                other_hits.append((r2, idx2))
     return True, other_hits
 
 
@@ -2146,10 +2172,30 @@ _straighten_station_interline_approaches = _straighten_station_junction_approach
 
 def _nearest_dangling_tip(by_route, route, poly, max_gap: float, endpoint_tol: float):
     """Return ``(dist, pos, idx, pts, end_i, tip)`` for *route*'s loose end nearest *poly*."""
+    poly_minx, poly_miny, poly_maxx, poly_maxy = poly.bounds
+    snap_minx = poly_minx - max_gap
+    snap_miny = poly_miny - max_gap
+    snap_maxx = poly_maxx + max_gap
+    snap_maxy = poly_maxy + max_gap
     best = None
     for pos_i, (idx, pts, _) in enumerate(by_route.get(route, ())):
         for end_i, p_tip in ((0, pts[0]), (-1, pts[-1])):
-            if poly.contains(Point(p_tip)):
+            px = float(p_tip[0])
+            py = float(p_tip[1])
+            if (
+                px < snap_minx
+                or px > snap_maxx
+                or py < snap_miny
+                or py > snap_maxy
+            ):
+                continue
+            tip_pt = Point(px, py)
+            if poly.contains(tip_pt):
+                continue
+            d_poly = float(poly.distance(tip_pt))
+            if not (0.0 < d_poly <= max_gap):
+                continue
+            if best is not None and d_poly >= best[0]:
                 continue
             # A branch tip joining its route midway may still extend into the pill, so
             # only endpoint joins count as attached here.
@@ -2159,9 +2205,7 @@ def _nearest_dangling_tip(by_route, route, poly, max_gap: float, endpoint_tol: f
             # Never pull an interline handoff endpoint into a station pill.
             if not is_dangling or other_hits:
                 continue
-            d_poly = float(poly.distance(Point(p_tip)))
-            if 0.0 < d_poly <= max_gap and (best is None or d_poly < best[0]):
-                best = (d_poly, pos_i, idx, pts, end_i, p_tip)
+            best = (d_poly, pos_i, idx, pts, end_i, p_tip)
     return best
 
 
@@ -2477,6 +2521,11 @@ def _clip_station_dangling_overshoots(
 
     for st in stations:
         poly = st.polygon
+        poly_minx, poly_miny, poly_maxx, poly_maxy = poly.bounds
+        over_minx = poly_minx - max_overshoot
+        over_miny = poly_miny - max_overshoot
+        over_maxx = poly_maxx + max_overshoot
+        over_maxy = poly_maxy + max_overshoot
         for r in list(st.routes):
             segs = by_route.get(r, [])
             pts_by_idx = {idx: pts for idx, pts, _ in segs if idx not in removed_indices}
@@ -2487,10 +2536,22 @@ def _clip_station_dangling_overshoots(
                     continue
                 half_width = _HALF_WIDTH_FACTOR * line_items[idx].stroke_width * config.pixel_size
                 for end_i, p_tip in ((0, pts[0]), (-1, pts[-1])):
-                    tip_inside = poly.contains(Point(p_tip))
+                    px = float(p_tip[0])
+                    py = float(p_tip[1])
+                    if (
+                        px < over_minx
+                        or px > over_maxx
+                        or py < over_miny
+                        or py > over_maxy
+                    ):
+                        continue
+                    tip_pt = Point(px, py)
+                    tip_inside = poly.contains(tip_pt)
                     if tip_inside and not _cap_pokes_out_far_side(
                         pts, end_i, poly, half_width
                     ):
+                        continue
+                    if not tip_inside and poly.distance(tip_pt) > max_overshoot:
                         continue
                     is_dangling, other_hits = _dangling_tip_other_hits(
                         by_route,
@@ -2505,8 +2566,6 @@ def _clip_station_dangling_overshoots(
                         continue
                     # An interline handoff inside the pill is already where it belongs.
                     if tip_inside and other_hits:
-                        continue
-                    if poly.distance(Point(p_tip)) > max_overshoot:
                         continue
 
                     if ls.intersects(poly):
