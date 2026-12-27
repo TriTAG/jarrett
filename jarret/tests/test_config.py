@@ -201,7 +201,7 @@ def test_checked_in_grt_jarrett_toml_loads_cleanly():
     assert cfg.style.min_radius == 2.9
     assert len(cfg.style.route_rules) == 1
     assert cfg.style.route_rules[0] == RouteStyleRule(
-        groups=("rapid",), width_multiplier=2.0
+        groups=("ion",), width_multiplier=1.5
     )
 
 
