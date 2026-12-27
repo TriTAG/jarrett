@@ -65,7 +65,7 @@ A planar polygon (pill or circular hub) in a **Map Scene** that marks a configur
 _Avoid_: Station feature, station badge, stop polygon
 
 **Stop Dot**:
-A small dot on a **Limited Stop Express** route's **Route Stroke** marking a place where that route stops, lighter than a **Station Marker**.
+A small mark on the **Route Strokes** of **Limited Stop Express** routes showing where they stop, lighter than a **Station Marker**. Routes stopping at the same crossing, or side by side with no other route between them, share one.
 _Avoid_: Stop marker, express stop marker, minor station
 
 **Station Catalog**:

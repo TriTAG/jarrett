@@ -990,6 +990,7 @@ function testStopDotsOverlayAndAppSupport() {
     extractFunctionSource(src, "scaleWidthExpression"),
     extractFunctionSource(src, "combineFilters"),
     extractFunctionSource(src, "buildRouteMatchFilter"),
+    extractFunctionSource(src, "buildStopDotColorExpression"),
     extractFunctionSource(src, "applyDynamicLayerState"),
     extractFunctionSource(src, "getMatchDisplayInfo"),
     extractFunctionSource(src, "deduplicateMatches"),
@@ -1124,6 +1125,24 @@ function testStopDotsOverlayAndAppSupport() {
   });
   assert.strictEqual(geojsonInfo.title, "University / Weber");
   assert.strictEqual(geojsonInfo.route, "202");
+
+  // With the primary route filtered off, a merged dot takes a shown route's color.
+  state.routes = [
+    { id: "201", originalColor: "#c8102e" },
+    { id: "202", originalColor: "#7a5195" },
+  ];
+  state.enabledRoutes = new Set(["202"]);
+  paintCalls.length = 0;
+  app.applyDynamicLayerState();
+  for (const [layer, prop] of [
+    [stopDotLayer, "circle-stroke-color"],
+    [pillOutlineLayer, "line-color"],
+  ]) {
+    const [, , color] = paintCalls.find(([id, p]) => id === layer.id && p === prop);
+    assert.strictEqual(color[0], "case");
+    assert.deepStrictEqual(color[3], ["in", "|202|", ["coalesce", ["get", "routes_pipe"], ""]]);
+    assert.strictEqual(color[4], "#7a5195");
+  }
 }
 
 for (const fn of tests) {
