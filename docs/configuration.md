@@ -53,7 +53,7 @@ Legacy keys are rejected with descriptive `ConfigError` messages:
 | `exclude_shapes` | `list[str]` | `[]` | GTFS `shape_id` strings to omit before **Road Topology** construction and map-matching. |
 | `roads` | `str` (optional) | omitted (`None`) | Path to a GeoJSON file of road centerlines used for roundabout extraction. Skipped if omitted or missing. |
 | `download_timeout` | `int` | `60` | HTTP timeout in seconds when downloading remote GTFS feeds. Must be positive. |
-| `service_date` | `str` or TOML date (optional) | next typical weekday | ISO `YYYY-MM-DD` date used to restrict each GTFS feed to active trips and routes. Defaults to the first Monday–Friday after today with at least the median weekday trip count over the next six weeks, which skips statutory holidays and reduced holiday schedules (falling back with a warning to the feed's nearest active weekday if out of range for a cached feed). An explicit `service_date` with zero active trips raises an error showing the feed's valid date range. |
+| `service_date` | `str` or TOML date (optional) | next typical weekday | ISO `YYYY-MM-DD` date used to select active trips and routes. Defaults to the first Monday–Friday after today with at least the median weekday trip count over the next six weeks, which skips statutory holidays and reduced holiday schedules (falling back with a warning to the feed's nearest active weekday if out of range for a cached feed). When `classification.enabled = true`, `service_date` must be Monday–Friday (Saturday/Sunday raises an error suggesting `classification.enabled = false`) and each feed is inspected across its full Monday–Sunday week (emitting a `UserWarning` and treating missing days as no service if the feed does not cover all 7 days). An explicit `service_date` with zero active trips raises an error showing the feed's valid date range. |
 
 ### `[inputs.roundabouts]`
 
@@ -156,9 +156,9 @@ Controls schedule-based **Service Level** classification (`jarret/classify.py`) 
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `enabled` | `bool` | `true` | Enable **Service Level** classification and reporting. When `false`, supplying `[[service_levels]]`, `bands[].style.level_widths`, or `[[classification_overrides]]` emits one `UserWarning` and those settings are ignored. |
-| `show_late_night` | `bool` | `false` | Reserved for late-night filtering in later rendering stages. |
-| `show_weekend_only` | `bool` | `false` | Reserved for weekend-only filtering in later rendering stages. |
+| `enabled` | `bool` | `true` | Enable **Service Level** classification, Monday–Sunday route visibility filtering, and reporting. When `false`, nothing is hidden, weekend `service_date` values are allowed, and supplying `[[service_levels]]`, `bands[].style.level_widths`, or `[[classification_overrides]]` emits one `UserWarning` and those settings are ignored. |
+| `show_late_night` | `bool` | `false` | Restore late-night-only routes (weekday trips, none overlapping `[windows.am_peak.start, windows.pm_peak.end)`) as `infrequent` without affecting `"auto"` headway discovery. If a restored route has no trips on `service_date`, its busiest single day in the week (earliest tie-break) is loaded with vehicle-block linking disabled. |
+| `show_weekend_only` | `bool` | `false` | Restore weekend-only routes (Sat/Sun trips only, no weekday trips) as `infrequent` without affecting `"auto"` headway discovery, loading the busiest single day in the week (earliest tie-break) with vehicle-block linking disabled. |
 | `headway_allowance` | `float` | `0.10` | Fractional tolerance above a level's `max_headway` allowed for each window's median internal gap (`>= 0`). |
 | `max_gap_factor` | `float` | `2.25` | Maximum allowed gap (including window start/end waits) as a multiple of `max_headway` (`> 0`). |
 | `discovery_headways` | `list[float]` | `[10, 15, 20, 30, 60]` | Strictly ascending positive candidate headways (minutes) tested for an `"auto"` headway level. |
@@ -185,8 +185,8 @@ Optional ordered list overriding **Service Level** classification for static **R
 | Key | Type | Description |
 | --- | --- | --- |
 | `groups` | `list[str]` | Required non-empty list of **Route Group** names (or `"all"`). Groups cannot depend on **Service Level** or **Stopping Pattern**, directly or through `any_of`/`all_of`/`none_of` (`ConfigError`). |
-| `service_level` | `str` (optional) | Forces matching routes and all of their **Corridors** to this **Service Level** name (marked `(manual)` in the build report). |
-| `max_headway` | `table[str, float]` (optional) | Non-empty table mapping **headway** level names (not `all-day`/`peak-only`/`infrequent`) to positive custom headway thresholds in minutes for matching routes only. |
+| `service_level` | `str` (optional) | Forces matching routes and all of their **Corridors** to this **Service Level** name (marked `(manual)` in the build report). Also restores routes hidden by the Monday–Sunday visibility rules (resolved against static **Route Groups** before dropping). |
+| `max_headway` | `table[str, float]` (optional) | Non-empty table mapping **headway** level names (not `all-day`/`peak-only`/`infrequent`) to positive custom headway thresholds in minutes for matching routes only. Does **not** restore hidden routes. |
 
 At least one of `service_level` or `max_headway` must be specified on each entry. When `classification.enabled = false`, overrides are included in the single ignored-level-settings `UserWarning` and ignored.
 
