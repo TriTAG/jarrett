@@ -356,7 +356,12 @@ class SimpleMap():
                 self.graph, self.station_catalog, effective_along
             )
         self.order_priors = order_priors
-        layout_corridors(self.graph, self.config, order_priors=order_priors)
+        layout_corridors(
+            self.graph,
+            self.config,
+            order_priors=order_priors,
+            station_catalog=self.station_catalog,
+        )
         self.corridor_orders = extract_corridor_orders(self.graph)
         trim_and_collapse_edges(self.graph, self.config)
 

@@ -921,3 +921,22 @@ def test_audit_skips_stop_dot_features():
     assert report["counts"] == {}
     assert report["severe_count"] == 0
     assert report["anomalies"] == []
+
+
+def test_audit_ignores_flush_straight_connector_in_zero_chord_loop():
+    """A sub-2m straight 2-point connector (chord == path) is not a zero-chord loop."""
+    geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"angles": "x", "route": "7"},
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-80.500000, 43.450000], [-80.499990, 43.450000]],
+                },
+            }
+        ],
+    }
+    report = audit_geojson_data(geojson)
+    assert report["counts"]["zero_chord_loop"] == 0

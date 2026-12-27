@@ -2140,8 +2140,12 @@ def test_through_bundle_clears_adjacent_turning_arc_at_asymmetric_four_way():
     )
 
 
-def test_short_s_curve_bridge_between_adjacent_intersections_collapses():
+def test_short_s_curve_bridge_between_adjacent_intersections_collapses(monkeypatch):
     """A short single-route bridge between two adjacent offset-shifting junctions collapses cleanly."""
+    from .. import corridors as corridors_mod
+
+    # Disable centreline offset shifting so both intersections keep S-curve offset shifts.
+    monkeypatch.setattr(corridors_mod, "CENTRELINE_OFFSET_MAX_SLOTS", 0.0)
     utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
     ox, oy = utm17(-80.4786, 43.4342)
     coords = {
@@ -2209,8 +2213,12 @@ def test_short_s_curve_bridge_between_adjacent_intersections_collapses():
     assert any(jc.route == "301" for jc in scene.junctions)
 
 
-def test_long_corridor_between_offset_shifts_does_not_collapse():
+def test_long_corridor_between_offset_shifts_does_not_collapse(monkeypatch):
     """A genuine city block (100m) between two offset-shifting intersections must NOT collapse."""
+    from .. import corridors as corridors_mod
+
+    # Disable centreline offset shifting so both intersections keep S-curve offset shifts.
+    monkeypatch.setattr(corridors_mod, "CENTRELINE_OFFSET_MAX_SLOTS", 0.0)
     utm17 = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
     ox, oy = utm17(-80.4786, 43.4342)
     coords = {

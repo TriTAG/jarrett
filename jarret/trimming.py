@@ -8,7 +8,7 @@ from scipy.interpolate import interp1d
 from shapely.geometry import LineString, Point
 from shapely.ops import nearest_points
 
-from .corridors import LayoutConfig
+from .corridors import LayoutConfig, _corridor_max_reach
 from .graph import (
     add_junction_pass,
     continuing_routes_at_node,
@@ -611,7 +611,7 @@ def _is_crowded_branch_stub(graph, edge, config: LayoutConfig):
                 for trunk in graph.nodes[fork]["order"]
             ):
                 continue
-            needed = 0.5 * (stub["width"] + branch["width"])
+            needed = _corridor_max_reach(stub) + _corridor_max_reach(branch)
             if Point(bend_pt).distance(branch["geom"]) < needed * TRIM_CROWDED_STUB_CLEARANCE_FRACTION:
                 return True
     return False
