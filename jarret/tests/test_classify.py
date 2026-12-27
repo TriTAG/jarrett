@@ -2064,3 +2064,55 @@ def test_detect_stopping_patterns_treats_twin_stops_within_60m_as_served():
         route_metadata=meta,
     )
     assert res_three.route_patterns["local_b"] == "conventional"
+
+
+def test_carry_one_way_corridors_merges_couplet_and_keeps_one_way_loop():
+    from jarret.classify import ServiceLevelResult, carry_one_way_corridors_to_band
+    from jarret.multiscale import BandTopology, ProvenanceMap, ProvenanceTarget
+
+    fe_a = (0, 1, 0)
+    fe_b = (2, 3, 0)
+    fe_loop = (3, 4, 0)
+    res = ServiceLevelResult(
+        resolved_levels=(),
+        level_rank={},
+        auto_level_name=None,
+        discovered_headway=None,
+        route_levels={"r1": "all-day"},
+        corridor_levels={
+            (fe_a, "r1"): "all-day",
+            (fe_b, "r1"): "all-day",
+            (fe_loop, "r1"): "all-day",
+        },
+        route_level_lengths_m={},
+        corridor_orientations={
+            (fe_a, "r1"): frozenset({1}),
+            (fe_b, "r1"): frozenset({-1}),
+            (fe_loop, "r1"): frozenset({1}),
+        },
+    )
+
+    # Fine band (provenance=None): all three single-direction corridors are one-way.
+    fine_bt = BandTopology(band_name="urban", graph=nx.MultiDiGraph(), paths={}, provenance=None)
+    assert carry_one_way_corridors_to_band(res, fine_bt, ["r1"]) == frozenset(
+        {(fe_a, "r1"), (fe_b, "r1"), (fe_loop, "r1")}
+    )
+
+    # Coarse band: fe_a (+1) and fe_b (-1) fold onto ce_merged -> two-way!
+    # fe_loop (+1) stays alone on ce_loop -> still one-way!
+    coarse_g = nx.MultiDiGraph()
+    ce_merged = (10, 11, 0)
+    ce_loop = (11, 12, 0)
+    coarse_g.add_edge(10, 11, key=0)
+    coarse_g.add_edge(11, 12, key=0)
+    prov = ProvenanceMap(
+        {
+            fe_a: [ProvenanceTarget(coarse_edge=ce_merged, orientation=1, overlap_m=100.0)],
+            fe_b: [ProvenanceTarget(coarse_edge=ce_merged, orientation=1, overlap_m=100.0)],
+            fe_loop: [ProvenanceTarget(coarse_edge=ce_loop, orientation=1, overlap_m=100.0)],
+        }
+    )
+    coarse_bt = BandTopology(band_name="city", graph=coarse_g, paths={}, provenance=prov)
+    assert carry_one_way_corridors_to_band(res, coarse_bt, ["r1"]) == frozenset(
+        {(ce_loop, "r1")}
+    )

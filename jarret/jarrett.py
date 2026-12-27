@@ -19,6 +19,7 @@ from shapely.geometry import LineString, Point
 
 from .audit import audit_geojson_data
 from .classify import (
+    carry_one_way_corridors_to_band,
     carry_service_levels_to_band,
     classify_service_levels,
     detect_stopping_patterns,
@@ -800,9 +801,13 @@ def main(
             bt_b = band_bts.get(b.name, fine_bt)
             allowed_b = route_groups.members(b.routes)
             band_corridor_b = None
+            band_one_way_b = None
             if service_level_result is not None:
                 bt_b, band_corridor_b = carry_service_levels_to_band(
                     fine_bt.graph, service_level_result, bt_b, allowed_b
+                )
+                band_one_way_b = carry_one_way_corridors_to_band(
+                    service_level_result, bt_b, allowed_b
                 )
             manual_b = b.stations.routes is not None or b.stations.extra is not None
             band_cfg = LayoutConfig.from_style(
@@ -822,6 +827,7 @@ def main(
                     else None
                 ),
                 corridor_service_levels=band_corridor_b,
+                corridor_one_way=band_one_way_b,
             )
             drawn_b = _routes_in_paths(schedule, bt_b.paths, allowed_b)
             survivors_by_band[b.name] = outward_prev
@@ -853,9 +859,13 @@ def main(
         band_bt = band_bts.get(band.name, fine_bt)
         allowed_routes = route_groups.members(band.routes)
         band_corridor_levels = None
+        band_corridor_one_way = None
         if service_level_result is not None:
             band_bt, band_corridor_levels = carry_service_levels_to_band(
                 fine_bt.graph, service_level_result, band_bt, allowed_routes
+            )
+            band_corridor_one_way = carry_one_way_corridors_to_band(
+                service_level_result, band_bt, allowed_routes
             )
         manual_override = (
             band.stations.routes is not None or band.stations.extra is not None
@@ -912,6 +922,7 @@ def main(
                 route_weights=resolved_band.stations.route_weights,
                 map_routes=map_routes,
                 corridor_service_levels=band_corridor_levels,
+                corridor_one_way=band_corridor_one_way,
                 route_service_levels=(
                     service_level_result.route_levels
                     if service_level_result is not None

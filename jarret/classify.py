@@ -8,7 +8,7 @@ import statistics
 import warnings
 from collections import Counter, deque
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import networkx as nx
 import numpy as np
@@ -105,6 +105,9 @@ class ServiceLevelResult:
     corridor_levels: dict[tuple[CanonicalEdge, str], str]
     route_level_lengths_m: dict[str, dict[str, float]]
     manual_routes: frozenset[str] = frozenset()
+    corridor_orientations: dict[tuple[CanonicalEdge, str], frozenset[int]] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True)
@@ -1131,6 +1134,10 @@ def classify_service_levels(
     level_times, level_trips = _drop_stray_directions(
         group_times, group_trips, classification_cfg.level_change_share
     )
+    corridor_orientations = {
+        (ce, route_id): frozenset(ori for _dir_id, ori in groups)
+        for (route_id, ce), groups in level_trips.items()
+    }
     split_partners = {
         route_id: _find_split_street_partners(
             route_id, edges, level_trips, canonical_geoms
@@ -1189,6 +1196,7 @@ def classify_service_levels(
             corridor_levels=corridor_levels,
             route_level_lengths_m=route_level_lengths_m,
             manual_routes=manual_routes,
+            corridor_orientations=corridor_orientations,
         )
 
     auto_name = levels_tuple[auto_idx].name
@@ -1287,6 +1295,7 @@ def classify_service_levels(
         corridor_levels=corridor_levels,
         route_level_lengths_m=route_level_lengths_m,
         manual_routes=manual_routes,
+        corridor_orientations=corridor_orientations,
     )
 
 
@@ -2055,3 +2064,49 @@ def carry_service_levels_to_band(
             band_corridor_levels[(ce_band, route_id)] = best_lvl
 
     return updated_bt, band_corridor_levels
+
+
+def carry_one_way_corridors_to_band(
+    result: ServiceLevelResult,
+    band_bt: BandTopology,
+    allowed_routes: Collection[str],
+) -> frozenset[tuple[CanonicalEdge, str]]:
+    """Return ``(canonical_edge, route_id)`` pairs that carry only one direction in *band_bt*.
+
+    On the finest / unprojected band (``band_bt.provenance is None``), uses
+    ``result.corridor_orientations`` directly (after stray-direction filtering).
+    On coarser bands, projects each fine edge's orientation(s) through
+    ``band_bt.provenance`` so folded Couplets merge back to two-way (full width)
+    while unfolded one-way loops remain one-way (narrower).
+    """
+    allowed_set = {str(r) for r in allowed_routes}
+    if band_bt.provenance is None:
+        return frozenset(
+            (ce, route_id)
+            for (ce, route_id), oris in result.corridor_orientations.items()
+            if str(route_id) in allowed_set and len(oris) == 1
+        )
+
+    orientations_by_fine_edge: dict[CanonicalEdge, list[tuple[str, frozenset[int]]]] = {}
+    for (fe, route_id), oris in result.corridor_orientations.items():
+        r_key = str(route_id)
+        if r_key in allowed_set and oris:
+            orientations_by_fine_edge.setdefault(fe, []).append((r_key, oris))
+
+    one_way: set[tuple[CanonicalEdge, str]] = set()
+    seen_ce: set[CanonicalEdge] = set()
+    for u, v, k in band_bt.graph.edges(keys=True):
+        ce_band = canonical_edge(u, v, k)
+        if ce_band in seen_ce:
+            continue
+        seen_ce.add(ce_band)
+        route_oris: dict[str, set[int]] = {}
+        for src in band_bt.provenance.fine_sources(ce_band):
+            for route_id, oris in orientations_by_fine_edge.get(src.fine_edge, ()):
+                bucket = route_oris.setdefault(route_id, set())
+                for ori in oris:
+                    bucket.add(ori * src.orientation)
+        for route_id, oris in route_oris.items():
+            if len(oris) == 1:
+                one_way.add((ce_band, route_id))
+    return frozenset(one_way)
