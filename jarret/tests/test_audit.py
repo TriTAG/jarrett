@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from ..audit import audit_geojson_data, audit_geojson_file
 
@@ -703,3 +704,77 @@ def test_audit_detects_crammed_and_skewed_station_approaches():
     assert cross_rep["severe_count"] == 0
 
 
+def _audit_two_routes_at_pill(pts_a, pts_b, *, px=3.5, stroke_width=6.0):
+    """Audit two routes at a horizontal pill spanning x = -60..0 (rounded ends beyond)."""
+    from shapely.geometry import LineString
+
+    from ..util import utm_projector_for_lon
+
+    utm = utm_projector_for_lon(-80.44)
+    x0, y0 = 545000.0, 4807820.0
+
+    def _ll(pts):
+        return [list(utm(x, y, inverse=True)) for x, y in pts]
+
+    pill = LineString([(x0 - 60.0, y0), (x0, y0)]).buffer(15.0)
+    features = [
+        {
+            "type": "Feature",
+            "properties": {"station": True, "name": "Hub", "routes": ["1", "2"]},
+            "geometry": {"type": "Polygon", "coordinates": [_ll(pill.exterior.coords)]},
+        }
+    ]
+    for route, pts in (("1", pts_a), ("2", pts_b)):
+        features.append(
+            {
+                "type": "Feature",
+                "properties": {"kind": "stroke", "route": route, "stroke-width": stroke_width},
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": _ll([(x0 + x, y0 + y) for x, y in pts]),
+                },
+            }
+        )
+    return audit_geojson_data(
+        {"type": "FeatureCollection", "jarrett": {"pixel_size": px}, "features": features}
+    )
+
+
+def test_audit_detects_crammed_routes_either_side_of_a_pill_end():
+    """Routes leaving the rounded end on either side of the pill's axis are still compared."""
+    report = _audit_two_routes_at_pill([(0, 0.5), (200, 0.5)], [(0, -0.5), (200, -0.5)])
+    assert report["counts"]["crammed_station_approach"] == 1
+    assert report["severe_count"] == 1
+
+
+def test_audit_detects_routes_that_merge_just_outside_a_marker():
+    """Entry points 40 m apart are fine, but the routes run on top of each other beyond them."""
+    report = _audit_two_routes_at_pill(
+        [(-45, 0), (-45, 20), (-25, 45), (150, 45)],
+        [(-5, 0), (-5, 20), (0, 46), (150, 46)],
+        px=2.0,
+        stroke_width=4.0,
+    )
+    assert report["counts"]["crammed_station_approach"] == 1
+    reasons = [r for a in report["anomalies"] for r in a["reasons"]]
+    assert any(r.startswith("crammed_station_approach(1,2 merged for ") for r in reasons)
+
+
+def test_audit_ignores_routes_that_only_cross_beside_a_marker():
+    report = _audit_two_routes_at_pill(
+        [(-30, 0), (-34, 17), (-10, 90)], [(-34, 0), (-30, 17), (-54, 90)], px=1.0
+    )
+    assert report["counts"]["crammed_station_approach"] == 0
+
+
+def test_committed_grt_map_has_no_crammed_station_approaches():
+    """The published GRT street map must stay free of routes piling up at stations."""
+    path = Path(__file__).resolve().parents[2] / "test.geojson"
+    report = audit_geojson_file(path)
+    crammed = [
+        reason
+        for anomaly in report["anomalies"]
+        for reason in anomaly["reasons"]
+        if reason.startswith("crammed_station_approach")
+    ]
+    assert crammed == []

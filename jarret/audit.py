@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from shapely.geometry import LineString, Point, Polygon
+from shapely.ops import linemerge, unary_union
 
 from .corridors import pixel_size_for_zoom
 from .util import utm_projector_for_lon
@@ -55,9 +56,15 @@ AUDIT_STATION_DIR_WINDOW_PX = 4.0
 # Minimum length/width ratio of a minimum rotated rectangle to treat a Station Marker as a pill.
 AUDIT_PILL_ASPECT_RATIO = 1.3
 # Minimum cosine between two exiting route tangents (~32 deg) to treat them as parallel approaches.
+# Outward tangents on opposite sides of a marker point away from each other, so never qualify.
 AUDIT_PARALLEL_APPROACH_MIN_DOT = 0.85
 # Fraction of combined stroke half-widths below which parallel same-side routes visually merge.
 AUDIT_CRAMMED_HALF_WIDTH_FRAC = 0.7
+# How far outside a Station Marker (in layout px) an approach is checked for merged routes.
+AUDIT_APPROACH_REACH_PX = 24.0
+# Length, in combined stroke half-widths, two approaches may overlap before they count as merged.
+# Routes that merely cross at more than ~28 deg overlap for less than this.
+AUDIT_MERGED_APPROACH_HALF_WIDTHS = 3.0
 # Angle off perpendicular (deg) above which a Route Stroke on a pill's flat edge is flagged skewed.
 AUDIT_SKEWED_APPROACH_MAX_DEG = 45.0
 # Minimum vector norm before trusting a computed direction.
@@ -295,6 +302,66 @@ def _parse_interline_pair(props: dict[str, Any]) -> frozenset[str] | None:
     return None
 
 
+def _longest_part(geom) -> float:
+    """Return the length of the longest continuous line in *geom*."""
+    if geom.is_empty:
+        return 0.0
+    lines = [g for g in getattr(geom, "geoms", [geom]) if g.geom_type == "LineString"]
+    if not lines:
+        return 0.0
+    merged = linemerge(lines) if len(lines) > 1 else lines[0]
+    return max(float(g.length) for g in getattr(merged, "geoms", [merged]))
+
+
+def _merged_approach_pairs(
+    poly: Polygon,
+    markers,
+    line_records: list[tuple[int, dict[str, Any], LineString, float, frozenset[str] | None]],
+    px: float,
+) -> tuple[list[tuple[str, str, float, float, int]], set[tuple[str, str]]]:
+    """Return ``(merged, crossing)`` for the routes that reach *poly*.
+
+    ``merged`` holds ``(route_a, route_b, merged_m, half_widths_m, idx)`` for routes running on
+    top of each other; ``crossing`` holds the pairs that only cross close to the marker.
+
+    Comparing whole approaches catches routes that enter a marker apart but run on top of each
+    other just outside it, which comparing their entry points alone would miss.
+    """
+    zone = poly.buffer(AUDIT_APPROACH_REACH_PX * px)
+    parts: dict[str, list[LineString]] = {}
+    width_m: dict[str, float] = {}
+    first_idx: dict[str, int] = {}
+    reaches: set[str] = set()
+    interlined: set[frozenset[str]] = set()
+    for idx, props, ls, sw_m, il_pair in line_records:
+        route = str(props.get("route") or "")
+        if not route or not ls.intersects(zone):
+            continue
+        if il_pair is not None:
+            interlined.add(il_pair)
+        if ls.intersects(poly):
+            reaches.add(route)
+        parts.setdefault(route, []).append(ls)
+        width_m[route] = min(sw_m, width_m.get(route, sw_m))
+        first_idx.setdefault(route, idx)
+
+    visible_zone = zone.difference(markers)
+    approaches = {r: unary_union(parts[r]).intersection(visible_zone) for r in reaches}
+    merged = []
+    crossing = set()
+    for ra, rb in combinations(sorted(reaches), 2):
+        if frozenset((ra, rb)) in interlined:
+            continue
+        half_widths_m = AUDIT_HALF_WIDTH_FACTOR * (width_m[ra] + width_m[rb])
+        near_b = approaches[rb].buffer(AUDIT_CRAMMED_HALF_WIDTH_FRAC * half_widths_m)
+        merged_m = _longest_part(approaches[ra].intersection(near_b))
+        if merged_m > AUDIT_MERGED_APPROACH_HALF_WIDTHS * half_widths_m:
+            merged.append((ra, rb, merged_m, half_widths_m, first_idx[ra]))
+        elif approaches[ra].crosses(approaches[rb]):
+            crossing.add((ra, rb))
+    return merged, crossing
+
+
 def _audit_station_approaches(
     station_polys: list[tuple[str, Polygon, set[str]]],
     line_features: list[tuple[int, dict[str, Any]]],
@@ -328,6 +395,7 @@ def _audit_station_approaches(
         )
         line_records.append((idx, props, LineString(pts), sw_px * px, _parse_interline_pair(props)))
 
+    markers = unary_union([poly for _, poly, _ in station_polys])
     for st_name, poly, _ in station_polys:
         is_pill, long_len, short_len, axis_u, normal_u, cen = _pill_frame(poly)
         half_straight = max(0.0, AUDIT_HALF_WIDTH_FACTOR * (long_len - short_len))
@@ -361,7 +429,6 @@ def _audit_station_approaches(
                     vu = (vx / vl, vy / vl)
                     dx, dy = pe[0] - cen[0], pe[1] - cen[1]
                     along = dx * axis_u[0] + dy * axis_u[1]
-                    side = 1 if (dx * normal_u[0] + dy * normal_u[1]) >= 0.0 else -1
                     perp_cos = min(1.0, abs(vu[0] * normal_u[0] + vu[1] * normal_u[1]))
                     off_perp_deg = math.degrees(math.acos(perp_cos))
                     entries.append(
@@ -373,7 +440,6 @@ def _audit_station_approaches(
                             "pt": pe,
                             "vu": vu,
                             "sw_m": sw_m,
-                            "side": side,
                             "off_perp_deg": off_perp_deg,
                             "on_flat": is_pill and abs(along) <= half_straight,
                         }
@@ -384,8 +450,6 @@ def _audit_station_approaches(
         for i, a in enumerate(entries):
             for b in entries[i + 1 :]:
                 if not a["route"] or not b["route"] or a["route"] == b["route"]:
-                    continue
-                if a["side"] != b["side"]:
                     continue
                 pair_set = frozenset((a["route"], b["route"]))
                 if a["il_pair"] == pair_set or b["il_pair"] == pair_set:
@@ -408,6 +472,21 @@ def _audit_station_approaches(
                         f"{dist_m:.1f}m/{half_widths_m:.1f}m at {st_name})"
                     )
                     worst_by_pair[pair_key] = (ratio, a["idx"], msg)
+        merged, crossing = _merged_approach_pairs(poly, markers, line_records, px)
+        # Two routes crossing at a junction beside the marker are close there, but not crammed.
+        for pair_key in crossing:
+            worst_by_pair.pop(pair_key, None)
+        for ra, rb, merged_m, half_widths_m, idx in merged:
+            # The entry-point finding, where there is one, already names this pair.
+            worst_by_pair.setdefault(
+                (ra, rb),
+                (
+                    0.0,
+                    idx,
+                    f"crammed_station_approach({ra},{rb} merged for {merged_m:.1f}m"
+                    f"/{half_widths_m:.1f}m at {st_name})",
+                ),
+            )
         for _, flag_idx, msg in worst_by_pair.values():
             crammed_by_idx.setdefault(flag_idx, []).append(msg)
             approach_counts["crammed_station_approach"] += 1
