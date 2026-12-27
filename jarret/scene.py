@@ -112,6 +112,10 @@ GTFS_CONNECTING_STOP_RADIUS_M = 250.0
 # Set well below the ~57% overlap observed between unfolded King St and Charles St pills in
 # the city Zoom Band while ignoring minor grazes between distinct nearby stations.
 STATION_MARKER_OVERLAP_MERGE_FRAC = 0.25
+# Overlapping Station Markers only merge if their stations are within walking distance: a
+# zoomed-out or misplaced marker can cover one for a station many kilometres away. The King St
+# and Charles St stations merged in the city Zoom Band are about 285 m apart.
+STATION_MARKER_MERGE_MAX_STATION_DIST_M = 400.0
 
 # Theme canvas colours used when fading Service Level strokes.
 # #f4f4f1 is the light canvas background from issue #100 / the prototype; DARK_THEME_BG_COLOR is shared with overlay.py.
@@ -2874,6 +2878,23 @@ def _merge_overlapping_station_markers(
     areas = [float(m.polygon.area) for m in station_markers]
     route_sets = [set(m.station_routes) for m in station_markers]
 
+    records_by_name = (
+        {rec.name: rec for rec in station_catalog.stations}
+        if station_catalog is not None
+        else {}
+    )
+    records_by_stops = (
+        {frozenset(rec.stop_ids): rec for rec in station_catalog.stations if rec.stop_ids}
+        if station_catalog is not None
+        else {}
+    )
+    def _record(marker: StationMarker) -> StationRecord | None:
+        return records_by_name.get(marker.name) or records_by_stops.get(
+            frozenset(marker.stop_ids)
+        )
+
+    records = [_record(m) for m in station_markers]
+
     parent = list(range(n_markers))
 
     def _find(i: int) -> int:
@@ -2898,6 +2919,11 @@ def _merge_overlapping_station_markers(
         for j in range(i + 1, n_markers):
             if not (route_sets[i] & route_sets[j]):
                 continue
+            rec_a, rec_b = records[i], records[j]
+            if rec_a is not None and rec_b is not None:
+                station_dist = math.hypot(rec_a.x - rec_b.x, rec_a.y - rec_b.y)
+                if station_dist > STATION_MARKER_MERGE_MAX_STATION_DIST_M:
+                    continue
             if not _bounds_overlap(bounds_a, marker_bounds[j]):
                 continue
             min_area = min(area_a, areas[j])
@@ -2918,22 +2944,10 @@ def _merge_overlapping_station_markers(
     if len(groups) == n_markers:
         return station_markers
 
-    records_by_name = (
-        {rec.name: rec for rec in station_catalog.stations}
-        if station_catalog is not None
-        else {}
-    )
-    records_by_stops = (
-        {frozenset(rec.stop_ids): rec for rec in station_catalog.stations if rec.stop_ids}
-        if station_catalog is not None
-        else {}
-    )
     item_bounds = [item.geometry.bounds for item in line_items]
 
     def _member_order_key(marker: StationMarker, shared_routes: set[str]):
-        rec = records_by_name.get(marker.name) or records_by_stops.get(
-            frozenset(marker.stop_ids)
-        )
+        rec = _record(marker)
         if rec is not None:
             return (
                 0,

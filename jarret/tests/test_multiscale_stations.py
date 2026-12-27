@@ -1504,3 +1504,35 @@ def test_along_route_station_ignores_distant_junction_crossing_and_anchors_at_cp
     assert abs(marker_pill.polygon.centroid.y - 10.0) < 1.0
 
 
+def test_overlapping_markers_of_distant_stations_do_not_merge():
+    """A marker covering another whose station is far away must not take on its name."""
+    from shapely.geometry import box
+
+    from ..scene import _make_station_marker, _merge_overlapping_station_markers
+
+    records = tuple(
+        StationRecord(name=name, stop_ids=[name], station_routes=["MI"], x=x, y=0.0)
+        for name, x in (("Union", 0.0), ("Kipling", 12000.0))
+    )
+    markers = [
+        _make_station_marker(
+            name=rec.name,
+            polygon=box(0.0, 0.0, 100.0, 100.0),
+            stop_ids=rec.stop_ids,
+            station_routes=["MI"],
+            routes=["MI"],
+            style=LayoutConfig().station_marker,
+            marker_kind="circle",
+            corridor_angle_deg=0.0,
+            pill_half_len_m=50.0,
+            is_hub=False,
+            sort_key=0.0,
+            merged_names=(),
+        )
+        for rec in records
+    ]
+    catalog = StationCatalog(stations=records, _stops_by_key={})
+
+    merged = _merge_overlapping_station_markers(markers, catalog, {}, [])
+
+    assert [m.name for m in merged] == ["Union", "Kipling"]
