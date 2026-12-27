@@ -1722,7 +1722,7 @@ def test_build_junction_points_preserves_visible_bezier_bend():
 
 
 def test_expand_width_step_taper_trims_full_and_short_thin_stretch():
-    """Straight degree-2 width steps expand thinner-side setback to 24 px, shortening both on short stretches."""
+    """Straight degree-2 width steps expand thinner-side setback to TAPER_LENGTH_PX, shortening both on short stretches."""
     from ..corridors import find_offsets
     from ..junctions import TAPER_LENGTH_PX
     from ..trimming import TRIM_MIN_KEEP_SLOTS, expand_width_step_taper_trims
@@ -1787,7 +1787,7 @@ def test_expand_width_step_taper_trims_full_and_short_thin_stretch():
         find_offsets(g, cfg)
         return g, cfg, e_l, e_m, e_r
 
-    # Long thin stretch: both ends get the full 24 px taper setback; thick ends stay at 0.
+    # Long thin stretch: both ends get the full taper setback; thick ends stay at 0.
     g_long, cfg, e_l, e_m, e_r = _build_chain(200.0)
     expand_width_step_taper_trims(g_long, cfg)
     expected_taper = TAPER_LENGTH_PX * cfg.pixel_size
@@ -1796,11 +1796,11 @@ def test_expand_width_step_taper_trims_full_and_short_thin_stretch():
     assert g_long.nodes[(2, e_m)]["trim"] == pytest.approx(expected_taper)
     assert g_long.nodes[(3, e_m)]["trim"] == pytest.approx(expected_taper)
 
-    # Short thin stretch (60 m < 2 * 48 m): both tapers shorten equally to fit.
-    g_short, cfg, e_l, e_m, e_r = _build_chain(60.0)
+    # Short thin stretch (24 m < 2 * 16 m): both tapers shorten equally to fit.
+    g_short, cfg, e_l, e_m, e_r = _build_chain(24.0)
     expand_width_step_taper_trims(g_short, cfg)
     min_keep = TRIM_MIN_KEEP_SLOTS * cfg.standard_slot
-    expected_half = 0.5 * (60.0 - min_keep)
+    expected_half = 0.5 * (24.0 - min_keep)
     assert g_short.nodes[(2, e_l)]["trim"] == 0.0
     assert g_short.nodes[(3, e_r)]["trim"] == 0.0
     assert g_short.nodes[(2, e_m)]["trim"] == pytest.approx(expected_half)

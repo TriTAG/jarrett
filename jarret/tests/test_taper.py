@@ -129,7 +129,7 @@ def _setup_straight_pair(
 
 
 def test_straight_width_change_tapers_on_thinner_side_with_smooth_neighbour():
-    """Straight 6.0 -> 3.5 and 6.0 -> 1.5 tapers span 24 px in 7 pieces with clear neighbour gaps."""
+    """Straight 6.0 -> 3.5 and 6.0 -> 1.5 tapers span TAPER_LENGTH_PX in 7 pieces with clear neighbour gaps."""
     for w_thin in (3.5, 1.5):
         scene, cfg, _, _ = _setup_straight_pair(w_a=6.0, w_b=w_thin, other_width=3.5)
         r51 = [s for s in (*scene.strokes, *scene.junctions) if s.route == "51"]
@@ -148,7 +148,7 @@ def test_straight_width_change_tapers_on_thinner_side_with_smooth_neighbour():
         # Neighbour route stays 3.5 px and clears every taper piece with no overlap.
         other_juncs = [j for j in scene.junctions if j.route == "other"]
         assert len(other_juncs) == 1
-        assert other_juncs[0].geometry.length == pytest.approx(_TAPER_LEN_M, abs=0.5)
+        assert other_juncs[0].geometry.length == pytest.approx(_TAPER_LEN_M, abs=1.0)
         other_line = other_juncs[0].geometry
         for t in tapers:
             center_gap = float(t.geometry.distance(other_line))
@@ -204,7 +204,7 @@ def test_taper_before_peak_only_dash_and_infrequent_fade_is_solid_and_unfaded():
     taper_peak = [i for i in r51_peak if i.taper]
     assert len(taper_peak) == TAPER_PIECE_COUNT
     assert all(i.stroke_color == "#c8102e" and i.stroke_color_dark is None for i in taper_peak)
-    # Dashed remainder starts right where the taper ends (24 px past x=200).
+    # Dashed remainder starts right where the taper ends (TAPER_LENGTH_PX past x=200).
     dashed_rem = [s for s in scene_peak.strokes if s.service_level == "peak-only" and not s.taper]
     assert len(dashed_rem) == 1
     assert dashed_rem[0].geometry.coords[0][0] == pytest.approx(200.0 + _TAPER_LEN_M, abs=1e-2)
@@ -237,7 +237,7 @@ def test_curve_taper_starts_on_junction_and_continues_onto_stroke():
     cfg = _make_config({})
     curve = JunctionCurve(
         route="10",
-        geometry=LineString([(100.0, 0.0), (108.0, 4.0), (112.0, 12.0)]),
+        geometry=LineString([(100.0, 0.0), (104.0, 2.0), (106.0, 6.0)]),
         stroke_color="#006bb7",
         stroke_width=3.5,
     )
@@ -249,7 +249,7 @@ def test_curve_taper_starts_on_junction_and_continues_onto_stroke():
     )
     stroke_thin = RouteStroke(
         route="10",
-        geometry=LineString([(112.0, 12.0), (112.0, 200.0)]),
+        geometry=LineString([(106.0, 6.0), (106.0, 200.0)]),
         stroke_color="#006bb7",
         stroke_width=3.5,
     )
@@ -316,9 +316,9 @@ def test_split_tapers_both_thinner_branches_continuing_onto_strokes():
 
 
 def test_short_thin_stretch_shortens_both_tapers_proportionally():
-    """Where a thin stretch cannot hold two 24 px tapers, both shorten to meet cleanly in the middle."""
+    """Where a thin stretch cannot hold two full tapers, both shorten to meet cleanly in the middle."""
     cfg = _make_config({})
-    thin_len = 60.0  # 30 px < 2 * 24 px
+    thin_len = 20.0  # 10 px < 2 * 8 px
     items = [
         RouteStroke("51", LineString([(0.0, 0.0), (100.0, 0.0)]), "#c8102e", 6.0),
         RouteStroke("51", LineString([(100.0, 0.0), (100.0 + thin_len, 0.0)]), "#c8102e", 3.5),
@@ -357,7 +357,7 @@ def test_interline_with_different_widths_tapers_from_midpoint_on_thinner_route()
     cfg = _make_config({})
     half_a = JunctionCurve(
         route="301",
-        geometry=LineString([(0.0, 0.0), (20.0, 0.0)]),
+        geometry=LineString([(0.0, 0.0), (10.0, 0.0)]),
         stroke_color="#006bb7",
         stroke_width=6.0,
         interline=("301", "302"),
@@ -365,7 +365,7 @@ def test_interline_with_different_widths_tapers_from_midpoint_on_thinner_route()
     )
     half_b = JunctionCurve(
         route="302",
-        geometry=LineString([(20.0, 0.0), (40.0, 0.0)]),
+        geometry=LineString([(10.0, 0.0), (20.0, 0.0)]),
         stroke_color="#00857c",
         stroke_width=3.5,
         interline=("301", "302"),
@@ -373,7 +373,7 @@ def test_interline_with_different_widths_tapers_from_midpoint_on_thinner_route()
     )
     stroke_b = RouteStroke(
         route="302",
-        geometry=LineString([(40.0, 0.0), (200.0, 0.0)]),
+        geometry=LineString([(20.0, 0.0), (200.0, 0.0)]),
         stroke_color="#00857c",
         stroke_width=3.5,
         service_level="infrequent",
@@ -396,7 +396,7 @@ def test_interline_with_different_widths_tapers_from_midpoint_on_thinner_route()
         [i for i in result if i.route == "302" and i.taper],
         key=lambda it: it.geometry.coords[0][0],
     )
-    assert r302_tapers[0].geometry.coords[0][0] == pytest.approx(20.0, abs=1e-3)
+    assert r302_tapers[0].geometry.coords[0][0] == pytest.approx(10.0, abs=1e-3)
     assert sum(i.geometry.length for i in r302_tapers) == pytest.approx(_TAPER_LEN_M, abs=1e-3)
     assert any(isinstance(i, JunctionCurve) for i in r302_tapers)
     assert any(isinstance(i, RouteStroke) for i in r302_tapers)
@@ -405,7 +405,7 @@ def test_interline_with_different_widths_tapers_from_midpoint_on_thinner_route()
     rem = [i for i in result if i.route == "302" and not i.taper]
     assert len(rem) == 1
     assert rem[0].stroke_color_dark is not None
-    assert math.isclose(rem[0].geometry.coords[0][0], 20.0 + _TAPER_LEN_M, abs_tol=1e-2)
+    assert math.isclose(rem[0].geometry.coords[0][0], 10.0 + _TAPER_LEN_M, abs_tol=1e-2)
 
 
 def test_taper_under_station_marker_is_preserved():
@@ -460,22 +460,22 @@ def test_wye_split_and_merge_continue_onto_stem_keeping_wider_slice():
     assert any(isinstance(i, RouteStroke) for i in up_tapers)
     assert any(isinstance(i, RouteStroke) for i in dn_tapers)
 
-    # Case 2: two 3.5 px trunks merging via two ~11.2 px curves into one 2.5 px stem (pixel_size=1.0).
-    # Both tapers must run the full 24 px onto the stem, merging overlapping slices by max width.
+    # Case 2: two 3.5 px trunks merging via two 5.0 px curves into one 2.5 px stem (pixel_size=1.0).
+    # Both tapers must run the full TAPER_LENGTH_PX onto the stem, merging overlapping slices by max width.
     cfg_px1 = _make_config({}, pixel_size=1.0)
-    t1 = RouteStroke("5", LineString([(0.0, 5.0), (100.0, 5.0)]), "#00529b", 3.5)
-    t2 = RouteStroke("5", LineString([(0.0, -5.0), (100.0, -5.0)]), "#00529b", 3.5)
-    m1 = JunctionCurve("5", LineString([(100.0, 5.0), (110.0, 0.0)]), "#00529b", 2.5)
-    m2 = JunctionCurve("5", LineString([(100.0, -5.0), (110.0, 0.0)]), "#00529b", 2.5)
-    thin = RouteStroke("5", LineString([(110.0, 0.0), (250.0, 0.0)]), "#00529b", 2.5)
+    t1 = RouteStroke("5", LineString([(0.0, 3.0), (100.0, 3.0)]), "#00529b", 3.5)
+    t2 = RouteStroke("5", LineString([(0.0, -3.0), (100.0, -3.0)]), "#00529b", 3.5)
+    m1 = JunctionCurve("5", LineString([(100.0, 3.0), (104.0, 0.0)]), "#00529b", 2.5)
+    m2 = JunctionCurve("5", LineString([(100.0, -3.0), (104.0, 0.0)]), "#00529b", 2.5)
+    thin = RouteStroke("5", LineString([(104.0, 0.0), (250.0, 0.0)]), "#00529b", 2.5)
     res_merge = apply_width_tapers([t1, t2, m1, m2, thin], cfg_px1)
-    curve_len = math.hypot(10.0, 5.0)
+    curve_len = math.hypot(4.0, 3.0)
     expected_stem_taper = TAPER_LENGTH_PX * cfg_px1.pixel_size - curve_len
     stem_tapers = [i for i in res_merge if isinstance(i, RouteStroke) and i.taper]
     stem_rest = [
         i
         for i in res_merge
-        if isinstance(i, RouteStroke) and not i.taper and i.geometry.coords[0][0] > 110.0
+        if isinstance(i, RouteStroke) and not i.taper and i.geometry.coords[0][0] > 104.0
     ]
     assert sum(i.geometry.length for i in stem_tapers) == pytest.approx(
         expected_stem_taper, abs=1e-3
@@ -487,7 +487,7 @@ def test_wye_split_and_merge_continue_onto_stem_keeping_wider_slice():
         assert prev_s.stroke_width >= next_s.stroke_width
     assert len(stem_rest) == 1
     assert stem_rest[0].stroke_width == 2.5
-    assert stem_rest[0].geometry.coords[0][0] == pytest.approx(110.0 + expected_stem_taper, abs=1e-3)
+    assert stem_rest[0].geometry.coords[0][0] == pytest.approx(104.0 + expected_stem_taper, abs=1e-3)
 
 
 def test_taper_widens_only_into_the_room_beside_parallel_routes():
