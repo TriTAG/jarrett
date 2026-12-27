@@ -23,6 +23,8 @@ from .config import (
 from .corridors import LayoutConfig
 from .graph import continuing_routes_at_node
 from .junctions import (
+    TAPER_LENGTH_PX,
+    TAPER_PIECE_COUNT,
     build_junction_curves,
     is_hairpin,
     oriented_offset_curve,
@@ -376,6 +378,7 @@ class RouteStroke:
     agency: str | None = None
     stroke_color_dark: str | None = None
     sort_key: float = 0.0
+    taper: bool = False
 
 
 @dataclass
@@ -395,6 +398,7 @@ class JunctionCurve:
     agency: str | None = None
     stroke_color_dark: str | None = None
     sort_key: float = 0.0
+    taper: bool = False
 
 
 def _natural_route_label_key(label: str) -> tuple[int, int, str]:
@@ -487,11 +491,384 @@ def assign_route_sort_keys(
     return sort_keys
 
 
+# Endpoint-matching tolerance for joining Route Strokes and Junction Curves during tapering.
+# Mirrors shields.py / junctions.py (0.04 * standard_slot) with a small floor so closely
+# spaced parallel lanes never merge at fine zoom scales.
+TAPER_ENDPOINT_TOL_SLOTS = 0.04
+TAPER_ENDPOINT_TOL_MIN_M = 0.1
+# Width comparison tolerance (px) below which adjacent segments count as equal width (no taper).
+_WIDTH_TAPER_EPS_PX = 1e-6
+# Minimum sliced sub-segment length (metres) to avoid emitting degenerate LineStrings.
+_MIN_TAPER_SEG_M = 1e-6
+# Minimum number of taper pieces when tapering is enabled.
+_MIN_TAPER_PIECES = 1
+# Multiplier on taper length used when walking ahead to detect an opposing taper on a short
+# thin stretch so both tapers can be shortened symmetrically to fit.
+_OPPOSING_TAPER_LOOKAHEAD_FACTOR = 2.0
+
+
+def _cluster_line_endpoints(
+    line_items: Sequence[RouteStroke | JunctionCurve],
+    tol: float,
+) -> tuple[dict[int, tuple[int, int]], dict[int, list[tuple[int, int]]]]:
+    """Group endpoints of *line_items* within *tol* metres using spatial-hash union-find.
+
+    Returns ``(item_nodes, node_items)`` where ``item_nodes[idx] = (start_node, end_node)``
+    and ``node_items[node]`` lists ``(item_idx, end_flag)`` (``0`` for start, ``1`` for end).
+    """
+    points: list[tuple[float, float]] = []
+    meta: list[tuple[int, int]] = []
+    for idx, item in enumerate(line_items):
+        geom = item.geometry
+        if len(geom.coords) < _MIN_POLYLINE_PTS or float(geom.length) <= _MIN_TAPER_SEG_M:
+            continue
+        points.append((float(geom.coords[0][0]), float(geom.coords[0][1])))
+        meta.append((idx, 0))
+        points.append((float(geom.coords[-1][0]), float(geom.coords[-1][1])))
+        meta.append((idx, 1))
+
+    parent = list(range(len(points)))
+
+    def _find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    cell_size = max(tol, _MIN_TAPER_SEG_M)
+    buckets: dict[tuple[int, int], list[int]] = {}
+    for pt_idx, (x, y) in enumerate(points):
+        cx = math.floor(x / cell_size)
+        cy = math.floor(y / cell_size)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for other_idx in buckets.get((cx + dx, cy + dy), ()):
+                    ox, oy = points[other_idx]
+                    if math.hypot(x - ox, y - oy) <= tol:
+                        _union(pt_idx, other_idx)
+        buckets.setdefault((cx, cy), []).append(pt_idx)
+
+    item_nodes: dict[int, tuple[int, int]] = {}
+    node_items: dict[int, list[tuple[int, int]]] = {}
+    tmp_nodes: dict[int, dict[int, int]] = {}
+    for pt_idx, (item_idx, end_flag) in enumerate(meta):
+        root = _find(pt_idx)
+        tmp_nodes.setdefault(item_idx, {})[end_flag] = root
+        node_items.setdefault(root, []).append((item_idx, end_flag))
+    for item_idx, ends in tmp_nodes.items():
+        if 0 in ends and 1 in ends:
+            item_nodes[item_idx] = (ends[0], ends[1])
+    return item_nodes, node_items
+
+
+def _items_share_taper_boundary(
+    item_a: RouteStroke | JunctionCurve,
+    item_b: RouteStroke | JunctionCurve,
+) -> bool:
+    """Return True if *item_a* and *item_b* connect for width tapering (same route or Interline)."""
+    if item_a.route == item_b.route:
+        return True
+    return (
+        isinstance(item_a, JunctionCurve)
+        and isinstance(item_b, JunctionCurve)
+        and item_a.interline is not None
+        and item_a.interline == item_b.interline
+        and item_a.interline[0] != item_a.interline[1]
+    )
+
+
+def _is_cross_route_interline_item(item: RouteStroke | JunctionCurve) -> bool:
+    return (
+        isinstance(item, JunctionCurve)
+        and item.interline is not None
+        and item.interline[0] != item.interline[1]
+    )
+
+
+@dataclass
+class _TaperWalk:
+    """Planned taper starting from one wide-to-thin boundary along a same-route chain."""
+
+    w_wide: float
+    w_target: float
+    desired_len: float
+    eff_len: float
+    entries: list[tuple[int, bool, float, float]]
+
+
+def apply_width_tapers(
+    line_items: Sequence[RouteStroke | JunctionCurve],
+    config: LayoutConfig,
+    *,
+    taper_length_px: float = TAPER_LENGTH_PX,
+    taper_piece_count: int = TAPER_PIECE_COUNT,
+) -> list[RouteStroke | JunctionCurve]:
+    """Split the thinner side of each width change into shrinking solid taper pieces.
+
+    Where a route's drawn width drops (straight Corridor, curve, split, or cross-route Interline
+    midpoint), the wider side keeps its full width right up to the change and the thinner side
+    tapers over ``taper_length_px * config.pixel_size`` metres in ``taper_piece_count`` pieces
+    marked ``taper=True`` so dashes and fades begin where the taper ends. Short thin stretches
+    that cannot hold tapers at both ends shorten both proportionally to fit. Equal-width level
+    changes produce no taper.
+    """
+    if not line_items or taper_length_px <= 0.0 or taper_piece_count < _MIN_TAPER_PIECES:
+        return list(line_items)
+    target_len = float(taper_length_px) * float(config.pixel_size)
+    if target_len <= _MIN_TAPER_SEG_M:
+        return list(line_items)
+    n_pieces = int(taper_piece_count)
+    endpoint_tol = max(
+        TAPER_ENDPOINT_TOL_MIN_M,
+        TAPER_ENDPOINT_TOL_SLOTS * float(config.standard_slot),
+    )
+
+    item_nodes, node_items = _cluster_line_endpoints(line_items, endpoint_tol)
+    if not item_nodes:
+        return list(line_items)
+
+    # Identify every wide-to-thin start boundary (at most one per (item_idx, end_flag)).
+    seeds: list[tuple[int, int, float]] = []
+    for node, connected in node_items.items():
+        if len(connected) < _MIN_POLYLINE_PTS:
+            continue
+        for idx_thin, end_flag in connected:
+            item_thin = line_items[idx_thin]
+            w_wide = item_thin.stroke_width
+            for idx_other, _ in connected:
+                if idx_other == idx_thin:
+                    continue
+                item_other = line_items[idx_other]
+                if _items_share_taper_boundary(item_thin, item_other):
+                    if item_other.stroke_width > w_wide:
+                        w_wide = item_other.stroke_width
+            if w_wide > item_thin.stroke_width + _WIDTH_TAPER_EPS_PX:
+                seeds.append((idx_thin, end_flag, w_wide))
+
+    if not seeds:
+        return list(line_items)
+
+    # Index seed endpoints so opposing tapers starting from a node stop before entering each other.
+    seed_endpoints = {(idx_start, end_start) for idx_start, end_start, _ in seeds}
+
+    # Walk each seed forward along same-route, same-width segments (stopping at branches or
+    # width changes), looking ahead far enough to detect an opposing taper on a short stretch.
+    lookahead_len = _OPPOSING_TAPER_LOOKAHEAD_FACTOR * target_len
+    walks: list[_TaperWalk] = []
+    for idx_start, end_start, w_wide in seeds:
+        start_item = line_items[idx_start]
+        w_target = float(start_item.stroke_width)
+        route = start_item.route
+        cur_idx = idx_start
+        forward = end_start == 0
+        visited = {cur_idx}
+        entries: list[tuple[int, bool, float, float]] = []
+        cum_s = 0.0
+        while True:
+            cur_item = line_items[cur_idx]
+            seg_len = float(cur_item.geometry.length)
+            entries.append((cur_idx, forward, cum_s, cum_s + seg_len))
+            cum_s += seg_len
+            if cum_s >= lookahead_len:
+                break
+            exit_node = item_nodes[cur_idx][1 if forward else 0]
+            cont_same: list[tuple[int, int]] = []
+            hit_other_width = False
+            for nxt_idx, nxt_end in node_items.get(exit_node, ()):
+                if nxt_idx in visited:
+                    continue
+                nxt_item = line_items[nxt_idx]
+                if nxt_item.route != route:
+                    if _is_cross_route_interline_item(cur_item) and _items_share_taper_boundary(
+                        cur_item, nxt_item
+                    ):
+                        hit_other_width = True
+                    continue
+                if abs(float(nxt_item.stroke_width) - w_target) <= _WIDTH_TAPER_EPS_PX:
+                    cont_same.append((nxt_idx, nxt_end))
+                else:
+                    hit_other_width = True
+            if hit_other_width:
+                break
+            if len(cont_same) == 1:
+                next_pair = cont_same[0]
+            elif isinstance(cur_item, JunctionCurve):
+                # At a wye split or merge, a thin-to-thin sibling Junction Curve shares the
+                # endpoint; continue onto the sole Route Stroke unless an opposing taper starts
+                # from this node (same-direction merging tapers merge cleanly on the stem).
+                cont_strokes = [
+                    pair for pair in cont_same if isinstance(line_items[pair[0]], RouteStroke)
+                ]
+                has_opposing_taper = any(
+                    (pair[0], pair[1]) in seed_endpoints for pair in cont_same
+                )
+                if len(cont_strokes) == 1 and not has_opposing_taper:
+                    next_pair = cont_strokes[0]
+                else:
+                    break
+            else:
+                break
+            cur_idx, nxt_end = next_pair
+            forward = nxt_end == 0
+            visited.add(cur_idx)
+        eff_len = min(target_len, cum_s)
+        walks.append(
+            _TaperWalk(
+                w_wide=float(w_wide),
+                w_target=w_target,
+                desired_len=eff_len,
+                eff_len=eff_len,
+                entries=entries,
+            )
+        )
+
+    # Shorten opposing tapers that meet on the same thin stretch so they never overlap.
+    walk_entry_by_item: dict[int, list[tuple[int, bool, float]]] = {}
+    for w_idx, walk in enumerate(walks):
+        for item_idx, forward, s0, _ in walk.entries:
+            walk_entry_by_item.setdefault(item_idx, []).append((w_idx, forward, s0))
+
+    paired_min_span: dict[tuple[int, int], float] = {}
+    for item_idx, users in walk_entry_by_item.items():
+        if len(users) < _MIN_POLYLINE_PTS:
+            continue
+        item_len = float(line_items[item_idx].geometry.length)
+        for pos_a, (wa, fwd_a, s0_a) in enumerate(users):
+            for wb, fwd_b, s0_b in users[pos_a + 1 :]:
+                if wa == wb or fwd_a == fwd_b:
+                    continue
+                span_len = s0_a + item_len + s0_b
+                pair_key = (wa, wb) if wa < wb else (wb, wa)
+                prev = paired_min_span.get(pair_key)
+                if prev is None or span_len < prev:
+                    paired_min_span[pair_key] = span_len
+
+    for (wa, wb), span_len in sorted(paired_min_span.items()):
+        walk_a, walk_b = walks[wa], walks[wb]
+        combined = walk_a.eff_len + walk_b.eff_len
+        if combined > span_len and combined > _MIN_TAPER_SEG_M:
+            scale = max(0.0, span_len / combined)
+            walk_a.eff_len *= scale
+            walk_b.eff_len *= scale
+
+    # Collect taper slices in each item's own arc-length coordinate frame.
+    item_slices: dict[int, list[tuple[float, float, float]]] = {}
+    for walk in walks:
+        if walk.eff_len <= _MIN_TAPER_SEG_M:
+            continue
+        piece_step = walk.eff_len / float(n_pieces)
+        for k in range(n_pieces):
+            p_start = piece_step * float(k)
+            p_end = piece_step * float(k + 1)
+            frac = float(k + 1) / float(n_pieces + 1)
+            w_piece = walk.w_wide + (walk.w_target - walk.w_wide) * frac
+            for item_idx, forward, s0, s1 in walk.entries:
+                if s0 >= walk.eff_len - _MIN_TAPER_SEG_M:
+                    break
+                ov0 = max(p_start, s0)
+                ov1 = min(p_end, s1)
+                if ov1 - ov0 <= _MIN_TAPER_SEG_M:
+                    continue
+                seg_len = s1 - s0
+                if forward:
+                    loc0 = ov0 - s0
+                    loc1 = ov1 - s0
+                else:
+                    loc0 = seg_len - (ov1 - s0)
+                    loc1 = seg_len - (ov0 - s0)
+                item_slices.setdefault(item_idx, []).append((loc0, loc1, w_piece))
+
+    if not item_slices:
+        return list(line_items)
+
+    # Rebuild the final list, preserving untapered remainders with taper=False.
+    out: list[RouteStroke | JunctionCurve] = []
+    for item_idx, item in enumerate(line_items):
+        slices = item_slices.get(item_idx)
+        if not slices:
+            out.append(item)
+            continue
+        geom = item.geometry
+        item_len = float(geom.length)
+        # Merge potentially overlapping slices (e.g. same-direction merging tapers on a stem)
+        # via a breakpoint sweep, keeping the wider width where two slices overlap.
+        raw_breaks = [0.0, item_len]
+        clamped_slices: list[tuple[float, float, float]] = []
+        for loc0, loc1, w_piece in slices:
+            c0 = max(0.0, min(item_len, loc0))
+            c1 = max(c0, min(item_len, loc1))
+            if c1 - c0 > _MIN_TAPER_SEG_M:
+                clamped_slices.append((c0, c1, w_piece))
+                raw_breaks.append(c0)
+                raw_breaks.append(c1)
+        raw_breaks.sort()
+        breaks: list[float] = []
+        for bp in raw_breaks:
+            if not breaks or bp - breaks[-1] > _MIN_TAPER_SEG_M:
+                breaks.append(bp)
+
+        parts: list[tuple[float, float, float, bool]] = []
+        for a, b in zip(breaks, breaks[1:]):
+            if b - a <= _MIN_TAPER_SEG_M:
+                continue
+            mid = _HALF_WIDTH_FACTOR * (a + b)
+            covering_widths = [w for c0, c1, w in clamped_slices if c0 <= mid <= c1]
+            if covering_widths:
+                width = max(covering_widths)
+                is_taper = True
+            else:
+                width = float(item.stroke_width)
+                is_taper = False
+            if (
+                parts
+                and parts[-1][3] == is_taper
+                and abs(parts[-1][2] - width) <= _WIDTH_TAPER_EPS_PX
+            ):
+                prev_a, _, prev_w, prev_t = parts[-1]
+                parts[-1] = (prev_a, b, prev_w, prev_t)
+            else:
+                parts.append((a, b, width, is_taper))
+
+        emitted = False
+        for a, b, width, is_taper in parts:
+            sub_geom = substring(geom, a, b)
+            if (
+                not isinstance(sub_geom, LineString)
+                or len(sub_geom.coords) < _MIN_POLYLINE_PTS
+                or float(sub_geom.length) <= _MIN_TAPER_SEG_M
+            ):
+                continue
+            out.append(
+                replace(
+                    item,
+                    geometry=sub_geom,
+                    stroke_width=float(width),
+                    taper=is_taper,
+                )
+            )
+            emitted = True
+        if not emitted:
+            out.append(item)
+
+    return out
+
+
 def apply_service_level_fades(
     items: Sequence[RouteStroke | JunctionCurve],
     service_levels: Sequence[ServiceLevelConfig] | None,
 ) -> None:
-    """Fade each stroke/curve toward light and dark backgrounds when its Service Level fades."""
+    """Fade each stroke/curve toward light and dark backgrounds when its Service Level fades.
+
+    Taper pieces are kept solid and unfaded so fade begins where the taper ends.
+    """
     level_fades = (
         {lvl.name: float(lvl.fade) for lvl in service_levels if lvl.fade > 0.0}
         if service_levels
@@ -502,6 +879,9 @@ def apply_service_level_fades(
             item.stroke_color_dark = None
         return
     for item in items:
+        if item.taper:
+            item.stroke_color_dark = None
+            continue
         fade = (
             level_fades.get(item.service_level, 0.0)
             if item.service_level is not None
@@ -584,6 +964,8 @@ class MapScene:
                 props["stroke_dark"] = stroke.stroke_color_dark
             if stroke.agency is not None:
                 props["agency"] = stroke.agency
+            if stroke.taper:
+                props["taper"] = True
             line_entries.append(
                 (
                     float(stroke.sort_key),
@@ -620,6 +1002,8 @@ class MapScene:
                 props["stroke_dark"] = curve.stroke_color_dark
             if curve.agency is not None:
                 props["agency"] = curve.agency
+            if curve.taper:
+                props["taper"] = True
             line_entries.append(
                 (
                     float(curve.sort_key),
@@ -3476,6 +3860,7 @@ def build_scene(
             if st.routes and any(item.geometry.intersects(st.polygon) for item in line_items)
         ]
 
+    line_items = apply_width_tapers(line_items, config)
     apply_service_level_fades(line_items, service_levels)
     assign_route_sort_keys(
         line_items,

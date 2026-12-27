@@ -16,6 +16,7 @@ from .graph import (
     junction_route_pairs,
 )
 from .junctions import (
+    TAPER_LENGTH_PX,
     _cross2d,
     are_non_crossing_at_node,
     build_junction_curves,
@@ -1446,6 +1447,126 @@ def balance_t_stub_radii(graph, config: LayoutConfig):
         graph.nodes[j_end]["trim"] = max(graph.nodes[j_end]["trim"], req_j)
 
 
+def expand_width_step_taper_trims(graph, config: LayoutConfig) -> None:
+    """Expand thinner-side setbacks at straight degree-2 width steps up to the taper length.
+
+    Runs after collapse and corner-clearance passes so taper setbacks never cause a surviving
+    edge to collapse. On a short thin stretch whose ends both need tapers, both setbacks are
+    shortened proportionally to fit while keeping the thicker sides flush at the joints.
+    """
+    taper_len = TAPER_LENGTH_PX * config.pixel_size
+    if taper_len <= 0.0:
+        return
+    t_rot = np.array([[0, 1], [-1, 0]])
+    sin_max = math.sin(config.max_angle)
+    center_tol = STRAIGHT_WIDTH_STEP_CENTER_TOL_SLOTS * config.standard_slot
+    wanted: dict[object, float] = {}
+
+    for edge in graph.edges:
+        junc_edge = graph.edges[edge]
+        if not junc_edge.get("junction"):
+            continue
+        node_a, node_b = edge
+        if (
+            len(graph.nodes[node_a].get("order", ())) != 1
+            or len(graph.nodes[node_b].get("order", ())) != 1
+        ):
+            continue
+        fe_a, fe_b = fullEdge(node_a), fullEdge(node_b)
+        if not graph.has_edge(*fe_a) or not graph.has_edge(*fe_b):
+            continue
+        edge_a, edge_b = graph.edges[fe_a], graph.edges[fe_b]
+        if edge_a.get("junction") or edge_b.get("junction"):
+            continue
+        raw_pairs = [
+            (r_a, r_b)
+            for r_a, r_b, _ in junction_route_pairs(junc_edge, node_a, node_b)
+            if r_a in edge_a.get("offsets", {}) and r_b in edge_b.get("offsets", {})
+        ]
+        if not raw_pairs:
+            continue
+        a_thinner = any(
+            config.corridor_route_line_thickness(fe_a, r_a)
+            < config.corridor_route_line_thickness(fe_b, r_b) - _CORRIDOR_WIDTH_EPS_M
+            for r_a, r_b in raw_pairs
+        )
+        b_thinner = any(
+            config.corridor_route_line_thickness(fe_b, r_b)
+            < config.corridor_route_line_thickness(fe_a, r_a) - _CORRIDOR_WIDTH_EPS_M
+            for r_a, r_b in raw_pairs
+        )
+        if not a_thinner and not b_thinner:
+            continue
+        end_a, d_a = getDirection(edge_a["geom"], firstNode(node_a))
+        end_b, d_b = getDirection(edge_b["geom"], firstNode(node_b))
+        cos_ab = float(np.dot(d_a, d_b))
+        sin_ab = _cross2d(d_a, d_b)
+        if cos_ab >= 0.0 or abs(sin_ab) >= sin_max:
+            continue
+        center_lat = abs(_cross2d(end_b - end_a, d_a))
+        if center_lat > center_tol:
+            continue
+        max_lat = 0.0
+        for r_a, r_b in raw_pairs:
+            off_a = edge_a["offsets"][r_a] if firstNode(node_a) else -edge_a["offsets"][r_a]
+            off_b = edge_b["offsets"][r_b] if firstNode(node_b) else -edge_b["offsets"][r_b]
+            p_a = end_a + off_a * np.dot(d_a, t_rot)
+            p_b = end_b + off_b * np.dot(d_b, t_rot)
+            max_lat = max(max_lat, abs(_cross2d(p_b - p_a, d_a)))
+        target = max(taper_len, STRAIGHT_WIDTH_STEP_SLOPE_RATIO * max_lat)
+        if a_thinner and not b_thinner:
+            wanted[node_a] = max(wanted.get(node_a, 0.0), target)
+        elif b_thinner and not a_thinner:
+            wanted[node_b] = max(wanted.get(node_b, 0.0), target)
+        else:
+            half_target = _HALF_FACTOR * target
+            wanted[node_a] = max(wanted.get(node_a, 0.0), half_target)
+            wanted[node_b] = max(wanted.get(node_b, 0.0), half_target)
+
+    if not wanted:
+        return
+
+    for edge in graph.edges:
+        if graph.edges[edge].get("junction"):
+            continue
+        node_u, node_v = fullEdge(edge[0])
+        want_u = wanted.get(node_u)
+        want_v = wanted.get(node_v)
+        if want_u is None and want_v is None:
+            continue
+        length = float(graph.edges[edge]["geom"].length)
+        min_keep = min(
+            TRIM_MIN_KEEP_SLOTS * config.standard_slot,
+            _MIN_KEEP_LENGTH_SHARE * length,
+        )
+        budget = max(0.0, length - min_keep)
+        cur_u = float(graph.nodes[node_u]["trim"])
+        cur_v = float(graph.nodes[node_v]["trim"])
+        extra_u = max(0.0, (want_u - cur_u) if want_u is not None else 0.0)
+        extra_v = max(0.0, (want_v - cur_v) if want_v is not None else 0.0)
+        free = max(0.0, budget - cur_u - cur_v)
+        if free <= 0.0 or (extra_u <= 0.0 and extra_v <= 0.0):
+            continue
+        if extra_u + extra_v <= free:
+            graph.nodes[node_u]["trim"] = cur_u + extra_u
+            graph.nodes[node_v]["trim"] = cur_v + extra_v
+        elif extra_u > 0.0 and extra_v > 0.0:
+            half_budget = _HALF_FACTOR * budget
+            if cur_u <= half_budget and cur_v <= half_budget:
+                assert want_u is not None and want_v is not None
+                graph.nodes[node_u]["trim"] = max(cur_u, min(want_u, half_budget))
+                graph.nodes[node_v]["trim"] = max(cur_v, min(want_v, half_budget))
+            else:
+                scale = free / (extra_u + extra_v)
+                graph.nodes[node_u]["trim"] = cur_u + extra_u * scale
+                graph.nodes[node_v]["trim"] = cur_v + extra_v * scale
+        else:
+            if extra_u > 0.0:
+                graph.nodes[node_u]["trim"] = cur_u + min(extra_u, free)
+            else:
+                graph.nodes[node_v]["trim"] = cur_v + min(extra_v, free)
+
+
 def trim_and_collapse_edges(graph, config: LayoutConfig):
     """Run all edge-trim and collapse passes and slice every surviving corridor geometry."""
     run_trim_collapses(graph, config)
@@ -1456,6 +1577,7 @@ def trim_and_collapse_edges(graph, config: LayoutConfig):
     resolve_pinched_corners(graph, config)
     resolve_mid_curve_pinches(graph, config)
     balance_t_stub_radii(graph, config)
+    expand_width_step_taper_trims(graph, config)
 
     simplify_tol = max(TRIM_SIMPLIFY_MIN_M, TRIM_SIMPLIFY_PX * config.pixel_size)
     for edge in graph.edges:

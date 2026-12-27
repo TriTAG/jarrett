@@ -35,6 +35,12 @@ HAIRPIN_HANDLE_CHORDS = 0.6
 # Least sideways separation of a hairpin's two ends, as a fraction of the distance between them.
 # With less room than this, a curve would fold back onto itself.
 HAIRPIN_MIN_LATERAL = 0.25
+# Taper length (px at the band's Reference Zoom) over which a route shrinks on the thinner side
+# of a Service Level width change (from issue #110 and the #11 prototype).
+TAPER_LENGTH_PX = 24.0
+# Number of short shrinking-width pieces drawn along one taper (as tested in #11; odd so the
+# middle piece sits at the midpoint width between the wider and narrower Service Levels).
+TAPER_PIECE_COUNT = 7
 
 
 def _cross2d(a, b):

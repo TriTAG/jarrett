@@ -1554,3 +1554,146 @@ def test_build_junction_points_preserves_visible_bezier_bend():
     assert pts is not None
     assert len(pts) > 2
     assert used_fallback is True
+
+
+def test_expand_width_step_taper_trims_full_and_short_thin_stretch():
+    """Straight degree-2 width steps expand thinner-side setback to 24 px, shortening both on short stretches."""
+    from ..corridors import find_offsets
+    from ..junctions import TAPER_LENGTH_PX
+    from ..trimming import TRIM_MIN_KEEP_SLOTS, expand_width_step_taper_trims
+
+    def _build_chain(thin_len_m: float):
+        e_l = (1, 2, 0)
+        e_m = (2, 3, 0)
+        e_r = (3, 4, 0)
+        fe_l = ((1, e_l), (2, e_l))
+        fe_m = ((2, e_m), (3, e_m))
+        fe_r = ((3, e_r), (4, e_r))
+        g = nx.Graph()
+        g.add_edge(
+            *fe_l,
+            junction=False,
+            geom=LineString([(0.0, 0.0), (200.0, 0.0)]),
+            routes={"51": [("t1", 1)], "other": [("t2", 1)]},
+            sequence=["51", "other"],
+        )
+        g.add_edge(
+            *fe_m,
+            junction=False,
+            geom=LineString([(200.0, 0.0), (200.0 + thin_len_m, 0.0)]),
+            routes={"51": [("t1", 1)], "other": [("t2", 1)]},
+            sequence=["51", "other"],
+        )
+        g.add_edge(
+            *fe_r,
+            junction=False,
+            geom=LineString([(200.0 + thin_len_m, 0.0), (400.0 + thin_len_m, 0.0)]),
+            routes={"51": [("t1", 1)], "other": [("t2", 1)]},
+            sequence=["51", "other"],
+        )
+        g.add_edge((2, e_l), (2, e_m), junction=True, routes={"51": [("t1", 1)], "other": [("t2", 1)]})
+        g.add_edge((3, e_m), (3, e_r), junction=True, routes={"51": [("t1", 1)], "other": [("t2", 1)]})
+        for n in (*fe_l, *fe_m, *fe_r):
+            g.nodes[n]["order"] = []
+            g.nodes[n]["trim"] = 0.0
+        g.nodes[(2, e_l)]["order"] = [(2, e_m)]
+        g.nodes[(2, e_m)]["order"] = [(2, e_l)]
+        g.nodes[(3, e_m)]["order"] = [(3, e_r)]
+        g.nodes[(3, e_r)]["order"] = [(3, e_m)]
+        cfg = LayoutConfig(
+            thickness=3.5,
+            standard_thickness=3.5,
+            spacing=1.0,
+            pixel_size=2.0,
+            min_radius=5.8,
+            corridor_route_widths={
+                (e_l, "51"): 6.0,
+                (e_m, "51"): 3.5,
+                (e_r, "51"): 6.0,
+                (e_l, "other"): 3.5,
+                (e_m, "other"): 3.5,
+                (e_r, "other"): 3.5,
+            },
+        )
+        for fe in (fe_l, fe_m, fe_r):
+            g.edges[fe]["width"] = sum(
+                cfg.corridor_route_total_thickness(fe, r) for r in g.edges[fe]["sequence"]
+            )
+        find_offsets(g, cfg)
+        return g, cfg, e_l, e_m, e_r
+
+    # Long thin stretch: both ends get the full 24 px taper setback; thick ends stay at 0.
+    g_long, cfg, e_l, e_m, e_r = _build_chain(200.0)
+    expand_width_step_taper_trims(g_long, cfg)
+    expected_taper = TAPER_LENGTH_PX * cfg.pixel_size
+    assert g_long.nodes[(2, e_l)]["trim"] == 0.0
+    assert g_long.nodes[(3, e_r)]["trim"] == 0.0
+    assert g_long.nodes[(2, e_m)]["trim"] == pytest.approx(expected_taper)
+    assert g_long.nodes[(3, e_m)]["trim"] == pytest.approx(expected_taper)
+
+    # Short thin stretch (60 m < 2 * 48 m): both tapers shorten equally to fit.
+    g_short, cfg, e_l, e_m, e_r = _build_chain(60.0)
+    expand_width_step_taper_trims(g_short, cfg)
+    min_keep = TRIM_MIN_KEEP_SLOTS * cfg.standard_slot
+    expected_half = 0.5 * (60.0 - min_keep)
+    assert g_short.nodes[(2, e_l)]["trim"] == 0.0
+    assert g_short.nodes[(3, e_r)]["trim"] == 0.0
+    assert g_short.nodes[(2, e_m)]["trim"] == pytest.approx(expected_half)
+    assert g_short.nodes[(3, e_m)]["trim"] == pytest.approx(expected_half)
+
+
+def test_expand_width_step_taper_trims_uses_per_route_width_not_corridor_total():
+    """Setback sits on the tapering route's thinner side even when extra routes make that
+    Corridor wider overall."""
+    from ..corridors import find_offsets
+    from ..junctions import TAPER_LENGTH_PX
+    from ..trimming import expand_width_step_taper_trims
+
+    e_a = (1, 2, 0)
+    e_b = (2, 3, 0)
+    fe_a = ((1, e_a), (2, e_a))
+    fe_b = ((2, e_b), (3, e_b))
+    g = nx.Graph()
+    g.add_edge(
+        *fe_a,
+        junction=False,
+        geom=LineString([(0.0, 0.0), (200.0, 0.0)]),
+        routes={"51": [("t1", 1)], "extra1": [("t2", 1)], "extra2": [("t3", 1)]},
+        sequence=["51", "extra1", "extra2"],
+    )
+    g.add_edge(
+        *fe_b,
+        junction=False,
+        geom=LineString([(200.0, 0.0), (400.0, 0.0)]),
+        routes={"51": [("t1", 1)]},
+        sequence=["51"],
+    )
+    g.add_edge((2, e_a), (2, e_b), junction=True, routes={"51": [("t1", 1)]})
+    for n in (*fe_a, *fe_b):
+        g.nodes[n]["order"] = []
+        g.nodes[n]["trim"] = 0.0
+    g.nodes[(2, e_a)]["order"] = [(2, e_b)]
+    g.nodes[(2, e_b)]["order"] = [(2, e_a)]
+    cfg = LayoutConfig(
+        thickness=3.5,
+        standard_thickness=3.5,
+        spacing=1.0,
+        pixel_size=2.0,
+        min_radius=5.8,
+        corridor_route_widths={
+            (e_a, "51"): 3.5,
+            (e_a, "extra1"): 3.5,
+            (e_a, "extra2"): 3.5,
+            (e_b, "51"): 6.0,
+        },
+    )
+    for fe in (fe_a, fe_b):
+        g.edges[fe]["width"] = sum(
+            cfg.corridor_route_total_thickness(fe, r) for r in g.edges[fe]["sequence"]
+        )
+    assert g.edges[fe_a]["width"] > g.edges[fe_b]["width"]
+    find_offsets(g, cfg)
+    expand_width_step_taper_trims(g, cfg)
+    expected_taper = TAPER_LENGTH_PX * cfg.pixel_size
+    assert g.nodes[(2, e_a)]["trim"] == pytest.approx(expected_taper)
+    assert g.nodes[(2, e_b)]["trim"] == 0.0

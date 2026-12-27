@@ -842,3 +842,54 @@ def test_serialize_routes_drops_sub_tol_slivers_before_chaining_dashed():
     assert len(r1) == 1
     assert len(r1[0]["geometry"]["coordinates"]) == 3
     assert [f for f in feats if f["properties"]["route"] in ("r2", "r3")] == []
+
+
+def test_serialize_routes_keeps_taper_pieces_separate_from_dashed_chains():
+    utm = pyproj.Proj(proj="utm", zone=17, ellps="WGS84")
+    scene = MapScene(
+        strokes=[
+            RouteStroke(
+                route="5",
+                geometry=LineString([(0, 0), (10, 0)]),
+                stroke_color="#00529b",
+                stroke_width=3.0,
+                service_level="peak-only",
+                taper=True,
+            ),
+            RouteStroke(
+                route="5",
+                geometry=LineString([(10, 0), (50, 0)]),
+                stroke_color="#00529b",
+                stroke_width=3.0,
+                service_level="peak-only",
+            ),
+            RouteStroke(
+                route="5",
+                geometry=LineString([(50, 0), (100, 0)]),
+                stroke_color="#00529b",
+                stroke_width=3.0,
+                service_level="peak-only",
+            ),
+        ],
+        junctions=[
+            JunctionCurve(
+                route="5",
+                geometry=LineString([(-10, 0), (0, 0)]),
+                stroke_color="#00529b",
+                stroke_width=3.0,
+                service_level="peak-only",
+                taper=True,
+            ),
+        ],
+        stations=[],
+        utm=utm,
+    )
+    feats = serialize_scene_layers(scene, "urban", dashed_levels={"peak-only"})["routes"]
+    taper_feats = [f for f in feats if f["properties"].get("taper") is True]
+    dashed_feats = [f for f in feats if not f["properties"].get("taper")]
+    assert len(taper_feats) == 2
+    assert {f["properties"]["kind"] for f in taper_feats} == {"stroke", "junction"}
+    assert all(f["properties"]["service_level"] == "peak-only" for f in taper_feats)
+    assert len(dashed_feats) == 1
+    assert "taper" not in dashed_feats[0]["properties"]
+    assert len(dashed_feats[0]["geometry"]["coordinates"]) == 3

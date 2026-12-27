@@ -214,6 +214,7 @@ def _common_route_props(
     stopping_pattern: str | None,
     agency: str | None,
     sort_key: float = 0.0,
+    taper: bool = False,
 ) -> dict[str, object]:
     props: dict[str, object] = {
         "band": band_name,
@@ -233,6 +234,8 @@ def _common_route_props(
         props["stopping_pattern"] = stopping_pattern
     if agency is not None:
         props["agency"] = agency
+    if taper:
+        props["taper"] = True
     return props
 
 
@@ -253,6 +256,7 @@ def _serialize_single_route_item(
         stopping_pattern=item.stopping_pattern,
         agency=item.agency,
         sort_key=item.sort_key,
+        taper=item.taper,
     )
     if isinstance(item, JunctionCurve):
         props["kind"] = "junction"
@@ -297,13 +301,17 @@ def _serialize_routes(
         )
 
     for stroke in scene.strokes:
-        if stroke.service_level in active_dashed:
+        if stroke.service_level in active_dashed and not stroke.taper:
             dashed_groups.setdefault(_group_key(stroke), []).append(stroke)
         else:
             features.append(_serialize_single_route_item(scene, band_name, stroke))
 
     for curve in scene.junctions:
-        if curve.service_level in active_dashed and not _is_cross_route_interline(curve):
+        if (
+            curve.service_level in active_dashed
+            and not curve.taper
+            and not _is_cross_route_interline(curve)
+        ):
             dashed_groups.setdefault(_group_key(curve), []).append(curve)
         else:
             features.append(_serialize_single_route_item(scene, band_name, curve))

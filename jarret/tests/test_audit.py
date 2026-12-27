@@ -778,3 +778,107 @@ def test_committed_grt_map_has_no_crammed_station_approaches():
         if reason.startswith("crammed_station_approach")
     ]
     assert crammed == []
+
+
+def test_audit_recognizes_taper_pieces_without_hiding_defects():
+    """Audit counts taper pieces, flags faded tapers, and still reports severe defects on tapers."""
+    geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            # Clean taper piece
+            {
+                "type": "Feature",
+                "properties": {
+                    "kind": "stroke",
+                    "route": "51",
+                    "taper": True,
+                    "service_level": "all-day",
+                    "stroke": "#c8102e",
+                    "stroke-width": 4.75,
+                },
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-80.5000, 43.4500], [-80.4999, 43.4500]],
+                },
+            },
+            # Faded taper piece (must be flagged)
+            {
+                "type": "Feature",
+                "properties": {
+                    "kind": "stroke",
+                    "route": "62",
+                    "taper": True,
+                    "service_level": "infrequent",
+                    "stroke": "#aabbcc",
+                    "stroke_dark": "#112233",
+                    "stroke-width": 2.5,
+                },
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-80.4980, 43.4500], [-80.4979, 43.4500]],
+                },
+            },
+            # Self-intersecting taper piece (must still be flagged severe!)
+            {
+                "type": "Feature",
+                "properties": {
+                    "kind": "junction",
+                    "junction": True,
+                    "route": "10",
+                    "taper": True,
+                    "angles": "",
+                },
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [
+                        [-80.4990, 43.4530],
+                        [-80.4985, 43.4533],
+                        [-80.4985, 43.4530],
+                        [-80.4990, 43.4533],
+                    ],
+                },
+            },
+        ],
+    }
+    report = audit_geojson_data(geojson)
+    assert report["taper_pieces"] == 3
+    assert report["counts"]["faded_taper"] == 1
+    assert report["counts"]["self_intersect"] == 1
+    assert report["severe_count"] == 1
+
+
+def test_audit_ignores_straight_short_taper_slice_but_flags_looping_taper():
+    """Straight short taper slices are not zero-chord loops, while genuine looping tapers still are."""
+    from ..audit import REFERENCE_PIXEL_SIZE_M
+    from ..util import utm_projector_for_lon
+
+    utm = utm_projector_for_lon(-80.5)
+
+    def _ll(pts):
+        return [list(utm(x, y, inverse=True)) for x, y in pts]
+
+    # At scale=4.0, min_chord_m=8.0m and min_zero_chord_path_m=2.0m.
+    geojson = {
+        "type": "FeatureCollection",
+        "jarrett": {"version": 1, "pixel_size": REFERENCE_PIXEL_SIZE_M * 4.0},
+        "features": [
+            # Straight 7 m taper slice -> NOT a loop.
+            {
+                "type": "Feature",
+                "properties": {"kind": "junction", "junction": True, "route": "202", "taper": True},
+                "geometry": {"type": "LineString", "coordinates": _ll([(540000.0, 4810000.0), (540007.0, 4810000.0)])},
+            },
+            # Looping taper (chord 0, path 6 m) -> STILL flagged zero_chord_loop.
+            {
+                "type": "Feature",
+                "properties": {"kind": "junction", "junction": True, "route": "202", "taper": True},
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": _ll([(540100.0, 4810000.0), (540103.0, 4810000.0), (540100.0, 4810000.0)]),
+                },
+            },
+        ],
+    }
+    report = audit_geojson_data(geojson)
+    assert report["taper_pieces"] == 2
+    assert report["counts"]["zero_chord_loop"] == 1

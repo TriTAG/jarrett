@@ -69,6 +69,10 @@ AUDIT_MERGED_APPROACH_HALF_WIDTHS = 3.0
 AUDIT_SKEWED_APPROACH_MAX_DEG = 45.0
 # Minimum vector norm before trusting a computed direction.
 _DIR_EPS = 1e-6
+# Maximum path/chord ratio for a short taper slice to count as straight rather than a loop.
+# Short straight seam slices emitted when a taper crosses onto a Route Stroke can fall below
+# AUDIT_MIN_CHORD_M while remaining strictly straight (path / chord ≈ 1.0).
+AUDIT_TAPER_STRAIGHT_RATIO = 1.1
 
 
 @dataclass(frozen=True)
@@ -135,6 +139,11 @@ def _is_junction_feature(props: dict[str, Any]) -> bool:
     if "angles" in props:
         return True
     return "route" not in props
+
+
+def _is_taper_feature(props: dict[str, Any]) -> bool:
+    """Return True if *props* marks a width-taper piece emitted at a Service Level change."""
+    return props.get("taper") is True
 
 
 def _max_endpoint_reversal_dot(
@@ -270,6 +279,21 @@ def _audit_overlay_metadata(
                 meta_counts["invalid_label_metadata"] = (
                     meta_counts.get("invalid_label_metadata", 0) + 1
                 )
+        elif _is_taper_feature(props) and "stroke_dark" in props:
+            lon, lat = _first_lon_lat(geom)
+            meta_anomalies.append(
+                FeatureAnomaly(
+                    index=idx,
+                    is_junction=_is_junction_feature(props),
+                    route=props.get("route"),
+                    chord_m=0.0,
+                    path_m=0.0,
+                    lon=lon,
+                    lat=lat,
+                    reasons=("faded_taper",),
+                )
+            )
+            meta_counts["faded_taper"] = meta_counts.get("faded_taper", 0) + 1
     return meta_anomalies, meta_counts
 
 
@@ -531,11 +555,17 @@ def audit_geojson_data(
         if (feat.get("geometry") or {}).get("type") == "LineString"
         and (feat.get("properties") or {}).get("kind") != "shield"
     ]
+    taper_pieces = sum(
+        1
+        for _, feat in line_features
+        if _is_taper_feature(feat.get("properties") or {})
+    )
     meta_anomalies, meta_counts = _audit_overlay_metadata(features)
     if not line_features:
         px = _resolve_pixel_size(geojson, REFERENCE_LAT, pixel_size, reference_zoom)
         return {
             "total_features": len(features),
+            "taper_pieces": taper_pieces,
             "pixel_size": round(px, 4),
             "scale": round(px / REFERENCE_PIXEL_SIZE_M, 4),
             "counts": meta_counts,
@@ -739,7 +769,16 @@ def audit_geojson_data(
         if not ls.is_simple and path_m > min_self_intersect_m:
             reasons.append("self_intersect")
             counts["self_intersect"] += 1
-        if is_junc and path_m > min_zero_chord_path_m and chord_m < min_chord_m:
+        if (
+            is_junc
+            and path_m > min_zero_chord_path_m
+            and chord_m < min_chord_m
+            and not (
+                _is_taper_feature(props)
+                and chord_m > 0.0
+                and path_m <= chord_m * AUDIT_TAPER_STRAIGHT_RATIO
+            )
+        ):
             reasons.append("zero_chord_loop")
             counts["zero_chord_loop"] += 1
         if (
@@ -827,6 +866,7 @@ def audit_geojson_data(
 
     return {
         "total_features": len(features),
+        "taper_pieces": taper_pieces,
         "pixel_size": round(px, 4),
         "scale": round(scale, 4),
         "counts": counts,
@@ -868,8 +908,9 @@ def main(argv: list[str] | None = None) -> None:
         print(json.dumps(report, indent=2))
         return
 
+    taper_note = f" | Taper pieces: {report['taper_pieces']}" if report.get("taper_pieces") else ""
     print(
-        f"Features: {report['total_features']} | "
+        f"Features: {report['total_features']}{taper_note} | "
         f"Scale: {report['scale']:.2f}x ({report['pixel_size']:.2f} m/px) | "
         f"Severe twisted features: {report['severe_count']}"
     )
