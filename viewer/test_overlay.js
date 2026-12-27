@@ -346,6 +346,7 @@ const tests = [
   testAppLineWidthAndScaleExpressions,
   testDashedLayersAndDarkThemeRouteColorOverrides,
   testAppColorExpressionAndFilterPreservation,
+  testStopDotsOverlayAndAppSupport,
 ];
 
 function testStaleBeforeLayerWarnsAndFallsBack() {
@@ -783,6 +784,210 @@ function testAppColorExpressionAndFilterPreservation() {
   const extraRouteFilter = buildRouteMatchFilter("routes");
   const combined = combineFilters(dashedBaseFilter, extraRouteFilter);
   assert.deepStrictEqual(combined, ["all", dashedBaseFilter, extraRouteFilter]);
+}
+
+function testStopDotsOverlayAndAppSupport() {
+  // 1. composeStyle preserves z-order (above dashed & solid routes, below stations) and theme overrides.
+  const basemap = sampleVectorBasemap();
+  const overlay = sampleOverlaySpec();
+  overlay.layers.under_labels.unshift({
+    id: "jarrett-routes-local-peak-only",
+    type: "line",
+    source: "jarrett",
+    "source-layer": "routes",
+    paint: {
+      "line-color": ["get", "stroke"],
+      "line-width": ["get", "stroke-width"],
+      "line-dasharray": [2.6, 1.4],
+    },
+    metadata: { "jarrett:kind": "routes", "jarrett:band": "local" },
+  });
+  overlay.layers.under_labels.splice(2, 0, {
+    id: "jarrett-stop-dots-local",
+    type: "circle",
+    source: "jarrett",
+    "source-layer": "stop_dots",
+    paint: {
+      "circle-radius": ["+", ["/", ["get", "line_width"], 2], 1.3],
+      "circle-color": "#ffffff",
+      "circle-stroke-width": 1.4,
+      "circle-stroke-color": ["get", "stroke"],
+    },
+    metadata: { "jarrett:kind": "stop_dots", "jarrett:band": "local" },
+  });
+  overlay.theme_overrides.light.stop_dots = {
+    "circle-color": "#ffffff",
+    "circle-stroke-color": ["get", "stroke"],
+  };
+  overlay.theme_overrides.dark.stop_dots = {
+    "circle-color": "#0f172a",
+    "circle-stroke-color": ["coalesce", ["get", "stroke_dark"], ["get", "stroke"]],
+  };
+
+  const lightComposed = JarrettOverlay.composeStyle(basemap, overlay, { theme: "light" });
+  const lightIds = lightComposed.layers.map((l) => l.id);
+  assert.ok(lightIds.indexOf("jarrett-routes-local-peak-only") < lightIds.indexOf("jarrett-stop-dots-local"));
+  assert.ok(lightIds.indexOf("jarrett-routes-local") < lightIds.indexOf("jarrett-stop-dots-local"));
+  assert.ok(lightIds.indexOf("jarrett-stop-dots-local") < lightIds.indexOf("jarrett-stations-fill-local"));
+  const lightDot = lightComposed.layers.find((l) => l.id === "jarrett-stop-dots-local");
+  assert.strictEqual(lightDot.paint["circle-color"], "#ffffff");
+  assert.deepStrictEqual(lightDot.paint["circle-stroke-color"], ["get", "stroke"]);
+
+  const darkComposed = JarrettOverlay.composeStyle(basemap, overlay, { theme: "dark" });
+  const darkDot = darkComposed.layers.find((l) => l.id === "jarrett-stop-dots-local");
+  assert.strictEqual(darkDot.paint["circle-color"], "#0f172a");
+  assert.deepStrictEqual(darkDot.paint["circle-stroke-color"], [
+    "coalesce",
+    ["get", "stroke_dark"],
+    ["get", "stroke"],
+  ]);
+
+  // 2. app.js helpers: inferFeatureKind, route filter, width slider, theme, and inspector display.
+  const src = fs.readFileSync(APP_SCRIPT, "utf8");
+  const paintCalls = [];
+  const filterCalls = [];
+  const stopDotLayer = {
+    id: "jarrett-stop-dots-street",
+    type: "circle",
+    "source-layer": "stop_dots",
+    paint: {
+      "circle-radius": [
+        "interpolate",
+        ["exponential", 2],
+        ["zoom"],
+        15,
+        ["+", ["/", ["get", "line_width"], 2], 1.3],
+        17,
+        ["*", ["+", ["/", ["get", "line_width"], 2], 1.3], 4],
+      ],
+      "circle-stroke-width": ["interpolate", ["exponential", 2], ["zoom"], 15, 1.4, 17, 5.6],
+    },
+    metadata: { "jarrett:kind": "stop_dots", "jarrett:band": "street" },
+  };
+  const state = {
+    theme: "dark",
+    colorMode: "original",
+    legacyJunctionColors: false,
+    routeColorMap: new Map(),
+    mode: "pmtiles",
+    showJunctions: true,
+    widthScale: 2.0,
+    opacityScale: 1.0,
+    showStations: true,
+    showLabels: true,
+    showShields: true,
+    routes: [{ id: "201" }, { id: "202" }],
+    enabledRoutes: new Set(["201"]),
+    overlayLayers: [stopDotLayer],
+  };
+  const fakeMap = {
+    isStyleLoaded: () => true,
+    getLayer: (id) => id === stopDotLayer.id,
+    setFilter: (id, filter) => filterCalls.push([id, JSON.parse(JSON.stringify(filter))]),
+    setPaintProperty: (id, prop, val) => paintCalls.push([id, prop, JSON.parse(JSON.stringify(val))]),
+    setLayoutProperty: () => {},
+  };
+  const snippet = [
+    "const ZOOM_SCALE_BASE = 2;",
+    "const WIDTH_GROWTH_MAX_ZOOM = 17;",
+    "const STOP_DOT_OUTER_PADDING_PX = 4.0;",
+    "const STOP_DOT_RING_WIDTH_PX = 1.4;",
+    "const STOP_DOT_RADIUS_OFFSET_PX = (STOP_DOT_OUTER_PADDING_PX - STOP_DOT_RING_WIDTH_PX) / 2;",
+    'const STOP_DOT_LIGHT_FILL_COLOR = "#ffffff";',
+    'const STOP_DOT_DARK_FILL_COLOR = "#0f172a";',
+    "const HEX_COLOR_RE = /^#?([0-9a-fA-F]{6})$/;",
+    "const WCAG_LUMINANCE_THRESHOLD = 0.179;",
+    extractFunctionSource(src, "inferFeatureKind"),
+    extractFunctionSource(src, "getLayerKind"),
+    extractFunctionSource(src, "buildColorExpression"),
+    extractFunctionSource(src, "wcagTextColor"),
+    extractFunctionSource(src, "buildShieldColorExpressions"),
+    extractFunctionSource(src, "buildStopDotBaseRadiusExpression"),
+    extractFunctionSource(src, "scaleWidthExpression"),
+    extractFunctionSource(src, "combineFilters"),
+    extractFunctionSource(src, "buildRouteMatchFilter"),
+    extractFunctionSource(src, "applyDynamicLayerState"),
+    extractFunctionSource(src, "getMatchDisplayInfo"),
+    "({ inferFeatureKind, buildRouteMatchFilter, applyDynamicLayerState, getMatchDisplayInfo })",
+  ].join("\n");
+  const app = vm.runInNewContext(snippet, { state, map: fakeMap, console });
+
+  // inferFeatureKind must return stop_dot, not label, for Point features.
+  assert.strictEqual(
+    app.inferFeatureKind({
+      type: "Feature",
+      geometry: { type: "Point", coordinates: [-80.5, 43.45] },
+      properties: { kind: "stop_dot", route: "201", stop_name: "King / University" },
+    }),
+    "stop_dot"
+  );
+  assert.strictEqual(
+    app.inferFeatureKind({
+      type: "Feature",
+      geometry: { type: "Point", coordinates: [-80.5, 43.45] },
+      properties: { kind: "station", name: "Fairway" },
+    }),
+    "label"
+  );
+
+  // Route filter in PMTiles & GeoJSON modes.
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(app.buildRouteMatchFilter("stop_dots"))), [
+    "in",
+    ["to-string", ["coalesce", ["get", "route"], ""]],
+    ["literal", ["201"]],
+  ]);
+  state.mode = "geojson";
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(app.buildRouteMatchFilter("stop_dots"))), [
+    "all",
+    ["==", ["get", "kind"], "stop_dot"],
+    ["in", ["to-string", ["coalesce", ["get", "route"], ""]], ["literal", ["201"]]],
+  ]);
+  state.mode = "pmtiles";
+
+  // applyDynamicLayerState scales BOTH circle-radius and circle-stroke-width proportionally and switches theme.
+  app.applyDynamicLayerState();
+  assert.strictEqual(filterCalls.length, 1);
+  const paintByProp = Object.fromEntries(paintCalls.map(([, prop, val]) => [prop, val]));
+  assert.strictEqual(paintByProp["circle-color"], "#0f172a");
+  assert.deepStrictEqual(paintByProp["circle-stroke-color"], [
+    "coalesce",
+    ["get", "stroke_dark"],
+    ["get", "stroke"],
+    "#2563eb",
+  ]);
+  assert.deepStrictEqual(paintByProp["circle-radius"], [
+    "interpolate",
+    ["exponential", 2],
+    ["zoom"],
+    15,
+    ["max", 0.5, ["*", ["+", ["/", ["get", "line_width"], 2], 1.3], 2]],
+    17,
+    ["max", 0.5, ["*", ["*", ["+", ["/", ["get", "line_width"], 2], 1.3], 4], 2]],
+  ]);
+  assert.deepStrictEqual(paintByProp["circle-stroke-width"], [
+    "interpolate",
+    ["exponential", 2],
+    ["zoom"],
+    15,
+    ["max", 0.5, ["*", 1.4, 2]],
+    17,
+    ["max", 0.5, ["*", 5.6, 2]],
+  ]);
+
+  // Inspector displays stop_name in both PMTiles and GeoJSON modes.
+  const pmtilesInfo = app.getMatchDisplayInfo({
+    sourceLayer: "stop_dots",
+    properties: { kind: "stop_dot", route: "201", stop_name: "King / University" },
+  });
+  assert.strictEqual(pmtilesInfo.title, "King / University");
+  assert.strictEqual(pmtilesInfo.kind, "stop_dot");
+
+  const geojsonInfo = app.getMatchDisplayInfo({
+    sourceLayer: "stop_dots",
+    properties: { kind: "stop_dot", route: "202", stop_name: "University / Weber" },
+  });
+  assert.strictEqual(geojsonInfo.title, "University / Weber");
+  assert.strictEqual(geojsonInfo.route, "202");
 }
 
 for (const fn of tests) {
