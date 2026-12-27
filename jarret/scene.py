@@ -8,7 +8,7 @@ from itertools import combinations
 
 import numpy as np
 import pyproj
-from shapely.geometry import LineString, Point, Polygon
+from shapely.geometry import LineString, MultiLineString, Point, Polygon
 from shapely.ops import linemerge, nearest_points, substring
 
 from .config import (
@@ -59,6 +59,13 @@ _HALF_WIDTH_FACTOR = 0.5
 # Fraction of pairwise required centerline spacing below which a straight dangling-tip snap
 # searches the station pill boundary for a better-separated landing point.
 STATION_SNAP_CLEARANCE_FRAC = 0.85
+# Minimum visible length outside a station pill (in Route Slots) for a neighbouring stroke
+# fragment to act as a snap obstacle; filters out ~1e-9 m floating-point boundary slivers
+# from tangent strokes ending on the opposite side of the pill.
+STATION_SNAP_MIN_OBSTACLE_SLOTS = 0.05
+# Maximum length (metres) a dangling-tip fallback chord may overlap the station pill before
+# being rejected as cutting through the pill to a far-side boundary point.
+STATION_SNAP_CHORD_INSIDE_TOL_M = 1e-2
 # Dot product of two outward stroke tangents below which they face each other nearly head-on
 # (within ~32 deg), so the curve joining them is a lane shift rather than a turn.
 OPPOSED_APPROACH_MAX_DOT = -0.85
@@ -2319,6 +2326,18 @@ def _hide_blocking_lane_shifts(
             item.geometry = new_ls if not starts_inside else LineString(new_ls.coords[::-1])
 
 
+def _visible_obstacle_geom(geom, poly, min_length: float):
+    """Return the exterior portion of *geom* outside *poly*, dropping slivers <= *min_length*."""
+    diff = geom.difference(poly)
+    if diff.is_empty:
+        return None
+    parts = list(diff.geoms) if hasattr(diff, "geoms") else [diff]
+    kept = [p for p in parts if p.geom_type == "LineString" and p.length > min_length]
+    if not kept:
+        return None
+    return kept[0] if len(kept) == 1 else MultiLineString(kept)
+
+
 def _snap_station_dangling_tips(
     line_items,
     stations,
@@ -2336,6 +2355,7 @@ def _snap_station_dangling_tips(
     ray_margin_floor = STATION_RAY_MARGIN_FLOOR_SLOTS * slot_w
     hit_margin = STATION_TIP_MATCH_TOL_SLOTS * slot_w
     cand_margin = STATION_SLIDE_GAP_SLOTS * slot_w
+    min_obstacle_len = STATION_SNAP_MIN_OBSTACLE_SLOTS * slot_w
 
     by_route = {}
     for idx, item in enumerate(line_items):
@@ -2430,8 +2450,8 @@ def _snap_station_dangling_tips(
             for item in line_items:
                 if item.route == r or item.geometry.distance(poly) > max_snap_gap:
                     continue
-                og_vis = item.geometry.difference(poly)
-                if not og_vis.is_empty:
+                og_vis = _visible_obstacle_geom(item.geometry, poly, min_obstacle_len)
+                if og_vis is not None:
                     req_clear = (
                         _HALF_WIDTH_FACTOR * (item_thick + item.stroke_width)
                         + config.spacing
@@ -2467,6 +2487,11 @@ def _snap_station_dangling_tips(
                         b_pt = boundary.interpolate((k_s / n_samples) * b_len)
                         p_cand = np.array([b_pt.x, b_pt.y], dtype=float)
                         if float(np.linalg.norm(p_cand - p_tip)) > max_snap_gap + cand_margin:
+                            continue
+                        chord_ls = LineString(
+                            [(float(p_tip[0]), float(p_tip[1])), (float(p_cand[0]), float(p_cand[1]))]
+                        )
+                        if chord_ls.intersection(poly).length > STATION_SNAP_CHORD_INSIDE_TOL_M:
                             continue
                         cand_ext, _ = _build_snap_ext(p_cand)
                         if cand_ext is None:

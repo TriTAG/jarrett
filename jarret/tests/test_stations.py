@@ -2934,6 +2934,68 @@ def test_snap_shares_a_tight_gap_by_what_each_neighbour_needs():
     assert min(share.values()) >= 0.6, share
 
 
+def test_snap_ignores_tangent_opposite_side_boundary_sliver():
+    """A ~1e-9 m sliver on the pill's opposite tangent edge must not deflect a straight snap."""
+    from ..scene import RouteStroke, StationMarker, _snap_station_dangling_tips
+
+    px = 1.7336
+    x0, y0 = 545000.0, 4807800.0
+    cap_r = 10.0
+    # Pill spans x = [-cap_r, +cap_r] along its flat faces at y = [-26, +26].
+    poly = LineString([(x0, y0 - 26.0), (x0, y0 + 26.0)]).buffer(cap_r)
+    st = StationMarker(
+        name="Conestoga Station",
+        polygon=poly,
+        stop_ids=["s1"],
+        station_routes=["202"],
+        routes=["202"],
+    )
+    # Route 202 approaches from the west and stops 1e-9 m outside the east flat face (y0 + 12.6),
+    # leaving a microscopic floating-point sliver inside `item.geometry.difference(poly)`.
+    sliver_x = x0 + cap_r + 1e-9
+    r202 = RouteStroke("202", LineString([(x0 - 80.0, y0 + 10.0), (sliver_x, y0 + 10.0)]), "#000", 6.0)
+    # Route 29 is spaced 7.80 m south of Route 31 on the east approach.
+    r29 = RouteStroke("29", LineString([(x0 + 60.0, y0 + 2.2), (x0 + 120.0, y0 + 2.2)]), "#000", 3.5)
+    r31 = RouteStroke("31", LineString([(x0 + 60.0, y0 + 10.0), (x0 + 120.0, y0 + 10.0)]), "#000", 3.5)
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=px)
+    _snap_station_dangling_tips(
+        [r202, r29, r31],
+        [st],
+        {"Conestoga Station": {"29", "31"}},
+        cfg,
+        max_snap_gap=80.0,
+    )
+    vis31 = r31.geometry.difference(poly)
+    assert vis31.geom_type == "LineString"
+    ys = [c[1] - (y0 + 10.0) for c in vis31.coords]
+    assert max(abs(y) for y in ys) < 1e-3
+
+
+def test_snap_fallback_never_cuts_through_pill_to_far_side():
+    """The 32-point boundary fallback must never land on a far-side point occluded by the pill."""
+    from ..scene import RouteStroke, StationMarker, _snap_station_dangling_tips
+
+    x0, y0 = 545000.0, 4807800.0
+    poly = LineString([(x0, y0 - 20.0), (x0, y0 + 20.0)]).buffer(10.0)
+    st = StationMarker(
+        name="Blocked",
+        polygon=poly,
+        stop_ids=["s1"],
+        station_routes=["A"],
+        routes=["B"],
+    )
+    # Route B blocks the entire east approach at y = y0, forcing the 32-point fallback search.
+    blocker = RouteStroke("B", LineString([(x0 + 10.0, y0), (x0 + 100.0, y0)]), "#000", 30.0)
+    loose = RouteStroke("A", LineString([(x0 + 30.0, y0), (x0 + 80.0, y0)]), "#000", 3.5)
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=1.7)
+    _snap_station_dangling_tips([blocker, loose], [st], {}, cfg, max_snap_gap=80.0)
+
+    # Every segment outside the pill must stay on the east (near) side rather than crossing through.
+    vis = loose.geometry.difference(poly)
+    parts = list(vis.geoms) if hasattr(vis, "geoms") else [vis]
+    assert all(min(c[0] for c in p.coords) >= x0 for p in parts if p.geom_type == "LineString")
+
+
 def test_connecting_stop_ids_for_matches_station_and_bus_stops():
     """connecting_stop_ids_for returns own, same-name, and connecting bus stops within radius."""
     x, y = 540000.0, 4810000.0
