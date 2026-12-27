@@ -986,56 +986,58 @@ def test_classification_overrides_manual_level_headway_precedence_and_report():
     assert "all-day (2): 10, 60" in report
 
 
-def test_classification_overrides_apply_during_auto_discovery():
+def test_classification_overrides_do_not_shift_auto_discovery():
     nodes = {0: (0.0, 0.0), 1: (1000.0, 0.0)}
     g = _edge_graph(nodes, [(0, 1, 0)])
     paths = {"s": [(0, 1, 0)]}
     stops = {f"s{i}": xy for i, xy in nodes.items()}
-    t20 = _even_times(7 * 3600, 18.5 * 3600, 1200)
+    t15 = _even_times(7 * 3600, 18.5 * 3600, 900)
     t60 = _even_times(7 * 3600, 18.5 * 3600, 3600)
     trips = [
         _TripSpec(f"a_{i}", "r_a", "s", ["s0", "s1"], [t, t + 60], 0)
-        for i, t in enumerate(t20)
+        for i, t in enumerate(t15)
     ] + [
         _TripSpec(f"b_{i}", "r_b", "s", ["s0", "s1"], [t, t + 60], 0)
         for i, t in enumerate(t60)
     ]
     sched = _make_schedule(stops, trips)
 
-    # Without override, 20-min route only qualifies at candidate 20.
+    # Without overrides, 15-min route sets the discovered headway to 15 min.
     res_plain = classify_service_levels(
         sched,
         g,
         paths,
         _IdentityUTM(),
-        ClassificationConfig(discovery_headways=(10.0, 15.0, 20.0), discovery_share=0.5),
+        ClassificationConfig(),
         DEFAULT_SERVICE_LEVELS,
     )
-    assert res_plain.discovered_headway == 20.0
+    assert res_plain.discovered_headway == 15.0
+    assert res_plain.route_levels == {"r_a": "frequent", "r_b": "all-day"}
 
-    # With manual override forcing r_b to frequent, 1/2 = 50% already meets at 10 min!
+    # Manual service_level override applies after discovery and does not shift r_a.
     res_manual = classify_service_levels(
         sched,
         g,
         paths,
         _IdentityUTM(),
-        ClassificationConfig(discovery_headways=(10.0, 15.0, 20.0), discovery_share=0.5),
+        ClassificationConfig(),
         DEFAULT_SERVICE_LEVELS,
         manual_route_levels={"r_b": "frequent"},
     )
-    assert res_manual.discovered_headway == 10.0
-    assert res_manual.route_levels == {"r_a": "all-day", "r_b": "frequent"}
+    assert res_manual.discovered_headway == 15.0
+    assert res_manual.route_levels == {"r_a": "frequent", "r_b": "frequent"}
     assert res_manual.manual_routes == frozenset({"r_b"})
 
-    # With max_headway override relaxing r_a to 20 min, 1/2 = 50% meets at 10 min!
+    # Per-route max_headway override applies after discovery and does not shift r_a.
     res_hw = classify_service_levels(
         sched,
         g,
         paths,
         _IdentityUTM(),
-        ClassificationConfig(discovery_headways=(10.0, 15.0, 20.0), discovery_share=0.5),
+        ClassificationConfig(),
         DEFAULT_SERVICE_LEVELS,
-        route_max_headways={"r_a": {"frequent": 20.0}},
+        route_max_headways={"r_b": {"frequent": 60.0}},
     )
-    assert res_hw.discovered_headway == 10.0
-    assert res_hw.route_levels == {"r_a": "frequent", "r_b": "all-day"}
+    assert res_hw.discovered_headway == 15.0
+    assert res_hw.route_levels == {"r_a": "frequent", "r_b": "frequent"}
+    assert res_hw.manual_routes == frozenset()

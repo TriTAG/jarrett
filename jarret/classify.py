@@ -1112,8 +1112,6 @@ def classify_service_levels(
             trial_levels,
             level_rank,
             classification_cfg,
-            manual_route_levels=manual_route_levels,
-            route_max_headways=route_max_headways,
         )
         r_levels = output[0]
         n_meeting = sum(1 for name in r_levels.values() if level_rank[name] <= auto_rank)
@@ -1138,6 +1136,21 @@ def classify_service_levels(
         )
 
     assert chosen_output is not None
+    if manual_route_levels or route_max_headways:
+        chosen_output = _run_classification_pass(
+            route_edges,
+            level_times,
+            group_trips,
+            split_partners,
+            node_adjs,
+            stretches_by_route,
+            edge_lengths,
+            chosen_levels,
+            level_rank,
+            classification_cfg,
+            manual_route_levels=manual_route_levels,
+            route_max_headways=route_max_headways,
+        )
     route_levels, corridor_levels, route_level_lengths_m, manual_routes = chosen_output
     return ServiceLevelResult(
         resolved_levels=chosen_levels,
