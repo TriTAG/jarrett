@@ -413,6 +413,7 @@ class SimpleMap():
             route_service_levels=self.route_service_levels,
             service_level_rank=self.service_level_rank,
             route_stopping_patterns=self.route_stopping_patterns,
+            service_levels=self.service_levels,
         )
         scene.band_name = self.band_name
         scene.reference_zoom = self.reference_zoom
