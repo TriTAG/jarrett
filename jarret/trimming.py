@@ -81,6 +81,16 @@ def _is_level_split_node(graph, node) -> bool:
     return bool(graph.nodes[node].get("level_split", False))
 
 
+def _can_collapse_edge(graph, edge) -> bool:
+    """Return True when collapsing *edge* will not erase a terminating route or level-split joint."""
+    if _is_level_split_node(graph, edge[0]) or _is_level_split_node(graph, edge[1]):
+        return False
+    routes = set(graph.edges[edge].get("routes", ()))
+    if not routes:
+        return True
+    return all(routes <= continuing_routes_at_node(graph, n, routes) for n in edge)
+
+
 def slice_edge_geom(geom, trim_start, trim_end, *, simplify_tol: float = 1.0):
     """Return *geom* trimmed by *trim_start* at its start and *trim_end* at its end."""
     distances = [
@@ -661,13 +671,13 @@ def resolve_reversal_trims(graph, config: LayoutConfig):
                 if tA + projA < remA - rem_margin:
                     graph.nodes[A]["trim"] = tA + projA
                     fixes += 1
-                elif eA not in to_kill:
+                elif eA not in to_kill and _can_collapse_edge(graph, eA):
                     to_kill.append(eA)
             if projB / dist > 0.25:
                 if tB + projB < remB - rem_margin:
                     graph.nodes[B]["trim"] = tB + projB
                     fixes += 1
-                elif eB not in to_kill:
+                elif eB not in to_kill and _can_collapse_edge(graph, eB):
                     to_kill.append(eB)
         if to_kill:
             apply_edge_collapses(graph, to_kill)
