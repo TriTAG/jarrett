@@ -3227,6 +3227,12 @@ def build_scene(
                     p_center = np.array(
                         centre_geom.interpolate(proj_s).coords[0], dtype=float
                     )
+                    centre_off = float(ed.get("centreline_offset", 0.0))
+                    if centre_off != 0.0:
+                        t_c = _tangent_at_dist(centre_geom, proj_s)
+                        p_center = p_center + centre_off * np.array(
+                            [-t_c[1], t_c[0]], dtype=float
+                        )
                     center_pt = Point(p_center)
                     adj_lines = _adjacent_terminating_bus_lines(
                         graph,

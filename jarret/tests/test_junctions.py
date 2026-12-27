@@ -1485,7 +1485,7 @@ def test_straight_level_split_equal_width_swap_shares_slope():
         g.edges[fe]["width"] = sum(
             cfg.corridor_route_total_thickness(fe, r) for r in g.edges[fe]["sequence"]
         )
-    find_offsets(g, cfg)
+    find_offsets(g, cfg, optimize_centreline=False)
 
     trim_a = calc_edge_trim(g, n_a, g.edges[fe_a], cfg)
     trim_b = calc_edge_trim(g, n_b, g.edges[fe_b], cfg)
