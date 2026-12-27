@@ -51,6 +51,14 @@ TRIM_REMNANT_MARGIN_SLOTS = 0.35
 TRIM_BRANCH_CLEARANCE_SLOTS = 1.1
 # Minimum leg length kept when balancing T-stub corner radii (~20 m at z14).
 TRIM_T_STUB_KEEP_SLOTS = 1.5
+# Cosine of the outward-direction angle below which a bend counts as obtuse (deflection <= ~45 deg;
+# matches the existing obtuse-bend guard in calc_edge_trim and resolve_corner_overshoots).
+TRIM_OBTUSE_BEND_COS_THRESHOLD = -0.7
+# Maximum overshoot (in standard Route Slots) on an obtuse bend's under-trimmed arm that
+# resolve_corner_overshoots may trim even when the opposite arm already has surplus setback
+# past -config.min_radius. Recovers monotonic circular arcs on small overshoots while leaving
+# large outer-lane mismatches (e.g. Duke St W) on their compact straight-trim fallback.
+TRIM_OBTUSE_MAX_OVERSHOOT_SLOTS = 1.0
 # Floor on max overshoot trim and T-stub extra radius (~50 m at z14).
 TRIM_MAX_OVERSHOOT_SLOTS = 3.6
 # Floor on max extra corner radius in resolve_pinched_corners (~120 m at z14).
@@ -60,6 +68,14 @@ TRIM_MAX_EXTRA_RADIUS_SLOTS = 8.5
 TRIM_CROWDED_STUB_MAX_SLOTS = 4.3
 # Fraction of an edge's length preserved when clamping trim at a terminating endpoint.
 _MIN_KEEP_LENGTH_SHARE = 0.1
+# Fraction of target spacing below which resolve_mid_curve_pinches triggers trimming on a
+# fallback curve pinching a non-crossing sibling (covers moderate S-curve-vs-arc pinches such
+# as 0.877x while skipping pairs that are already nearly at nominal separation).
+TRIM_MID_CURVE_PINCH_TRIGGER_FRACTION = 0.92
+# Target separation fraction that _mid_curve_pinch_extra_trim aims to reach before stopping.
+TRIM_MID_CURVE_PINCH_GOAL_FRACTION = 0.98
+# Rounds of lengthening S-curve chords; each round re-measures the curves after the last one.
+TRIM_SCURVE_CHORD_PASSES = 3
 # Fraction of the full bundle spacing below which a stub counts as crowding its sibling branch.
 TRIM_CROWDED_STUB_CLEARANCE_FRACTION = 0.9
 # Minimum setback on the thinner side of a straight degree-2 width-change joint, in
@@ -786,7 +802,7 @@ def _mid_curve_pinch_extra_trim(
         return 0.0
     at_start = firstNode(o_bez)
     step = max(min_step, target_sep * 0.25)
-    goal = target_sep * 0.92
+    goal = target_sep * TRIM_MID_CURVE_PINCH_GOAL_FRACTION
     min_gain = max(unit_step, (target_sep - cur_dist) * 0.25)
 
     trials = []
@@ -868,7 +884,7 @@ def resolve_mid_curve_pinches(graph, config: LayoutConfig, *, snap_cache=None):
                     continue
                 target_sep = target_curve_spacing(graph, node, r1, r2, config)
                 cur_dist = junc_curves[k1]["ls"].distance(junc_curves[k2]["ls"])
-                if cur_dist >= target_sep * 0.75:
+                if cur_dist >= target_sep * TRIM_MID_CURVE_PINCH_TRIGGER_FRACTION:
                     continue
                 for (k_bez, r_bez, o_bez, ro_bez), (k_other, _, _, _) in (
                     ((k1, r1, o1, ro1), (k2, r2, o2, ro2)),
@@ -943,6 +959,41 @@ def resolve_mid_curve_pinches(graph, config: LayoutConfig, *, snap_cache=None):
             other_trim = graph.nodes[other]["trim"]
             if cur_trim + extra + other_trim < g_len - rem_margin:
                 graph.nodes[node]["trim"] = cur_trim + extra
+                applied = True
+        if not applied:
+            break
+
+
+def resolve_scurve_chords(graph, config: LayoutConfig, *, snap_cache=None):
+    """Trim both arms of a steep bi-arc S-curve so that its bundle turns more gently."""
+    fine_tol = TRIM_FINE_TOL_SLOTS * config.standard_slot
+    rem_margin = TRIM_REMNANT_MARGIN_SLOTS * config.standard_slot
+    for _ in range(TRIM_SCURVE_CHORD_PASSES):
+        node_points, node_dirs, _ = _trimmed_offset_snapshot(
+            graph, config, collect_segs=True, snap_cache=snap_cache
+        )
+        junc_curves = build_junction_curves(graph, node_points, node_dirs, config)
+
+        extra_trims = {}
+        for info in junc_curves.values():
+            if info["chord_shortfall"] <= fine_tol:
+                continue
+            for node in (info["A"], info["B"]):
+                need = _HALF_FACTOR * info["chord_shortfall"]
+                extra_trims[node] = max(extra_trims.get(node, 0.0), need)
+
+        applied = False
+        for node, extra in extra_trims.items():
+            fe = fullEdge(node)
+            other = fe[1] if node == fe[0] else fe[0]
+            free = (
+                graph.edges[fe]["geom"].length
+                - graph.nodes[node]["trim"]
+                - graph.nodes[other]["trim"]
+                - rem_margin
+            )
+            if min(extra, free) > fine_tol:
+                graph.nodes[node]["trim"] += min(extra, free)
                 applied = True
         if not applied:
             break
@@ -1392,7 +1443,14 @@ def resolve_corner_overshoots(graph, config: LayoutConfig, *, snap_cache=None):
                 endB = corner + dB * setback
                 overA = float(np.dot(endA - ptA, dA))
                 overB = float(np.dot(endB - ptB, dB))
-                if cosAB < -0.7 and min(overA, overB) < -config.min_radius:
+                max_obtuse_overshoot = max(
+                    TRIM_OBTUSE_MAX_OVERSHOOT_SLOTS * slot_w, config.min_radius
+                )
+                if (
+                    cosAB < TRIM_OBTUSE_BEND_COS_THRESHOLD
+                    and min(overA, overB) < -config.min_radius
+                    and max(overA, overB) > max_obtuse_overshoot
+                ):
                     continue
                 if fine_tol < overA <= max_overshoot:
                     extra_trims[A] = max(extra_trims.get(A, 0.0), overA + step_tol)
@@ -1641,6 +1699,7 @@ def trim_and_collapse_edges(graph, config: LayoutConfig):
     resolve_branch_clearances(graph, config, snap_cache=snap_cache)
     resolve_pinched_corners(graph, config, snap_cache=snap_cache)
     resolve_mid_curve_pinches(graph, config, snap_cache=snap_cache)
+    resolve_scurve_chords(graph, config, snap_cache=snap_cache)
     balance_t_stub_radii(graph, config)
     expand_width_step_taper_trims(graph, config)
 

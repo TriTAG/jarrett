@@ -35,6 +35,33 @@ HAIRPIN_HANDLE_CHORDS = 0.6
 # Least sideways separation of a hairpin's two ends, as a fraction of the distance between them.
 # With less room than this, a curve would fold back onto itself.
 HAIRPIN_MIN_LATERAL = 0.25
+# Factor for halving an angle or centre-to-centre distance.
+_HALF_FACTOR = 0.5
+# Minimum dot product between forward endpoint tangents for a multi-route fallback bundle to be
+# synthesized as a shared parallel-offset bi-arc S-curve (~45 deg max deflection; matches the
+# is_s_bend guard in resolve_branch_crossings).
+S_CURVE_MIN_TANGENT_DOT = 0.7
+# Minimum dot product between each forward endpoint tangent and the chord direction for a
+# fallback curve to take the S-curve path (matches build_junction_points).
+S_CURVE_MIN_CHORD_DOT = 0.1
+# Maximum sweep angle (radians) of either half-arc in a bi-arc S-curve so curves remain
+# monotonic along the chord and never double back.
+S_CURVE_MAX_ARC_SWEEP = _HALF_FACTOR * math.pi
+# Target angular spacing (radians) when sampling half-arcs of a bi-arc S-curve (matches
+# round_corridor_corners).
+S_CURVE_ARC_STEP_RAD = math.radians(6.0)
+# Minimum number of chord segments per half-arc in a bi-arc S-curve.
+S_CURVE_MIN_ARC_STEPS = 4
+# Minimum innermost lane radius of a bi-arc S-curve as a fraction of config.min_radius so tight
+# lateral shifts never cusp or invert an inner lane. A lane tighter than an ordinary corner
+# (route 206 at Fairway was drawn with a ~3 m kink) falls back to Bezier curves instead.
+S_CURVE_MIN_INNER_RADIUS_FRAC = 1.0
+# Steepest angle between the chord of a bi-arc S-curve and its end tangents before the trim pass
+# asks for a longer chord. A steeper S leaves the inner lanes of a wide bundle turning hard; 25 deg
+# was tuned on the eight-route S-curve on the GRT street band.
+S_CURVE_TARGET_CHORD_ANGLE = math.radians(25.0)
+# Multiplier relating equal-radius bi-arc radius to centre-to-centre tangent distance (2 * r).
+_BIARC_CENTER_DIST_FACTOR = 2.0
 # Taper length (px at the band's Reference Zoom) over which a route shrinks on the thinner side
 # of a Service Level width change (from issue #110 and the #11 prototype).
 TAPER_LENGTH_PX = 24.0
@@ -163,7 +190,7 @@ def build_junction_points(
     tB = dB
     dotA = float(np.dot(tA, u_chord))
     dotB = float(np.dot(tB, u_chord))
-    if dotA > 0.1 and dotB > 0.1:
+    if dotA > S_CURVE_MIN_CHORD_DOT and dotB > S_CURVE_MIN_CHORD_DOT:
         handle = chord_len * 0.35
         return _finish(cubic_bezier_points(ptA, ptA + handle * tA, ptB - handle * tB, ptB), True)
     if dotA >= -0.2 and dotB >= -0.2 and np.dot(tA, tB) < 0.2:
@@ -673,6 +700,174 @@ def _expand_tortuous_bundle(built, dA, dB, angle, right, max_angle, *, slot_widt
     return expanded if new_max_ratio < max_ratio - 1e-3 else built
 
 
+def _directed_arc_sweep(a_start: float, a_end: float, direction: float) -> float:
+    """Return the positive angular sweep from *a_start* to *a_end* turning in *direction* (+1 CCW, -1 CW)."""
+    diff = a_end - a_start
+    full_turn = _BIARC_CENTER_DIST_FACTOR * math.pi
+    if direction > 0.0:
+        while diff < 0.0:
+            diff += full_turn
+        while diff >= full_turn:
+            diff -= full_turn
+        return diff
+    while diff > 0.0:
+        diff -= full_turn
+    while diff <= -full_turn:
+        diff += full_turn
+    return -diff
+
+
+def _build_scurve_bundle(built, dA, dB, idxA, idxB, config: LayoutConfig):
+    """Replace independent cubic Bézier S-curves in a non-crossing bundle with a concentric bi-arc.
+
+    Independent Béziers steepen at mid-curve and pinch adjacent lanes to ~0.75x nominal spacing.
+    An equal-radius tangent bi-arc through the bundle midpoint yields exact concentric circular
+    half-arcs with constant ~1.0x perpendicular spacing across every route, landing exactly on
+    each route's endpoint even when *dA* and *dB* differ slightly or offsets shift modestly.
+
+    Return ``(built, chord_shortfall)``, where *chord_shortfall* is how much longer (measured
+    along the tangent) a synthesized S-curve's chord must be to reach
+    ``S_CURVE_TARGET_CHORD_ANGLE``, or 0 if it is long enough or nothing was synthesized.
+    """
+    if len(built) < 2 or not all(fb for _, _, _, _, _, _, _, fb in built):
+        return built, 0.0
+    if not all(rA in idxA and rB in idxB for rA, rB, _, _, _, _, _, _ in built):
+        return built, 0.0
+    for item1, item2 in combinations(built, 2):
+        if (idxA[item1[0]] - idxA[item2[0]]) * (idxB[item1[1]] - idxB[item2[1]]) < 0:
+            return built, 0.0
+
+    tA = -np.asarray(dA, dtype=float)
+    tB = np.asarray(dB, dtype=float)
+    if float(np.dot(tA, tB)) < S_CURVE_MIN_TANGENT_DOT:
+        return built, 0.0
+
+    min_chord = JUNCTION_MIN_CHORD_SLOTS * config.standard_slot
+    flatness_tol = JUNCTION_FLATNESS_TOL_SLOTS * config.standard_slot
+    endpoint_tol = max(
+        JUNCTION_ENDPOINT_TOL_MIN_M, JUNCTION_ENDPOINT_TOL_SLOTS * config.standard_slot
+    )
+
+    ptAs = [np.asarray(item[4], dtype=float) for item in built]
+    ptBs = [np.asarray(item[5], dtype=float) for item in built]
+    for pA, pB in zip(ptAs, ptBs):
+        ch = pB - pA
+        ch_len = float(np.linalg.norm(ch))
+        if ch_len < min_chord:
+            return built, 0.0
+        u_ch = ch / ch_len
+        if (
+            float(np.dot(tA, u_ch)) <= S_CURVE_MIN_CHORD_DOT
+            or float(np.dot(tB, u_ch)) <= S_CURVE_MIN_CHORD_DOT
+        ):
+            return built, 0.0
+
+    nA = np.array([-tA[1], tA[0]], dtype=float)
+    nB = np.array([-tB[1], tB[0]], dtype=float)
+    baseA = np.mean(ptAs, axis=0)
+    baseB = np.mean(ptBs, axis=0)
+    if any(abs(float(np.dot(pA - baseA, tA))) > endpoint_tol for pA in ptAs):
+        return built, 0.0
+    if any(abs(float(np.dot(pB - baseB, tB))) > endpoint_tol for pB in ptBs):
+        return built, 0.0
+
+    chord = baseB - baseA
+    crossA = _cross2d(tA, chord)
+    crossB = _cross2d(tB, chord)
+    if (
+        abs(crossA) < flatness_tol
+        and abs(crossB) < flatness_tol
+    ) or crossA * crossB <= 0.0:
+        return built, 0.0
+
+    s0 = 1.0 if crossA > 0.0 else -1.0
+    s1 = -s0
+    m0 = s0 * nA
+    m1 = s1 * nB
+    v = m1 - m0
+    a = float(np.dot(v, v)) - _BIARC_CENTER_DIST_FACTOR * _BIARC_CENTER_DIST_FACTOR
+    b = _BIARC_CENTER_DIST_FACTOR * float(np.dot(chord, v))
+    c = float(np.dot(chord, chord))
+    if abs(a) < 1e-9:
+        if b >= -1e-9:
+            return built, 0.0
+        radius_c = -c / b
+    else:
+        disc = b * b - (_BIARC_CENTER_DIST_FACTOR * _BIARC_CENTER_DIST_FACTOR) * a * c
+        if disc < 0.0:
+            return built, 0.0
+        radius_c = (-b - math.sqrt(disc)) / (_BIARC_CENTER_DIST_FACTOR * a)
+    if not math.isfinite(radius_c) or radius_c <= 1e-6:
+        return built, 0.0
+
+    c0 = baseA + radius_c * m0
+    c1 = baseB + radius_c * m1
+    diff_c = c1 - c0
+    dist_c = float(np.linalg.norm(diff_c))
+    if abs(dist_c - _BIARC_CENTER_DIST_FACTOR * radius_c) > 1e-4 * max(1.0, radius_c):
+        return built, 0.0
+    u_mid = diff_c / dist_c
+
+    a0s = math.atan2(-m0[1], -m0[0])
+    a0e = math.atan2(u_mid[1], u_mid[0])
+    a1s = math.atan2(-u_mid[1], -u_mid[0])
+    a1e = math.atan2(-m1[1], -m1[0])
+    sweep0 = _directed_arc_sweep(a0s, a0e, s0)
+    sweep1 = _directed_arc_sweep(a1s, a1e, s1)
+    if not (
+        0.0 < sweep0 <= S_CURVE_MAX_ARC_SWEEP
+        and 0.0 < sweep1 <= S_CURVE_MAX_ARC_SWEEP
+    ):
+        return built, 0.0
+
+    total_sweep = sweep0 + sweep1
+    f_mid = sweep0 / total_sweep
+    min_lane_r = S_CURVE_MIN_INNER_RADIUS_FRAC * config.min_radius
+    steps0 = max(S_CURVE_MIN_ARC_STEPS, int(math.ceil(sweep0 / S_CURVE_ARC_STEP_RAD)))
+    steps1 = max(S_CURVE_MIN_ARC_STEPS, int(math.ceil(sweep1 / S_CURVE_ARC_STEP_RAD)))
+
+    offsets_ab = [
+        (float(np.dot(pA - baseA, nA)), float(np.dot(pB - baseB, nB)))
+        for pA, pB in zip(ptAs, ptBs)
+    ]
+    for offA, offB in offsets_ab:
+        off_mid = offA + f_mid * (offB - offA)
+        if min(
+            radius_c - s0 * offA,
+            radius_c - s0 * off_mid,
+            radius_c - s1 * off_mid,
+            radius_c - s1 * offB,
+        ) < min_lane_r:
+            return built, 0.0
+
+    rebuilt = []
+    for (rA, rB, is_il, radius, ptA, ptB, _, used_fallback), (offA, offB) in zip(
+        built, offsets_ab
+    ):
+        off_mid = offA + f_mid * (offB - offA)
+        pts = []
+        for idx in range(steps0 + 1):
+            frac = idx / steps0
+            ang = a0s + s0 * frac * sweep0
+            off = offA + (frac * f_mid) * (offB - offA)
+            rad = radius_c - s0 * off
+            pts.append(c0 + rad * np.array([math.cos(ang), math.sin(ang)]))
+        for idx in range(1, steps1 + 1):
+            frac = idx / steps1
+            ang = a1s + s1 * frac * sweep1
+            off = off_mid + frac * (offB - off_mid)
+            rad = radius_c - s1 * off
+            pts.append(c1 + rad * np.array([math.cos(ang), math.sin(ang)]))
+        pts[0] = ptA
+        pts[-1] = ptB
+        if len(pts) > 2 and _max_chord_deviation(pts) < flatness_tol:
+            pts = [ptA, ptB]
+        rebuilt.append((rA, rB, is_il, radius, ptA, ptB, pts, used_fallback))
+    along = float(np.dot(chord, tA))
+    shortfall = abs(crossA) / math.tan(S_CURVE_TARGET_CHORD_ANGLE) - along
+    return rebuilt, max(0.0, shortfall)
+
+
 def build_junction_curves(graph, node_points, node_dirs, config: LayoutConfig):
     """Build initial junction curves keyed by ``(edge, route_or_pair)``."""
     junc_curves = {}
@@ -733,6 +928,7 @@ def build_junction_curves(graph, node_points, node_dirs, config: LayoutConfig):
             if pts is None:
                 continue
             built.append((rA, rB, is_il, radius, ptA, ptB, pts, used_fallback))
+        built, chord_shortfall = _build_scurve_bundle(built, dA, dB, idxA, idxB, config)
         built = _expand_tortuous_bundle(
             built, dA, dB, angle, right, config.max_angle, slot_width=config.standard_slot
         )
@@ -755,6 +951,7 @@ def build_junction_curves(graph, node_points, node_dirs, config: LayoutConfig):
                 "edgeA": edgeA,
                 "edgeB": edgeB,
                 "n_routes": len(raw_pairs),
+                "chord_shortfall": chord_shortfall,
             }
     return junc_curves
 
