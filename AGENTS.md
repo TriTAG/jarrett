@@ -3,6 +3,16 @@
 - Work in small atomic commits.
 - Avoid raw numeric literals in equations unless they are `0` or (for incrementing/decrementing) `1`; extract descriptively named constants and document their role and origin.
 
+## Performance Defaults
+
+Apply these habits by default in geometry, graph, and classification loops so regional maps (e.g. Metrolinx) stay fast without premature micro-optimization:
+
+- **Bound before scanning:** Filter candidates by `geom.bounds` and scalar distance thresholds before calling O(N) lookups or GEOS operations (`.distance()`, `.intersection()`, `.project()`).
+- **Batch with Shapely 2.0:** Use `shapely.get_coordinates`, `shapely.points`, `shapely.distance`, `shapely.line_locate_point`, `shapely.line_interpolate_point`, and `shapely.STRtree` for multi-point or multi-edge geometry work.
+- **Keep scalar 2D ops lightweight:** Index `geom.coords[0]` / `geom.coords[-1]` directly for endpoints, and use `math.hypot(dx, dy)` (or squared distance) for single 2D points.
+- **Solve LP/MILP in-process:** Use `scipy.optimize.linprog` / `scipy.optimize.milp` (HiGHS) over sparse `csc_matrix` constraints.
+- **Preserve graph iteration order:** When skipping unchanged items with a dirty set in iterative graph passes, filter `for edge in graph.edges: if key not in dirty: continue` rather than iterating an unordered `set`.
+
 ## Updating `test.geojson` and Multi-Zoom Outputs
 
 After making changes that affect map generation, geometry, overlay specs, viewer code, or styling:
@@ -43,3 +53,7 @@ Default five-role triage vocabulary (`needs-triage`, `needs-info`, `ready-for-ag
 ### Domain docs
 
 Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
+
+### Performance profiling
+
+Profiling a slow map build or audit, optimizing pipeline stages, or verifying parity after performance changes. See `docs/agents/performance.md`.
