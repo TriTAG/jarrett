@@ -64,7 +64,7 @@ S_CURVE_TARGET_CHORD_ANGLE = math.radians(25.0)
 _BIARC_CENTER_DIST_FACTOR = 2.0
 # Taper length (px at the band's Reference Zoom) over which a route shrinks on the thinner side
 # of a Service Level width change (from issue #110 and the #11 prototype).
-TAPER_LENGTH_PX = 24.0
+TAPER_LENGTH_PX = 8.0
 # Number of short shrinking-width pieces drawn along one taper (as tested in #11; odd so the
 # middle piece sits at the midpoint width between the wider and narrower Service Levels).
 TAPER_PIECE_COUNT = 7
