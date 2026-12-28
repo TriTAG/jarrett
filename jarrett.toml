@@ -183,7 +183,7 @@ max_circle_radius = 12.0
 
 [[bands.style.route_rules]]
 groups = ["ion"]
-width = 9.0
+width = 6.0
 
 [[bands]]
 name = "urban"

@@ -407,7 +407,7 @@ def test_topology_dimensions_mutual_exclusion_and_px_defaults():
     assert grt_bands["city"].routes == ("regular_all_day_and_up",)
     assert grt.resolve_band("city").style.level_widths == {"frequent": 3.5, "all-day": 2.0}
     assert grt.resolve_band("city").style.station_marker.max_circle_radius == 12.0
-    assert grt.resolve_band("city").style.route_rules[-1] == RouteStyleRule(groups=("ion",), width=9.0)
+    assert grt.resolve_band("city").style.route_rules[-1] == RouteStyleRule(groups=("ion",), width=6.0)
     assert (grt_bands["urban"].min_zoom, grt_bands["urban"].max_zoom, grt_bands["urban"].reference_zoom) == (13, 15, 14)
     assert (grt_bands["street"].min_zoom, grt_bands["street"].max_zoom, grt_bands["street"].reference_zoom) == (15, 18, 15)
     assert grt_bands["street"].topology_from == "urban"
