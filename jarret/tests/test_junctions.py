@@ -1866,13 +1866,13 @@ def test_expand_width_step_taper_trims_uses_per_route_width_not_corridor_total()
     assert g.nodes[(2, e_b)]["trim"] == 0.0
 
 
-def _forked_route(station_points=(), *, turn_from_north=False):
+def _forked_route(station_points=(), *, turn_from_north=False, north_start=60.0):
     """A route up a wide trunk that both runs on north (a lane to the west) and turns east."""
     e_trunk, e_on, e_turn = (1, 2, 0), (2, 3, 0), (2, 4, 0)
     n_trunk, n_on, n_turn = (2, e_trunk), (2, e_on), (2, e_turn)
     geoms = {
         n_trunk: LineString([(0.0, -500.0), (0.0, -60.0)]),
-        n_on: LineString([(-10.0, 20.0), (-10.0, 500.0)]),
+        n_on: LineString([(-10.0, north_start), (-10.0, 500.0)]),
         n_turn: LineString([(60.0, 0.0), (500.0, 0.0)]),
     }
     g = nx.Graph()
@@ -1918,9 +1918,20 @@ def test_align_branch_points_forks_where_the_turn_starts():
     assert lanes[trunk_key].coords[-1] == pytest.approx(fork)
     assert through["ls"].coords[0] == pytest.approx(fork)
     assert turn["ls"].coords[0] == pytest.approx(fork)
-    # The sideways shift into the northbound lane happens entirely past the fork.
-    assert through["ls"].coords[-1][0] == pytest.approx(-10.0)
-    assert through["ls"].coords[-1][1] >= fork[1] + 30.0
+    # The sideways shift is over by where the northbound lane already began.
+    assert through["ls"].coords[-1] == pytest.approx((-10.0, 60.0))
+
+
+def test_align_branch_points_shifts_the_trunk_first_when_the_turn_starts_late():
+    lanes, through, turn, trunk_key = _forked_route(north_start=20.0)
+
+    # No room to fork and then shift before y = 20, so the trunk moves into the northbound
+    # lane first and the turn leaves from there; nothing bends north of the fork.
+    fork = lanes[trunk_key].coords[-1]
+    assert fork[0] == pytest.approx(-10.0)
+    assert turn["ls"].coords[0] == pytest.approx(fork)
+    assert through["ls"].coords[0] == pytest.approx(fork)
+    assert through["ls"].coords[-1] == pytest.approx((-10.0, 20.0))
 
 
 def test_align_branch_points_turns_off_the_shifted_line_from_the_far_side():
