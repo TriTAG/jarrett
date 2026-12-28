@@ -826,6 +826,73 @@ def test_compute_ordering_priors_orientation_flip_and_orthogonal_loop_immunity()
     assert rev_priors.for_chain(0)[("A", "B")][1] == pytest.approx(1.25)
 
 
+def test_compute_ordering_priors_scales_down_near_station():
+    """Consistency priors on chains ending near a station are scaled by ILP_STATION_PRIOR_SCALE."""
+    from ..corridors import ILP_STATION_PRIOR_SCALE
+
+    coarse_g = nx.MultiDiGraph()
+    coarse_ls = LineString([(0.0, 0.0), (300.0, 0.0)])
+    coarse_g.add_edge(10, 20, key=0, geom=coarse_ls, length=coarse_ls.length, terminal=False)
+    coarse_g.add_edge(
+        20, 10, key=0,
+        geom=LineString(list(reversed(coarse_ls.coords))),
+        length=coarse_ls.length,
+        terminal=False,
+    )
+    paths = {"sA": [(10, 20, 0)], "sB": [(10, 20, 0)]}
+    sched = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in ("A", "B")]),
+        trips=pd.DataFrame([
+            {"route_id": "A", "trip_id": "tA", "shape_id": "sA"},
+            {"route_id": "B", "trip_id": "tB", "shape_id": "sB"},
+        ]),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    tg = TransitGraph(coarse_g, paths, sched)
+    e_canon = fullEdge((10, (10, 20, 0)))
+    chains, _, _ = _contract_degree2_chains(tg.graph, {e_canon: ["A", "B"]})
+
+    fine_g = nx.MultiDiGraph()
+    fe = (1, 2, 0)
+    fine_g.add_edge(1, 2, key=0, geom=LineString([(0.0, 0.0), (300.0, 0.0)]), terminal=False)
+    fine_routes = {fe: frozenset({"A", "B"})}
+    prov = ProvenanceMap({fe: (ProvenanceTarget((10, 20, 0), 1, 300.0),)})
+    prior_orders = {fe: {("A", "B"): 1}}
+
+    near_cat = SimpleNamespace(stations=(SimpleNamespace(x=10.0, y=0.0),))
+    far_cat = SimpleNamespace(stations=(SimpleNamespace(x=-500.0, y=0.0),))
+
+    near_priors = compute_ordering_priors(
+        tg.graph,
+        chains,
+        fine_g,
+        prov,
+        prior_orders,
+        w_consistency=1.25,
+        fine_edge_routes=fine_routes,
+        station_catalog=near_cat,
+        station_prior_radius=100.0,
+    )
+    assert near_priors.for_chain(0)[("A", "B")] == (
+        1,
+        pytest.approx(1.25 * ILP_STATION_PRIOR_SCALE),
+    )
+
+    far_priors = compute_ordering_priors(
+        tg.graph,
+        chains,
+        fine_g,
+        prov,
+        prior_orders,
+        w_consistency=1.25,
+        fine_edge_routes=fine_routes,
+        station_catalog=far_cat,
+        station_prior_radius=100.0,
+    )
+    assert far_priors.for_chain(0)[("A", "B")] == (1, pytest.approx(1.25))
+
+
 def test_compute_ordering_priors_concentric_loop_collapse_lets_stem_win():
     """Collapsed concentric loop yields near-zero net agreement so the stem junction picks the winner."""
     coords = {10: (-80.0, 80.0), 11: (-80.0, -80.0), 1: (0.0, 0.0), 2: (200.0, 0.0)}

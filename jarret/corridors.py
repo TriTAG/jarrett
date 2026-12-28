@@ -43,6 +43,13 @@ DEFAULT_DENSIFY_MAX_SEG_M = 25.0
 #   > branch/geo tie-breakers (0.5-0.625) > node/gap terms (0.25) > forced crossing (0.05).
 # Soft cross-zoom prior weight keeping coarse corridor orders aligned with finer bands (design §4.2).
 DEFAULT_CONSISTENCY_PRIOR_WEIGHT = 1.25
+# Scale applied to cross-zoom consistency priors on chains ending near a station so clean
+# branching (ILP_BRANCH_ORDER_BASE_WEIGHT = 0.5) beats a stale fine-band order (1.25 * 0.2 = 0.25)
+# while remaining a tie-breaker on symmetric junctions.
+ILP_STATION_PRIOR_SCALE = 0.2
+# Distance from a configured station (in standard Route Slots; ~250 m at city z12, ~94 m at
+# urban z14) within which a chain endpoint relaxes its cross-zoom consistency prior.
+ILP_STATION_PRIOR_RADIUS_SLOTS = 6.0
 # Tie-breaker weight favoring each route's geographic lateral side when no fine edge is shared (e.g. Couplets).
 DEFAULT_GEO_TIEBREAK_WEIGHT = 0.5
 # Crossing penalty across a degree-2 junction joining two chains directly.
@@ -288,6 +295,34 @@ def record_fine_orders(
                 dst.setdefault((r1, r2), fine_val)
 
 
+def _chain_near_station(
+    coarse_graph,
+    chain: _CorridorChain,
+    station_coords: Sequence[tuple[float, float]],
+    radius_sq: float,
+) -> bool:
+    """Return True if either endpoint of *chain* lies within *sqrt(radius_sq)* of a station."""
+    if not station_coords or chain.is_cycle:
+        return False
+    ends = (
+        (chain.start_end,)
+        if chain.start_end == chain.end_end
+        else (chain.start_end, chain.end_end)
+    )
+    for end in ends:
+        if end is None:
+            continue
+        geom = coarse_graph.edges[fullEdge(end)]["geom"]
+        coord = geom.coords[0] if firstNode(end) else geom.coords[-1]
+        ex, ey = float(coord[0]), float(coord[1])
+        for sx, sy in station_coords:
+            dx = ex - sx
+            dy = ey - sy
+            if dx * dx + dy * dy <= radius_sq:
+                return True
+    return False
+
+
 def compute_ordering_priors(
     coarse_graph,
     chains: list[_CorridorChain],
@@ -298,10 +333,24 @@ def compute_ordering_priors(
     w_consistency: float = DEFAULT_CONSISTENCY_PRIOR_WEIGHT,
     w_geo: float = DEFAULT_GEO_TIEBREAK_WEIGHT,
     fine_edge_routes: Mapping[CanonicalEdge, Collection[str]] | None = None,
+    station_catalog=None,
+    station_prior_radius: float = 0.0,
+    station_prior_scale: float = ILP_STATION_PRIOR_SCALE,
 ) -> OrderingPriors:
     """Aggregate fine-edge pairwise orders onto each coarse chain via projected-length voting."""
     chain_priors: dict[int, dict[tuple[str, str], tuple[int, float]]] = {}
     geo_priors: dict[int, dict[tuple[str, str], tuple[int, float]]] = {}
+    station_coords: list[tuple[float, float]] = []
+    radius_sq = float(station_prior_radius) * float(station_prior_radius)
+    if (
+        station_catalog is not None
+        and station_prior_radius > 0.0
+        and station_prior_scale < 1.0
+    ):
+        station_coords = [
+            (float(st.x), float(st.y))
+            for st in getattr(station_catalog, "stations", ())
+        ]
 
     for cid, chain in enumerate(chains):
         if chain.is_cycle or len(chain.routes) < 2:
@@ -309,6 +358,12 @@ def compute_ordering_priors(
         sources = _chain_fine_sources(coarse_graph, chain, provenance)
         if not sources:
             continue
+        near_station = _chain_near_station(
+            coarse_graph, chain, station_coords, radius_sq
+        )
+        chain_w_consistency = (
+            w_consistency * station_prior_scale if near_station else w_consistency
+        )
 
         # Apportion a fine edge's length if it spans multiple coarse edges in the same chain.
         total_ov_by_fine: dict[CanonicalEdge, float] = {}
@@ -355,7 +410,7 @@ def compute_ordering_priors(
             if total_proj > 1e-9:
                 if vote_1 != vote_0:
                     p_ref = 1 if vote_1 > vote_0 else 0
-                    w_eff = w_consistency * abs(vote_1 - vote_0) / total_proj
+                    w_eff = chain_w_consistency * abs(vote_1 - vote_0) / total_proj
                     if w_eff > 0.0:
                         c_out[r1, r2] = (p_ref, w_eff)
             elif not shared_fine_edge and w_geo > 0.0:
@@ -1012,6 +1067,7 @@ def sort_routes(
     time_limit=30,
     *,
     order_priors: OrderingPriors | None = None,
+    station_catalog=None,
 ):
     """Order routes on every corridor edge via LOP ILP to minimize junction crossings."""
     edge_routes = {}
@@ -1050,6 +1106,8 @@ def sort_routes(
             w_consistency=active_priors.w_consistency,
             w_geo=active_priors.w_geo,
             fine_edge_routes=active_priors.fine_edge_routes,
+            station_catalog=station_catalog,
+            station_prior_radius=ILP_STATION_PRIOR_RADIUS_SLOTS * config.standard_slot,
         )
 
     comp_graph = nx.Graph()
@@ -2308,7 +2366,13 @@ def layout_corridors(
     station_catalog=None,
 ):
     """Run full corridor layout: route ordering, transverse offsets, and parallel separation."""
-    sort_routes(graph, config, time_limit=time_limit, order_priors=order_priors)
+    sort_routes(
+        graph,
+        config,
+        time_limit=time_limit,
+        order_priors=order_priors,
+        station_catalog=station_catalog,
+    )
     find_offsets(graph, config, station_catalog=station_catalog)
     separate_linked_parallel_blocks(graph, config)
     separate_parallel_corridors(graph, config)
