@@ -4542,18 +4542,18 @@ def build_scene(
             config,
             max_gap=min(overshoot_dist, MAX_STATION_REACH_M),
         )
+        _clip_station_dangling_overshoots(
+            line_items,
+            station_markers,
+            config,
+            max_overshoot=min(overshoot_dist, MAX_STATION_REACH_M),
+        )
         _snap_station_dangling_tips(
             line_items,
             station_markers,
             gtfs_connecting_by_station,
             config,
             max_snap_gap=min(overshoot_dist, MAX_STATION_REACH_M),
-        )
-        _clip_station_dangling_overshoots(
-            line_items,
-            station_markers,
-            config,
-            max_overshoot=min(overshoot_dist, MAX_STATION_REACH_M),
         )
         # Never emit empty markers that end up touching zero drawn strokes or junctions.
         station_markers = [
