@@ -1538,8 +1538,8 @@ def test_overlapping_markers_of_distant_stations_do_not_merge():
     assert [m.name for m in merged] == ["Union", "Kipling"]
 
 
-def test_overlapping_nearby_markers_merge_at_twenty_percent_overlap():
-    """Nearby station markers sharing a route merge when overlap reaches ~24% (e.g. Victoria Park / Kitchener City Hall)."""
+def test_overlapping_nearby_markers_merge_on_any_positive_overlap():
+    """Nearby station markers sharing a route merge on any positive-area overlap."""
     from shapely.geometry import box
 
     from ..scene import _make_station_marker, _merge_overlapping_station_markers
@@ -1560,8 +1560,8 @@ def test_overlapping_nearby_markers_merge_at_twenty_percent_overlap():
             y=0.0,
         ),
     )
-    # Two 100x100 boxes overlapping over a 23x100 strip -> 23% overlap (< 25%, >= 20%).
-    boxes = (box(0.0, 0.0, 100.0, 100.0), box(77.0, 0.0, 177.0, 100.0))
+    # Two 100x100 boxes overlapping over a 5x100 strip -> 5% positive-area overlap.
+    boxes = (box(0.0, 0.0, 100.0, 100.0), box(95.0, 0.0, 195.0, 100.0))
     markers = [
         _make_station_marker(
             name=rec.name,
