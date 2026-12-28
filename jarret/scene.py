@@ -541,6 +541,9 @@ _TAPER_TANGENT_STEP_M = 0.5
 _FORK_SAMPLE_FRACTION = 1.0 / 16.0
 # How far down two branches, in taper lengths, to look for the point where they have parted.
 _FORK_SEARCH_FACTOR = 10.0
+# Share of the way each branch of a fork is biased towards the wide line's edge. At 1 the line
+# keeps its full width until the branches part; at 0 both taper about their own centrelines.
+_FORK_BIAS = 0.5
 # Shortest length over which a fork branch returns to its own line, per metre of shift.
 _FORK_RETURN_LENGTH_PER_SHIFT = 3.0
 # Minimum dot product between two branches' opening directions for them to form a fork.
@@ -769,9 +772,9 @@ def _fork_shifts(
     """Bias the two tapers of a two-way fork outward so the wide line splits in two.
 
     Where one wide line forks into two thinner ones that leave the same way, tapering both
-    about their own centrelines draws a waist before they part. Each branch is instead shifted
-    so its outer edge stays on the wide line's edge, giving the shift back, gradually, as the
-    branches separate.
+    about their own centrelines draws a pinched waist before they part. Each branch is instead
+    shifted ``_FORK_BIAS`` of the way towards the wide line's edge, giving the shift back,
+    gradually, as the branches separate.
     """
     forks: dict[int, list[int]] = {}
     for seed_idx, (idx, end_flag, _) in enumerate(seeds):
@@ -843,7 +846,7 @@ def _fork_shifts(
             tangent = ahead - behind
             tangent /= np.maximum(np.linalg.norm(tangent, axis=1), _MIN_TAPER_SEG_M)[:, None]
             left = np.column_stack((-tangent[:, 1], tangent[:, 0]))
-            offsets = left * (side * shift)[:, None]
+            offsets = left * (_FORK_BIAS * side * shift)[:, None]
             for idx, forward, s0, _ in chain:
                 if s0 >= profile_s[-1]:
                     break

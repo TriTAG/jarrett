@@ -550,14 +550,16 @@ def _drawn_edges(items, x: float) -> tuple[float, float]:
     return min(lo for lo, _ in spans), max(hi for _, hi in spans)
 
 
-def test_two_way_split_keeps_the_trunk_edges_until_the_branches_part():
-    """A forking line splits in two: neither outer edge draws in, so there is no waist."""
+def test_two_way_split_draws_only_a_gentle_waist():
+    """A forking line splits in two: each outer edge draws in at most half of the way."""
     result = apply_width_tapers(_fork(3.0, 3.0), _make_config({}))
     step = (6.0 - 3.0) / (TAPER_PIECE_COUNT + 1) * _PX
+    # Halfway between the trunk's edge (6 m) and an unbiased 3 px branch's (3 m).
     for x in np.arange(100.5, 190.0, 1.0):
         lo, hi = _drawn_edges(result, float(x))
-        assert lo <= -6.0 + step
-        assert hi >= 6.0 - step
+        assert lo <= -4.5 + step
+        assert hi >= 4.5 - step
+    assert _drawn_edges(result, 120.0)[1] < 6.0 - step
     # Once apart, both branches are back on their own centrelines.
     lo, hi = _drawn_edges(result, 300.0)
     assert (lo, hi) == pytest.approx((-10.0 - 3.0, 10.0 + 3.0), abs=1e-6)
