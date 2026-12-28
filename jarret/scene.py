@@ -62,6 +62,14 @@ _HALF_WIDTH_FACTOR = 0.5
 # Fraction of pairwise required centerline spacing below which a straight dangling-tip snap
 # searches the station pill boundary for a better-separated landing point.
 STATION_SNAP_CLEARANCE_FRAC = 0.85
+# Minimum tangent cosine for two dangling tips to be snapped together as a parallel bundle.
+STATION_SNAP_BUNDLE_MIN_DOT = 0.95
+# Maximum transverse gap between adjacent parallel dangling tips (in standard Route Slots).
+STATION_SNAP_BUNDLE_MAX_LATERAL_SLOTS = 2.0
+# Maximum longitudinal stagger between adjacent parallel dangling tips (in standard Route Slots).
+STATION_SNAP_BUNDLE_MAX_ALONG_SLOTS = 1.5
+# Number of boundary points sampled when sliding a dangling tip or bundle around a station pill.
+STATION_SNAP_BOUNDARY_SAMPLES = 32
 # Minimum visible length outside a station pill (in Route Slots) for a neighbouring stroke
 # fragment to act as a snap obstacle; filters out ~1e-9 m floating-point boundary slivers
 # from tangent strokes ending on the opposite side of the pill.
@@ -2705,10 +2713,11 @@ def _snap_station_dangling_tips(
     slot_w = config.standard_slot
     endpoint_tol = STATION_ENDPOINT_TOL_SLOTS * slot_w
     penetration_floor = STATION_PENETRATION_FLOOR_SLOTS * slot_w
-    ray_margin_floor = STATION_RAY_MARGIN_FLOOR_SLOTS * slot_w
     hit_margin = STATION_TIP_MATCH_TOL_SLOTS * slot_w
     cand_margin = STATION_SLIDE_GAP_SLOTS * slot_w
     min_obstacle_len = STATION_SNAP_MIN_OBSTACLE_SLOTS * slot_w
+    max_bundle_lat = STATION_SNAP_BUNDLE_MAX_LATERAL_SLOTS * slot_w
+    max_bundle_along = STATION_SNAP_BUNDLE_MAX_ALONG_SLOTS * slot_w
 
     by_route = {}
     for idx, item in enumerate(line_items):
@@ -2725,76 +2734,261 @@ def _snap_station_dangling_tips(
         cap_radius = (config.standard_line_thickness / 2.0 + config.spacing) * config.pixel_size
         cen = np.array([poly.centroid.x, poly.centroid.y], dtype=float)
 
+        def _build_snap_ext(p_tip_local, d_out_local, p_edge_pt, straight_dir=None):
+            if straight_dir is not None:
+                penetration = max(penetration_floor, 0.25 * cap_radius)
+                p_tgt = p_edge_pt + penetration * straight_dir
+                if not poly.contains(Point(p_tgt)):
+                    in_vec = cen - p_edge_pt
+                    in_len = float(np.linalg.norm(in_vec))
+                    p_tgt = (
+                        p_edge_pt + (min(0.5 * in_len, penetration) / in_len) * in_vec
+                        if in_len > 1e-6
+                        else p_edge_pt
+                    )
+                chord = float(np.linalg.norm(p_tgt - p_tip_local))
+                if chord <= 1e-3:
+                    return None, 0.0
+                return [p_tgt], chord
+
+            in_vec = cen - p_edge_pt
+            in_len = float(np.linalg.norm(in_vec))
+            penetration = min(0.5 * in_len, max(penetration_floor, 0.25 * cap_radius))
+            p_tgt = (
+                p_edge_pt + (penetration / in_len) * in_vec
+                if in_len > 1e-6
+                else p_edge_pt
+            )
+            delta = p_tgt - p_tip_local
+            chord = float(np.linalg.norm(delta))
+            if chord <= 1e-3:
+                return None, 0.0
+            dir_to_tgt = delta / chord
+            if d_out_local is not None and float(np.dot(d_out_local, dir_to_tgt)) < 0.995:
+                h = 0.35 * chord
+                end_dir = d_out_local if float(np.dot(d_out_local, dir_to_tgt)) > 0.3 else dir_to_tgt
+                bez = _cubic_bezier_points(
+                    p_tip_local,
+                    p_tip_local + h * d_out_local,
+                    p_tgt - h * end_dir,
+                    p_tgt,
+                    steps=12,
+                )
+                return bez[1:], chord
+            return [p_tgt], chord
+
+        tips = []
         for r in sorted(wanted):
             segs = by_route.get(r, ())
             if not segs or any(ls.intersects(poly) for _, _, ls in segs):
                 continue
-
             best = _nearest_dangling_tip(by_route, r, poly, max_snap_gap, endpoint_tol)
             if best is None:
                 continue
-
             _, pos_i, idx, pts, end_i, p_tip = best
             d_out = _outward_tip_dir(pts, end_i)
+            tips.append((r, pos_i, idx, pts, end_i, p_tip, d_out))
 
-            def _build_snap_ext(p_edge_pt, straight_dir=None):
-                if straight_dir is not None:
-                    penetration = max(penetration_floor, 0.25 * cap_radius)
-                    p_tgt = p_edge_pt + penetration * straight_dir
-                    if not poly.contains(Point(p_tgt)):
-                        in_vec = cen - p_edge_pt
-                        in_len = float(np.linalg.norm(in_vec))
-                        p_tgt = (
-                            p_edge_pt + (min(0.5 * in_len, penetration) / in_len) * in_vec
-                            if in_len > 1e-6
-                            else p_edge_pt
+        # Group side-by-side parallel dangling tips so they slide together instead of crowding.
+        n_tips = len(tips)
+        parent = list(range(n_tips))
+
+        def _find(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        for i in range(n_tips):
+            d_i = tips[i][6]
+            if d_i is None:
+                continue
+            p_i = tips[i][5]
+            perp_i = np.array([-d_i[1], d_i[0]], dtype=float)
+            for j in range(i + 1, n_tips):
+                d_j = tips[j][6]
+                if d_j is None or float(np.dot(d_i, d_j)) < STATION_SNAP_BUNDLE_MIN_DOT:
+                    continue
+                delta_ij = tips[j][5] - p_i
+                along = abs(float(np.dot(delta_ij, d_i)))
+                lat = abs(float(np.dot(delta_ij, perp_i)))
+                if along <= max_bundle_along and lat <= max_bundle_lat:
+                    ri, rj = _find(i), _find(j)
+                    if ri != rj:
+                        parent[rj] = ri
+
+        bundles_by_root = {}
+        for i in range(n_tips):
+            bundles_by_root.setdefault(_find(i), []).append(tips[i])
+
+        for bundle in bundles_by_root.values():
+            if len(bundle) >= 2:
+                d_ref = bundle[0][6]
+                perp_ref = np.array([-d_ref[1], d_ref[0]], dtype=float)
+                p_ref = bundle[0][5]
+                lat_offsets = [float(np.dot(t[5] - p_ref, perp_ref)) for t in bundle]
+                bundle_routes = {t[0] for t in bundle}
+                # Gather obstacles excluding the bundle itself.
+                ext_candidates_obstacles = []
+                for item in line_items:
+                    if item.route in bundle_routes or item.geometry.distance(poly) > max_snap_gap:
+                        continue
+                    og_vis = _visible_obstacle_geom(item.geometry, poly, min_obstacle_len)
+                    if og_vis is not None:
+                        ext_candidates_obstacles.append((og_vis, item.stroke_width))
+
+                def _score_bundle(ext_list):
+                    n_cross = 0
+                    deficits = []
+                    total_len = 0.0
+                    for (r_k, _, idx_k, _, _, p_tip_k, _), ext_k in zip(bundle, ext_list):
+                        thick_k = line_items[idx_k].stroke_width
+                        ls_k = LineString(
+                            [(float(p[0]), float(p[1])) for p in [p_tip_k] + ext_k]
                         )
-                    chord = float(np.linalg.norm(p_tgt - p_tip))
-                    if chord <= 1e-3:
-                        return None, 0.0
-                    return [p_tgt], chord
-
-                in_vec = cen - p_edge_pt
-                in_len = float(np.linalg.norm(in_vec))
-                penetration = min(0.5 * in_len, max(penetration_floor, 0.25 * cap_radius))
-                p_tgt = (
-                    p_edge_pt + (penetration / in_len) * in_vec
-                    if in_len > 1e-6
-                    else p_edge_pt
-                )
-                delta = p_tgt - p_tip
-                chord = float(np.linalg.norm(delta))
-                if chord <= 1e-3:
-                    return None, 0.0
-                dir_to_tgt = delta / chord
-                if d_out is not None and float(np.dot(d_out, dir_to_tgt)) < 0.995:
-                    h = 0.35 * chord
-                    end_dir = d_out if float(np.dot(d_out, dir_to_tgt)) > 0.3 else dir_to_tgt
-                    bez = _cubic_bezier_points(
-                        p_tip,
-                        p_tip + h * d_out,
-                        p_tgt - h * end_dir,
-                        p_tgt,
-                        steps=12,
+                        total_len += ls_k.length
+                        vis_k = ls_k.difference(poly)
+                        if vis_k.is_empty:
+                            vis_k = ls_k
+                        for og, og_w in ext_candidates_obstacles:
+                            req = (
+                                _HALF_WIDTH_FACTOR * (thick_k + og_w) + config.spacing
+                            ) * config.pixel_size
+                            if vis_k.crosses(og):
+                                n_cross += 1
+                            d_og = vis_k.distance(og)
+                            deficits.append((d_og, req))
+                    # Pairwise non-crossing check within the bundle itself.
+                    vis_list = []
+                    for (_, _, idx_k, _, _, p_tip_k, _), ext_k in zip(bundle, ext_list):
+                        ls_k = LineString(
+                            [(float(p[0]), float(p[1])) for p in [p_tip_k] + ext_k]
+                        )
+                        vk = ls_k.difference(poly)
+                        vis_list.append(ls_k if vk.is_empty else vk)
+                    for a_i in range(len(bundle)):
+                        thick_a = line_items[bundle[a_i][2]].stroke_width
+                        for b_i in range(a_i + 1, len(bundle)):
+                            thick_b = line_items[bundle[b_i][2]].stroke_width
+                            req = (
+                                _HALF_WIDTH_FACTOR * (thick_a + thick_b) + config.spacing
+                            ) * config.pixel_size
+                            if vis_list[a_i].crosses(vis_list[b_i]):
+                                n_cross += 1
+                            deficits.append((vis_list[a_i].distance(vis_list[b_i]), req))
+                    norm_defs = [max(0.0, 1.0 - d_v / req) for d_v, req in deficits]
+                    needs = n_cross > 0 or any(
+                        d_v < STATION_SNAP_CLEARANCE_FRAC * req for d_v, req in deficits
                     )
-                    return bez[1:], chord
-                return [p_tgt], chord
+                    return (
+                        needs,
+                        (n_cross, max(norm_defs, default=0.0), sum(norm_defs), total_len),
+                    )
+
+                # Try straight rays first (bounded by max_snap_gap + hit_margin).
+                init_exts = []
+                for _, _, _, _, _, p_tip_k, d_out_k in bundle:
+                    p_hit_k = _straight_boundary_hit(
+                        p_tip_k, d_out_k, poly, max_snap_gap + hit_margin, max_snap_gap + hit_margin
+                    )
+                    if p_hit_k is not None:
+                        ext_k, _ = _build_snap_ext(p_tip_k, d_out_k, p_hit_k, straight_dir=d_out_k)
+                    else:
+                        edge_g = nearest_points(poly.boundary, Point(p_tip_k))[0]
+                        ext_k, _ = _build_snap_ext(
+                            p_tip_k, d_out_k, np.array([edge_g.x, edge_g.y], dtype=float)
+                        )
+                    if ext_k is None:
+                        init_exts = None
+                        break
+                    init_exts.append(ext_k)
+
+                best_exts = None
+                if init_exts is not None:
+                    needs_bundle_search, init_score = _score_bundle(init_exts)
+                    best_bundle = (init_score, init_exts)
+                    if needs_bundle_search:
+                        boundary = poly.boundary
+                        b_len = boundary.length
+                        if b_len > 1e-3:
+                            for k_s in range(STATION_SNAP_BOUNDARY_SAMPLES):
+                                s_anchor = (k_s / STATION_SNAP_BOUNDARY_SAMPLES) * b_len
+                                b_pt = boundary.interpolate(s_anchor)
+                                b_next = boundary.interpolate((s_anchor + 1.0) % b_len)
+                                b_tan = np.array([b_next.x - b_pt.x, b_next.y - b_pt.y], dtype=float)
+                                s_sign = (
+                                    1.0
+                                    if float(np.dot(b_tan, perp_ref)) >= 0.0
+                                    else -1.0
+                                )
+                                # Slide each member along the boundary preserving true spacing.
+                                cand_exts = []
+                                valid = True
+                                for (_, _, _, _, _, p_tip_k, d_out_k), lat_k in zip(
+                                    bundle, lat_offsets
+                                ):
+                                    cand_pt = boundary.interpolate((s_anchor + s_sign * lat_k) % b_len)
+                                    p_cand = np.array([cand_pt.x, cand_pt.y], dtype=float)
+                                    if float(np.linalg.norm(p_cand - p_tip_k)) > max_snap_gap + cand_margin:
+                                        valid = False
+                                        break
+                                    chord_ls = LineString(
+                                        [
+                                            (float(p_tip_k[0]), float(p_tip_k[1])),
+                                            (float(p_cand[0]), float(p_cand[1])),
+                                        ]
+                                    )
+                                    if chord_ls.intersection(poly).length > STATION_SNAP_CHORD_INSIDE_TOL_M:
+                                        valid = False
+                                        break
+                                    ext_k, _ = _build_snap_ext(p_tip_k, d_out_k, p_cand)
+                                    if ext_k is None or (
+                                        d_out_k is not None
+                                        and len(ext_k) >= 1
+                                        and float(np.linalg.norm(ext_k[0] - p_tip_k)) > 1e-6
+                                        and float(
+                                            np.dot(
+                                                (ext_k[0] - p_tip_k)
+                                                / float(np.linalg.norm(ext_k[0] - p_tip_k)),
+                                                d_out_k,
+                                            )
+                                        )
+                                        < 0.0
+                                    ):
+                                        valid = False
+                                        break
+                                    cand_exts.append(ext_k)
+                                if not valid:
+                                    continue
+                                _, cand_score = _score_bundle(cand_exts)
+                                if cand_score < best_bundle[0]:
+                                    best_bundle = (cand_score, cand_exts)
+                    best_exts = best_bundle[1]
+
+                if best_exts is not None:
+                    for (r_k, pos_k, idx_k, pts_k, end_k, _, _), ext_k in zip(bundle, best_exts):
+                        new_pts = list(reversed(ext_k)) + pts_k if end_k == 0 else pts_k + ext_k
+                        new_ls = LineString([(float(p[0]), float(p[1])) for p in new_pts])
+                        line_items[idx_k].geometry = new_ls
+                        by_route[r_k][pos_k] = (idx_k, new_pts, new_ls)
+                        st.routes = sorted(set(st.routes) | {r_k})
+                continue
+
+            r, pos_i, idx, pts, end_i, p_tip, d_out = bundle[0]
+            segs = by_route[r]
 
             ext_pts = None
             if d_out is not None:
-                ray_len = float(poly.distance(Point(p_tip))) + max(
-                    2.0 * cap_radius, ray_margin_floor
-                )
                 p_hit = _straight_boundary_hit(
-                    p_tip, d_out, poly, ray_len, max_snap_gap + hit_margin
+                    p_tip, d_out, poly, max_snap_gap + hit_margin, max_snap_gap + hit_margin
                 )
                 if p_hit is not None:
-                    ext_pts, chord = _build_snap_ext(p_hit, straight_dir=d_out)
+                    ext_pts, chord = _build_snap_ext(p_tip, d_out, p_hit, straight_dir=d_out)
 
             if ext_pts is None:
                 edge_geom = nearest_points(poly.boundary, Point(p_tip))[0]
                 p_edge = np.array([edge_geom.x, edge_geom.y], dtype=float)
-                ext_pts, chord = _build_snap_ext(p_edge)
+                ext_pts, chord = _build_snap_ext(p_tip, d_out, p_edge)
             if ext_pts is None:
                 continue
 
@@ -2835,9 +3029,10 @@ def _snap_station_dangling_tips(
                 boundary = poly.boundary
                 b_len = boundary.length
                 if b_len > 1e-3:
-                    n_samples = 32
-                    for k_s in range(n_samples):
-                        b_pt = boundary.interpolate((k_s / n_samples) * b_len)
+                    for k_s in range(STATION_SNAP_BOUNDARY_SAMPLES):
+                        b_pt = boundary.interpolate(
+                            (k_s / STATION_SNAP_BOUNDARY_SAMPLES) * b_len
+                        )
                         p_cand = np.array([b_pt.x, b_pt.y], dtype=float)
                         if float(np.linalg.norm(p_cand - p_tip)) > max_snap_gap + cand_margin:
                             continue
@@ -2846,7 +3041,7 @@ def _snap_station_dangling_tips(
                         )
                         if chord_ls.intersection(poly).length > STATION_SNAP_CHORD_INSIDE_TOL_M:
                             continue
-                        cand_ext, _ = _build_snap_ext(p_cand)
+                        cand_ext, _ = _build_snap_ext(p_tip, d_out, p_cand)
                         if cand_ext is None:
                             continue
                         cand_ls = LineString(

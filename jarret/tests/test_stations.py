@@ -3044,6 +3044,44 @@ def test_snap_fallback_never_cuts_through_pill_to_far_side():
     assert min(x for x, _ in loose.geometry.coords) >= x0
 
 
+def test_snap_parallel_dangling_tips_slide_together_without_crowding():
+    """Parallel side-by-side dangling tips slide together when one is blocked."""
+    from ..scene import RouteStroke, StationMarker, _snap_station_dangling_tips
+
+    x0, y0 = 545000.0, 4807800.0
+    # Wide horizontal pill with room on the left of the blocker for both routes.
+    poly = LineString([(x0 - 80.0, y0), (x0 + 80.0, y0)]).buffer(10.0)
+    st = StationMarker(
+        name="Terminal",
+        polygon=poly,
+        stop_ids=["s1"],
+        station_routes=["A", "B"],
+        routes=["C"],
+    )
+    # Two parallel routes approaching from the south, 12 m apart.
+    route_a = RouteStroke(
+        "A", LineString([(x0 - 6.0, y0 - 100.0), (x0 - 6.0, y0 - 40.0)]), "#000", 3.0
+    )
+    route_b = RouteStroke(
+        "B", LineString([(x0 + 6.0, y0 - 100.0), (x0 + 6.0, y0 - 40.0)]), "#000", 3.0
+    )
+    # Route C blocks route B's straight-ahead path into the pill.
+    blocker = RouteStroke(
+        "C", LineString([(x0 + 2.0, y0 - 20.0), (x0 + 60.0, y0 - 20.0)]), "#000", 2.0
+    )
+    cfg = LayoutConfig(thickness=3.0, spacing=1.0, pixel_size=2.0)
+    _snap_station_dangling_tips([route_a, route_b, blocker], [st], {}, cfg, max_snap_gap=80.0)
+
+    assert route_a.geometry.intersects(poly)
+    assert route_b.geometry.intersects(poly)
+    end_a = route_a.geometry.coords[-1]
+    end_b = route_b.geometry.coords[-1]
+    # Both routes enter the pill side-by-side without crowding each other or crossing C.
+    assert not route_b.geometry.difference(poly).crosses(blocker.geometry)
+    assert end_a[0] < end_b[0]
+    assert ((end_b[0] - end_a[0]) ** 2 + (end_b[1] - end_a[1]) ** 2) ** 0.5 >= 8.0
+
+
 def test_connecting_stop_ids_for_matches_station_and_bus_stops():
     """connecting_stop_ids_for returns own, same-name, and connecting bus stops within radius."""
     x, y = 540000.0, 4810000.0
