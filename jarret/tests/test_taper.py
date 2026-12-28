@@ -5,8 +5,9 @@ from __future__ import annotations
 import math
 
 import networkx as nx
+import numpy as np
 import pytest
-from shapely.geometry import LineString
+from shapely.geometry import LineString, Point
 
 from ..audit import audit_geojson_data
 from ..config import ServiceLevelConfig
@@ -514,3 +515,63 @@ def test_taper_widens_only_into_the_room_beside_parallel_routes():
         widths = [i.stroke_width for i in beside if i.taper and i.route == route]
         assert widths
         assert all(thin_w <= w <= gap for w in widths)
+
+
+def _fork(w_up: float, w_dn: float) -> list:
+    """A 6 px trunk forking into two branches that part slowly (5% each) towards +x."""
+
+    def _item(cls, points, width):
+        return cls(
+            route="51",
+            geometry=LineString(points),
+            stroke_color="#c8102e",
+            stroke_width=width,
+        )
+
+    return [
+        _item(RouteStroke, [(0.0, 0.0), (100.0, 0.0)], 6.0),
+        _item(JunctionCurve, [(100.0, 0.0), (130.0, 1.5)], w_up),
+        _item(RouteStroke, [(130.0, 1.5), (400.0, 15.0)], w_up),
+        _item(JunctionCurve, [(100.0, 0.0), (130.0, -1.5)], w_dn),
+        _item(RouteStroke, [(130.0, -1.5), (400.0, -15.0)], w_dn),
+    ]
+
+
+def _drawn_edges(items, x: float) -> tuple[float, float]:
+    """Return the lowest and highest y drawn at *x* by *items*."""
+    cut = LineString([(x, -100.0), (x, 100.0)])
+    spans = []
+    for item in items:
+        hit = item.geometry.intersection(cut)
+        if not hit.is_empty:
+            y = hit.centroid.y
+            half = 0.5 * item.stroke_width * _PX
+            spans.append((y - half, y + half))
+    return min(lo for lo, _ in spans), max(hi for _, hi in spans)
+
+
+def test_two_way_split_keeps_the_trunk_edges_until_the_branches_part():
+    """A forking line splits in two: neither outer edge draws in, so there is no waist."""
+    result = apply_width_tapers(_fork(3.0, 3.0), _make_config({}))
+    step = (6.0 - 3.0) / (TAPER_PIECE_COUNT + 1) * _PX
+    for x in np.arange(100.5, 190.0, 1.0):
+        lo, hi = _drawn_edges(result, float(x))
+        assert lo <= -6.0 + step
+        assert hi >= 6.0 - step
+    # Once apart, both branches are back on their own centrelines.
+    lo, hi = _drawn_edges(result, 300.0)
+    assert (lo, hi) == pytest.approx((-10.0 - 3.0, 10.0 + 3.0), abs=1e-6)
+    # Each branch stays in one piece.
+    ends = [pt for item in result for pt in (item.geometry.coords[0], item.geometry.coords[-1])]
+    for point in ends:
+        if 100.0 < point[0] < 400.0:
+            assert sum(Point(point).distance(Point(other)) < 1e-6 for other in ends) == 2
+
+
+def test_split_with_one_full_width_branch_is_not_shifted():
+    """A full-width branch already covers the trunk, so the thinner one stays where it was."""
+    items = _fork(6.0, 3.0)
+    result = apply_width_tapers(items, _make_config({}))
+    for item in result:
+        x, y = item.geometry.coords[-1]
+        assert abs(y) == pytest.approx(abs(x - 100.0) * 0.05, abs=1e-6)
