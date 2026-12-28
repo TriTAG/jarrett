@@ -3863,6 +3863,10 @@ def build_scene(
                     circle_radius = max(
                         base_cap_radius, max_r_dist + 0.5 * base_cap_radius
                     )
+                    if marker_style.max_circle_radius is not None:
+                        circle_radius = min(
+                            circle_radius, marker_style.max_circle_radius * pixel_size
+                        )
                     poly = center_pt.buffer(circle_radius, quad_segs=32)
                     connected_routes = sorted(
                         {r for r, ls in inc_lines if ls.intersects(poly)}
@@ -3904,6 +3908,10 @@ def build_scene(
                         0.5 * ed["width"] + 0.5 * base_cap_radius,
                         max_adj_dist + 0.5 * base_cap_radius if max_adj_dist > 0 else 0.0,
                     )
+                    if marker_style.max_circle_radius is not None:
+                        circle_radius = min(
+                            circle_radius, marker_style.max_circle_radius * pixel_size
+                        )
                     poly = center_pt.buffer(circle_radius, quad_segs=32)
                     connected_routes = sorted(
                         set(seq)

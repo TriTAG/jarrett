@@ -464,6 +464,7 @@ class StationMarkerStyle:
     stroke_opacity: float = 1.0
     fill_color: str = "#ffffff"
     fill_opacity: float = 1.0
+    max_circle_radius: float | None = None
 
 
 @dataclass(frozen=True)
@@ -675,17 +676,19 @@ class BandStationMarkerOverride:
     stroke_opacity: float | None = None
     fill_color: str | None = None
     fill_opacity: float | None = None
+    max_circle_radius: float | None = None
 
 
 @dataclass(frozen=True)
 class BandStyleOverride:
-    """Partial per-band override for ``[style]`` scalar layout keys, ``station_marker``, and ``level_widths``."""
+    """Partial per-band override for ``[style]`` scalar layout keys, ``station_marker``, ``route_rules``, and ``level_widths``."""
 
     thickness: float | None = None
     spacing: float | None = None
     min_radius: float | None = None
     max_angle: float | None = None
     station_marker: BandStationMarkerOverride | None = None
+    route_rules: tuple[RouteStyleRule, ...] = ()
     level_widths: Mapping[str, float] = field(default_factory=dict)
     one_way_width_scale: float | None = None
     one_way_min_width: float | None = None
@@ -803,7 +806,14 @@ class JarrettConfig:
             marker = _apply_overrides(
                 marker,
                 target.style.station_marker,
-                ("stroke_color", "stroke_width", "stroke_opacity", "fill_color", "fill_opacity"),
+                (
+                    "stroke_color",
+                    "stroke_width",
+                    "stroke_opacity",
+                    "fill_color",
+                    "fill_opacity",
+                    "max_circle_radius",
+                ),
             )
         merged_level_widths = dict(self.style.level_widths)
         if target.style.level_widths:
@@ -822,6 +832,7 @@ class JarrettConfig:
                 ),
             ),
             station_marker=marker,
+            route_rules=(*self.style.route_rules, *target.style.route_rules),
             level_widths=merged_level_widths,
         )
         resolved_stations = _apply_overrides(
@@ -1180,7 +1191,14 @@ def _parse_stations(raw: Mapping[str, object]) -> StationsConfig:
 def _parse_station_marker_style(raw: Mapping[str, object]) -> StationMarkerStyle:
     _check_keys(
         raw,
-        {"stroke_color", "stroke_width", "stroke_opacity", "fill_color", "fill_opacity"},
+        {
+            "stroke_color",
+            "stroke_width",
+            "stroke_opacity",
+            "fill_color",
+            "fill_opacity",
+            "max_circle_radius",
+        },
         "[style.station_marker]",
     )
     return StationMarkerStyle(
@@ -1198,6 +1216,13 @@ def _parse_station_marker_style(raw: Mapping[str, object]) -> StationMarkerStyle
         ),
         fill_opacity=_expect_nonneg_float(
             raw.get("fill_opacity", 1.0), "style.station_marker.fill_opacity"
+        ),
+        max_circle_radius=(
+            _expect_positive_float(
+                raw["max_circle_radius"], "style.station_marker.max_circle_radius"
+            )
+            if "max_circle_radius" in raw
+            else None
         ),
     )
 
@@ -1272,8 +1297,10 @@ def _parse_route_shield_style(raw: Mapping[str, object]) -> RouteShieldStyle:
     )
 
 
-def _parse_route_rule(raw: object, idx: int) -> RouteStyleRule:
-    section = f"style.route_rules[{idx}]"
+def _parse_route_rule(
+    raw: object, idx: int, *, section_prefix: str = "style.route_rules"
+) -> RouteStyleRule:
+    section = f"{section_prefix}[{idx}]"
     table = _expect_table(raw, section)
     if "routes" in table or "route_types" in table:
         legacy = [k for k in ("routes", "route_types") if k in table]
@@ -1783,6 +1810,7 @@ def _parse_band_style(
         "stroke_opacity": _expect_nonneg_float,
         "fill_color": _normalize_hex_hash,
         "fill_opacity": _expect_nonneg_float,
+        "max_circle_radius": _expect_positive_float,
     }
     parsers: dict[str, object] = {
         "thickness": _expect_positive_float,
@@ -1794,6 +1822,11 @@ def _parse_band_style(
         "station_marker": lambda v, n: BandStationMarkerOverride(
             **_parse_optional_fields(_expect_table(v, n), n, marker_parsers)
         ),
+        "route_rules": lambda v, n: tuple(
+            _parse_route_rule(r, i, section_prefix=n) for i, r in enumerate(v)
+        )
+        if isinstance(v, list)
+        else (_ for _ in ()).throw(ConfigError(f"Expected a list of tables for {n}")),
         "level_widths": (
             (lambda _v, _n: {})
             if ignore_level_widths
@@ -1941,6 +1974,10 @@ def _validate_consumer_group_refs(
     _check_group_refs(stations.route_weights, known, "stations.route_weights")
     for band in bands:
         _check_group_refs(band.routes, known, f"bands[{band.name!r}].routes")
+        for idx, rule in enumerate(band.style.route_rules):
+            _check_group_refs(
+                rule.groups, known, f"bands[{band.name!r}].style.route_rules[{idx}].groups"
+            )
         if isinstance(band.shields, tuple):
             _check_group_refs(band.shields, known, f"bands[{band.name!r}].shields")
         if band.stations.routes is not None:
