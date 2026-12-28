@@ -562,7 +562,7 @@ def test_two_way_split_draws_only_a_gentle_waist():
     assert _drawn_edges(result, 120.0)[1] < 6.0 - step
     # Once apart, both branches are back on their own centrelines.
     lo, hi = _drawn_edges(result, 300.0)
-    assert (lo, hi) == pytest.approx((-10.0 - 3.0, 10.0 + 3.0), abs=1e-6)
+    assert (lo, hi) == pytest.approx((-10.0 - 3.0, 10.0 + 3.0), abs=0.05 * _PX)
     # Each branch stays in one piece.
     ends = [pt for item in result for pt in (item.geometry.coords[0], item.geometry.coords[-1])]
     for point in ends:
@@ -577,3 +577,47 @@ def test_split_with_one_full_width_branch_is_not_shifted():
     for item in result:
         x, y = item.geometry.coords[-1]
         assert abs(y) == pytest.approx(abs(x - 100.0) * 0.05, abs=1e-6)
+
+
+def test_two_routes_meeting_at_a_point_are_not_a_fork():
+    """Thinner branches of different routes sharing an end are left on their own lines."""
+    items = _fork(3.0, 3.0)
+    for item in items[3:]:
+        item.route = "52"
+    items.append(
+        RouteStroke(
+            route="52",
+            geometry=LineString([(0.0, 0.0), (100.0, 0.0)]),
+            stroke_color="#00857c",
+            stroke_width=6.0,
+        )
+    )
+    for item in apply_width_tapers(items, _make_config({})):
+        x, y = item.geometry.coords[-1]
+        assert abs(y) == pytest.approx(max(x - 100.0, 0.0) * 0.05, abs=1e-6)
+
+
+def test_fork_shift_eases_back_when_a_branch_ends_early():
+    """A branch too short for the full return still comes back no faster than 1 in 3."""
+    items = _fork(3.0, 3.0)
+    items[2].geometry = LineString([(130.0, 1.5), (161.0, 3.05)])
+    result = apply_width_tapers(items, _make_config({}))
+    upper = [i for i in result if i.geometry.coords[-1][1] > 0.0]
+    for item in upper:
+        points = np.array(item.geometry.coords)
+        shift = points[:, 1] - (points[:, 0] - 100.0) * 0.05
+        if len(points) > 1:
+            slope = np.abs(np.diff(shift)) / np.abs(np.diff(points[:, 0]))
+            falling = np.diff(shift) < 0.0
+            assert np.all(slope[falling] <= 1.0 / 3.0 + 0.02)
+    end = max((i.geometry.coords[-1] for i in upper), key=lambda p: p[0])
+    assert end == pytest.approx((161.0, 3.05), abs=1e-6)
+
+
+def test_branches_that_never_part_are_not_shifted():
+    """A pair that stays within the search distance has no side to be biased towards."""
+    items = _fork(3.0, 3.0)
+    for item, sign in ((items[2], 1.0), (items[4], -1.0)):
+        item.geometry = LineString([(130.0, sign * 1.5), (400.0, sign * 1.5)])
+    for item in apply_width_tapers(items, _make_config({})):
+        assert abs(item.geometry.coords[-1][1]) <= 1.5 + 1e-6

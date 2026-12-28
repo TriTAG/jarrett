@@ -8,6 +8,7 @@ from itertools import combinations
 
 import numpy as np
 import pyproj
+import shapely
 from shapely.geometry import LineString, MultiLineString, Point, Polygon
 from shapely.ops import linemerge, nearest_points, substring
 from shapely.strtree import STRtree
@@ -546,6 +547,12 @@ _FORK_SEARCH_FACTOR = 10.0
 _FORK_BIAS = 0.5
 # Shortest length over which a fork branch returns to its own line, per metre of shift.
 _FORK_RETURN_LENGTH_PER_SHIFT = 3.0
+# Vertices of a shifted branch lying within this distance (px) of its line are dropped again, so
+# that densifying it does not disturb shield placement or the arc radii the audit measures.
+_FORK_SIMPLIFY_PX = 0.05
+# A two-way fork: its two branches, and the three line ends of the route meeting there.
+_FORK_BRANCH_COUNT = 2
+_FORK_LINE_COUNT = 3
 # Minimum dot product between two branches' opening directions for them to form a fork.
 _FORK_MIN_TANGENT_DOT = 0.5
 
@@ -747,17 +754,25 @@ def _branch_chain(
         visited.add(idx)
 
 
-def _chain_point(
+def _chain_points(
     chain: Sequence[tuple[int, bool, float, float]],
-    s: float,
+    distances: np.ndarray,
     line_items: Sequence[RouteStroke | JunctionCurve],
 ) -> np.ndarray:
-    """Return the point at distance *s* along a branch chain."""
-    for idx, forward, s0, s1 in chain:
-        if s <= s1:
-            break
-    local = s - s0 if forward else s1 - s
-    return np.array(line_items[idx].geometry.interpolate(max(0.0, local)).coords[0][:2])
+    """Return the points at *distances* along a branch chain, one row each."""
+    ends = np.array([s1 for _, _, _, s1 in chain])
+    owner = np.minimum(np.searchsorted(ends, distances), len(chain) - 1)
+    points = np.empty((len(distances), 2))
+    for pos, (idx, forward, s0, s1) in enumerate(chain):
+        here = owner == pos
+        if not here.any():
+            continue
+        local = distances[here] - s0 if forward else s1 - distances[here]
+        found = shapely.line_interpolate_point(
+            line_items[idx].geometry, np.maximum(local, 0.0)
+        )
+        points[here] = shapely.get_coordinates(found)
+    return points
 
 
 def _fork_shifts(
@@ -783,12 +798,14 @@ def _fork_shifts(
     shifts: dict[int, list[_ForkShift]] = {}
     step = target_len * _FORK_SAMPLE_FRACTION
     for node, members in forks.items():
-        if len(members) != 2:
+        if len(members) != _FORK_BRANCH_COUNT:
             continue
         branches = {seeds[m][0] for m in members}
         route = line_items[seeds[members[0]][0]].route
+        if any(line_items[idx].route != route for idx in branches):
+            continue
         meeting = [i for i, _ in node_items[node] if line_items[i].route == route]
-        if len(branches) != 2 or len(meeting) != 3:
+        if len(branches) != _FORK_BRANCH_COUNT or len(meeting) != _FORK_LINE_COUNT:
             continue
         chains = [
             _branch_chain(
@@ -802,12 +819,12 @@ def _fork_shifts(
             for m in members
         ]
         reach = min(chain[-1][3] for chain in chains)
+        opening_span = np.array([0.0, min(step, reach)])
         openings = [
-            _chain_point(chain, min(step, reach), line_items)
-            - _chain_point(chain, 0.0, line_items)
+            np.diff(_chain_points(chain, opening_span, line_items), axis=0)[0]
             for chain in chains
         ]
-        norms = [float(np.linalg.norm(v)) for v in openings]
+        norms = [math.hypot(*v) for v in openings]
         if min(norms) <= _MIN_TAPER_SEG_M:
             continue
         if float(np.dot(*openings)) < _FORK_MIN_TANGENT_DOT * norms[0] * norms[1]:
@@ -816,8 +833,8 @@ def _fork_shifts(
         fork_walks = [walks[m] for m in members]
         full = [_HALF_WIDTH_FACTOR * (w.w_wide - w.w_target) * pixel_size for w in fork_walks]
         samples = np.arange(0.0, reach, step)
-        points = [[_chain_point(chain, s, line_items) for s in samples] for chain in chains]
-        gaps = np.array([float(np.linalg.norm(a - b)) for a, b in zip(*points)])
+        points = [_chain_points(chain, samples, line_items) for chain in chains]
+        gaps = np.hypot(*(points[0] - points[1]).T)
         parted = np.nonzero(_HALF_WIDTH_FACTOR * gaps >= max(full))[0]
         if not len(parted):
             continue
@@ -830,23 +847,27 @@ def _fork_shifts(
         sides = (-1.0, 1.0) if turn > 0.0 else (1.0, -1.0)
 
         # A branch whose sibling turns away sharply eases back instead of jogging.
-        ramp = math.ceil(_FORK_RETURN_LENGTH_PER_SHIFT * max(full) / step)
+        per_sample = step / _FORK_RETURN_LENGTH_PER_SHIFT
+        ramp = math.ceil(_FORK_BIAS * max(full) / per_sample)
         end = min(apart + ramp, len(samples) - 1)
         profile_s = samples[: end + 1]
         for walk, chain, path, side, most in zip(fork_walks, chains, points, sides, full):
             grow = np.clip(profile_s / max(walk.eff_len, _MIN_TAPER_SEG_M), 0.0, 1.0)
-            shift = np.clip(most * grow - _HALF_WIDTH_FACTOR * gaps[: end + 1], 0.0, None)
+            shift = _FORK_BIAS * np.clip(
+                most * grow - _HALF_WIDTH_FACTOR * gaps[: end + 1], 0.0, None
+            )
             shift[apart:] = 0.0
             for k in range(1, end + 1):
-                shift[k] = max(shift[k], shift[k - 1] - step / _FORK_RETURN_LENGTH_PER_SHIFT)
-            shift[-1] = 0.0
-            line = np.array(path[: end + 2])
+                shift[k] = max(shift[k], shift[k - 1] - per_sample)
+            # Where a branch ends early, start easing back sooner rather than snapping.
+            shift = np.minimum(shift, per_sample * np.arange(end, -1, -1))
+            line = path[: end + 1 + 1]
             ahead = line[np.minimum(np.arange(end + 1) + 1, len(line) - 1)]
             behind = line[np.maximum(np.arange(end + 1) - 1, 0)]
             tangent = ahead - behind
             tangent /= np.maximum(np.linalg.norm(tangent, axis=1), _MIN_TAPER_SEG_M)[:, None]
             left = np.column_stack((-tangent[:, 1], tangent[:, 0]))
-            offsets = left * (_FORK_BIAS * side * shift)[:, None]
+            offsets = left * (side * shift)[:, None]
             for idx, forward, s0, _ in chain:
                 if s0 >= profile_s[-1]:
                     break
@@ -859,31 +880,26 @@ def _shift_piece(
     offset: float,
     item_geom: LineString,
     shifts: Sequence[_ForkShift],
+    tolerance: float,
 ) -> LineString:
     """Move *piece*, which starts *offset* metres along *item_geom*, by its fork shifts."""
     if not shifts:
         return piece
     step = min(float(s.profile_s[1] - s.profile_s[0]) for s in shifts)
     length = float(item_geom.length)
-    piece = piece.segmentize(step)
-    coords = []
-    travelled = 0.0
-    previous = None
-    for coord in piece.coords:
-        point = np.array(coord[:2])
-        if previous is not None:
-            travelled += float(np.linalg.norm(point - previous))
-        previous = point
-        u = offset + travelled
-        moved = point.copy()
-        for shift in shifts:
-            along = shift.start_s + (u if shift.forward else length - u)
-            for axis in (0, 1):
-                moved[axis] += np.interp(
-                    along, shift.profile_s, shift.profile_offsets[:, axis], right=0.0
-                )
-        coords.append((float(moved[0]), float(moved[1])))
-    return LineString(coords)
+    coords = shapely.get_coordinates(piece.segmentize(step))
+    travelled = np.concatenate(([0.0], np.cumsum(np.hypot(*np.diff(coords, axis=0).T))))
+    u = offset + travelled
+    moved = coords.copy()
+    for shift in shifts:
+        along = shift.start_s + (u if shift.forward else length - u)
+        for axis in (0, 1):
+            moved[:, axis] += np.interp(
+                along, shift.profile_s, shift.profile_offsets[:, axis], left=0.0, right=0.0
+            )
+    if np.array_equal(moved, coords):
+        return piece
+    return LineString(moved).simplify(tolerance)
 
 
 def apply_width_tapers(
@@ -1046,6 +1062,8 @@ def apply_width_tapers(
         seeds, walks, line_items, item_nodes, node_items, target_len, float(config.pixel_size)
     )
 
+    simplify_len = _FORK_SIMPLIFY_PX * float(config.pixel_size)
+
     # Collect taper slices in each item's own arc-length coordinate frame.
     item_slices: dict[int, list[tuple[float, float, float]]] = {}
     tree = STRtree([item.geometry for item in line_items])
@@ -1096,7 +1114,7 @@ def apply_width_tapers(
         geom = item.geometry
         if not slices:
             if item_shifts:
-                item = replace(item, geometry=_shift_piece(geom, 0.0, geom, item_shifts))
+                item = replace(item, geometry=_shift_piece(geom, 0.0, geom, item_shifts, simplify_len))
             out.append(item)
             continue
         item_len = float(geom.length)
@@ -1151,7 +1169,7 @@ def apply_width_tapers(
             out.append(
                 replace(
                     item,
-                    geometry=_shift_piece(sub_geom, a, geom, item_shifts),
+                    geometry=_shift_piece(sub_geom, a, geom, item_shifts, simplify_len),
                     stroke_width=float(width),
                     taper=is_taper,
                 )
