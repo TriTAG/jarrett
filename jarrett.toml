@@ -171,6 +171,9 @@ routes = ["regular_all_day_and_up"]
 [bands.stations]
 min_spacing = 36.0
 
+[bands.topology]
+thickness = 9.0
+
 [bands.style.level_widths]
 frequent = 3.5
 all-day = 2.0
