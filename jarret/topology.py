@@ -2493,7 +2493,10 @@ def normalize_topology(
         G, paths = prunePathEndDefects(
             G, paths, raw_linestrings, clean_linestrings, lineage=lineage
         )
-    G, paths = collapseTerminalStations(G, paths, schedule, lineage=lineage)
+    # Use inline hubs on the street spine rather than synthetic T-junction pull-off stubs.
+    G, paths = collapseTerminalStations(
+        G, paths, schedule, minOffsetForT=None, lineage=lineage
+    )
     G, paths = collapseMultiPortalTerminals(G, paths, schedule, lineage=lineage)
     G, paths = collapseSingleEntranceTerminals(G, paths, schedule, lineage=lineage)
     if pixel_size is not None:
