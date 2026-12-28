@@ -596,16 +596,21 @@ def target_curve_spacing(graph, node, r1, r2, config: LayoutConfig):
 
 
 def junction_curve_radius(edgeA, edgeB, offsetA0, offsetB0, idxA, idxB, pair_list, rA, rB, base_r):
-    """Return corner radius for *(rA, rB)*, skipping nesting expansion when curves cross."""
+    """Return corner radius for *(rA, rB)*, flattening nesting only across crossing siblings."""
     ia, ib = idxA.get(rA), idxB.get(rB)
     if ia is not None and ib is not None:
-        crosses = any(
-            (ia - idxA[oA]) * (ib - idxB[oB]) < 0
+        cross_mates = [
+            (oA, oB)
             for oA, oB in pair_list
-            if oA in idxA and oB in idxB
-        )
-        if crosses:
-            return base_r
+            if oA in idxA and oB in idxB and (ia - idxA[oA]) * (ib - idxB[oB]) < 0
+        ]
+        if cross_mates:
+            # Flatten only the crossing group to its innermost member's clearance so the group
+            # stays nested outside any strictly-inner non-crossing routes instead of collapsing.
+            group = ((rA, rB), *cross_mates)
+            min_a = min(abs(offsetA0 - edgeA["offsets"][oA]) for oA, _ in group)
+            min_b = min(abs(offsetB0 - edgeB["offsets"][oB]) for _, oB in group)
+            return base_r + min(min_a, min_b)
     offsetA = abs(offsetA0 - edgeA["offsets"][rA])
     offsetB = abs(offsetB0 - edgeB["offsets"][rB])
     return base_r + min(offsetA, offsetB)
