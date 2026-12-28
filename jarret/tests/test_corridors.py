@@ -390,6 +390,54 @@ def test_sort_routes_runs_routes_concentrically_around_shared_loop():
         assert sum(flips) == 1
 
 
+def test_sort_routes_preserves_order_across_dead_end_stub():
+    """Routes entering and leaving a side dead-end U-turn stub keep their main-corridor order."""
+    # North-south main road (1 - 2 - 3) with a dead-end stub (2 - 4) on the east side.
+    # Route A splits west at node 1 and route B splits east at node 1.
+    coords = {
+        1: (0.0, 200.0),
+        2: (0.0, 0.0),
+        3: (0.0, -200.0),
+        4: (100.0, 0.0),
+        5: (-100.0, 300.0),
+        6: (100.0, 300.0),
+    }
+    G = nx.MultiDiGraph()
+    for nid, (x, y) in coords.items():
+        G.add_node(nid, x=x, y=y)
+    for u, v in ((5, 1), (6, 1), (1, 2), (2, 4), (2, 3)):
+        ls = LineString([coords[u], coords[v]])
+        G.add_edge(u, v, key=0, geom=ls, length=ls.length, terminal=False)
+        G.add_edge(
+            v, u, key=0, geom=LineString([coords[v], coords[u]]), length=ls.length, terminal=False
+        )
+
+    paths = {
+        "a": [(5, 1, 0), (1, 2, 0), (2, 4, 0), (4, 2, 0), (2, 3, 0)],
+        "b": [(6, 1, 0), (1, 2, 0), (2, 4, 0), (4, 2, 0), (2, 3, 0)],
+    }
+    routes = ["A", "B"]
+    schedule = SimpleNamespace(
+        routes=pd.DataFrame([{"route_id": r, "route_color": "336699"} for r in routes]),
+        trips=pd.DataFrame(
+            [{"route_id": r, "trip_id": f"{r}_{s}", "shape_id": s} for r in routes for s in paths]
+        ),
+        stop_times=pd.DataFrame(),
+        stops=pd.DataFrame([{"stop_id": "s1", "stop_lat": 43.5, "stop_lon": -80.5}]),
+    )
+    tg = TransitGraph(G, paths, schedule)
+    sort_routes(tg.graph, _make_config(routes))
+
+    def _order_southbound(u, v):
+        end = (u, edgeKey(u, v, 0))
+        seq = tg.graph.edges[fullEdge(end)]["sequence"]
+        return list(seq) if firstNode(end) else list(reversed(seq))
+
+    # A stays west (index 0 southbound) and B stays east (index 1 southbound) on both legs.
+    assert _order_southbound(1, 2) == ["A", "B"]
+    assert _order_southbound(2, 3) == ["A", "B"]
+
+
 def test_sort_routes_single_route_edges_bypass_milp():
     """Single-route edges get populated directly without creating MILP chain variables."""
     coords = {1: (0.0, 0.0), 2: (100.0, 0.0), 3: (200.0, 0.0)}

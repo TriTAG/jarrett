@@ -68,6 +68,14 @@ ILP_WOVEN_LOOP_WEIGHT = 0.25
 # Penalty for flipping two routes onto a loop branch, scaled by how much straighter it runs on from
 # the trunk than the other branch (the through- vs. turn-junction difference, without its cutoff).
 ILP_LOOP_STRAIGHT_FLIP_WEIGHT = 1.0
+# Crossing penalty for straight-through pairs crossing a dead-end U-turn stub (e.g. a mall
+# station driveway). Matches ILP_THROUGH_JUNCTION_CROSSING_WEIGHT and exceeds
+# ILP_TURN_JUNCTION_CROSSING_WEIGHT so routes keep their main-corridor side across the station
+# instead of flipping through the turnaround.
+ILP_STUB_THROUGH_CROSSING_WEIGHT = 3.0
+# Minimum tangent dot product ceiling matches ILP_THROUGH_JUNCTION_MAX_DOT.
+# Minimum shared routes required to treat a dead-end stub pair as a through-continuation.
+STUB_MIN_SHARED_ROUTES = 2
 # Number of branches at each end of a loop that two routes can run around concentrically.
 LOOP_BRANCH_COUNT = 2
 # Residual weight when a branch pair is already forced to cross regardless of corridor order.
@@ -959,6 +967,45 @@ def _find_shared_loops(graph, chains, end_is_start):
     return loops
 
 
+def _find_dead_end_stubs(graph, chains, end_is_start):
+    """Find straight-through arm pairs bridged by a dead-end U-turn stub.
+
+    Returns ``[(arm_a, arm_b, shared_routes), ...]`` where *arm_a* and *arm_b* both meet the
+    same degree-1 stub endpoint with opposite tangents and share at least two continuing routes.
+    """
+    opposite = {}
+    for ch in chains:
+        if not ch.is_cycle and ch.start_end != ch.end_end:
+            opposite[ch.start_end] = ch.end_end
+            opposite[ch.end_end] = ch.start_end
+
+    stubs = []
+    for stub_end, far_end in opposite.items():
+        if graph.nodes[far_end]["order"]:
+            continue
+        for a, b in combinations(graph.nodes[stub_end]["order"], 2):
+            if a not in end_is_start or b not in end_is_start:
+                continue
+            _, d_a = getDirection(graph.edges[fullEdge(a)]["geom"], firstNode(a))
+            _, d_b = getDirection(graph.edges[fullEdge(b)]["geom"], firstNode(b))
+            if float(np.dot(d_a, d_b)) >= ILP_THROUGH_JUNCTION_MAX_DOT:
+                continue
+            r_a = {
+                rA
+                for rA, rB, _ in junction_route_pairs(graph.edges[stub_end, a], stub_end, a)
+                if rA == rB
+            }
+            r_b = {
+                rA
+                for rA, rB, _ in junction_route_pairs(graph.edges[stub_end, b], stub_end, b)
+                if rA == rB
+            }
+            shared = sorted(r_a & r_b)
+            if len(shared) >= STUB_MIN_SHARED_ROUTES:
+                stubs.append((a, b, tuple(shared)))
+    return stubs
+
+
 def sort_routes(
     graph,
     config: LayoutConfig,
@@ -985,6 +1032,7 @@ def sort_routes(
 
     chains, edge_to_chain, end_is_start = _contract_degree2_chains(graph, edge_routes)
     shared_loops = _find_shared_loops(graph, chains, end_is_start)
+    dead_end_stubs = _find_dead_end_stubs(graph, chains, end_is_start)
     rsets = {e: frozenset(rs) for e, rs in edge_routes.items()}
     active_priors = order_priors
     if (
@@ -1319,6 +1367,31 @@ def sort_routes(
                         c, ILP_LOOP_STRAIGHT_FLIP_WEIGHT * (straightness - least_straight)
                     )
             model.add_obj(woven, ILP_WOVEN_LOOP_WEIGHT)
+
+        # Keep straight-through routes in consistent transverse order across dead-end U-turn stubs
+        # rather than flipping sides via two individually crossing-free turns into the turnaround.
+        for arm_a, arm_b, shared_routes in dead_end_stubs:
+            cid_a = edge_to_chain[fullEdge(arm_a)]
+            cid_b = edge_to_chain[fullEdge(arm_b)]
+            if cid_a not in pre_vars or cid_b not in pre_vars:
+                continue
+            p_a = pre_vars[cid_a]
+            p_b = pre_vars[cid_b]
+            a_start = end_is_start[arm_a]
+            b_start = end_is_start[arm_b]
+            for r1, r2 in combinations(shared_routes, 2):
+                va = p_a.get((r1, r2))
+                vb = p_b.get((r1, r2))
+                if va is None or vb is None:
+                    continue
+                c = model.add_var(0.0, 1.0, binary=False)
+                if a_start == b_start:
+                    model.add_le(((va, 1.0), (vb, 1.0), (c, -1.0)), 1.0)
+                    model.add_le(((va, -1.0), (vb, -1.0), (c, -1.0)), -1.0)
+                else:
+                    model.add_le(((va, 1.0), (vb, -1.0), (c, -1.0)), 0.0)
+                    model.add_le(((va, -1.0), (vb, 1.0), (c, -1.0)), 0.0)
+                model.add_obj(c, ILP_STUB_THROUGH_CROSSING_WEIGHT)
 
         sol_x, obj = model.solve(time_limit)
         if obj is not None:
