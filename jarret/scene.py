@@ -26,6 +26,7 @@ from .graph import continuing_routes_at_node
 from .junctions import (
     TAPER_LENGTH_PX,
     TAPER_PIECE_COUNT,
+    align_branch_points,
     build_junction_curves,
     is_hairpin,
     oriented_offset_curve,
@@ -3284,6 +3285,18 @@ def build_scene(
 
     junc_curves = build_junction_curves(graph, node_points, node_dirs, config)
     resolve_branch_crossings(graph, junc_curves, seg_geoms, config)
+    moved_lanes = align_branch_points(
+        junc_curves,
+        seg_geoms,
+        config,
+        [(s.x, s.y) for s in station_catalog.stations] if station_catalog else (),
+    )
+    for i, stroke in enumerate(strokes):
+        (edge_key,) = item_edges[id(stroke)]
+        lane = moved_lanes.get((edge_key, stroke.route))
+        if lane is not None:
+            strokes[i] = replace(stroke, geometry=lane)
+            item_edges[id(strokes[i])] = item_edges.pop(id(stroke))
 
     # Same-route Junction Curves by (from node, to node, route), drawn in that direction.
     split_curves = {}

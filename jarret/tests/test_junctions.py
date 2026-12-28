@@ -12,7 +12,9 @@ from shapely.ops import unary_union
 
 from ..corridors import LayoutConfig
 from ..junctions import (
+    _keep_turns_matched,
     _min_polyline_dot,
+    align_branch_points,
     build_junction_curves,
     build_junction_points,
     curves_strictly_cross,
@@ -29,7 +31,7 @@ from ..trimming import (
     slice_edge_geom,
     trim_and_collapse_edges,
 )
-from ..util import cubic_bezier_points, getDirection
+from ..util import cubic_bezier_points, fullEdge, getDirection
 
 
 def test_calc_edge_trim_outer_lanes_with_thick_intervening_route_on_one_leg():
@@ -1862,3 +1864,76 @@ def test_expand_width_step_taper_trims_uses_per_route_width_not_corridor_total()
     expected_taper = TAPER_LENGTH_PX * cfg.pixel_size
     assert g.nodes[(2, e_a)]["trim"] == pytest.approx(expected_taper)
     assert g.nodes[(2, e_b)]["trim"] == 0.0
+
+
+def _forked_route(station_points=()):
+    """A route up a wide trunk that both runs on north (a lane to the west) and turns east."""
+    e_trunk, e_on, e_turn = (1, 2, 0), (2, 3, 0), (2, 4, 0)
+    n_trunk, n_on, n_turn = (2, e_trunk), (2, e_on), (2, e_turn)
+    geoms = {
+        n_trunk: LineString([(0.0, -500.0), (0.0, -60.0)]),
+        n_on: LineString([(-10.0, 20.0), (-10.0, 500.0)]),
+        n_turn: LineString([(60.0, 0.0), (500.0, 0.0)]),
+    }
+    g = nx.Graph()
+    for node, edge, end in ((n_trunk, e_trunk, 1), (n_on, e_on, 3), (n_turn, e_turn, 4)):
+        g.add_edge(
+            (end, edge), node,
+            junction=False, geom=geoms[node], sequence=["7"], offsets={"7": 0.0},
+        )
+    for other in (n_on, n_turn):
+        g.add_edge(n_trunk, other, junction=True, routes={"7": [("t", 1)]})
+
+    cfg = LayoutConfig(
+        pixel_size=1.0,
+        min_radius=5.0,
+        corridor_route_widths={(e_trunk, "7"): 6.0},
+    )
+    node_points, node_dirs, seg_geoms = {}, {}, {}
+    for node, geom in geoms.items():
+        starts = node != n_trunk
+        node_points[node] = {"7": geom.coords[0 if starts else -1]}
+        _, node_dirs[node] = getDirection(geom, starts)
+        seg_geoms[(fullEdge(node), "7")] = geom
+    curves = build_junction_curves(g, node_points, node_dirs, cfg)
+    lanes = align_branch_points(curves, seg_geoms, cfg, station_points)
+    ends = {curve_key[0][1]: info for curve_key, info in curves.items()}
+    return lanes, ends[n_on], ends[n_turn], (fullEdge(n_trunk), "7")
+
+
+def test_align_branch_points_forks_where_the_turn_starts():
+    lanes, through, turn, trunk_key = _forked_route()
+
+    # The turn's 5 m fillet starts at y = -5, so the trunk runs on to there.
+    fork = (0.0, -5.0)
+    assert lanes[trunk_key].coords[-1] == pytest.approx(fork)
+    assert through["ls"].coords[0] == pytest.approx(fork)
+    assert turn["ls"].coords[0] == pytest.approx(fork)
+    # The sideways shift into the northbound lane happens entirely past the fork.
+    assert through["ls"].coords[-1][0] == pytest.approx(-10.0)
+    assert through["ls"].coords[-1][1] >= fork[1] + 30.0
+
+
+def test_align_branch_points_leaves_forks_beside_stations():
+    lanes, through, turn, _ = _forked_route(station_points=[(20.0, -20.0)])
+
+    assert not lanes
+    assert through["ls"].coords[0] == pytest.approx((0.0, -60.0))
+    assert turn["ls"].coords[0] == pytest.approx((0.0, -60.0))
+
+
+def test_keep_turns_matched_undoes_expansion_beside_a_tight_turn_into_the_same_lane():
+    wide = [(0.0, 0.0), (40.0, 40.0)]
+    tight = [(0.0, 0.0), (0.0, 35.0), (40.0, 40.0)]
+    base = {"is_interline": False, "used_fallback": False, "dA": (0.0, 1.0), "dB": (1.0, 0.0)}
+    north, south, lane = ("north",), ("south",), ("east",)
+    curves = {
+        (("n", "e"), "10"): {**base, "A": north, "B": lane, "routeA": "10", "routeB": "10",
+                             "pts": wide, "ls": LineString(wide)},
+        (("s", "e"), "10"): {**base, "A": south, "B": lane, "routeA": "10", "routeB": "10",
+                             "pts": tight, "ls": LineString(tight)},
+    }
+
+    _keep_turns_matched(curves, {("n", "e"): {(("n", "e"), "10"): tight}}, math.radians(20.0))
+
+    assert curves[(("n", "e"), "10")]["pts"] == tight

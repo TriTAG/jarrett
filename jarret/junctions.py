@@ -5,6 +5,7 @@ from itertools import combinations
 import numpy as np
 import shapely
 from shapely.geometry import LineString
+from shapely.ops import substring
 
 from .corridors import LayoutConfig
 from .graph import junction_route_pairs
@@ -68,6 +69,14 @@ TAPER_LENGTH_PX = 8.0
 # Number of short shrinking-width pieces drawn along one taper (as tested in #11; odd so the
 # middle piece sits at the midpoint width between the wider and narrower Service Levels).
 TAPER_PIECE_COUNT = 7
+# Length of the sideways shift on the straight-through side of a branch, per metre of shift.
+BRANCH_SHIFT_LENGTH_PER_LATERAL = 5.0
+# Cubic Bezier handle length of that shift, as a fraction of the distance between its ends.
+BRANCH_SHIFT_HANDLE_CHORDS = 0.35
+# Shortest such shift, in Service Level width tapers, so a taper never fills the whole of it.
+BRANCH_SHIFT_MIN_TAPERS = 3.0
+# Forks this close to a Station are left alone: its marker is placed against the lanes as trimmed.
+BRANCH_STATION_CLEARANCE_M = 100.0
 
 
 def _cross2d(a, b):
@@ -868,9 +877,217 @@ def _build_scurve_bundle(built, dA, dB, idxA, idxB, config: LayoutConfig):
     return rebuilt, max(0.0, shortfall)
 
 
+def _is_turn(info, max_angle):
+    """Return True if *info* is a same-route filleted turn between two corridors."""
+    return (
+        not info["is_interline"]
+        and not info["used_fallback"]
+        and abs(_cross2d(info["dA"], info["dB"])) >= math.sin(max_angle)
+    )
+
+
+def _keep_turns_matched(junc_curves, nominal, max_angle):
+    """Undo tortuosity expansion where it would mismatch the other side of a branch.
+
+    *nominal* maps a junction edge to its ``{curve key: points}`` before expansion. A junction
+    edge keeps its nominal radius when every one of its curves turns into a lane that another,
+    unexpanded turn of the same route also turns into.
+    """
+    tight_ends = {
+        (info[end], info[route])
+        for key, info in junc_curves.items()
+        if key[0] not in nominal and _is_turn(info, max_angle)
+        for end, route in (("A", "routeA"), ("B", "routeB"))
+    }
+    for curves in nominal.values():
+        if all(
+            (junc_curves[k]["A"], junc_curves[k]["routeA"]) in tight_ends
+            or (junc_curves[k]["B"], junc_curves[k]["routeB"]) in tight_ends
+            for k in curves
+        ):
+            for k, pts in curves.items():
+                junc_curves[k]["pts"], junc_curves[k]["ls"] = pts, LineString(pts)
+
+
+def _turn_lead(info, side):
+    """Return ``(distance, straight)`` from a turn's corridor end to where its fillet begins.
+
+    *straight* is False when the turn does not leave that end along its own lane (branch-crossing
+    resolution filleted it off the straight-through curve), so the distance comes from the corner
+    where the two lanes meet.
+    """
+    pts = list(info["pts"]) if side == 0 else list(info["pts"])[::-1]
+    end, other = ("A", "B") if side == 0 else ("B", "A")
+    pt, d = info["pt" + end], info["d" + end]
+    if len(pts) <= 2:
+        return 0.0, True
+    step = pts[1] - pt
+    if abs(_cross2d(step, d)) <= JUNCTION_LINE_TOL_MIN_M:
+        return max(0.0, float(np.dot(step, -d))), True
+    corner = intersection(pt, d, info["pt" + other], info["d" + other])
+    angle = math.atan2(abs(_cross2d(d, info["d" + other])), float(np.dot(d, info["d" + other])))
+    if corner is None or not np.isfinite(corner).all():
+        return 0.0, False
+    setback = info["radius"] / math.tan(angle * _HALF_FACTOR)
+    return max(0.0, float(np.dot(corner - pt, -d)) - setback), False
+
+
+def _move_turn_end(info, side, new_pt, moved, config: LayoutConfig):
+    """Restart one end of a turn at *new_pt*, *moved* metres along its lane toward the node."""
+    end = "AB"[side]
+    pt, d = info["pt" + end], info["d" + end]
+    _, straight = _turn_lead(info, side)
+    info["pt" + end] = new_pt
+    if straight:
+        pts = list(info["pts"]) if side == 0 else list(info["pts"])[::-1]
+        rest = [
+            q for q in pts[1:-1]
+            if float(np.dot(q - pt, -d)) > moved + JUNCTION_LINE_TOL_MIN_M
+            or abs(_cross2d(q - pt, d)) > JUNCTION_LINE_TOL_MIN_M
+        ]
+        pts = [new_pt, *rest, pts[-1]]
+        pts = pts if side == 0 else pts[::-1]
+    else:
+        sin_ab = _cross2d(info["dA"], info["dB"])
+        angle = math.atan2(abs(sin_ab), float(np.dot(info["dA"], info["dB"])))
+        pts, _ = build_junction_points(
+            info["ptA"], info["dA"], info["ptB"], info["dB"], info["radius"], sin_ab > 0,
+            angle, config.max_angle, slot_width=config.standard_slot,
+        )
+    info["pts"], info["ls"] = pts, LineString(pts)
+
+
+def align_branch_points(junc_curves, seg_geoms, config: LayoutConfig, station_points=()):
+    """Fork a route where its turn begins, not where its corridor was trimmed.
+
+    A route that both turns and continues straight at a junction is carried along its own lane
+    up to the start of the turn's fillet, and only then shifts sideways into the lane it
+    continues in. Adjusts *junc_curves* in place and returns the corridor lanes that changed, as
+    ``{(corridor edge, route): geometry}``.
+    """
+    turns, throughs = {}, []
+    through_count = {}
+    min_dot = math.cos(config.max_angle)
+    for info in junc_curves.values():
+        if info["is_interline"]:
+            continue
+        ends = ((info["A"], info["routeA"]), (info["B"], info["routeB"]))
+        if _is_turn(info, config.max_angle):
+            for side, end in enumerate(ends):
+                turns.setdefault(end, []).append((info, side))
+        elif float(np.dot(info["dA"], info["dB"])) < -min_dot:
+            throughs.append(info)
+            for end in ends:
+                through_count[end] = through_count.get(end, 0) + 1
+
+    def _side(info, side):
+        name = "AB"[side]
+        return info[name], info["route" + name], info["pt" + name], info["d" + name]
+
+    def _oriented(info, side):
+        return list(info["pts"]) if side == 0 else list(info["pts"])[::-1]
+
+    min_keep = config.standard_slot
+    taper_len = TAPER_LENGTH_PX * config.pixel_size
+    lanes = {}
+    for info in throughs:
+        sides = [_side(info, 0), _side(info, 1)]
+        if any(through_count[(node, route)] > 1 for node, route, _, _ in sides):
+            continue
+        widths = [
+            config.corridor_route_line_thickness(fullEdge(node), route)
+            for node, route, _, _ in sides
+        ]
+        # Only a fork off a wider trunk draws the two branches as visibly separate lines.
+        if widths[0] == widths[1]:
+            continue
+        held = 0 if widths[0] > widths[1] else 1
+        leads = []
+        for node, route, pt, d in sides:
+            found = [_turn_lead(turn, side)[0] for turn, side in turns.get((node, route), ())]
+            leads.append(min(found, default=0.0))
+        if leads[held] < config.standard_slot:
+            continue
+        if any(
+            math.dist(pt, station) < BRANCH_STATION_CLEARANCE_M
+            for _, _, pt, _ in sides
+            for station in station_points
+        ):
+            continue
+        other = 1 - held
+        node_h, route_h, pt_h, d_h = sides[held]
+        node_o, route_o, pt_o, d_o = sides[other]
+        key_h, key_o = (fullEdge(node_h), route_h), (fullEdge(node_o), route_o)
+        if key_h not in seg_geoms or key_o not in seg_geoms:
+            continue
+        lane_h = lanes.get(key_h, seg_geoms[key_h])
+        lane_o = lanes.get(key_o, seg_geoms[key_o])
+
+        span = float(np.dot(pt_o - pt_h, -d_h))
+        lateral = abs(_cross2d(pt_o - pt_h, d_h))
+        shift_len = max(
+            BRANCH_SHIFT_MIN_TAPERS * taper_len, BRANCH_SHIFT_LENGTH_PER_LATERAL * lateral
+        )
+        # Distance the other lane end moves away from the node (negative: toward it).
+        retreat = leads[held] + shift_len - span
+        retreat = min(retreat, max(0.0, lane_o.length - min_keep))
+        if leads[other] >= config.standard_slot:
+            retreat = max(retreat, -leads[other])
+        else:
+            retreat = max(retreat, 0.0)
+        hold = min(leads[held], span + retreat - taper_len)
+        if hold < config.standard_slot:
+            continue
+
+        new_h = pt_h - hold * d_h
+        new_o = pt_o + retreat * d_o
+        chord = float(np.linalg.norm(new_o - new_h))
+        handle = chord * BRANCH_SHIFT_HANDLE_CHORDS
+        shift = cubic_bezier_points(
+            new_h, new_h - handle * d_h, new_o - handle * d_o, new_o
+        )
+        info["pts"] = shift if held == 0 else list(shift)[::-1]
+        info["ls"] = LineString(info["pts"])
+
+        # Held lane runs on to the fork.
+        coords = list(lane_h.coords)
+        if firstNode(node_h):
+            coords.insert(0, tuple(new_h))
+        else:
+            coords.append(tuple(new_h))
+        lanes[key_h] = LineString(coords)
+
+        if retreat > 0.0:
+            start, stop = (
+                (retreat, lane_o.length)
+                if firstNode(node_o)
+                else (0.0, lane_o.length - retreat)
+            )
+            lane = substring(lane_o, start, stop)
+            new_o = np.array(lane.coords[0 if firstNode(node_o) else -1])
+        else:
+            coords = list(lane_o.coords)
+            if retreat < 0.0:
+                if firstNode(node_o):
+                    coords.insert(0, tuple(new_o))
+                else:
+                    coords.append(tuple(new_o))
+            lane = LineString(coords)
+        lanes[key_o] = lane
+
+        for (node, route, pt, d), new_pt in ((sides[held], new_h), (sides[other], new_o)):
+            moved = float(np.dot(new_pt - pt, -d))
+            for turn, side in turns.get((node, route), ()):
+                _move_turn_end(turn, side, new_pt, moved, config)
+        info["pt" + "AB"[held]] = new_h
+        info["pt" + "AB"[other]] = new_o
+    return lanes
+
+
 def build_junction_curves(graph, node_points, node_dirs, config: LayoutConfig):
     """Build initial junction curves keyed by ``(edge, route_or_pair)``."""
     junc_curves = {}
+    nominal = {}
     for edge in graph.edges:
         if not graph.edges[edge]["junction"]:
             continue
@@ -929,6 +1146,7 @@ def build_junction_curves(graph, node_points, node_dirs, config: LayoutConfig):
                 continue
             built.append((rA, rB, is_il, radius, ptA, ptB, pts, used_fallback))
         built, chord_shortfall = _build_scurve_bundle(built, dA, dB, idxA, idxB, config)
+        unexpanded = built
         built = _expand_tortuous_bundle(
             built, dA, dB, angle, right, config.max_angle, slot_width=config.standard_slot
         )
@@ -953,6 +1171,12 @@ def build_junction_curves(graph, node_points, node_dirs, config: LayoutConfig):
                 "n_routes": len(raw_pairs),
                 "chord_shortfall": chord_shortfall,
             }
+        if any(a[6] is not b[6] for a, b in zip(unexpanded, built)):
+            nominal[edge] = {
+                (edge, (rA, rB) if is_il else rA): pts
+                for rA, rB, is_il, _, _, _, pts, _ in unexpanded
+            }
+    _keep_turns_matched(junc_curves, nominal, config.max_angle)
     return junc_curves
 
 
