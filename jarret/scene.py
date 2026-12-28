@@ -112,9 +112,10 @@ DEFAULT_STATION_SNAP_DIST_M = 500.0
 GTFS_CONNECTING_STOP_RADIUS_M = 250.0
 # Minimum fraction of the smaller polygon's area that two rendered Station Markers sharing
 # at least one station_route must overlap before merging into a single combined marker.
-# Set well below the ~57% overlap observed between unfolded King St and Charles St pills in
-# the city Zoom Band while ignoring minor grazes between distinct nearby stations.
-STATION_MARKER_OVERLAP_MERGE_FRAC = 0.25
+# Set below the ~24% overlap observed between Victoria Park and Kitchener City Hall (and ~57%
+# between unfolded King St and Charles St pills) in the city Zoom Band while ignoring minor
+# grazes between distinct nearby stations.
+STATION_MARKER_OVERLAP_MERGE_FRAC = 0.20
 # Overlapping Station Markers only merge if their stations are within walking distance: a
 # zoomed-out or misplaced marker can cover one for a station many kilometres away. The King St
 # and Charles St stations merged in the city Zoom Band are about 285 m apart.
