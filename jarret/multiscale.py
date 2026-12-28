@@ -35,7 +35,7 @@ from .topology import (
 
 logger = logging.getLogger(__name__)
 
-TOPOLOGY_CACHE_VERSION = 6
+TOPOLOGY_CACHE_VERSION = 7
 _BAND_SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _HASH_LEN = 16
 # Coordinate/parameter rounding precision for stable SHA-256 cache keys.

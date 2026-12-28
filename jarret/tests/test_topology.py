@@ -819,3 +819,38 @@ def test_remove_replayed_section_keeps_real_repeats():
     assert {sid: list(ls.coords) for sid, ls in cleaned.items()} == {
         sid: list(ls.coords) for sid, ls in shapes.items()
     }
+
+
+def test_normalize_topology_collapses_off_street_terminal_inline():
+    """normalize_topology places a 2-portal off-street terminal inline on the street spine."""
+    g = nx.MultiDiGraph()
+    coords = {
+        10: (0.0, 200.0),
+        1: (0.0, 50.0),
+        3: (45.0, 20.0),
+        4: (45.0, -20.0),
+        2: (0.0, -50.0),
+        20: (0.0, -200.0),
+    }
+    for nid, (x, y) in coords.items():
+        g.add_node(nid, x=x, y=y)
+    for u, v in [(10, 1), (1, 3), (3, 4), (4, 2), (1, 2), (2, 20)]:
+        _add_bi_edge(g, coords, u, v)
+
+    paths = {
+        "rA_in": [(10, 1, 0), (1, 3, 0)],
+        "rA_out": [(3, 4, 0), (4, 2, 0), (2, 1, 0), (1, 10, 0)],
+        "rB_in": [(20, 2, 0), (2, 4, 0)],
+        "rB_out": [(4, 2, 0), (2, 20, 0)],
+        "rC_thru": [(10, 1, 0), (1, 3, 0), (3, 4, 0), (4, 2, 0), (2, 20, 0)],
+    }
+
+    ng, npaths = normalize_topology(g, paths)
+
+    assert 3 not in ng and 4 not in ng
+    # Every node remains on the street spine (x == 0); no perpendicular T-stub is created.
+    for nid, data in ng.nodes(data=True):
+        assert abs(data["x"]) < 1e-6, f"node {nid} sits off-street at x={data['x']}"
+    # rC passes straight through from 10 to 20 without turning off the street.
+    assert npaths["rC_thru"][0][0] == 10
+    assert npaths["rC_thru"][-1][1] == 20
