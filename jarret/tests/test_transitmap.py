@@ -1572,6 +1572,22 @@ def test_junction_curve_radius_outer_crossing_group_clears_inner_nested_routes()
         assert rad == base_r + 20.0, f"Expected {base_r + 20.0} for outer crossing route {r}, got {rad}"
 
 
+def test_junction_curve_radius_crossing_group_ignores_route_on_pivot():
+    """A crossing group keeps the base radius when the only route inside it is on the pivot."""
+    edgeA = {"offsets": {"P": 0.0, "A": 10.0, "B": 20.0, "C": 30.0}}
+    edgeB = {"offsets": {"P": 0.0, "C": 10.0, "B": 20.0, "A": 30.0}}
+    routesA = ["P", "A", "B", "C"]
+    routesB = ["P", "C", "B", "A"]
+    idxA = {r: i for i, r in enumerate(routesA)}
+    idxB = {r: i for i, r in enumerate(routesB)}
+    pairs = [(r, r) for r in routesA]
+    base_r = 10.0
+
+    for r in routesA:
+        rad = junction_curve_radius(edgeA, edgeB, 0.0, 0.0, idxA, idxB, pairs, r, r, base_r)
+        assert rad == base_r, f"Expected {base_r} for route {r}, got {rad}"
+
+
 def test_calc_edge_trim_keeps_corner_trim_for_wide_121deg_turn():
     """A 121-degree wide-bundle turn computes full corner trim instead of straight-through fallback."""
     eA = (1, 2, 0)

@@ -610,7 +610,17 @@ def junction_curve_radius(edgeA, edgeB, offsetA0, offsetB0, idxA, idxB, pair_lis
             group = ((rA, rB), *cross_mates)
             min_a = min(abs(offsetA0 - edgeA["offsets"][oA]) for oA, _ in group)
             min_b = min(abs(offsetB0 - edgeB["offsets"][oB]) for _, oB in group)
-            return base_r + min(min_a, min_b)
+            # Only clear routes nested inside the whole group. One on the pivot (offset 0) is
+            # already drawn at base_r, so widening the group for it just makes the curves cross.
+            has_inner = any(
+                oA in idxA
+                and oB in idxB
+                and (oA, oB) not in group
+                and 0 < abs(offsetA0 - edgeA["offsets"][oA]) < min_a
+                and 0 < abs(offsetB0 - edgeB["offsets"][oB]) < min_b
+                for oA, oB in pair_list
+            )
+            return base_r + min(min_a, min_b) if has_inner else base_r
     offsetA = abs(offsetA0 - edgeA["offsets"][rA])
     offsetB = abs(offsetB0 - edgeB["offsets"][rB])
     return base_r + min(offsetA, offsetB)
