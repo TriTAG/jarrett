@@ -70,7 +70,7 @@ TAPER_LENGTH_PX = 8.0
 # middle piece sits at the midpoint width between the wider and narrower Service Levels).
 TAPER_PIECE_COUNT = 7
 # Length of the sideways shift on the straight-through side of a branch, per metre of shift.
-BRANCH_SHIFT_LENGTH_PER_LATERAL = 5.0
+BRANCH_SHIFT_LENGTH_PER_LATERAL = 10.0
 # Cubic Bezier handle length of that shift, as a fraction of the distance between its ends.
 BRANCH_SHIFT_HANDLE_CHORDS = 0.35
 # Shortest such shift, in Service Level width tapers, so a taper never fills the whole of it.
@@ -1002,103 +1002,137 @@ def align_branch_points(junc_curves, seg_geoms, config: LayoutConfig, station_po
 
     min_keep = config.standard_slot
     taper_len = TAPER_LENGTH_PX * config.pixel_size
-    lanes = {}
+    # Straight-through curves between the same two corridors, which shift sideways together.
+    bundles = {}
     for info in throughs:
         sides = [_side(info, 0), _side(info, 1)]
         if any(through_count[(node, route)] > 1 for node, route, _, _ in sides):
             continue
-        widths = [
-            config.corridor_route_line_thickness(fullEdge(node), route)
-            for node, route, _, _ in sides
-        ]
-        # Only a fork off a wider trunk draws the two branches as visibly separate lines.
-        if widths[0] == widths[1]:
+        if any((fullEdge(node), route) not in seg_geoms for node, route, _, _ in sides):
             continue
-        held = 0 if widths[0] > widths[1] else 1
-        leads = []
-        for node, route, pt, d in sides:
-            found = [_turn_lead(turn, side)[0] for turn, side in turns.get((node, route), ())]
-            leads.append(min(found, default=0.0))
-        if leads[held] < config.standard_slot:
-            continue
-        if any(
+        pair = frozenset(fullEdge(node) for node, _, _, _ in sides)
+        bundles.setdefault(pair, []).append((info, sides))
+
+    lanes = {}
+    for members in bundles.values():
+        # The wider trunk is held; only a fork off a wider trunk draws two visibly separate
+        # lines. Each member's lead is how far up the held lane its turn begins.
+        trunk, forked = None, []
+        for info, sides in members:
+            widths = [
+                config.corridor_route_line_thickness(fullEdge(node), route)
+                for node, route, _, _ in sides
+            ]
+            if widths[0] == widths[1]:
+                continue
+            held = 0 if widths[0] > widths[1] else 1
+            node, route, pt, d = sides[held]
+            lead = min(
+                (_turn_lead(turn, side)[0] for turn, side in turns.get((node, route), ())),
+                default=0.0,
+            )
+            if lead >= config.standard_slot:
+                trunk = trunk or fullEdge(node)
+                forked.append(lead)
+        if trunk is None or any(
             math.dist(pt, station) < BRANCH_STATION_CLEARANCE_M
+            for _, sides in members
             for _, _, pt, _ in sides
             for station in station_points
         ):
             continue
-        other = 1 - held
-        node_h, route_h, pt_h, d_h = sides[held]
-        node_o, route_o, pt_o, d_o = sides[other]
-        key_h, key_o = (fullEdge(node_h), route_h), (fullEdge(node_o), route_o)
-        if key_h not in seg_geoms or key_o not in seg_geoms:
-            continue
-        lane_h = lanes.get(key_h, seg_geoms[key_h])
-        lane_o = lanes.get(key_o, seg_geoms[key_o])
 
-        span = float(np.dot(pt_o - pt_h, -d_h))
-        lateral = abs(_cross2d(pt_o - pt_h, d_h))
+        ordered = []
+        for info, sides in members:
+            held = 0 if fullEdge(sides[0][0]) == trunk else 1
+            (_, _, pt_h, d_h), (_, _, pt_o, _) = sides[held], sides[1 - held]
+            span = float(np.dot(pt_o - pt_h, -d_h))
+            lateral = abs(_cross2d(pt_o - pt_h, d_h))
+            ordered.append((info, sides, held, span, lateral))
+        # Every member stays parallel until past the last fork, then all narrow over the same
+        # stretch.
+        shift_start = max(forked)
         shift_len = max(
-            BRANCH_SHIFT_MIN_TAPERS * taper_len, BRANCH_SHIFT_LENGTH_PER_LATERAL * lateral
+            BRANCH_SHIFT_MIN_TAPERS * taper_len,
+            BRANCH_SHIFT_LENGTH_PER_LATERAL * max(member[4] for member in ordered),
         )
-        # Distance the other lane end moves away from the node (negative: toward it).
-        retreat = leads[held] + shift_len - span
-        retreat = min(retreat, max(0.0, lane_o.length - min_keep))
-        if leads[other] >= config.standard_slot:
-            retreat = max(retreat, -leads[other])
-        else:
-            retreat = max(retreat, 0.0)
-        hold = min(leads[held], span + retreat - taper_len)
-        if hold < config.standard_slot:
-            continue
+        for info, sides, held, span, _ in ordered:
+            other = 1 - held
+            node_h, route_h, pt_h, d_h = sides[held]
+            node_o, route_o, pt_o, d_o = sides[other]
+            key_h, key_o = (fullEdge(node_h), route_h), (fullEdge(node_o), route_o)
+            lane_h = lanes.get(key_h, seg_geoms[key_h])
+            lane_o = lanes.get(key_o, seg_geoms[key_o])
+            leads = [
+                min(
+                    (_turn_lead(turn, side)[0] for turn, side in turns.get((node, route), ())),
+                    default=0.0,
+                )
+                for node, route, _, _ in sides
+            ]
 
-        new_h = pt_h - hold * d_h
-        new_o = pt_o + retreat * d_o
-        chord = float(np.linalg.norm(new_o - new_h))
-        handle = chord * BRANCH_SHIFT_HANDLE_CHORDS
-        shift = cubic_bezier_points(
-            new_h, new_h - handle * d_h, new_o - handle * d_o, new_o
-        )
-        info["pts"] = shift if held == 0 else list(shift)[::-1]
-        info["ls"] = LineString(info["pts"])
+            # Distance the other lane end moves away from the node (negative: toward it).
+            retreat = shift_start + shift_len - span
+            retreat = min(retreat, max(0.0, lane_o.length - min_keep))
+            if leads[other] >= config.standard_slot:
+                retreat = max(retreat, -leads[other])
+            else:
+                retreat = max(retreat, 0.0)
+            start = max(0.0, min(shift_start, span + retreat - taper_len))
+            hold = min(leads[held], start)
+            if hold < config.standard_slot:
+                hold = 0.0
 
-        # Held lane runs on to the fork.
-        coords = list(lane_h.coords)
-        if firstNode(node_h):
-            coords.insert(0, tuple(new_h))
-        else:
-            coords.append(tuple(new_h))
-        lanes[key_h] = LineString(coords)
-
-        if retreat > 0.0:
-            start, stop = (
-                (retreat, lane_o.length)
-                if firstNode(node_o)
-                else (0.0, lane_o.length - retreat)
+            new_h = pt_h - hold * d_h
+            bend = pt_h - max(hold, start) * d_h
+            new_o = pt_o + retreat * d_o
+            handle = float(np.linalg.norm(new_o - bend)) * BRANCH_SHIFT_HANDLE_CHORDS
+            shift = list(
+                cubic_bezier_points(bend, bend - handle * d_h, new_o - handle * d_o, new_o)
             )
-            lane = substring(lane_o, start, stop)
-            new_o = np.array(lane.coords[0 if firstNode(node_o) else -1])
-        else:
-            coords = list(lane_o.coords)
-            if retreat < 0.0:
-                if firstNode(node_o):
-                    coords.insert(0, tuple(new_o))
-                else:
-                    coords.append(tuple(new_o))
-            lane = LineString(coords)
-        lanes[key_o] = lane
+            if start > hold:
+                shift.insert(0, new_h)
+            info["pts"] = shift if held == 0 else shift[::-1]
+            info["ls"] = LineString(info["pts"])
 
-        for (node, route, pt, d), new_pt in ((sides[held], new_h), (sides[other], new_o)):
-            moved = float(np.dot(new_pt - pt, -d))
-            for turn, side in turns.get((node, route), ()):
-                _move_turn_end(turn, side, new_pt, moved, config)
-        info["pt" + "AB"[held]] = new_h
-        info["pt" + "AB"[other]] = new_o
-        # A turn from the far side rides the shifted line and leaves it beside the junction,
-        # rather than running on down its old lane into the next fork.
-        shifted = _oriented(info, other)
-        for turn, side in turns.get((node_o, route_o), ()):
-            _fit_turn_off_through(turn, side, shifted, config)
+            # Held lane runs on to the fork.
+            if hold > 0.0:
+                coords = list(lane_h.coords)
+                if firstNode(node_h):
+                    coords.insert(0, tuple(new_h))
+                else:
+                    coords.append(tuple(new_h))
+                lanes[key_h] = LineString(coords)
+
+            if retreat > 0.0:
+                start, stop = (
+                    (retreat, lane_o.length)
+                    if firstNode(node_o)
+                    else (0.0, lane_o.length - retreat)
+                )
+                lane = substring(lane_o, start, stop)
+                new_o = np.array(lane.coords[0 if firstNode(node_o) else -1])
+            else:
+                coords = list(lane_o.coords)
+                if retreat < 0.0:
+                    if firstNode(node_o):
+                        coords.insert(0, tuple(new_o))
+                    else:
+                        coords.append(tuple(new_o))
+                lane = LineString(coords)
+            lanes[key_o] = lane
+
+            for (node, route, pt, d), new_pt in ((sides[held], new_h), (sides[other], new_o)):
+                moved = float(np.dot(new_pt - pt, -d))
+                for turn, side in turns.get((node, route), ()):
+                    _move_turn_end(turn, side, new_pt, moved, config)
+            info["pt" + "AB"[held]] = new_h
+            info["pt" + "AB"[other]] = new_o
+            # A turn from the far side rides the shifted line and leaves it beside the junction,
+            # rather than running on down its old lane into the next fork.
+            shifted = _oriented(info, other)
+            for turn, side in turns.get((node_o, route_o), ()):
+                _fit_turn_off_through(turn, side, shifted, config)
     return lanes
 
 
