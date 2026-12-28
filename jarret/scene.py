@@ -110,14 +110,10 @@ STATION_TRUNK_DETOUR_SLOTS = 1.0
 DEFAULT_STATION_SNAP_DIST_M = 500.0
 # Fixed physical walking-transfer radius for GTFS connecting-stop lookup (never scaled with zoom).
 GTFS_CONNECTING_STOP_RADIUS_M = 250.0
-# Minimum fraction of the smaller polygon's area that two rendered Station Markers sharing
-# at least one station_route must overlap before merging into a single combined marker.
-# Set well below the ~57% overlap observed between unfolded King St and Charles St pills in
-# the city Zoom Band while ignoring minor grazes between distinct nearby stations.
-STATION_MARKER_OVERLAP_MERGE_FRAC = 0.25
-# Overlapping Station Markers only merge if their stations are within walking distance: a
-# zoomed-out or misplaced marker can cover one for a station many kilometres away. The King St
-# and Charles St stations merged in the city Zoom Band are about 285 m apart.
+# Overlapping Station Markers sharing a station_route merge on any positive-area overlap,
+# provided their stations are within walking distance: a zoomed-out or misplaced marker can
+# cover one for a station many kilometres away. The King St and Charles St stations merged in
+# the city Zoom Band are about 285 m apart.
 STATION_MARKER_MERGE_MAX_STATION_DIST_M = 400.0
 
 # Theme canvas colours used when fading Service Level strokes.
@@ -3231,7 +3227,7 @@ def _merge_overlapping_station_markers(
             if not poly_a.intersects(poly_b):
                 continue
             inter_area = float(poly_a.intersection(poly_b).area)
-            if inter_area / min_area >= STATION_MARKER_OVERLAP_MERGE_FRAC:
+            if inter_area > 0.0:
                 _union(i, j)
 
     groups: dict[int, list[int]] = {}

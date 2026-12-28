@@ -1536,3 +1536,55 @@ def test_overlapping_markers_of_distant_stations_do_not_merge():
     merged = _merge_overlapping_station_markers(markers, catalog, {}, [])
 
     assert [m.name for m in merged] == ["Union", "Kipling"]
+
+
+def test_overlapping_nearby_markers_merge_on_any_positive_overlap():
+    """Nearby station markers sharing a route merge on any positive-area overlap."""
+    from shapely.geometry import box
+
+    from ..scene import _make_station_marker, _merge_overlapping_station_markers
+
+    records = (
+        StationRecord(
+            name="Victoria Park Station",
+            stop_ids=["vp"],
+            station_routes=["301"],
+            x=0.0,
+            y=0.0,
+        ),
+        StationRecord(
+            name="Kitchener City Hall Station",
+            stop_ids=["kch"],
+            station_routes=["301"],
+            x=135.0,
+            y=0.0,
+        ),
+    )
+    # Two 100x100 boxes overlapping over a 5x100 strip -> 5% positive-area overlap.
+    boxes = (box(0.0, 0.0, 100.0, 100.0), box(95.0, 0.0, 195.0, 100.0))
+    markers = [
+        _make_station_marker(
+            name=rec.name,
+            polygon=poly,
+            stop_ids=rec.stop_ids,
+            station_routes=["301"],
+            routes=["301"],
+            style=LayoutConfig().station_marker,
+            marker_kind="pill",
+            corridor_angle_deg=0.0,
+            pill_half_len_m=50.0,
+            is_hub=False,
+            sort_key=0.0,
+            merged_names=(),
+        )
+        for rec, poly in zip(records, boxes)
+    ]
+    catalog = StationCatalog(stations=records, _stops_by_key={})
+
+    merged = _merge_overlapping_station_markers(markers, catalog, {}, [])
+
+    assert len(merged) == 1
+    assert set(merged[0].merged_names) == {
+        "Victoria Park Station",
+        "Kitchener City Hall Station",
+    }
