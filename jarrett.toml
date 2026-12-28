@@ -46,6 +46,21 @@ stopping_patterns = ["limited-stop-express"]
 [route_groups.regular_express]
 all_of = ["regular", "express"]
 
+[route_groups.frequent]
+service_levels = ["frequent"]
+
+[route_groups.all_day_and_up]
+service_levels = ["frequent", "all-day"]
+
+[route_groups.frequent_or_express]
+any_of = ["frequent", "express"]
+
+[route_groups.regular_frequent_or_express]
+all_of = ["regular", "frequent_or_express"]
+
+[route_groups.regular_all_day_and_up]
+all_of = ["regular", "all_day_and_up"]
+
 [route_groups.rapid_buses]
 routes = ["7"]
 
@@ -106,25 +121,66 @@ groups = ["ion"]
 width_multiplier = 1.5
 
 [[bands]]
-name = "regional"
-min_zoom = 9
-max_zoom = 11
-reference_zoom = 10
+name = "intercity"
+min_zoom = 7
+max_zoom = 9
+reference_zoom = 8
 routes = ["ion"]
 labels = "priority"
 
 [bands.stations]
 min_spacing = 48.0
+circular = []
+
+[bands.style.station_marker]
+max_circle_radius = 5.5
+
+[[bands.style.route_rules]]
+groups = ["ion"]
+width = 6.0
+
+[[bands]]
+name = "regional"
+min_zoom = 9
+max_zoom = 11
+reference_zoom = 10
+routes = ["regular_frequent_or_express"]
+labels = "priority"
+
+[bands.stations]
+min_spacing = 48.0
+
+[bands.style.level_widths]
+frequent = 2.0
+all-day = 1.5
+
+[bands.style.station_marker]
+max_circle_radius = 8.0
+
+[[bands.style.route_rules]]
+groups = ["ion"]
+width = 6.0
 
 [[bands]]
 name = "city"
 min_zoom = 11
 max_zoom = 13
 reference_zoom = 12
-routes = ["rapid"]
+routes = ["regular_all_day_and_up"]
 
 [bands.stations]
 min_spacing = 36.0
+
+[bands.style.level_widths]
+frequent = 3.5
+all-day = 2.0
+
+[bands.style.station_marker]
+max_circle_radius = 12.0
+
+[[bands.style.route_rules]]
+groups = ["ion"]
+width = 9.0
 
 [[bands]]
 name = "urban"

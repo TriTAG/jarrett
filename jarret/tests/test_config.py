@@ -364,6 +364,15 @@ def test_topology_dimensions_mutual_exclusion_and_px_defaults():
     grt_resolved = ResolvedRouteGroups.from_metadata(
         grt.route_groups,
         grt_meta,
+        route_service_levels={
+            "301": "frequent",
+            "302": "all-day",
+            "3011": "frequent",
+            "7": "frequent",
+            "201": "all-day",
+            "299": "peak-only",
+            "6": "all-day",
+        },
         route_stopping_patterns={
             "301": "conventional",
             "302": "limited-stop-express",
@@ -378,9 +387,27 @@ def test_topology_dimensions_mutual_exclusion_and_px_defaults():
     assert grt_resolved.members(("regular",)) == frozenset({"301", "302", "7", "201", "299", "6"})
     assert grt_resolved.members(("express",)) == frozenset({"302", "3011", "201", "299"})
     assert grt_resolved.members(("regular_express",)) == frozenset({"302", "201", "299"})
+    assert grt_resolved.members(("frequent_or_express",)) == frozenset({"301", "302", "3011", "7", "201", "299"})
+    assert grt_resolved.members(("regular_frequent_or_express",)) == frozenset({"301", "302", "7", "201", "299"})
+    assert grt_resolved.members(("regular_all_day_and_up",)) == frozenset({"301", "302", "7", "201", "6"})
     assert grt_resolved.members(("rapid",)) == frozenset({"301", "302", "7", "201", "299"})
     assert grt.output.max_tile_zoom == 16
     grt_bands = {b.name: b for b in grt.bands}
+    assert (grt_bands["intercity"].min_zoom, grt_bands["intercity"].max_zoom, grt_bands["intercity"].reference_zoom) == (7, 9, 8)
+    assert grt_bands["intercity"].routes == ("ion",)
+    assert grt.resolve_band("intercity").style.station_marker.max_circle_radius == 5.5
+    assert grt.resolve_band("intercity").stations.circular == ()
+    assert grt.resolve_band("intercity").style.route_rules[-1] == RouteStyleRule(groups=("ion",), width=6.0)
+    assert (grt_bands["regional"].min_zoom, grt_bands["regional"].max_zoom, grt_bands["regional"].reference_zoom) == (9, 11, 10)
+    assert grt_bands["regional"].routes == ("regular_frequent_or_express",)
+    assert grt.resolve_band("regional").style.level_widths == {"frequent": 2.0, "all-day": 1.5}
+    assert grt.resolve_band("regional").style.station_marker.max_circle_radius == 8.0
+    assert grt.resolve_band("regional").style.route_rules[-1] == RouteStyleRule(groups=("ion",), width=6.0)
+    assert (grt_bands["city"].min_zoom, grt_bands["city"].max_zoom, grt_bands["city"].reference_zoom) == (11, 13, 12)
+    assert grt_bands["city"].routes == ("regular_all_day_and_up",)
+    assert grt.resolve_band("city").style.level_widths == {"frequent": 3.5, "all-day": 2.0}
+    assert grt.resolve_band("city").style.station_marker.max_circle_radius == 12.0
+    assert grt.resolve_band("city").style.route_rules[-1] == RouteStyleRule(groups=("ion",), width=9.0)
     assert (grt_bands["urban"].min_zoom, grt_bands["urban"].max_zoom, grt_bands["urban"].reference_zoom) == (13, 15, 14)
     assert (grt_bands["street"].min_zoom, grt_bands["street"].max_zoom, grt_bands["street"].reference_zoom) == (15, 18, 15)
     assert grt_bands["street"].topology_from == "urban"
