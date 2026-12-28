@@ -4304,31 +4304,34 @@ def build_scene(
             line_items,
             station_markers,
             config,
-            max_dist=station_search_dist,
-            any_partner_dist=overshoot_dist,
+            max_dist=min(station_search_dist, MAX_STATION_REACH_M),
+            any_partner_dist=min(overshoot_dist, MAX_STATION_REACH_M),
         )
         _straighten_station_junction_approaches(
-            line_items, station_markers, max_gap=overshoot_dist, slot_width=total_thickness
+            line_items,
+            station_markers,
+            max_gap=min(overshoot_dist, MAX_STATION_REACH_M),
+            slot_width=total_thickness,
         )
         _hide_blocking_lane_shifts(
             line_items,
             station_markers,
             gtfs_connecting_by_station,
             config,
-            max_gap=overshoot_dist,
+            max_gap=min(overshoot_dist, MAX_STATION_REACH_M),
         )
         _snap_station_dangling_tips(
             line_items,
             station_markers,
             gtfs_connecting_by_station,
             config,
-            max_snap_gap=overshoot_dist,
+            max_snap_gap=min(overshoot_dist, MAX_STATION_REACH_M),
         )
         _clip_station_dangling_overshoots(
             line_items,
             station_markers,
             config,
-            max_overshoot=overshoot_dist,
+            max_overshoot=min(overshoot_dist, MAX_STATION_REACH_M),
         )
         # Never emit empty markers that end up touching zero drawn strokes or junctions.
         station_markers = [
