@@ -957,6 +957,19 @@ def _move_turn_end(info, side, new_pt, moved, config: LayoutConfig):
     info["pts"], info["ls"] = pts, LineString(pts)
 
 
+def _fit_turn_off_through(info, side, through_pts, config: LayoutConfig):
+    """Redraw a turn to follow *through_pts* from their shared end, then fillet off them."""
+    far = "BA"[side]
+    fitted = fit_fillet_off_sibling(
+        through_pts, info["pt" + far], info["d" + far], info["radius"],
+        slot_width=config.standard_slot,
+    )
+    if fitted is None:
+        return
+    pts = fitted[0] if side == 0 else fitted[0][::-1]
+    info["pts"], info["ls"] = pts, LineString(pts)
+
+
 def align_branch_points(junc_curves, seg_geoms, config: LayoutConfig, station_points=()):
     """Fork a route where its turn begins, not where its corridor was trimmed.
 
@@ -1081,6 +1094,11 @@ def align_branch_points(junc_curves, seg_geoms, config: LayoutConfig, station_po
                 _move_turn_end(turn, side, new_pt, moved, config)
         info["pt" + "AB"[held]] = new_h
         info["pt" + "AB"[other]] = new_o
+        # A turn from the far side rides the shifted line and leaves it beside the junction,
+        # rather than running on down its old lane into the next fork.
+        shifted = _oriented(info, other)
+        for turn, side in turns.get((node_o, route_o), ()):
+            _fit_turn_off_through(turn, side, shifted, config)
     return lanes
 
 

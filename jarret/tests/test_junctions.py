@@ -7,7 +7,7 @@ import math
 import networkx as nx
 import numpy as np
 import pytest
-from shapely.geometry import LineString
+from shapely.geometry import LineString, Point
 from shapely.ops import unary_union
 
 from ..corridors import LayoutConfig
@@ -1866,7 +1866,7 @@ def test_expand_width_step_taper_trims_uses_per_route_width_not_corridor_total()
     assert g.nodes[(2, e_b)]["trim"] == 0.0
 
 
-def _forked_route(station_points=()):
+def _forked_route(station_points=(), *, turn_from_north=False):
     """A route up a wide trunk that both runs on north (a lane to the west) and turns east."""
     e_trunk, e_on, e_turn = (1, 2, 0), (2, 3, 0), (2, 4, 0)
     n_trunk, n_on, n_turn = (2, e_trunk), (2, e_on), (2, e_turn)
@@ -1881,8 +1881,11 @@ def _forked_route(station_points=()):
             (end, edge), node,
             junction=False, geom=geoms[node], sequence=["7"], offsets={"7": 0.0},
         )
-    for other in (n_on, n_turn):
-        g.add_edge(n_trunk, other, junction=True, routes={"7": [("t", 1)]})
+    pairs = [(n_trunk, n_on), (n_trunk, n_turn)]
+    if turn_from_north:
+        pairs.append((n_on, n_turn))
+    for a, b in pairs:
+        g.add_edge(a, b, junction=True, routes={"7": [("t", 1)]})
 
     cfg = LayoutConfig(
         pixel_size=1.0,
@@ -1897,8 +1900,14 @@ def _forked_route(station_points=()):
         seg_geoms[(fullEdge(node), "7")] = geom
     curves = build_junction_curves(g, node_points, node_dirs, cfg)
     lanes = align_branch_points(curves, seg_geoms, cfg, station_points)
-    ends = {curve_key[0][1]: info for curve_key, info in curves.items()}
-    return lanes, ends[n_on], ends[n_turn], (fullEdge(n_trunk), "7")
+    ends = {frozenset((info["A"], info["B"])): info for info in curves.values()}
+    turn_ends = (n_on, n_turn) if turn_from_north else (n_trunk, n_turn)
+    return (
+        lanes,
+        ends[frozenset((n_trunk, n_on))],
+        ends[frozenset(turn_ends)],
+        (fullEdge(n_trunk), "7"),
+    )
 
 
 def test_align_branch_points_forks_where_the_turn_starts():
@@ -1912,6 +1921,17 @@ def test_align_branch_points_forks_where_the_turn_starts():
     # The sideways shift into the northbound lane happens entirely past the fork.
     assert through["ls"].coords[-1][0] == pytest.approx(-10.0)
     assert through["ls"].coords[-1][1] >= fork[1] + 30.0
+
+
+def test_align_branch_points_turns_off_the_shifted_line_from_the_far_side():
+    _, through, far_turn, _ = _forked_route(turn_from_north=True)
+
+    peel, end = sorted((far_turn["ls"].coords[0], far_turn["ls"].coords[-1]))
+    assert end == pytest.approx((60.0, 0.0))
+    # It leaves the straight-through line just short of the junction, instead of running
+    # down the northbound lane to the corner at x = -10.
+    assert through["ls"].distance(Point(peel)) < 0.1
+    assert peel[1] < 10.0
 
 
 def test_align_branch_points_leaves_forks_beside_stations():
