@@ -62,6 +62,11 @@ _HALF_WIDTH_FACTOR = 0.5
 # Fraction of pairwise required centerline spacing below which a straight dangling-tip snap
 # searches the station pill boundary for a better-separated landing point.
 STATION_SNAP_CLEARANCE_FRAC = 0.85
+# Max gap (in standard Route Slots) across which a pill bridges a parallel GTFS-connected
+# corridor along the pill normal without stretching the pill out to distant arms.
+STATION_PARALLEL_BRIDGE_SLOTS = 2.5
+# Floor (metres) for the parallel corridor bridge distance.
+STATION_PARALLEL_BRIDGE_MIN_M = 75.0
 # Minimum tangent cosine for two dangling tips to be snapped together as a parallel bundle.
 STATION_SNAP_BUNDLE_MIN_DOT = 0.95
 # Maximum transverse gap between adjacent parallel dangling tips (in standard Route Slots).
@@ -3823,7 +3828,10 @@ def build_scene(
             if max_snap_dist is not None
             else max(DEFAULT_STATION_SNAP_DIST_M, station_search_dist)
         )
-        parallel_bridge_dist = max(75.0, 6.5 * total_thickness)
+        parallel_bridge_dist = max(
+            STATION_PARALLEL_BRIDGE_MIN_M,
+            STATION_PARALLEL_BRIDGE_SLOTS * total_thickness,
+        )
         gtfs_conn_dist = GTFS_CONNECTING_STOP_RADIUS_M
         overshoot_dist = STATION_SEARCH_RADIUS_FLOOR_SLOTS * total_thickness
         search_radius_floor = STATION_SEARCH_RADIUS_FLOOR_SLOTS * total_thickness
