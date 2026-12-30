@@ -27,6 +27,8 @@ for kv in filter(None, os.environ.get("PW","").split(",")):
 STOPNEAR=float(os.environ.get('STOPNEAR','99'))
 OFFCAP=float(os.environ.get('OFFCAP','99'))  # firm limit: slots beyond the nearest point of its own line
 
+TILT=float(os.environ.get('TILT','20')); CROSS=float(os.environ.get('CROSS','4'))
+XDEG=float(os.environ.get('XDEG','30'))
 SHAPE=os.environ.get('SHAPE','')  # 'pill': never a circle; 'dirs': circle only where two or more routes cross the main direction
 
 def _one_way(graph, fe, r):
@@ -35,6 +37,9 @@ def _one_way(graph, fe, r):
 
 def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap_px=None):
     slot=config.standard_slot; px=config.pixel_size
+    if os.environ.get('LOOPS')=='1':
+        from .lanes import drop_terminal_loops
+        print('  loops dropped',drop_terminal_loops(items,catalog,slot))
     reach=min(500.0,max(150.0,6.5*slot)); max_len=min(700.0,max(150.0,14*slot)) if slot<200 else 6*slot
     step=0.35*slot
     geoms=np.array([i.geometry for i in items],dtype=object); tree=shapely.STRtree(geoms)
@@ -188,7 +193,28 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
             cst=evaluate(lambda Q:seg_d(A_,B_,Q),cap,base[q],ax,len(q))
             j=int(cst.argmin())
             if best is None or cst[j]<best[0]: best=(float(cst[j]),"pill",A_[j],B_[j],cap)
-        pill=best; best=(1e18,)+pill[1:] if SHAPE else pill
+        pill=best; best=(1e18,)+pill[1:] if SHAPE else pill; full_c=None
+        if SHAPE=='square':
+            # main direction: the axis the fewest routes cross, on the lines around the cheapest pill
+            wm=np.isin(Rt,want_near)&near_stop
+            q=seg_d(pill[2][None],pill[3][None],P[wm])[0]<=pill[4]+2*slot
+            an=np.arctan2(T[wm][q][:,1],T[wm][q][:,0])%math.pi; rq=Rt[wm][q]
+            def crossing(ax_):
+                o_=np.abs((an-ax_+math.pi/2)%math.pi-math.pi/2)>math.radians(XDEG)
+                return sorted(r for r in set(rq) if (o_&(rq==r)).sum()>=4)
+            def fit(ax_): return np.abs(np.cos(an-ax_)).sum()
+            main=max(np.linspace(0,math.pi,36,endpoint=False),key=lambda x:(-len(crossing(x)),fit(x))) if len(an) else 0.0
+            cr=crossing(main) if len(an) else []
+            v=(B-A)/np.maximum(L,1e-9)[:,None]
+            sq=(L<0.5*slot)|(np.abs(v[:,0]*math.cos(main)+v[:,1]*math.sin(main))<=math.sin(math.radians(TILT)))
+            As,Bs,Ls,bs=A[sq],B[sq],L[sq],base[sq]; o=np.argsort(bs); sp=None
+            for a in range(0,len(o),1500):
+                q=o[a:a+1500]
+                if sp is not None and bs[q[0]]>=sp[0]: break
+                A_,B_,L_=As[q],Bs[q],Ls[q]; ax=(B_-A_)/np.maximum(L_,1e-9)[:,None]
+                cst=evaluate(lambda Q:seg_d(A_,B_,Q),cap,bs[q],ax,len(q)); j=int(cst.argmin())
+                if sp is None or cst[j]<sp[0]: sp=(float(cst[j]),"pill",A_[j],B_[j],cap)
+            free=pill; pill=sp or pill
         # circles: any centre, radius just large enough for a prefix of nearest routes
         xs=np.arange(-reach,reach+1,max(0.5*slot,reach/12)); G=np.array([(st.x+x,st.y+y) for x in xs for y in xs if math.hypot(x,y)<=reach])
         G=np.vstack([G,cand]) if len(cand) else G
@@ -203,7 +229,12 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
             L_=None; cst=evaluate(lambda Q:np.hypot(Q[None,:,0]-G_[:,:1],Q[None,:,1]-G_[:,1:2]),rd,b,None,len(G_))
             j=int(cst.argmin())
             if cst[j]<best[0]: best=(float(cst[j]),"circle",G_[j],G_[j],float(rd[j]))
-        if SHAPE:
+        if SHAPE=='square':
+            circ=best if best[1]=='circle' else None
+            if circ and len(cr)>=2: circ=(circ[0]-CROSS,)+circ[1:]
+            best=pill if not circ or (not cr) else min(pill,circ,key=lambda z:z[0])
+            if os.environ.get('SHOW'): print('   shape',st.name[:28],'cross',[str(x) for x in cr],'main %d'%math.degrees(main),best[1],'free %.1f square %.1f'%(free[0],pill[0]),'circle %.1f r %.1f'%(circ[0],circ[4]/slot) if circ else '-')
+        elif SHAPE:
             circ=best if best[1]=='circle' else None
             # how many routes cross the main direction, counted on the lines around the best pill
             wm=np.isin(Rt,want_near)&near_stop
