@@ -24,6 +24,9 @@ W = dict(
 for kv in filter(None, os.environ.get("PW","").split(",")):
     k,v=kv.split("="); W[k]=float(v)
 
+STOPNEAR=float(os.environ.get('STOPNEAR','99'))
+OFFCAP=float(os.environ.get('OFFCAP','99'))  # firm limit: slots beyond the nearest point of its own line
+
 def _one_way(graph, fe, r):
     s={sg for _,sg in graph.edges[fe].get("routes",{}).get(r,())}
     return len(s)==1 and 0 not in s
@@ -76,6 +79,18 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
               P.append(pts);T.append(t);Rt+= [it.route]*len(pts);Tag+=[tag]*len(pts)
         P=np.vstack(P);T=np.vstack(T);Rt=np.array(Rt);Tag=np.array(Tag)
         d0=np.hypot(P[:,0]-st.x,P[:,1]-st.y)
+        # a connection only counts where the line is drawn near that route's own stop
+        ids_=catalog.connecting_stop_ids_for(st); near_stop=np.ones(len(P),bool)
+        spots=defaultdict(set)
+        for ents in list(catalog._stop_ids_by_key.values())+[()]:
+            for sid,x,y,rs in ents:
+                if sid in ids_:
+                    for r in rs: spots[r].add((x,y))
+        lim=max(75.0,STOPNEAR*slot)
+        for r in want-own:
+            m=Rt==r
+            if spots[r] and m.any():
+                q=np.array(sorted(spots[r])); d=np.min(np.hypot(P[m][:,:1]-q[:,0],P[m][:,1:]-q[:,1]),axis=1); near_stop[m]=d<=lim
         # loose ends of wanted routes
         thick={r:max((items[k].stroke_width for k in ids if items[k].route==r),default=0) for r in want}
         cap=(max(thick.values())/2+config.spacing)*px
@@ -118,14 +133,17 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
             w=Q[None]-A[:,None]; t=np.clip((w*v[:,None]).sum(2)/ll[:,None],0,1)
             return np.hypot(*(np.moveaxis(w-t[...,None]*v[:,None],2,0)))
         off=seg_d(A,B,np.array([[st.x,st.y]]))[:,0]
-        k=off<=R; A,B,L,off=A[k],B[k],L[k],off[k]
+        k=off<=min(R,nearest+OFFCAP*slot); A,B,L,off=A[k],B[k],L[k],off[k]
         base=off/slot*W["off"]+L/slot*W["size"]
         others=sorted(set(Rt)-want)
         def evaluate(dist_fn,rad,base,axis,n):
             """cost for n candidates; dist_fn(Q)->(n,len(Q)) distances to spine/centre."""
             cost=base.copy(); ext=np.zeros(n); skew=np.zeros(n); ns=np.zeros(n); touched=np.zeros((n,len(want_near)),bool)
             for q,r in enumerate(want_near):
-                m=Rt==r; D=dist_fn(P[m]); hit=D<=(rad*0.6 if np.isscalar(rad) else rad[:,None]-0.4*cap)
+                m=(Rt==r)&near_stop
+                if not m.any(): m=Rt==r; dead=True
+                else: dead=False
+                D=dist_fn(P[m]); hit=(not dead)&(D<=(rad*0.6 if np.isscalar(rad) else rad[:,None]-0.4*cap))
                 h=hit.any(1); touched[:,q]=h
                 p=W["miss_own"] if r in own else W["miss"]
                 # a line that ends nearby can be drawn up to the marker
@@ -175,7 +193,7 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
         rmax=(cap_px*px) if cap_px else 6*slot
         radii=np.sort(np.maximum(cap,Dr+0.5*cap),axis=1)
         for q in range(radii.shape[1]):
-            rad=radii[:,q]; k=(rad<=max(rmax,cap))&(rad<=5.5*slot)
+            rad=radii[:,q]; k=(rad<=max(rmax,cap))&(rad<=5.5*slot)&(np.hypot(G[:,0]-st.x,G[:,1]-st.y)-rad<=nearest+OFFCAP*slot)
             if not k.any(): continue
             G_,rd=G[k],rad[k]
             b=np.maximum(np.hypot(G_[:,0]-st.x,G_[:,1]-st.y)-rd,0)/slot*W["off"]+W["circle"]+W["size"]*(math.pi*(rd**2-cap**2))/(2*cap*slot)
