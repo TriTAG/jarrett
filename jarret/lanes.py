@@ -73,6 +73,32 @@ def _spread(ideal,need,per,at):
     return out
 
 
+def _way_in(loc,ring,M,p,slot):
+    """The line's own path from the ring to the marker, if it is direct and nearly straight."""
+    ins=[]
+    for _,i in loc:
+        g=i.geometry.intersection(ring)
+        ins+=[q for q in getattr(g,'geoms',[g]) if q.geom_type=='LineString' and q.length>1e-6]
+    path=[tuple(p[:2])]; left=list(ins)
+    for _ in range(12):
+        best=None
+        for q in left:
+            for cs in (list(q.coords),list(q.coords)[::-1]):
+                dd=math.dist(cs[0],path[-1])
+                if dd<=0.1*slot and (best is None or dd<best[0]): best=(dd,q,cs)
+        if best is None: return None
+        left=[q for q in left if q is not best[1]]; path+=[tuple(c[:2]) for c in best[2]]
+        g=LineString(path)
+        if g.intersects(M):
+            out=g.difference(M); out=out.geoms[0] if hasattr(out,'geoms') else out
+            if out.is_empty or out.length<1e-6: return None
+            c=np.array(out.coords); st=np.diff(c,axis=0); ln=np.hypot(*st.T); st=st[ln>1e-3*slot]; ang=np.unwrap(np.arctan2(st[:,1],st[:,0]))
+            if len(ang) and ang.max()-ang.min()>math.radians(35): return None
+            v=c[-1]-c[-2]; v=v/max(np.linalg.norm(v),1e-9)
+            return LineString(np.vstack([c,c[-1]+v*0.3*slot]))
+    return None
+
+
 def assign_lanes(items, markers, catalog, slot, px, gap_px, k=4.0):
     """Re-draw each line between a ring around the marker and its own port on the marker's edge."""
     recs={s.name:s for s in catalog.stations}
@@ -100,8 +126,9 @@ def assign_lanes(items, markers, catalog, slot, px, gap_px, k=4.0):
                 if not cutp: continue
                 rest=g.difference(ring) if len(cutp)==len(parts) else g.difference(unary_union(cutp).buffer(1e-6))
                 keep=[q for q in getattr(rest,'geoms',[rest]) if q.geom_type=='LineString' and q.length>1e-6]
-                gone.append(j); add+=[replace(i,geometry=q) for q in keep]
+                gone.append(j)
                 for q in keep:
+                    slotno=len(add); add.append(replace(i,geometry=q))
                     cs=list(q.coords)
                     for e in (0,-1):
                         p=Point(cs[e])
@@ -110,32 +137,67 @@ def assign_lanes(items, markers, catalog, slot, px, gap_px, k=4.0):
                         d=np.array([p.x-b.x,p.y-b.y]); n=np.linalg.norm(d)
                         if n<1e-9: continue
                         if any(math.dist(cs[e],a[0])<0.3*slot for a in mine): continue
-                        mine.append((np.array(cs[e][:2]),d/n,r,i))
+                        mine.append((np.array(cs[e][:2]),d/n,r,i,slotno,e,_way_in(loc,ring,M,cs[e],slot)))
                 # a line that already ends on the ring from outside
             arms+=mine
         if not arms: continue
         if m.marker_kind=='circle':  # room for every lane on the edge
             c0=M.centroid; r0=per/(2*math.pi); r1=sum(a[3].stroke_width*px+gap_px*px for a in arms)*1.15/(2*math.pi)
             if r1>r0: M=m.polygon=c0.buffer(min(r1,r0+0.6*K),quad_segs=32); edge=M.exterior; per=edge.length; m.pill_half_len_m=min(r1,r0+0.6*K)
-        q=[edge.project(Point(a[0])) for a in arms]; o=sorted(range(len(arms)),key=lambda x:q[x]); arms=[arms[x] for x in o]; q=[q[x] for x in o]
-        ideal=[]
-        for (p,d,_,_),qq in zip(arms,q):
-            hit=LineString([p,p+d*(2*K+per)]).intersection(edge)
-            hs=[h for h in getattr(hit,'geoms',[hit]) if not h.is_empty]
-            s=edge.project(min(hs,key=lambda h:h.distance(Point(p)))) if hs else qq
-            s=qq+((s-qq+per/2)%per-per/2)
-            ideal.append(qq+max(-2.5*slot,min(2.5*slot,s-qq)))
-        w=[a[3].stroke_width*px for a in arms]
-        need=[(w[x]+w[(x+1)%len(w)])/2+gap_px*px for x in range(len(w))]
-        port=_spread(ideal,need,per,q)
-        for (p,d,r,i),s in zip(arms,port):
-            s%=per; e=np.array(edge.interpolate(s).coords[0]); t=np.array(edge.interpolate((s+1e-3*per)%per).coords[0])-np.array(edge.interpolate((s-1e-3*per)%per).coords[0]); t/=np.linalg.norm(t)
-            nrm=np.array([-t[1],t[0]]); 
-            if not M.contains(Point(e+nrm*1e-3*per)): nrm=-nrm
-            v=d if np.dot(d,nrm)>0.75 else (d+1.2*nrm)/np.linalg.norm(d+1.2*nrm)
-            L=math.dist(p,e); c1=p+d*0.42*L; c2=e-v*0.42*L; u=np.linspace(0,1,25)[:,None]
-            pts=(1-u)**3*p+3*(1-u)**2*u*c1+3*(1-u)*u*u*c2+u**3*e
-            pts=np.vstack([pts,e+v*0.4*slot]); add.append(replace(i,geometry=LineString(pts)))
+        elif len(m.polygon.exterior.coords)>8:  # a pill: long enough that each side's lanes fit on its straight part
+            bx=np.array(M.minimum_rotated_rectangle.exterior.coords); s1,s2=bx[1]-bx[0],bx[2]-bx[1]
+            ax_,sh=(s1,np.linalg.norm(s2)) if np.linalg.norm(s1)>np.linalg.norm(s2) else (s2,np.linalg.norm(s1))
+            ln=np.linalg.norm(ax_); ax_=ax_/ln; c0=np.array(M.centroid.coords[0]); side={1:[],-1:[]}
+            for a in arms:
+                v=a[0]-c0; side[1 if ax_[0]*v[1]-ax_[1]*v[0]>0 else -1].append(a[3].stroke_width*px+gap_px*px)
+            nd=max(sum(x)-(max(x) if x else 0) for x in side.values()); str_=ln-sh
+            if str_>0.3*slot and nd>str_:
+                h_=min(nd,str_+1.2*K)/2; M=m.polygon=LineString([c0-ax_*h_,c0+ax_*h_]).buffer(sh/2,quad_segs=32); edge=M.exterior; per=edge.length; m.pill_half_len_m=h_+sh/2
+        base_arms=arms
+        def solve(M):
+            edge=M.exterior; per=edge.length
+            def cut(w_):
+                if w_ is None: return None
+                if not w_.intersects(M): return w_
+                g_=w_.difference(M); g_=list(getattr(g_,'geoms',[g_]))[0]
+                if g_.is_empty or g_.length<1e-6: return None
+                c_=np.array(g_.coords); v_=c_[-1]-c_[-2]; return LineString(np.vstack([c_,c_[-1]+v_/max(np.linalg.norm(v_),1e-9)*0.3*slot]))
+            arms=[a[:6]+(cut(a[6]),) for a in base_arms]
+            q=[edge.project(Point(a[0])) for a in arms]; o=sorted(range(len(arms)),key=lambda x:q[x]); arms=[arms[x] for x in o]; q=[q[x] for x in o]
+            ideal=[]
+            for (p,d,_,_,_,_,way),qq in zip(arms,q):
+                if way is not None:
+                    s=edge.project(Point(way.coords[-2])); ideal.append(qq+((s-qq+per/2)%per-per/2)); continue
+                hit=LineString([p,p+d*(2*K+per)]).intersection(edge)
+                hs=[h for h in getattr(hit,'geoms',[hit]) if not h.is_empty]
+                s=edge.project(min(hs,key=lambda h:h.distance(Point(p)))) if hs else qq
+                s=qq+((s-qq+per/2)%per-per/2)
+                ideal.append(qq+max(-2.5*slot,min(2.5*slot,s-qq)))
+            w=[a[3].stroke_width*px for a in arms]
+            need=[(w[x]+w[(x+1)%len(w)])/2+gap_px*px for x in range(len(w))]
+            port=_spread(ideal,need,per,q)
+            bend=sum(min(1.5,abs(x-y)/slot) for x,y in zip(port,ideal) if abs(x-y)>=0.12*slot)
+            return bend,M,edge,per,arms,q,ideal,need,port
+        sols=[solve(M)]
+        if m.marker_kind=='circle' and sols[0][0]>0:  # a slightly larger circle can hide a crossing instead of bending it
+            r0=per/(2*math.pi)
+            for f_ in (1.15,1.3,1.45,1.6,1.8):
+                if r0*f_-r0<0.6*K and r0*f_<=5*slot:
+                    x=solve(M.centroid.buffer(r0*f_,quad_segs=32)); sols.append((x[0]+1.5*(r0*f_-r0)/slot,)+x[1:])
+        _,M,edge,per,arms,q,ideal,need,port=min(sols,key=lambda x:x[0])
+        if len(sols)>1: m.polygon=M; m.pill_half_len_m=per/(2*math.pi)
+        trim=defaultdict(lambda:[0.0,0.0])
+        for (p,d,r,i,n_,e_,way),s,s0 in zip(arms,port,ideal):
+            if way is not None and abs(s-s0)<0.12*slot:  # already fine: leave it alone
+                add.append(replace(i,geometry=way)); continue
+            e=np.array(edge.interpolate(s%per).coords[0]); v=(e-p)/max(math.dist(p,e),1e-9)
+            turn=math.acos(max(-1,min(1,float(np.dot(d,v))))); q_=add[n_].geometry
+            f=min(slot*(0.8+2*turn),0.45*math.dist(p,e),0.45*q_.length)   # one bend, rounded
+            back=q_.interpolate(f) if e_==0 else q_.interpolate(q_.length-f); a0=np.array(back.coords[0]); a1=p+v*f
+            u=np.linspace(0,1,13)[:,None]; pts=np.vstack([(1-u)**2*a0+2*(1-u)*u*p+u*u*a1,e,e+v*0.25*slot])
+            trim[n_][0 if e_==0 else 1]=f; add.append(replace(i,geometry=LineString(pts)))
+        for n_,(x,y) in trim.items():
+            g=add[n_].geometry; add[n_]=replace(add[n_],geometry=substring(g,x,g.length-y))
         gs=set(gone); items[:]=[i for j,i in enumerate(items) if j not in gs]+add
         m.lane_gaps=[(arms[x][2],arms[(x+1)%len(arms)][2],((port[(x+1)%len(port)]-port[x])%per)/need[x]) for x in range(len(arms))] if hasattr(m,'__dict__') else None
     return items

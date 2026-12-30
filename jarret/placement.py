@@ -203,7 +203,8 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
                 o_=np.abs((an-ax_+math.pi/2)%math.pi-math.pi/2)>math.radians(XDEG)
                 return sorted(r for r in set(rq) if (o_&(rq==r)).sum()>=4)
             def fit(ax_): return np.abs(np.cos(an-ax_)).sum()
-            main=max(np.linspace(0,math.pi,36,endpoint=False),key=lambda x:(-len(crossing(x)),fit(x))) if len(an) else 0.0
+            dirs=[0.5*math.atan2(np.sin(2*an[rq==r]).mean(),np.cos(2*an[rq==r]).mean())%math.pi for r in sorted(set(rq))]
+            main=max(dirs,key=lambda x:(-len(crossing(x)),fit(x))) if len(an) else 0.0
             cr=crossing(main) if len(an) else []
             v=(B-A)/np.maximum(L,1e-9)[:,None]
             sq=(L<0.5*slot)|(np.abs(v[:,0]*math.cos(main)+v[:,1]*math.sin(main))<=math.sin(math.radians(TILT)))
