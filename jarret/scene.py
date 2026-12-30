@@ -3642,7 +3642,24 @@ def build_scene(
             r for fe in edge_centres for r in graph.edges[fe]["sequence"]
         } | {item.route for item in line_items}
 
-        for station in station_catalog.stations:
+        import os
+        _proto = os.environ.get("PLACE") == "1"
+        if _proto:
+            from .placement import place
+
+            station_markers = place(
+                graph, config, station_catalog, line_items, item_edges, drawn_routes,
+                gtfs_connecting_by_station,
+                lambda st, poly, rts, kind, ang, half, cost: _make_station_marker(
+                    name=st.name, polygon=poly, stop_ids=st.stop_ids,
+                    station_routes=sorted(set(st.station_routes) & drawn_routes), routes=rts,
+                    style=marker_style, marker_kind=kind,
+                    corridor_angle_deg=0.0 if kind == "circle" else _corridor_angle_deg(ang),
+                    pill_half_len_m=half, is_hub=st.is_hub, sort_key=st.sort_key,
+                    merged_names=st.merged_names),
+                cap_px=marker_style.max_circle_radius,
+            )
+        for station in () if _proto else station_catalog.stations:
             cpt = Point(station.x, station.y)
             sroutes = set(station.station_routes) & drawn_routes
             if not sroutes:
@@ -4537,13 +4554,13 @@ def build_scene(
             max_dist=min(station_search_dist, MAX_STATION_REACH_M),
             any_partner_dist=min(overshoot_dist, MAX_STATION_REACH_M),
         )
-        _straighten_station_junction_approaches(
+        (_straighten_station_junction_approaches if '_straighten_station_junction_approaches' not in os.environ.get('SKIP','') else (lambda *a, **k: None))(
             line_items,
             station_markers,
             max_gap=min(overshoot_dist, MAX_STATION_REACH_M),
             slot_width=total_thickness,
         )
-        _hide_blocking_lane_shifts(
+        (_hide_blocking_lane_shifts if '_hide_blocking_lane_shifts' not in os.environ.get('SKIP','') else (lambda *a, **k: None))(
             line_items,
             station_markers,
             gtfs_connecting_by_station,
