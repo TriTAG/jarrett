@@ -189,6 +189,7 @@ def solve(catalog, seeds, items, slot, spacing, px, partner):
                 if bad:
                     L = dict(L); g = L[r].difference(shapely.union_all(bad).buffer(0.05 * slot, cap_style="flat")); L[r] = shapely.line_merge(shapely.MultiLineString(parts(g)))
             c, F = judge(L, W, M, kind, spine, slot, need, want, dd, orig.L, others, spare=spare, kin=kin)
+            c += 5 * sum(r in L and not L[r].intersects(M) for r in spare)  # not connected at street zoom, but close enough to reach
             return c + soft(M, kind, spine, slot, at, limit, stop) + extra, F
         W0 = width_of({r: [(i.stroke_width, i.geometry) for i in v] for r, v in loc.by.items()})
         best = []
@@ -302,8 +303,9 @@ def solve(catalog, seeds, items, slot, spacing, px, partner):
         if got is None:
             log.append((st.name[:20], "kept")); continue
         best, want = got
+        turned = False
         for _ in range(3):
-            plain_ = next((b for b in best if b[2] == "as is"), best[0]); seen_ = best[0][1] + (plain_[1] if best[0][0] > 12 else [])
+            plain_ = next((b for b in best if b[2] == "as is"), best[0]); seen_ = best[0][1] + (plain_[1] if best[0][0] > 12 else [f for f in plain_[1] if f[0] in ("double", "loop")] if best[0][6] and not turned else [])
             bad = {r for k, w, _ in seen_ if k in ("double", "loop", "crowd", "crossing", "square", "stub", "hook", "squiggle", "gap") for r in w.split("/")} & want
             if bad:  # is a turnaround in the way? Try again with those routes reduced to their direct lines
                 base_, tried = best[0][0], []
@@ -317,7 +319,11 @@ def solve(catalog, seeds, items, slot, spacing, px, partner):
                         tried.append((g2[0][0][0], len(tried), g2, alt, was, cut, stem))
                         if g2[0][0][0] < 8:
                             break
+                lap_ = [t for t in tried if t[6] and t[0] < base_ + 1.5]
+                if not (tried and min(tried)[0] < min(base_ - 3, 30)) and lap_:
+                    tried = [min(lap_)]; base_ = 99  # as good, and without the lap round the terminal
                 if tried and min(tried)[0] < min(base_ - 3, 30):
+                    turned = True
                     c_, _, (best, want), alt, was, cut, stem = min(tried); print("  direct", st.name[:20], cut, "stem" if stem else "", round(base_), round(c_)); items[:] = alt; first[:] = was
                     continue
             break
@@ -328,6 +334,7 @@ def solve(catalog, seeds, items, slot, spacing, px, partner):
         M = (sp.buffer(hw, quad_segs=32) if sp is not None else Point(M.centroid).buffer(math.sqrt(M.area / math.pi), quad_segs=48)); mk[st.name] = M; cen[st.name] = np.array(M.centroid.coords[0])
         drop_loops(items, M, hit, slot)
         tuck_ends(items, M, hit, slot); clear_rim(items, M, hit, slot)
+        drop_crumbs(items, M, hit, slot)
         reach_in(items, M, want | {o for r in want for o in partner.get(r, ())}, slot)
         out[st.name] = (M, kind if sp is not None else "circle", sorted(hit), sp if sp is not None else Point(M.centroid), hw if sp is not None else math.sqrt(M.area / math.pi))
         log.append((st.name[:22], how, kind, "%.0f" % c, " ".join(f"{k}:{w}*{m}" for k, w, m in F)[:260]))
@@ -436,6 +443,23 @@ def tuck_ends(items, M, routes, slot):
                 for k in range(len(items) - 1, -1, -1):
                     if items[k].route == r and items[k].geometry.intersects(z):
                         items[k:k + 1] = [replace(items[k], geometry=x) for x in parts(items[k].geometry.difference(z)) if x.length > 1e-3]
+
+
+def drop_crumbs(items, M, routes, slot):
+    """Remove leftover scraps: short pieces with a loose end that lead nowhere."""
+    zone = M.buffer(9 * slot)
+    for r in routes:
+        g = merged([i.geometry for i in items if i.route == r and i.geometry.intersects(zone)]); ps = parts(g); ends = defaultdict(int)
+        for p in ps:
+            for e in (0, -1):
+                ends[tuple(np.round(p.coords[e], 1))] += 1
+        for p in ps:
+            free = [ends[tuple(np.round(p.coords[e], 1))] == 1 for e in (0, -1)]
+            if p.length < 0.8 * slot and any(free) and not all(free) and not p.intersects(M) and zone.contains(p):
+                z = p.buffer(0.03 * slot, cap_style="flat")
+                for k in range(len(items) - 1, -1, -1):
+                    if items[k].route == r and items[k].geometry.intersects(z):
+                        items[k:k + 1] = [replace(items[k], geometry=x) for x in parts(items[k].geometry.difference(z)) if x.length > 0.05 * slot]
 
 
 def clear_rim(items, M, routes, slot):
@@ -600,7 +624,7 @@ def direct(items, r, st, poly, slot, stem=False):
     lost = shapely.union_all(drop)
     for q in keep:
         m = q.interpolate(0.5, normalized=True); w = max([w for z, w in ws if z.distance(m) < 0.3], default=full)
-        items.append(replace(tpl, geometry=q, stroke_width=full if m.distance(lost) < 8 * slot else w))
+        items.append(replace(tpl, geometry=q, stroke_width=full if stem or m.distance(lost) < 8 * slot else w))
     return True
 
 
