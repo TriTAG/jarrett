@@ -406,8 +406,9 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
         seeds_.append((st,poly,{items[k].route for k in ids if items[k].route in want and items[k].geometry.distance(poly)<=1.5*slot},cap,(st,poly,sorted(rts),kind,ang,half,cost),{items[k].route for k in ids if items[k].route in want and items[k].geometry.distance(poly)<=2.6*slot},{r:min(items[k].geometry.distance(poly) for k in ids if items[k].route==r) for r in {items[k].route for k in ids if items[k].route in want}}))
         shown_.append((st.name,poly,LineString([a,b]) if ln>=1e-3 else Point(a),rts))
         out.append(make(st,poly,sorted(rts),kind,ang,half,cost))
-    if os.environ.get('BUILD')=='1':
+    if os.environ.get('BUILD') in ('1','2'):
         from .station_build import rebuild
+        if os.environ['BUILD']=='2': from .station_solve import solve as rebuild
         done,log=rebuild(catalog,[(q[0],q[1],q[2],q[3],q[5],q[6]) for q in seeds_],items,slot,config.spacing,px,handoff)
         for l in log: print('   build',*l)
         out=[]

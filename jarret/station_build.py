@@ -106,7 +106,7 @@ def cut(items, c, R, marker, routes, slot, pairs):
     for r in {a.r for a in arms}:  # a line that starts and ends here leaves the station once, then forks
         two = [a for a in arms if a.r == r]
         if len(two) == 2 and two[0].part != two[1].part and not pairs.get(r):
-            near = sorted(two, key=lambda a: (-sum(ang(a.v, b.v) < 25 and math.dist(a.e, b.e) < 2.5 * slot for b in arms if b.r != r), a.e[0]))
+            near = sorted(two, key=lambda a: (-sum(ang(a.v, b.v) < 25 and math.dist(a.e, b.e) < 4.5 * slot for b in arms if b.r != r), a.e[0]))
             near[1].twin = near[0]
     return disc, arms, keep
 
@@ -230,12 +230,16 @@ def thr_axis(arms, r):
 
 def fillet(pts, r):
     """Polyline with every corner rounded to radius r, or None when it does not fit."""
-    pts = [np.asarray(p, float) for p in pts]; out = [pts[0]]; used = 0.0
-    for k in range(1, len(pts) - 1):
-        u, v = pts[k] - pts[k - 1], pts[k + 1] - pts[k]; lu, lv = np.hypot(*u), np.hypot(*v)
-        if lu < 1e-9 or lv < 1e-9:
+    n = len(pts); P = [(float(p[0]), float(p[1])) for p in pts]; seg = []
+    for a, b in zip(P, P[1:]):
+        dx, dy = b[0] - a[0], b[1] - a[1]; l = math.hypot(dx, dy)
+        if l < 1e-9:
             return None
-        u, v = u / lu, v / lv; th = math.radians(ang(u, v))
+        seg.append((dx / l, dy / l, l))
+    used = 0.0; plan = []
+    for k in range(1, n - 1):  # does it fit at all?
+        (ux, uy, lu), (vx, vy, lv) = seg[k - 1], seg[k]
+        x = ux * vy - uy * vx; th = math.atan2(abs(x), ux * vx + uy * vy)
         if th < 0.01:
             continue
         if th > 2.8:
@@ -243,13 +247,16 @@ def fillet(pts, r):
         t = r * math.tan(th / 2)
         if t > lu - used + 1e-6 or t > lv + 1e-6:
             return None
-        s = 1 if u[0] * v[1] - u[1] * v[0] > 0 else -1; o = pts[k] - u * t + rot(u) * s * r; a0 = pts[k] - u * t - o
-        for q in np.linspace(0, th * s, max(3, int(th / 0.06))):
-            out.append(o + np.array([a0[0] * math.cos(q) - a0[1] * math.sin(q), a0[0] * math.sin(q) + a0[1] * math.cos(q)]))
-        used = t
-    out.append(pts[-1])
-    if len(pts) > 2 and used > np.hypot(*(pts[-1] - pts[-2])) + 1e-6:
+        plan.append((k, ux, uy, th, 1 if x > 0 else -1, t)); used = t
+    if n > 2 and used > seg[-1][2] + 1e-6:
         return None
+    out = [np.array(P[0])]
+    for k, ux, uy, th, s, t in plan:
+        ax, ay = P[k][0] - ux * t, P[k][1] - uy * t; ox, oy = ax - uy * s * r, ay + ux * s * r; dx, dy = ax - ox, ay - oy
+        for m in range(max(3, int(th / 0.1))):
+            q = th * s * m / (max(3, int(th / 0.1)) - 1); co, si = math.cos(q), math.sin(q)
+            out.append(np.array((ox + dx * co - dy * si, oy + dx * si + dy * co)))
+    out.append(np.array(P[-1]))
     return out
 
 
@@ -292,7 +299,7 @@ class Plan:
 
 
 def pill_plan(bs, arms, c, axis, x, need, slot, pad, pairs, caps=()):
-    a = unit(axis); p = rot(a); Pn = Plan(); Pn.kind = "pill"; Pn.a, Pn.p = a, p
+    a = unit(axis); p = rot(a); Pn = Plan(); Pn.kind = "pill"; Pn.unit = slot; Pn.a, Pn.p = a, p
     out_ = {id(q) for q in arms if q.r == x} | {id(q) for q in caps}; use = [q for q in arms if id(q) not in out_]
     if not use:
         return None
@@ -352,13 +359,16 @@ def pill_plan(bs, arms, c, axis, x, need, slot, pad, pairs, caps=()):
 
 def port_groups(P, s):
     """Runs of neighbouring lanes that also travel together at the ring."""
-    out = []
+    out, two = [], []
     for q in P.sides[s]:
-        if out and out[-1][-1].b is q.b and not q.twin:
+        if q.twin:  # the second end of a line that starts and ends here joins on its own
+            two.append([q]); continue
+        o = out[-1][-1] if out else None
+        if o and (o.b is q.b or (o.r != q.r and ang(o.v, q.v) < 30 and math.dist(o.e, q.e) < 3.2 * P.unit and abs(q.t - o.t) < 2.5 * P.unit)):
             out[-1].append(q)
         else:
             out.append([q])
-    return out
+    return out + two
 
 
 def straight_ports(P, c, slot):
@@ -429,7 +439,11 @@ def draw_pill(P, c, hw, slot, need):
                 return None
             if math.dist(l.coords[0], c + p * T[q]) > math.dist(l.coords[-1], c + p * T[q]):
                 l = l.reverse()
-            gap = math.dist(l.coords[-1], q.e); tot += 25 * max(0, gap / slot - 0.05)
+            gap = math.dist(l.coords[-1], q.e)
+            if len(g) > 1 and any(z.b is not q.b for z in g) and 0.1 * slot < gap < 3 * slot:  # ease from its lane to where the map has it
+                far = min(l.length, 5 * slot); s_ = np.linspace(0, l.length, max(8, int(l.length / slot * 4))); xy = np.array([l.interpolate(t).coords[0] for t in s_]); u = np.clip((s_ - (l.length - far)) / far, 0, 1); u = u * u * (3 - 2 * u)
+                l = LineString(xy + u[:, None] * (np.array(q.e) - xy[-1])); tot += 4 * gap / slot; gap = 0.0
+            tot += 25 * max(0, gap / slot - 0.05)
             res[q] = LineString(list(l.coords)[:-1] + [tuple(q.e)]) if gap < 0.6 * slot else LineString(list(l.coords) + [tuple(q.e)])
     return tot, res, mk, spine
 
