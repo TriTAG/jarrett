@@ -54,6 +54,10 @@ def _one_way(graph, fe, r):
 
 def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap_px=None):
     slot=config.standard_slot; px=config.pixel_size
+    handoff=defaultdict(set)
+    for i in items:
+        il=getattr(i,'interline',None)
+        if il and il[0]!=il[1]: handoff[il[0]].add(il[1]); handoff[il[1]].add(il[0])
     if os.environ.get('LOOPS') in ('1','2'):
         from .lanes import drop_terminal_loops
         print('  loops dropped',drop_terminal_loops(items,catalog,slot))
@@ -72,7 +76,7 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
     ends=defaultdict(list)
     for k,i in enumerate(items):
         for e in (0,-1): ends[i.route].append((k,e,i.geometry.coords[e]))
-    out=[]; shown_=[]
+    out=[]; shown_=[]; seeds_=[]
     for st in catalog.stations:
         own=set(st.station_routes)&drawn
         if not own: continue
@@ -399,8 +403,21 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
                     e_=(m_.x,m_.y) if m_ is not None and m_.geom_type=='Point' and not m_.is_empty else q.interpolate(0.5,normalized=True).coords[0]
                     items[k].geometry=LineString(([e_]+cs) if x==0 else (cs+[e_]))
         rts={items[k].route for k in ids if items[k].route in want and items[k].geometry.intersects(poly)}|own
+        seeds_.append((st,poly,{items[k].route for k in ids if items[k].route in want and items[k].geometry.distance(poly)<=1.5*slot},cap,(st,poly,sorted(rts),kind,ang,half,cost),{items[k].route for k in ids if items[k].route in want and items[k].geometry.distance(poly)<=2.6*slot}))
         shown_.append((st.name,poly,LineString([a,b]) if ln>=1e-3 else Point(a),rts))
         out.append(make(st,poly,sorted(rts),kind,ang,half,cost))
+    if os.environ.get('BUILD')=='1':
+        from .station_build import rebuild
+        done,log=rebuild(catalog,[(q[0],q[1],q[2],q[3],q[5]) for q in seeds_],items,slot,config.spacing,px,handoff)
+        for l in log: print('   build',*l)
+        out=[]
+        for st_,poly_,rts_,hw_,args,_ in seeds_:
+            if st_.name not in done: out.append(make(*args)); continue
+            mk,kind,rt,sp,rad=done[st_.name]
+            if sp.length>1e-6: u=np.array(sp.coords[-1])-np.array(sp.coords[0]); ag=(-u[1],u[0]); hf=sp.length/2+rad
+            else: ag=(0,1); hf=rad
+            out.append(make(st_,mk,sorted(set(rt)|(set(st_.station_routes)&drawn)),kind,ag,hf,0.0))
+        return out
     if os.environ.get('TUCK')=='1':
         from .lanes import tuck_crossings
         print('  tucked',tuck_crossings(items,shown_,slot))
