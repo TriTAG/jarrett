@@ -1485,10 +1485,10 @@ def sort_routes(
 # Maximum lateral shift of a Corridor from its road centreline (in standard Route Slots).
 # 1.5 slots absorbs a frequent + all-day pair joining/leaving one side of a straight trunk
 # (e.g. routes 16 and 4 alongside 7 and 301 on King St) without drifting off the street.
-CENTRELINE_OFFSET_MAX_SLOTS = 1.5
+CENTRELINE_OFFSET_MAX_SLOTS = float(__import__('os').environ.get('COMAX','1.5'))  # PROTOTYPE
 # Corridor length (in standard Route Slots; ~1,560 m at z14) at which the centering penalty
 # equals one continuing route's straight-through jog weight, keeping long low-route roads centered.
-CENTRELINE_OFFSET_REF_LENGTH_SLOTS = 200.0
+CENTRELINE_OFFSET_REF_LENGTH_SLOTS = float(__import__('os').environ.get('COREF','200'))  # PROTOTYPE
 # Tangent dot-product ceiling for moderate bends (cos(120 deg) = -0.5, i.e. up to 60 deg deflection)
 # where centreline-offset discontinuities between connected Corridors are penalized.
 CENTRELINE_OFFSET_BEND_MAX_DOT = -0.5
@@ -1513,6 +1513,8 @@ def _station_pinned_edges(graph, config: LayoutConfig, station_catalog) -> set[C
     shift rigidly with their trunk, whereas hub/terminus/interchange stations where distinct
     connecting corridors converge must stay centered so approaches do not skew or pull apart.
     """
+    if __import__('os').environ.get('NOPIN') == '1':  # PROTOTYPE: let trunks run straight past stations
+        return set()
     if station_catalog is None or not getattr(station_catalog, "stations", ()):
         return set()
     pin_radius = max(
@@ -2366,6 +2368,11 @@ def layout_corridors(
     station_catalog=None,
 ):
     """Run full corridor layout: route ordering, transverse offsets, and parallel separation."""
+    if __import__('os').environ.get('FAIR') == '1':  # PROTOTYPE
+        from .fairing import fair_centrelines
+        import time
+        t0 = time.perf_counter()
+        print('faired', fair_centrelines(graph, config.standard_slot), 'points in %.1f s' % (time.perf_counter() - t0))
     sort_routes(
         graph,
         config,

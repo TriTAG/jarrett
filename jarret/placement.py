@@ -57,6 +57,12 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
     if os.environ.get('LOOPS') in ('1','2'):
         from .lanes import drop_terminal_loops
         print('  loops dropped',drop_terminal_loops(items,catalog,slot))
+    if os.environ.get('SPURS')=='1':
+        from .lanes import drop_spurs
+        print('  spurs dropped',drop_spurs(items,slot))
+    if os.environ.get('NOINTER')=='1':
+        from .lanes import drop_station_interlines
+        print('  interlines dropped',drop_station_interlines(items,catalog,slot))
     if os.environ.get('RAW'):
         import pickle
         pickle.dump([(i.route,i.stroke_width,i.geometry) for i in items],open(os.environ['RAW'],'wb'))
@@ -87,6 +93,11 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
             if rr in two or rr in solo:
                 ow=[(rr,fe) for fe in item_edges.get(id(items[k]),()) if _one_way(graph,fe,rr)]
                 for x in ow[1:]: root[find(x)]=find(ow[0])
+        for e_ in graph.edges:  # pieces that meet end to end without a drawn curve are one branch too
+            if graph.edges[e_]['junction']:
+                f1,f2=fullEdge(e_[0]),fullEdge(e_[1])
+                for r in two|solo:
+                    if r in graph.edges[e_].get('routes',{}) and _one_way(graph,f1,r) and _one_way(graph,f2,r): root[find((r,f1))]=find((r,f2))
         num={}
         # sample every nearby line: position, direction, route, side tag
         cap0=3*slot
@@ -192,7 +203,15 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
             m=(Rt==r)&(Tag>=0)
             if m.any():
                 here=Tag[m][d0[m].argmin()]
+                # judge the side by where the road really is, before wobbles were taken out
+                real=[(graph.edges[fe]['geom0'].distance(c),num.get(find((r,fe)),-1)) for k in ids if items[k].route==r
+                      for fe in item_edges.get(id(items[k]),()) if _one_way(graph,fe,r) and 'geom0' in graph.edges[fe]]
+                real=[x for x in real if x[1]>=0]
+                if real: here=min(real)[1]
                 if d0[m].min()<=d0[Rt==r].min()+slot: wrong|=m&(Tag!=here)
+        if os.environ.get('DBG') and os.environ['DBG'] in st.name:
+            for r in solo:
+                for tg in sorted(set(Tag[Rt==r])): q_=(Rt==r)&(Tag==tg); print('  TAG',r,tg,'n',q_.sum(),'near',round(float(d0[q_].min())),'wrong',bool(wrong[q_].any()),'box',P[q_].min(0)-[st.x,st.y],P[q_].max(0)-[st.x,st.y])
         tight={}
         if SHAPE=='perp':
             for r in E:
@@ -248,7 +267,7 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
                 for q,r in enumerate(want_near):
                     if r in tips_:
                         dt=np.maximum(dist_fn(np.array(tips_[r]))-(rad if np.isscalar(rad) else rad[:,None]),0)/slot
-                        cost+=np.where(shown[:,q],W['tail']*(np.minimum(np.maximum(dt-0.5,0),8)**TPOW).sum(1)+(W['half']*(dt>2.5).any(1) if len(tips_[r])==2 else 0),0)
+                        cost+=np.where(shown[:,q],W['tail']*(np.minimum(np.maximum(dt-0.5,0),8)**TPOW).sum(1)+(W['half']*(dt>float(os.environ.get('ENDGAP','2.5'))).any(1) if len(tips_[r])==2 else 0),0)
                 for r,J in jog.items():  # hide a sideways step under the marker rather than beside it
                     q=want_near.index(r); dj=dist_fn(J)-(rad if np.isscalar(rad) else rad[:,None])
                     cost+=np.where(shown[:,q]&(dj.min(1)<4*slot),W['jog']*(dj>0).mean(1),0)
@@ -256,7 +275,7 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
             if axis is not None and SHAPE=='perp':
                 # square to most of the routes it crosses, and as square as possible to those
                 for q_,r in enumerate(want_near):
-                    if r in own and r not in tips_: cost+=np.where((L_>1e-6)&(dev[:,q_]>math.radians(20))&(dev[:,q_]<math.radians(65)),W['slant'],0)
+                    if r in own: cost+=np.where((L_>1e-6)&touched[:,q_]&(dev[:,q_]>math.radians(20))&(dev[:,q_]<math.radians(float(os.environ.get('SLANTTO','75')))),W['slant'],0)
                 al=dev<=SQUARE; k_=al.sum(1); t_=(~np.isnan(dev)).sum(1)
                 cost+=np.where(L_>1e-6,np.where((2*k_>=t_)&(k_>0),W['tilt']*np.where(dev<=math.radians(30),dev,0).sum(1)/np.maximum((dev<=math.radians(30)).sum(1),1)/SQUARE,40.0),0)
             return cost
@@ -371,7 +390,11 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
                     back=g.interpolate(min(slot,g.length) if x==0 else max(0,g.length-slot)); v=np.array([xy[0]-back.x,xy[1]-back.y]); v/=max(np.linalg.norm(v),1e-9)
                     if poly.contains(Point(xy)): continue
                     q=LineString([xy,np.array(xy)+v*(tipreach+rad)]).intersection(poly)
-                    if q.is_empty or q.length<0.5*rad: continue
+                    if q.is_empty or q.length<0.5*rad:
+                        # a line that stops just beside the marker takes one gentle turn into it
+                        near_=sp.interpolate(sp.project(Point(xy))) if ln>=1e-3 else Point(a); w_=np.array([near_.x-xy[0],near_.y-xy[1]]); wl=np.linalg.norm(w_)
+                        if wl-rad>float(os.environ.get('TURNIN','3'))*slot or wl<1e-6 or w_@v/wl<0.5: continue
+                        items[k].geometry=LineString(([(near_.x,near_.y)]+cs) if x==0 else (cs+[(near_.x,near_.y)])); continue
                     m_=q.intersection(sp) if kind!='circle' else None
                     e_=(m_.x,m_.y) if m_ is not None and m_.geom_type=='Point' and not m_.is_empty else q.interpolate(0.5,normalized=True).coords[0]
                     items[k].geometry=LineString(([e_]+cs) if x==0 else (cs+[e_]))

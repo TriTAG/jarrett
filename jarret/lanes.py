@@ -3,7 +3,7 @@ from __future__ import annotations
 import math, os
 from collections import defaultdict
 from dataclasses import replace
-import networkx as nx, numpy as np
+import networkx as nx, numpy as np, shapely
 from shapely.geometry import LineString, Point
 from shapely.ops import linemerge, substring, unary_union
 from shapely.strtree import STRtree
@@ -60,6 +60,59 @@ def drop_terminal_loops(items, catalog, slot, max_len=700.0, reach=300.0):
         k=(id(i),q.wkb)
         if id(i) in hurt and k not in drop and k not in seen: seen.add(k); items.append(replace(i,geometry=q))
     return log
+
+
+def drop_spurs(items, slot, max_slots=4.0):
+    """Remove short dead ends that hang off a route whose line carries on both ways."""
+    by=defaultdict(list); log=[]
+    for i in items: by[i.route].append(i)
+    drop=set()
+    for r,its in by.items():
+        for i in its:
+            for e in (0,-1):
+                tip=Point(i.geometry.coords[e])
+                if any(j is not i and j.geometry.distance(tip)<=0.12*slot for j in its): continue
+                run=[i]; ln=i.geometry.length; at=Point(i.geometry.coords[-1-e])
+                while ln<=max_slots*slot:
+                    nxt=[j for j in its if j not in run and j.geometry.distance(at)<=0.12*slot]
+                    if len(nxt)==1 and min(math.dist(at.coords[0],nxt[0].geometry.coords[x]) for x in (0,-1))<=0.12*slot:
+                        j=nxt[0]; x=min((0,-1),key=lambda x:math.dist(at.coords[0],j.geometry.coords[x]))
+                        run.append(j); ln+=j.geometry.length; at=Point(j.geometry.coords[-1-x]); continue
+                    if len(nxt)>=2 or (nxt and nxt[0].geometry.length>2*slot):
+                        # the rest must still carry on in two directions
+                        rest=[j.geometry for j in its if j not in run]; ring=at.buffer(2.0*slot).exterior
+                        cross=shapely.union_all([g.intersection(ring) for g in rest]).buffer(0.3*slot)
+                        if len(getattr(cross,'geoms',[cross]))>=2: drop|={id(j) for j in run}; log.append((r,round(ln/slot,1),round(at.x),round(at.y)))
+                    break
+    items[:]=[i for i in items if id(i) not in drop]
+    return log
+
+
+def _steps_aside(i, items, slot):
+    """Whether a handoff between two routes shifts sideways instead of running straight on."""
+    for j in items:
+        if j is i or getattr(j,'interline',None)!=i.interline or j.route==i.route: continue
+        a,b=i.geometry.coords,j.geometry.coords
+        for x in (0,-1):
+            for y in (0,-1):
+                if math.dist(a[x],b[y])<=0.05*slot:
+                    p,q=a[-1-x],b[-1-y]; p1=a[1] if x==-1 else a[-2]; L=max(math.dist(p,p1),1e-9)
+                    return abs((q[0]-p[0])*(p1[1]-p[1])-(q[1]-p[1])*(p1[0]-p[0]))/L>0.4*slot
+    return True
+
+
+def drop_station_interlines(items, catalog, slot):
+    """At a station, end each route at the marker instead of drawing it into the route its vehicle becomes."""
+    drop=set(); log=set()
+    for st in catalog.stations:
+        c=Point(st.x,st.y); want=set(st.station_routes)|catalog.connecting_routes_for(st,max_dist=250.0)
+        for i in items:
+            il=getattr(i,'interline',None)
+            if il and il[0]!=il[1] and not _steps_aside(i,items,slot): continue
+            if il and il[0]!=il[1] and set(il)<=want and i.geometry.distance(c)<=max(float(os.environ.get('INTERM','150')),float(os.environ.get('INTERS','6.5'))*slot):
+                drop.add(id(i)); log.add((st.name[:14],)+tuple(il))
+    items[:]=[i for i in items if id(i) not in drop]
+    return sorted(log)
 
 
 def _spread(ideal,need,per,at):
