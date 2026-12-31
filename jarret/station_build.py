@@ -557,7 +557,7 @@ def build(st, seed, routes, items, slot, spacing, px, hw, gap_cap, cmax, pairs, 
                         for rad in sorted({min(top, max(1.6 * slot, full * f)) for f in (0.5, 0.62, 0.75, 1.0, 1.12, 1.25, 1.4, 1.5)}):
                             z = draw_circle(bs, g, rad, slot, need)
                             if z:
-                                opts.append((z[0] / 12 + 2.5 * rad / slot + 6 * max(0, rad - fair) / slot + 0.35 * math.dist(g, c0) / slot, g, z, rad, None))
+                                opts.append((z[0] / 12 + 2.5 * rad / slot + 12 * max(0, rad - fair) / slot + 0.35 * math.dist(g, c0) / slot, g, z, rad, None))
                 else:
                     p = rot(unit(axis)); caps = [()]
                     if x is None:  # a lone line that runs along the pill may meet its end
