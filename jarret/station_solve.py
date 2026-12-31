@@ -296,6 +296,18 @@ def solve(catalog, seeds, items, slot, spacing, px, partner):
             best[0] = (*b[:6], redo(*b[6]))
         return best, want
 
+    def commit(st, best, want, hw, items):
+        c, F, how, kind, sp, M, d = best[0]
+        if d:
+            apply(items, *d, partner)
+        hit = {r for r in want if any(i.route == r and i.geometry.intersects(M) for i in items)}
+        M = (sp.buffer(hw, quad_segs=32) if sp is not None else Point(M.centroid).buffer(math.sqrt(M.area / math.pi), quad_segs=48)); mk[st.name] = M; cen[st.name] = np.array(M.centroid.coords[0])
+        drop_loops(items, M, hit, slot)
+        tuck_ends(items, M, hit, slot); clear_rim(items, M, hit, slot)
+        drop_crumbs(items, M, hit, slot)
+        reach_in(items, M, want | {o for r in want for o in partner.get(r, ())}, slot)
+        out[st.name] = (M, kind if sp is not None else "circle", sorted(hit), sp if sp is not None else Point(M.centroid), hw if sp is not None else math.sqrt(M.area / math.pi))
+
     for st, poly, routes, hw, more, dist in order:
         if only and only not in st.name:
             continue
@@ -327,18 +339,67 @@ def solve(catalog, seeds, items, slot, spacing, px, partner):
                     c_, _, (best, want), alt, was, cut, stem = min(tried); print("  direct", st.name[:20], cut, "stem" if stem else "", round(base_), round(c_)); items[:] = alt; first[:] = was
                     continue
             break
-        c, F, how, kind, sp, M, d = best[0]
-        if d:
-            apply(items, *d, partner)
-        hit = {r for r in want if any(i.route == r and i.geometry.intersects(M) for i in items)}
-        M = (sp.buffer(hw, quad_segs=32) if sp is not None else Point(M.centroid).buffer(math.sqrt(M.area / math.pi), quad_segs=48)); mk[st.name] = M; cen[st.name] = np.array(M.centroid.coords[0])
-        drop_loops(items, M, hit, slot)
-        tuck_ends(items, M, hit, slot); clear_rim(items, M, hit, slot)
-        drop_crumbs(items, M, hit, slot)
-        reach_in(items, M, want | {o for r in want for o in partner.get(r, ())}, slot)
-        out[st.name] = (M, kind if sp is not None else "circle", sorted(hit), sp if sp is not None else Point(M.centroid), hw if sp is not None else math.sqrt(M.area / math.pi))
+        c, F, how, kind, sp, M, d = best[0]; commit(st, best, want, hw, items)
         log.append((st.name[:22], how, kind, "%.0f" % c, " ".join(f"{k}:{w}*{m}" for k, w, m in F)[:260]))
         print("  solved", *log[-1], flush=True)
+    # last look at the whole map: a crossing that a neighbour left behind can still go under a marker
+    from .station_strict import WEIGHT, check_marker
+    conn = {n: v[2] for n, v in out.items()} if top else (json.load(open(path)) if os.path.exists(path) else {}); conn["_kin"] = {r: sorted(v) for r, v in kin.items()}
+
+    def score(st, its):
+        M = out[st.name][0]; F = check_marker([(i.route, i.stroke_width, i.geometry) for i in its if i.geometry.distance(M) < 13 * slot], M, [(st.x, st.y)], st.name.split(" / "), slot, px, spacing, conn, [m for n, m in mk.items() if n != st.name], set(out[st.name][2]))
+        return sum(WEIGHT[k] * z for k, _, z in F), F
+    under = lambda its, M: {i.route for i in its if i.geometry.intersects(M)}
+    for turn in range(2):
+        fixed = 0; moved_, moved = (moved if turn else None), []
+        for st, poly, routes, hw, more, dist in order:
+            if st.name not in out:
+                continue
+            c0_, F0 = score(st, items); pairs_ = {tuple(w.split("/")) for k, w, _ in F0 if k in ("crossing", "crowd", "spacing") and w.count("/") == 1}
+            if c0_ < 4 or turn and not any(mk[n].distance(mk[st.name]) < 30 * slot for n in moved_):
+                continue
+            near_ = [o[0] for o in order if o[0].name in out and mk[o[0].name].distance(mk[st.name]) < 30 * slot]; old = (dict(out), dict(mk), dict(cen)); base_ = sum(score(o, items)[0] for o in near_); tried = []
+            next_ = [n for n in sorted(out, key=lambda n: mk[n].distance(mk[st.name])) if n != st.name][:4]
+            for u_, v_, to_ in [(None, None, None)] + [(*z, n) for w in sorted(pairs_) for z in (w, w[::-1]) for n in [None, *next_]]:
+                alt = list(items)
+                if to_:
+                    if not swap_between(alt, u_, v_, mk[st.name], mk[to_], slot, lambda a, b: ((a + b) / 2 + spacing) * px):
+                        continue
+                elif u_ and not swap_under(alt, u_, v_, mk[st.name], slot, lambda a, b: ((a + b) / 2 + spacing) * px):
+                    continue
+                for again in (False, True):
+                    if not u_ and not again:
+                        continue
+                    its = list(alt)
+                    if again:
+                        g2 = search(st, poly, routes, hw, more, dist, its, list(alt), set(out[st.name][2]))
+                        if not g2:
+                            continue
+                        commit(st, *g2, hw, its)
+                        if to_:  # the neighbour's lines changed places as well
+                            o = next(o for o in order if o[0].name == to_); g2 = search(*o, its, list(alt), set(out[to_][2]))
+                            if g2:
+                                commit(o[0], *g2, o[3], its)
+                    if set(old[0][st.name][2]) <= set(out[st.name][2]) and under(items, old[1][st.name]) <= under(its, mk[st.name]):
+                        tried.append((sum(score(o, its)[0] for o in near_) - 0.5 * bool(to_ and again), len(tried), its, dict(out), dict(cen), (u_, v_, to_, again)))
+                    for d_, o_ in zip((out, mk, cen), old):
+                        d_.clear(); d_.update(o_)
+            M_, kind_, hit_, sp_, r_ = old[0][st.name]
+            if kind_ == "circle":  # or a slightly larger or shifted circle covers it
+                q_ = np.array(M_.centroid.coords[0])
+                for e in (0, 0.2, 0.45, 0.7):
+                    for m_ in ((0, 0), (0.5, 0), (-0.5, 0), (0, 0.5), (0, -0.5), (0.4, 0.4), (-0.4, 0.4), (0.4, -0.4), (-0.4, -0.4)):
+                        t_ = Point(q_ + np.array(m_) * slot); Z = t_.buffer(r_ + e * slot, quad_segs=48); out[st.name] = (Z, kind_, hit_, t_, r_ + e * slot); mk[st.name] = Z
+                        tried.append((sum(score(o, items)[0] for o in near_) + e + 0.3 * math.hypot(*m_), len(tried), items, dict(out), {**cen, st.name: np.array(t_.coords[0])}, ("nudge", m_, e)))
+                for d_, o_ in zip((out, mk, cen), old):
+                    d_.clear(); d_.update(o_)
+            if tried and min(tried)[0] < base_ - 2:
+                z = min(tried); items[:] = list(z[2]); out.update(z[3]); mk.update({n: v[0] for n, v in z[3].items()}); cen.update(z[4]); fixed += 1; moved.append(st.name)
+                print("  again", st.name[:22], z[5], round(base_), round(z[0]), score(st, items)[1], flush=True)
+            else:
+                print("  left", st.name[:22], round(base_), [(round(t[0]), t[5]) for t in sorted(tried)[:2]], F0, flush=True)
+        if not fixed:
+            break
     if top and not only:
         json.dump({"_kin": {r: sorted(v) for r, v in partner.items()}, **{n: v[2] for n, v in out.items()}}, open(path, "w"))
     return out, log
@@ -398,6 +459,92 @@ def redraws(st, poly, want, items, c0, slot, spacing, px, hw, gap, cmax, partner
         opts.sort(key=lambda o: o[0]); circ.sort(key=lambda o: o[0])
         for o in opts[: 36 if fine else 9] + circ[: 25 if fine else 5]:
             yield o[1], o[2], o[3], o[4], keep, disc, arms
+
+
+def swap_under(items, a, b, M, slot, need):
+    """Line a crosses line b just outside the marker. Run a along the far side of b instead, so they cross under it."""
+    from shapely.ops import substring
+    mine = lambda r: shapely.line_merge(merged([i.geometry for i in items if i.route == r and i.geometry.distance(M) < 25 * slot]))
+    ga, gb = mine(a), mine(b); x = ga.intersection(gb); c = M.centroid; hits = []
+    for q in getattr(x, "geoms", [x]):
+        if not q.is_empty and 0 < q.distance(M) < 14 * slot:
+            hits.append(q.centroid)
+    for X in sorted(hits, key=lambda q: q.distance(M)):
+        def leg(g):  # the way from the crossing in to the marker, and the way on
+            for p in parts(g):
+                if p.distance(X) < 0.05 * slot and p.distance(M) < 0.01 * slot:
+                    s = p.project(X); m = p.project(c)
+                    inn = substring(p, s, m); out = substring(p, s, min(max(s + math.copysign(9 * slot, s - m), 0), p.length))
+                    if inn.length > 0.3 * slot and out.length > slot:
+                        return inn, out
+        A, Z = leg(ga), leg(gb)
+        if not A or not Z:
+            continue
+        w = lambda r: max(((i.geometry.distance(X) < 0.5 * slot, -i.geometry.distance(X) if i.geometry.distance(X) >= 0.5 * slot else 0, i.stroke_width) for i in items if i.route == r))[2]
+        full = LineString(list(Z[1].coords)[::-1] + list(Z[0].coords)[1:]); gap = need(w(a), w(b)); best = None
+        for o in (gap, -gap):
+            f = full.offset_curve(o, quad_segs=8)
+            if f.geom_type != "LineString" or f.is_empty:
+                continue
+            if math.dist(f.coords[0], full.coords[0]) > math.dist(f.coords[-1], full.coords[0]):
+                f = f.reverse()
+            y = f.intersection(A[1]); ys = [q for q in getattr(y, "geoms", [y]) if q.geom_type == "Point" and not q.is_empty]
+            if ys:
+                q = min(ys, key=X.distance); d = X.distance(q)
+                if best is None or d < best[0]:
+                    best = (d, f, q)
+        if best is None or best[0] > 6 * slot:
+            continue
+        _, f, q = best; s1, s2 = A[1].project(q), f.project(q); k = min(1.2 * slot, 0.8 * (A[1].length - s1), 0.8 * (f.length - s2))
+        t, u = np.array(A[1].interpolate(s1 + k).coords[0]), np.array(f.interpolate(s2 + k).coords[0]); v = np.array(q.coords[0])
+        bend = [tuple((1 - z) ** 2 * t + 2 * z * (1 - z) * v + z * z * u) for z in np.linspace(0, 1, 9)]
+        rest = substring(f, s2 + k, f.length); new = LineString(bend + list(rest.coords)[1:] + [A[0].coords[-1]])
+        old = shapely.line_merge(shapely.MultiLineString([A[0], substring(A[1], 0, s1 + k)])).buffer(0.03 * slot, cap_style="flat")
+        tpl = min((i for i in items if i.route == a), key=lambda i: i.geometry.distance(X))
+        for n in range(len(items) - 1, -1, -1):
+            if items[n].route == a and items[n].geometry.intersects(old):
+                items[n:n + 1] = [replace(items[n], geometry=g) for g in parts(items[n].geometry.difference(old)) if g.length > 0.05 * slot]
+        items.append(replace(tpl, geometry=snap_ends(new, items, a, slot), stroke_width=w(a)))
+        return True
+    return False
+
+
+def snap_ends(new, items, r, slot):
+    """Join a redrawn piece exactly to the ends it was cut from."""
+    tips = [i.geometry.coords[e] for i in items if i.route == r for e in (0, -1)]; xy = list(new.coords)
+    for e in (0, -1):
+        q = min(tips, key=lambda t: math.dist(t, xy[e]), default=None)
+        if q and math.dist(q, xy[e]) < 0.1 * slot:
+            xy[e] = q
+    return LineString(xy)
+
+
+def swap_between(items, a, b, M, N, slot, need):
+    """Run line a on the other side of line b all the way from marker M to marker N, so any crossing sits under one."""
+    from shapely.ops import substring
+    line = lambda r: next((p for p in sorted(parts(shapely.line_merge(merged([i.geometry for i in items if i.route == r]))), key=lambda p: p.length) if p.distance(M) < 0.01 * slot and p.distance(N) < 0.01 * slot), None)
+    ga, gb = line(a), line(b)
+    if ga is None or gb is None:
+        return False
+    cut = lambda g: substring(g, g.project(M.centroid), g.project(N.centroid)); sa, sb = cut(ga), cut(gb); free = M.union(N)
+    va, vb = sa.difference(free), sb.difference(free)
+    if sa.geom_type != "LineString" or sb.geom_type != "LineString" or va.length < slot or vb.length < slot:
+        return False
+    k = vb.interpolate(0.5, normalized=True); q = va.interpolate(va.project(k)); w = lambda r, z: min((i for i in items if i.route == r), key=lambda i: i.geometry.distance(z)).stroke_width
+    gap = need(w(a, q), w(b, k))
+    if k.distance(q) > 1.6 * gap:
+        return False
+    f = max((sb.offset_curve(o, quad_segs=8) for o in (gap, -gap)), key=q.distance)
+    if f.geom_type != "LineString" or f.is_empty:
+        return False
+    if math.dist(f.coords[0], sb.coords[0]) > math.dist(f.coords[-1], sb.coords[0]):
+        f = f.reverse()
+    new = LineString([sa.coords[0], *f.coords, sa.coords[-1]]); old = sa.buffer(0.03 * slot, cap_style="flat"); tpl = min((i for i in items if i.route == a), key=lambda i: i.geometry.distance(q)); wd = tpl.stroke_width
+    for n in range(len(items) - 1, -1, -1):
+        if items[n].route == a and items[n].geometry.intersects(old):
+            items[n:n + 1] = [replace(items[n], geometry=g) for g in parts(items[n].geometry.difference(old)) if g.length > 0.05 * slot]
+    items.append(replace(tpl, geometry=snap_ends(new, items, a, slot), stroke_width=wd))
+    return True
 
 
 def without_loops(g, M, slot, box=None):

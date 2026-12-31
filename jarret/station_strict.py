@@ -239,6 +239,12 @@ def judge(L, W, M, kind, spine, slot, need, want, dist, base=None, others=(), at
                 continue  # they meet the marker from different directions: the spacing at its edge covers that
             if tuple(sorted(key)) not in done:
                 done.add(tuple(sorted(key))); add("crowd", f"{e.r}/{r}", 0.5 + (0.85 - m) * 2)
+    # rule: lines run straight in, not round a sharp corner right beside the marker
+    for e in E:
+        if e.g.length > 3 * slot and e.r in want:
+            u_ = np.array(e.g.interpolate(2.8 * slot).coords[0]) - np.array(e.g.interpolate(1.8 * slot).coords[0])
+            if ang(u_, e.v) > 75:
+                add("square", e.r, 1.0)
     # rule: no squiggles, hooks or lost shape
     for e in E:
         l, r_ = turning(e.g, slot, 5)
@@ -254,8 +260,9 @@ def judge(L, W, M, kind, spine, slot, need, want, dist, base=None, others=(), at
         for u, v in itertools.combinations(ps if sum(e.r == r for e in E0) > 1 else [], 2):  # the same route drawn twice side by side, unless each half has its own station
             if any(min(u.distance(o), v.distance(o)) < 0.5 * slot for o in others):
                 continue
-            q = shapely.distance(shapely.points(sample(u, slot, 12)), v)
-            if ((q < 4 * slot) & (q > 0.3 * slot)).sum() >= 9:
+            pu = sample(u, slot, 12); q = shapely.distance(shapely.points(pu), v); step = np.hypot(*np.diff(np.array(pu), axis=0).T) if len(pu) > 1 else np.zeros(1)
+            par = np.append(np.abs(np.diff(q)) < 0.6 * np.maximum(step, 1e-9), True)  # side by side, not a fork whose halves lead apart
+            if ((q < 4 * slot) & (q > 0.3 * slot) & par[:len(q)]).sum() >= 9:
                 hit = True
         two = [e for e in E0 if e.r == r]
         if len(two) == 2 and max(e.g.length for e in two) < 24 * slot and math.dist(two[0].g.coords[-1], two[1].g.coords[-1]) < 0.4 * slot:
