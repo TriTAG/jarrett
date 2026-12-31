@@ -2372,7 +2372,7 @@ def layout_corridors(
         from .fairing import fair_centrelines
         import time
         t0 = time.perf_counter()
-        print('faired', fair_centrelines(graph, config.standard_slot), 'points in %.1f s' % (time.perf_counter() - t0))
+        print('faired', fair_centrelines(graph, config.standard_slot, station_catalog), 'points in %.1f s' % (time.perf_counter() - t0))
     sort_routes(
         graph,
         config,

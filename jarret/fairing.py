@@ -19,7 +19,7 @@ from shapely.geometry import LineString
 from .graph import fullEdge
 
 
-def fair_centrelines(graph, slot: float) -> int:
+def fair_centrelines(graph, slot: float, station_catalog=None) -> int:
     limit = float(os.environ.get("FAIRLIM", "1.2")) * slot
     ref = float(os.environ.get("FAIRREF", "150")) * slot  # length whose shift by one slot is worth one unit turn
     step = 2.5 * slot
@@ -87,6 +87,26 @@ def fair_centrelines(graph, slot: float) -> int:
     for fe, ids in chains.items():
         if shut and graph.edges[fe]["geom"].length < min(shut * slot, float(os.environ.get("SHUTM", "1e9"))) and ids[0] != ids[-1]:
             pulls.append((ids[0], ids[-1], float(os.environ.get("SHUTW", "1"))))
+    stopw = float(os.environ.get("FAIRSTOP", "0"))  # roads that meet at a station move together
+    if stopw and station_catalog is not None:
+        for st in station_catalog.stations:
+            c = np.array([st.x, st.y]); own = set(st.station_routes)
+            conn = station_catalog.connecting_routes_for(st, max_dist=250.0) - own
+
+            def closest(r):
+                best = None
+                for fe, ids in chains.items():
+                    if r in graph.edges[fe]["routes"]:
+                        d = np.hypot(*(P[ids] - c).T); k = int(d.argmin())
+                        if best is None or d[k] < best[0]:
+                            best = (float(d[k]), ids[k])
+                return best if best and best[0] < 6.5 * slot + 100 else None
+
+            near_own = [x for x in map(closest, sorted(own)) if x]
+            if near_own:
+                i = min(near_own)[1]
+                for j in {x[1] for x in map(closest, sorted(conn)) if x} - {i}:
+                    ties.append((i, j, stopw))
     ties += pulls
     n = len(P); m = len(turns); q = len(ties)
     if not m:

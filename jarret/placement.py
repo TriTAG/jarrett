@@ -72,7 +72,7 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
     ends=defaultdict(list)
     for k,i in enumerate(items):
         for e in (0,-1): ends[i.route].append((k,e,i.geometry.coords[e]))
-    out=[]
+    out=[]; shown_=[]
     for st in catalog.stations:
         own=set(st.station_routes)&drawn
         if not own: continue
@@ -399,5 +399,9 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
                     e_=(m_.x,m_.y) if m_ is not None and m_.geom_type=='Point' and not m_.is_empty else q.interpolate(0.5,normalized=True).coords[0]
                     items[k].geometry=LineString(([e_]+cs) if x==0 else (cs+[e_]))
         rts={items[k].route for k in ids if items[k].route in want and items[k].geometry.intersects(poly)}|own
+        shown_.append((st.name,poly,LineString([a,b]) if ln>=1e-3 else Point(a),rts))
         out.append(make(st,poly,sorted(rts),kind,ang,half,cost))
+    if os.environ.get('TUCK')=='1':
+        from .lanes import tuck_crossings
+        print('  tucked',tuck_crossings(items,shown_,slot))
     return out

@@ -88,6 +88,79 @@ def drop_spurs(items, slot, max_slots=4.0):
     return log
 
 
+def tuck_crossings(items, markers, slot):
+    """Bring a line straight into its marker where that hides crossings that now show just beside it."""
+    log=[]
+    for name,poly,spine,routes in markers:
+        area=poly.buffer(5*slot); loc=[i for i in items if i.route in routes and i.geometry.intersects(area)]
+        rest={r:shapely.union_all([i.geometry for i in loc if i.route==r]).intersection(area).difference(poly.buffer(-0.1*slot)) for r in {i.route for i in loc}}
+        for r in sorted(rest):
+            others=[g for o,g in rest.items() if o!=r]
+            crosses=lambda g: sum(len(getattr(x,'geoms',[x])) for o in others for x in [g.intersection(o)] if not x.is_empty)
+            mine=[i for i in loc if i.route==r]; m=linemerge([i.geometry for i in mine]) if len(mine)>1 else mine[0].geometry
+            for path in getattr(m,'geoms',[m]):
+                if path.geom_type!='LineString' or not path.intersects(poly): continue
+                inside=path.intersection(poly); at=[path.project(Point(p)) for p in shapely.get_coordinates(inside)]
+                for side,edge in ((-1,min(at)),(1,max(at))):
+                    room=min(5*slot,edge if side<0 else path.length-edge)
+                    if room<0.6*slot: continue
+                    old=substring(path,edge-room,edge) if side<0 else substring(path,edge,edge+room); n0=crosses(old)
+                    if not n0: continue
+                    best=None
+                    for t in np.arange(0.5*slot,room,0.25*slot):
+                        s_=edge+side*t; q=path.interpolate(s_); b=path.interpolate(min(max(s_+side*0.4*slot,0),path.length))
+                        v=np.array([q.x-b.x,q.y-b.y]); v/=max(np.linalg.norm(v),1e-9)
+                        ray=LineString([(q.x,q.y),(q.x+v[0]*7*slot,q.y+v[1]*7*slot)]); hit=ray.intersection(spine if spine.length>1e-6 else poly)
+                        if hit.is_empty: hit=ray.intersection(poly.buffer(-0.3*slot))
+                        if hit.is_empty: continue
+                        h=hit.coords[0] if hit.geom_type in ('Point','LineString') else hit.geoms[0].coords[0]
+                        far=substring(path,edge-room,s_) if side<0 else substring(path,s_,edge+room)
+                        new=LineString([(q.x,q.y),h]).difference(poly)
+                        squeezed=sum(o.distance(new)<float(os.environ.get("SQD","0.7"))*slot for o in others) if new.length>0.2*slot else 0
+                        if squeezed: continue
+                        n=crosses(far)+crosses(new)+float(os.environ.get("SQZ","0.5"))*squeezed
+                        if n<=n0-1 and (best is None or n<best[0]): best=(n,s_,(q.x,q.y),h)
+                    # or keep beside the line it already runs next to, all the way in
+                    for o,g in rest.items():
+                        if o==r: continue
+                        for run in getattr(linemerge(g) if g.geom_type=='MultiLineString' else g,'geoms',[linemerge(g) if g.geom_type=='MultiLineString' else g]):
+                            if run.geom_type!='LineString' or run.length<slot or run.distance(poly)>0.05*slot: continue
+                            for t in np.arange(0.5*slot,room+0.1*slot,0.5*slot):
+                                s_=edge+side*min(t,room); q=path.interpolate(s_); u=run.project(q); d=run.distance(q)
+                                if not 0.6*slot<=d<=1.3*slot: continue
+                                m0,m1=run.interpolate(max(0,u-0.2*slot)),run.interpolate(min(run.length,u+0.2*slot)); b0,b1=path.interpolate(s_-0.2*slot),path.interpolate(s_+0.2*slot)
+                                v0=np.array([m1.x-m0.x,m1.y-m0.y]); v1=np.array([b1.x-b0.x,b1.y-b0.y]); 
+                                if abs(v0@v1)<0.94*max(np.linalg.norm(v0)*np.linalg.norm(v1),1e-9): continue
+                                sg=1 if v0[0]*(q.y-m0.y)-v0[1]*(q.x-m0.x)>0 else -1; lane=run.offset_curve(sg*d,quad_segs=16)
+                                if lane.geom_type!='LineString' or lane.is_empty: continue
+                                e0,e1=lane.coords[0],lane.coords[-1]; in0=Point(run.coords[0]).distance(poly)<Point(run.coords[-1]).distance(poly)
+                                w=lane.project(q); piece=substring(lane,w,0) if in0 else substring(lane,w,lane.length)
+                                if piece.geom_type!='LineString' or piece.length<0.3*slot: continue
+                                cs=list(piece.coords); z=np.array(cs[-1]); y=np.array(piece.interpolate(max(0,piece.length-0.3*slot)).coords[0]); k_=(z-y)/max(np.linalg.norm(z-y),1e-9)
+                                hit=LineString([tuple(z),tuple(z+k_*4*slot)]).intersection(spine if spine.length>1e-6 else poly)
+                                if hit.is_empty: continue
+                                h=hit.coords[0] if hit.geom_type in ('Point','LineString') else hit.geoms[0].coords[0]
+                                new=LineString([(q.x,q.y)]+cs[1:]+[h]); out=new.difference(poly)
+                                far=substring(path,edge-room,s_) if side<0 else substring(path,s_,edge+room)
+                                n=crosses(far)+crosses(out)
+                                if any(x.distance(out)<0.59*slot for x in others): continue
+                                if n<=n0-1 and (best is None or n<best[0]): best=(n,s_,[(q.x,q.y)]+cs[1:],h)
+                    if best is None: continue
+                    n,s_,q,h=best; lo,hi=(s_,edge) if side<0 else (edge,s_)
+                    # cut the old stretch out of every piece, and put the straight one in
+                    gone=substring(path,lo,hi).buffer(0.02*slot); done=False
+                    for i in [i for i in items if i.route==r and i.geometry.intersects(gone)]:
+                        left=i.geometry.difference(gone)
+                        if left.length>i.geometry.length-0.1*slot: continue
+                        parts=[g for g in getattr(left,'geoms',[left]) if g.length>0.05*slot]
+                        if not done: items.append(replace(i,geometry=LineString((q if isinstance(q,list) else [q])+[h]))); done=True
+                        k=next(k for k,x in enumerate(items) if x is i)
+                        items[k:k+1]=[replace(i,geometry=g) for g in parts]
+                    log.append((name[:14],r,n0,n))
+                    end=path.interpolate(edge); items.append(replace(mine[0],geometry=LineString([h,(end.x,end.y)])))
+    return log
+
+
 def _steps_aside(i, items, slot):
     """Whether a handoff between two routes shifts sideways instead of running straight on."""
     for j in items:
