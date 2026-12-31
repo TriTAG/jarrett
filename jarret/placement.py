@@ -26,6 +26,7 @@ W = dict(
     bent=1.0,        # SHAPE=perp: a pill crossing a line on a bend
     jog=2.5,         # SHAPE=perp: a line's sideways step left showing beside the marker
     slant=4.0,      # SHAPE=perp: a pill slanted across the station's own line
+    crowd=5.0,       # SHAPE=perp: a line drawn straight on that runs into its neighbour
     lonely=10.0,     # SHAPE=perp: a station with connections that shows none
     tilt=3.0,        # SHAPE=perp: at the limit of the allowed tilt
 )
@@ -192,6 +193,12 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
             if m.any():
                 here=Tag[m][d0[m].argmin()]
                 if d0[m].min()<=d0[Rt==r].min()+slot: wrong|=m&(Tag!=here)
+        tight={}
+        if SHAPE=='perp':
+            for r in E:
+                m=Rt!=r
+                if not m.any(): continue
+                for_,ix=cKDTree(P[m]).query(E[r][0]); tight[r]=(for_<0.8*slot)&(np.abs((T[m][ix]*E[r][1]).sum(1))>math.cos(math.radians(50)))
         others=sorted(set(Rt)-want); conn_q=[q for q,r in enumerate(want_near) if r not in own]
         def evaluate(dist_fn,rad,base,axis,n):
             """cost for n candidates; dist_fn(Q)->(n,len(Q)) distances to spine/centre."""
@@ -214,6 +221,8 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
                     near=dist_fn(Q[:1])[:,0]-(rad if np.isscalar(rad) else rad)
                     bend=~h&~ok&(near<=tipreach); miss=np.where(bend,np.minimum(p,W["bend"]+np.maximum(near,0)/slot*W["gap"]),miss)
                     ext+=ok
+                    if r in tight:  # drawn straight on, it would run into its neighbour before the marker
+                        cost+=np.where(ok&(tight[r][None]&(GQ[None]<gm[:,None])&(DQ>(rad if np.isscalar(rad) else rad[:,None]))).any(1),W['crowd'],0)
                     if axis is not None:
                         tt=TQ[jq]; sn=np.abs(axis[:,0]*tt[:,1]-axis[:,1]*tt[:,0]); skew+=np.where(ok,1-sn,0); ns+=ok; dev[:,q]=np.where(ok,np.arccos(np.clip(sn,0,1)),dev[:,q])
                 for pr in partner.get(r,()):  # a handoff can slide along to the marker
@@ -232,7 +241,7 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
                     sn=np.abs(axis[:,0]*tt[:,1]-axis[:,1]*tt[:,0]); skew+=np.where(h,1-sn,0); ns+=h; cost+=np.where(h&bent[m][j]&(L_>1e-6),W['bent'],0) if SHAPE=='perp' else 0; dev[:,q]=np.where(h,np.arccos(np.clip(sn,0,1)),dev[:,q])
             for r in others:
                 m=Rt==r; D=dist_fn(P[m]).min(1); cost+=np.where(D<=(rad if np.isscalar(rad) else rad),W["extra"],0)
-            if wrong.any(): cost+=np.where(dist_fn(P[wrong]).min(1)<=rad+max(40.0,slot),W['extra']*6,0)
+            if wrong.any(): cost+=np.where(dist_fn(P[wrong]).min(1)<=rad+max(40.0,slot),W['extra']*float(os.environ.get('WRONG','6')),0)
             if axis is not None: cost+=W['empty']*np.maximum(L_/slot-touched.sum(1)-ext,0)
             if axis is not None: cost+=np.where(L_>1e-6,W["skew"]*skew/np.maximum(ns,1),0)
             if SHAPE=='perp':

@@ -4547,7 +4547,7 @@ def build_scene(
             gtfs_connecting_by_station,
             line_items,
         )
-        _shift_nearby_interlines_to_stations(
+        (_shift_nearby_interlines_to_stations if '_shift_nearby_interlines_to_stations' not in os.environ.get('SKIP','') else (lambda *a, **k: None))(
             line_items,
             station_markers,
             config,
@@ -4567,14 +4567,14 @@ def build_scene(
             config,
             max_gap=min(overshoot_dist, MAX_STATION_REACH_M),
         )
-        _snap_station_dangling_tips(
+        (_snap_station_dangling_tips if '_snap_station_dangling_tips' not in os.environ.get('SKIP','') else (lambda *a, **k: None))(
             line_items,
             station_markers,
             gtfs_connecting_by_station,
             config,
             max_snap_gap=min(overshoot_dist, MAX_STATION_REACH_M),
         )
-        _clip_station_dangling_overshoots(
+        (_clip_station_dangling_overshoots if '_clip_station_dangling_overshoots' not in os.environ.get('SKIP','') else (lambda *a, **k: None))(
             line_items,
             station_markers,
             config,
