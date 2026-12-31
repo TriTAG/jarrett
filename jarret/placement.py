@@ -3,6 +3,7 @@ from __future__ import annotations
 import math, os
 from collections import defaultdict
 import numpy as np, shapely
+from scipy.spatial import cKDTree
 from shapely.geometry import LineString, Point
 from .graph import fullEdge
 
@@ -20,6 +21,12 @@ W = dict(
     skew=4.0,        # mean 1-|sin| between marker axis and lines (0..1)
     circle=1.0,      # small preference for pills
     prior=0.0,
+    offm=0.06,       # SHAPE=perp: per metre from the stops, after 1.5 slots
+    tail=0.5,        # SHAPE=perp: per slot between a line's loose end and the marker, either way
+    bent=1.0,        # SHAPE=perp: a pill crossing a line on a bend
+    jog=2.5,         # SHAPE=perp: a line's sideways step left showing beside the marker
+    lonely=10.0,     # SHAPE=perp: a station with connections that shows none
+    tilt=3.0,        # SHAPE=perp: at the limit of the allowed tilt
 )
 for kv in filter(None, os.environ.get("PW","").split(",")):
     k,v=kv.split("="); W[k]=float(v)
@@ -31,15 +38,24 @@ TILT=float(os.environ.get('TILT','20')); CROSS=float(os.environ.get('CROSS','4')
 XDEG=float(os.environ.get('XDEG','30'))
 SHAPE=os.environ.get('SHAPE','')  # 'pill': never a circle; 'dirs': circle only where two or more routes cross the main direction
 
+SQUARE=math.radians(float(os.environ.get('SQUARE','8')))  # SHAPE=perp: how far from square to its lines a pill may be
+OFFM=float(os.environ.get('OFFM','0'))     # the same firm limit in metres; the larger one applies
+TPOW=float(os.environ.get('TPOW','0.8'))
+CMAX=float(os.environ.get('CMAX','5.5'))   # largest circle, slots
+HIT=float(os.environ.get('HIT','0.6'))     # share of the marker's half width a line's centre must be inside
+
 def _one_way(graph, fe, r):
     s={sg for _,sg in graph.edges[fe].get("routes",{}).get(r,())}
     return len(s)==1 and 0 not in s
 
 def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap_px=None):
     slot=config.standard_slot; px=config.pixel_size
-    if os.environ.get('LOOPS')=='1':
+    if os.environ.get('LOOPS') in ('1','2'):
         from .lanes import drop_terminal_loops
         print('  loops dropped',drop_terminal_loops(items,catalog,slot))
+    if os.environ.get('RAW'):
+        import pickle
+        pickle.dump([(i.route,i.stroke_width,i.geometry) for i in items],open(os.environ['RAW'],'wb'))
     reach=min(500.0,max(150.0,6.5*slot)); max_len=min(700.0,max(150.0,14*slot)) if slot<200 else 6*slot
     step=0.35*slot
     geoms=np.array([i.geometry for i in items],dtype=object); tree=shapely.STRtree(geoms)
@@ -61,9 +77,10 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
             while root.setdefault(x,x)!=x: x=root[x]
             return x
         two={r for r in own|conn if len(catalog.stop_route_directions(st,r))>1}
+        solo={r for r in own if SHAPE=='perp' and len(catalog.stop_route_directions(st,r))==1}
         for k in ids:
             rr=items[k].route
-            if rr in two:
+            if rr in two or rr in solo:
                 ow=[(rr,fe) for fe in item_edges.get(id(items[k]),()) if _one_way(graph,fe,rr)]
                 for x in ow[1:]: root[find(x)]=find(ow[0])
         num={}
@@ -79,7 +96,7 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
               t=np.gradient(pts,axis=0) if len(pts)>1 else np.zeros_like(pts)
               t/=np.maximum(np.linalg.norm(t,axis=1,keepdims=True),1e-9)
               tag=-1
-              if it.route in two:
+              if it.route in two or it.route in solo:
                   ow=[fe for fe in item_edges.get(id(it),()) if _one_way(graph,fe,it.route)]
                   if ow: # heading in travel direction bins the two branches apart
                       tag=num.setdefault(find((it.route,ow[0])),len(num))
@@ -93,7 +110,7 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
             for sid,x,y,rs in ents:
                 if sid in ids_:
                     for r in rs: spots[r].add((x,y))
-        lim=max(75.0,STOPNEAR*slot)
+        lim=max(110.0 if SHAPE=='perp' else 75.0,STOPNEAR*slot)
         for r in want-own:
             m=Rt==r
             if spots[r] and m.any():
@@ -103,6 +120,7 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
         cap=(max(thick.values())/2+config.spacing)*px
         want_near=sorted(r for r in want if (Rt==r).any() and d0[Rt==r].min()<=R+max_len/2)
         tipreach=min(500.0,8.5*slot)
+        tips_={}
         E={}   # straight extensions of lines that end near the station: (points, dirs, gap)
         for r in want_near:
             q=[];tq=[];gq=[]
@@ -113,6 +131,7 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
                 g=items[k].geometry; back=g.interpolate(min(slot,g.length) if x==0 else max(0,g.length-slot))
                 d=np.array([xy[0]-back.x,xy[1]-back.y]); d/=max(np.linalg.norm(d),1e-9)
                 ss=np.arange(step,tipreach+step,step)
+                tips_.setdefault(r,[]).append(xy)
                 q.append(np.array(xy)+ss[:,None]*d); tq.append(np.tile(d,(len(ss),1))); gq.append(ss)
             if q: E[r]=(np.vstack(q),np.vstack(tq),np.concatenate(gq))
         partner=defaultdict(set)
@@ -121,7 +140,7 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
             if il and il[0]!=il[1]: partner[il[0]].add(il[1]); partner[il[1]].add(il[0])
         # candidate spine endpoints: thinned samples of wanted lines
         cand=[]
-        per=max(10,150//max(1,len(want_near)))
+        per=max(26,320//max(1,len(want_near))) if SHAPE=='perp' else max(10,150//max(1,len(want_near)))
         for r in want_near:
             m=(Rt==r)&(d0<=R); q=P[m]
             if r in E:
@@ -131,6 +150,11 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
             q=q[np.argsort(np.hypot(q[:,0]-st.x,q[:,1]-st.y),kind='stable')]
             near=q[:per//2]; far=q[per//2:]; st_=max(1,math.ceil(len(far)/(per/2)))
             cand+= [near, far[::st_]]
+        if SHAPE=='perp' and tips_:
+            tp=np.array([t for v in tips_.values() for t in v]); tp=tp[np.hypot(tp[:,0]-st.x,tp[:,1]-st.y)<=R]
+            if len(tp):
+                pool=np.vstack([P[np.isin(Rt,want_near)]]+[E[r][0] for r in E]); d_=np.min(np.hypot(pool[:,:1]-tp[:,0],pool[:,1:]-tp[:,1]),axis=1); q=pool[d_<=1.5*slot]
+                _,u=np.unique(np.round(q/(0.5*slot)).astype(int),axis=0,return_index=True); q=q[np.sort(u)]; cand.append(q[::max(1,math.ceil(len(q)/250))])
         cand=np.vstack(cand)
         ii,jj=np.triu_indices(len(cand)); A=cand[ii];B=cand[jj]
         L=np.hypot(*(B-A).T); k=L<=max_len; A,B,L=A[k],B[k],L[k]
@@ -140,23 +164,44 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
             w=Q[None]-A[:,None]; t=np.clip((w*v[:,None]).sum(2)/ll[:,None],0,1)
             return np.hypot(*(np.moveaxis(w-t[...,None]*v[:,None],2,0)))
         off=seg_d(A,B,np.array([[st.x,st.y]]))[:,0]
-        k=off<=min(R,nearest+OFFCAP*slot); A,B,L,off=A[k],B[k],L[k],off[k]
-        base=off/slot*W["off"]+L/slot*W["size"]
-        others=sorted(set(Rt)-want)
+        k=off<=min(R,nearest+max(OFFM,OFFCAP*slot)); A,B,L,off=A[k],B[k],L[k],off[k]
+        far=(lambda x: x/slot*W["off"]+W["offm"]*np.maximum(x-1.5*slot,0)) if SHAPE=='perp' else (lambda x: x/slot*W["off"])
+        if SHAPE=='perp': off=0.5*(off+np.hypot((A[:,0]+B[:,0])/2-st.x,(A[:,1]+B[:,1])/2-st.y))
+        base=far(off)+L/slot*W["size"]
+        wrong=np.zeros(len(P),bool)
+        for r in solo:
+            m=(Rt==r)&(Tag>=0)
+            if m.any():
+                here=Tag[m][d0[m].argmin()]
+                if d0[m].min()<=d0[Rt==r].min()+slot: wrong|=m&(Tag!=here)
+        # a pill crosses lines where they run straight: mark samples on a bend
+        bent=np.zeros(len(P),bool); jog={}
+        if SHAPE=='perp':
+            for r in want_near:
+                m=np.flatnonzero((Rt==r)&(d0<=R)); kd=cKDTree(P[m]) if len(m) else None
+                for a_,nb in zip(m,kd.query_ball_point(P[m],1.3*slot) if kd else ()):
+                    bent[a_]=np.abs(T[m[nb]]@T[a_]).min()<math.cos(math.radians(14))
+                jp=[]
+                for a_ in m[bent[m]]:  # a sideways step: same heading on both sides
+                    dd=np.hypot(*(P[m]-P[a_]).T); far_=m[(dd>1.6*slot)&(dd<3.2*slot)]
+                    if len(far_)>5 and np.abs(T[far_]@T[far_[0]]).min()>math.cos(math.radians(9)): jp.append(a_)
+                if jp: bent[jp]=False; jog[r]=P[jp]
+        others=sorted(set(Rt)-want); conn_q=[q for q,r in enumerate(want_near) if r not in own]
         def evaluate(dist_fn,rad,base,axis,n):
             """cost for n candidates; dist_fn(Q)->(n,len(Q)) distances to spine/centre."""
+            shown=np.zeros((n,len(want_near)),bool); dev=np.full((n,len(want_near)),np.nan)
             cost=base.copy(); ext=np.zeros(n); skew=np.zeros(n); ns=np.zeros(n); touched=np.zeros((n,len(want_near)),bool)
             for q,r in enumerate(want_near):
                 m=(Rt==r)&near_stop
                 if not m.any(): m=Rt==r; dead=True
                 else: dead=False
-                D=dist_fn(P[m]); hit=(not dead)&(D<=(rad*0.6 if np.isscalar(rad) else rad[:,None]-0.4*cap))
+                D=dist_fn(P[m]); hit=(not dead)&(D<=(rad*HIT if np.isscalar(rad) else rad[:,None]-(1-HIT)*cap))
                 h=hit.any(1); touched[:,q]=h
                 p=W["miss_own"] if r in own else W["miss"]
                 # a line that ends nearby can be drawn up to the marker
                 miss=np.full(n,p)
                 if r in E:
-                    Q,TQ,GQ=E[r]; DQ=dist_fn(Q); hq=DQ<=(rad*0.6 if np.isscalar(rad) else rad[:,None]-0.4*cap)
+                    Q,TQ,GQ=E[r]; DQ=dist_fn(Q); hq=DQ<=(rad*HIT if np.isscalar(rad) else rad[:,None]-(1-HIT)*cap)
                     gg=np.where(hq,GQ[None],1e9); jq=gg.argmin(1); gm=gg[np.arange(n),jq]; ok=(gm<1e8)&~h
                     miss=np.where(ok,np.minimum(p,gm/slot*W["gap"]),p)
                     # not in line with the marker: the line has to bend to get there
@@ -164,13 +209,13 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
                     bend=~h&~ok&(near<=tipreach); miss=np.where(bend,np.minimum(p,W["bend"]+np.maximum(near,0)/slot*W["gap"]),miss)
                     ext+=ok
                     if axis is not None:
-                        tt=TQ[jq]; sn=np.abs(axis[:,0]*tt[:,1]-axis[:,1]*tt[:,0]); skew+=np.where(ok,1-sn,0); ns+=ok
+                        tt=TQ[jq]; sn=np.abs(axis[:,0]*tt[:,1]-axis[:,1]*tt[:,0]); skew+=np.where(ok,1-sn,0); ns+=ok; dev[:,q]=np.where(ok,np.arccos(np.clip(sn,0,1)),dev[:,q])
                 for pr in partner.get(r,()):  # a handoff can slide along to the marker
                     mp=Rt==pr
                     if mp.any():
-                        Dp=dist_fn(P[mp]); hp=(Dp<=(rad*0.6 if np.isscalar(rad) else rad[:,None]-0.4*cap)).any(1)
+                        Dp=dist_fn(P[mp]); hp=(Dp<=(rad*HIT if np.isscalar(rad) else rad[:,None]-(1-HIT)*cap)).any(1)
                         miss=np.where(hp,np.minimum(miss,W["slide"]),miss)
-                cost+=np.where(h,0,miss)
+                cost+=np.where(h,0,miss); shown[:,q]=h|(miss<p)
                 if r in two and r in own:
                     tg=Tag[m]; full=(hit&(tg<0)).any(1); ut=[x for x in np.unique(tg) if x>=0]
                     if len(ut)>1:
@@ -178,12 +223,34 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
                         cost+=np.where(h&~full&(nb<2),W["half"],0)
                 if axis is not None:
                     dd=np.where(hit,D,1e9); j=dd.argmin(1); tt=T[m][j]
-                    sn=np.abs(axis[:,0]*tt[:,1]-axis[:,1]*tt[:,0]); skew+=np.where(h,1-sn,0); ns+=h
+                    sn=np.abs(axis[:,0]*tt[:,1]-axis[:,1]*tt[:,0]); skew+=np.where(h,1-sn,0); ns+=h; cost+=np.where(h&bent[m][j]&(L_>1e-6),W['bent'],0) if SHAPE=='perp' else 0; dev[:,q]=np.where(h,np.arccos(np.clip(sn,0,1)),dev[:,q])
             for r in others:
                 m=Rt==r; D=dist_fn(P[m]).min(1); cost+=np.where(D<=(rad if np.isscalar(rad) else rad),W["extra"],0)
+            if wrong.any(): cost+=np.where(dist_fn(P[wrong]).min(1)<=rad+max(40.0,slot),W['extra']*2,0)
             if axis is not None: cost+=W['empty']*np.maximum(L_/slot-touched.sum(1)-ext,0)
             if axis is not None: cost+=np.where(L_>1e-6,W["skew"]*skew/np.maximum(ns,1),0)
+            if SHAPE=='perp':
+                for q,r in enumerate(want_near):
+                    if r in tips_:
+                        dt=np.maximum(dist_fn(np.array(tips_[r]))-(rad if np.isscalar(rad) else rad[:,None]),0)/slot
+                        cost+=np.where(shown[:,q],W['tail']*(np.minimum(np.maximum(dt-0.5,0),8)**TPOW).sum(1)+(W['half']*(dt>2.5).any(1) if len(tips_[r])==2 else 0),0)
+                for r,J in jog.items():  # hide a sideways step under the marker rather than beside it
+                    q=want_near.index(r); dj=dist_fn(J)-(rad if np.isscalar(rad) else rad[:,None])
+                    cost+=np.where(shown[:,q]&(dj.min(1)<4*slot),W['jog']*(dj>0).mean(1),0)
+            if SHAPE=='perp' and len(conn_q): cost+=np.where(shown[:,conn_q].any(1),0,W['lonely'])
+            if axis is not None and SHAPE=='perp':
+                # square to most of the routes it crosses, and as square as possible to those
+                al=dev<=SQUARE; k_=al.sum(1); t_=(~np.isnan(dev)).sum(1)
+                cost+=np.where(L_>1e-6,np.where((2*k_>=t_)&(k_>0),W['tilt']*np.where(dev<=math.radians(30),dev,0).sum(1)/np.maximum((dev<=math.radians(30)).sum(1),1)/SQUARE,40.0),0)
             return cost
+        if os.environ.get('DBG') and os.environ['DBG'] in st.name:
+            x0,y0,x1,y1=map(float,os.environ['PILL'].split(',')); A_=np.array([[x0,y0]]);B_=np.array([[x1,y1]]);L_=np.hypot(*(B_-A_).T)
+            o_=float(LineString([A_[0],B_[0]]).distance(c)); print('DBG off',o_,'nearest',nearest,'len',L_/slot,'cap/slot',cap/slot,'max_len',max_len)
+            for w0 in [None]+[k_ for k_ in W if W[k_]]:
+                keep=dict(W)
+                if w0: W[w0]=0
+                v=evaluate(lambda Q:seg_d(A_,B_,Q),cap,np.zeros(1),(B_-A_)/L_[:,None],1); W.update(keep); print('  DBG without',w0,v)
+            print('  DBG',[(r,round(float(seg_d(A_,B_,P[Rt==r]).min()/cap),2), r in E and [round(float(seg_d(A_,B_,E[r][0]).min()/cap),2)]) for r in want_near])
         # coarse-to-fine: evaluate in chunks, cheapest base first, stop when base exceeds best
         o=np.argsort(base); best=None
         for a in range(0,len(o),1500):
@@ -193,7 +260,7 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
             cst=evaluate(lambda Q:seg_d(A_,B_,Q),cap,base[q],ax,len(q))
             j=int(cst.argmin())
             if best is None or cst[j]<best[0]: best=(float(cst[j]),"pill",A_[j],B_[j],cap)
-        pill=best; best=(1e18,)+pill[1:] if SHAPE else pill; full_c=None
+        pill=best; best=(1e18,)+pill[1:] if SHAPE and SHAPE!='perp' else pill; full_c=None
         if SHAPE=='square':
             # main direction: the axis the fewest routes cross, on the lines around the cheapest pill
             wm=np.isin(Rt,want_near)&near_stop
@@ -221,12 +288,12 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
         G=np.vstack([G,cand]) if len(cand) else G
         Dr=np.array([np.min(np.hypot(P[Rt==r][:,0][None]-G[:,:1],P[Rt==r][:,1][None]-G[:,1:2]),axis=1) for r in want_near]).T
         rmax=(cap_px*px) if cap_px else 6*slot
-        radii=np.sort(np.maximum(cap,Dr+0.5*cap),axis=1)
+        radii=np.sort(np.maximum(cap,Dr+(1.1-HIT)*cap),axis=1)
         for q in range(radii.shape[1]):
-            rad=radii[:,q]; k=(rad<=max(rmax,cap))&(rad<=5.5*slot)&(np.hypot(G[:,0]-st.x,G[:,1]-st.y)-rad<=nearest+OFFCAP*slot)
+            rad=radii[:,q]; k=(rad<=max(rmax,cap))&(rad<=CMAX*slot)&(np.hypot(G[:,0]-st.x,G[:,1]-st.y)-rad<=nearest+max(OFFM,OFFCAP*slot))
             if not k.any(): continue
             G_,rd=G[k],rad[k]
-            b=np.maximum(np.hypot(G_[:,0]-st.x,G_[:,1]-st.y)-rd,0)/slot*W["off"]+W["circle"]+W["size"]*(math.pi*(rd**2-cap**2))/(2*cap*slot)
+            b=far(np.maximum(np.hypot(G_[:,0]-st.x,G_[:,1]-st.y)-rd,0))+W["circle"]+W["size"]*(1.5*2*(rd-cap)/slot if SHAPE=='perp' else (math.pi*(rd**2-cap**2))/(2*cap*slot))
             L_=None; cst=evaluate(lambda Q:np.hypot(Q[None,:,0]-G_[:,:1],Q[None,:,1]-G_[:,1:2]),rd,b,None,len(G_))
             j=int(cst.argmin())
             if cst[j]<best[0]: best=(float(cst[j]),"circle",G_[j],G_[j],float(rd[j]))
@@ -235,7 +302,7 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
             if circ and len(cr)>=2: circ=(circ[0]-CROSS,)+circ[1:]
             best=pill if not circ or (not cr) else min(pill,circ,key=lambda z:z[0])
             if os.environ.get('SHOW'): print('   shape',st.name[:28],'cross',[str(x) for x in cr],'main %d'%math.degrees(main),best[1],'free %.1f square %.1f'%(free[0],pill[0]),'circle %.1f r %.1f'%(circ[0],circ[4]/slot) if circ else '-')
-        elif SHAPE:
+        elif SHAPE and SHAPE!='perp':
             circ=best if best[1]=='circle' else None
             # how many routes cross the main direction, counted on the lines around the best pill
             wm=np.isin(Rt,want_near)&near_stop
@@ -253,10 +320,37 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
             elif len(cr)==1: best=min(pill,circ,key=lambda z:z[0])
             else: best=circ
             if os.environ.get('SHOW'): print('   shape',st.name[:28],'cross',cr,best[1],'pill %.1f'%pill[0],'circle %.1f'%circ[0] if circ else '-')
+        if SHAPE=='perp' and best[1]=='circle' and math.dist(pill[2],pill[3])>1e-6 and pill[0]<39:
+            # a circle only where two or more routes cross the ones a pill would sit square to
+            q=near_stop&np.isin(Rt,want_near)&(seg_d(pill[2][None],pill[3][None],P)[0]<=pill[4]+0.5*slot)
+            v=(pill[3]-pill[2])/math.dist(pill[2],pill[3]); x_=np.abs(T[q]@v)>math.sin(math.radians(35))
+            nx_=sum((x_&(Rt[q]==r)).sum()>=3 for r in set(Rt[q]))
+            if nx_<2: best=pill
+        if SHAPE=='perp' and best[1]=='pill' and 1e-6<math.dist(best[2],best[3])<1.6*slot:
+            # nothing runs past, one line from each side: a plain dot
+            hit=near_stop&np.isin(Rt,want_near)&(seg_d(best[2][None],best[3][None],P)[0]<=best[4])
+            rs=set(Rt[hit])|{r for r in tips_ if min(math.dist(t,z) for t in tips_[r] for z in best[2:4])<=3*slot}; m_=(best[2]+best[3])/2
+            if all(r in tips_ and min(math.dist(t,m_) for t in tips_[r])<=3*slot for r in rs) and len(rs)==2: best=(best[0],'circle',m_,m_,best[4]+math.dist(best[2],best[3])/4)
+        if os.environ.get('SHOW'): print('  ',st.name[:26],best[1],'r %.1f'%(best[4]/slot),'%.1f'%best[0],'pill %.1f len %.1f'%(pill[0],math.dist(pill[2],pill[3])/slot),'tips',{str(r):len(v) for r,v in tips_.items()})
         cost,kind,a,b,rad=best
         ln=math.dist(a,b)
         if kind=="circle" or ln<1e-3: poly=Point(a).buffer(rad,quad_segs=32); kind="circle"; half=rad; ang=(0,1)
         else: poly=LineString([a,b]).buffer(rad,quad_segs=32); half=ln/2+rad; ang=(-(b-a)[1],(b-a)[0])
+        if SHAPE=='perp':
+            # draw every line that stops short straight on to the marker
+            sp=LineString([a,b]) if ln>=1e-3 else Point(a)
+            for r in E:
+                for k,x,xy in ends[r]:
+                    if xy not in tips_.get(r,()): continue
+                    g=items[k].geometry; cs=list(g.coords)
+                    if math.dist(cs[x],xy)>1e-6: continue
+                    back=g.interpolate(min(slot,g.length) if x==0 else max(0,g.length-slot)); v=np.array([xy[0]-back.x,xy[1]-back.y]); v/=max(np.linalg.norm(v),1e-9)
+                    if poly.contains(Point(xy)): continue
+                    q=LineString([xy,np.array(xy)+v*(tipreach+rad)]).intersection(poly)
+                    if q.is_empty or q.length<0.5*rad: continue
+                    m_=q.intersection(sp) if kind!='circle' else None
+                    e_=(m_.x,m_.y) if m_ is not None and m_.geom_type=='Point' and not m_.is_empty else q.interpolate(0.5,normalized=True).coords[0]
+                    items[k].geometry=LineString(([e_]+cs) if x==0 else (cs+[e_]))
         rts={items[k].route for k in ids if items[k].route in want and items[k].geometry.intersects(poly)}|own
         out.append(make(st,poly,sorted(rts),kind,ang,half,cost))
     return out

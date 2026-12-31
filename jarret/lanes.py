@@ -1,6 +1,6 @@
 """PROTOTYPE: drop terminal loops that carry no information, and bring every line into its marker in its own lane."""
 from __future__ import annotations
-import math
+import math, os
 from collections import defaultdict
 from dataclasses import replace
 import networkx as nx, numpy as np
@@ -14,8 +14,18 @@ def drop_terminal_loops(items, catalog, slot, max_len=700.0, reach=300.0):
     by=defaultdict(list)
     for i in items: by[i.route].append(i)
     drop=set(); hurt=set(); keepers=[]; log=[]
+    def through(r,at,want,c,loopy):
+        # the marker can sit at the loop's gate only where another stopping route runs past it
+        for o in want-{r}:
+            its=[i.geometry for i in by.get(o,())]
+            if min((x.distance(at) for x in its),default=1e9)>4*slot: continue
+            tips=[Point(x.coords[e]) for x in its for e in (0,-1)]
+            loose=[t for k,t in enumerate(tips) if t.distance(c)<reach and not any(j!=k//2 and x.distance(t)<=0.12*slot for j,x in enumerate(its))]
+            if not loose and o not in loopy: return True
+        return False
     for st in catalog.stations:
         c=Point(st.x,st.y); want=set(st.station_routes)|catalog.connecting_routes_for(st,max_dist=250.0)
+        cands=[]
         for r in sorted(want):
             loc=[i for i in by.get(r,()) if i.geometry.distance(c)<reach]
             g=nx.MultiGraph(); nodes=[]
@@ -38,8 +48,12 @@ def drop_terminal_loops(items, catalog, slot, max_len=700.0, reach=300.0):
                 gate=[n for n in comp if g.degree(n)>h.degree(n)]
                 ln=sum(q.length for _,q in its)
                 if len(gate)==1 and 2*slot<ln<=max_len and all(q.hausdorff_distance(c)<=reach for _,q in its):
-                    drop|={(id(i),q.wkb) for i,q in its}; hurt|={id(i) for i,_ in its}
-                    keepers+=[(i,q) for _,_,d in g.edges(data=True) for i,q in [d['item']]]; log.append((st.name,r,round(ln)))
+                    cands.append((r,Point(nodes[gate[0]]),its,[d['item'] for _,_,d in g.edges(data=True)],round(ln)))
+        loopy={x[0] for x in cands}
+        for r,at,its,every,ln in cands:
+            if os.environ.get('LOOPS')=='2' and not through(r,at,want,c,loopy): continue
+            drop|={(id(i),q.wkb) for i,q in its}; hurt|={id(i) for i,_ in its}
+            keepers+=every; log.append((st.name,r,ln))
     items[:]=[i for i in items if id(i) not in hurt]
     seen=set()
     for i,q in keepers:
