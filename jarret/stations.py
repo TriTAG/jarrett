@@ -971,6 +971,29 @@ def _anchor_station_on_graph(
     return (ce, u, v, s_u, s_v, cid)
 
 
+def _rapid_line_ends(
+    stations: Collection[StationRecord], routes: Collection[str] | None
+) -> frozenset[str]:
+    """Names of the stations at the two ends of each line that has its own stations.
+
+    PROTOTYPE. The ends are the two farthest apart where trips start or finish, so a short
+    first trip from the middle of the line does not count as an end.
+    """
+    ends: set[str] = set()
+    lines = {r for st in stations if st.from_station_routes for r in st.station_routes}
+    for r in sorted(lines if routes is None else lines & set(routes)):
+        on = sorted(
+            (st for st in stations if st.is_terminus and r in st.station_routes),
+            key=lambda st: st.name,
+        )
+        if len(on) < 2:
+            continue
+        pairs = ((a, b) for i, a in enumerate(on) for b in on[i + 1 :])
+        a, b = max(pairs, key=lambda q: math.hypot(q[0].x - q[1].x, q[0].y - q[1].y))
+        ends |= {a.name, b.name}
+    return frozenset(ends)
+
+
 def thin_stations(
     catalog: StationCatalog,
     coarse_graph: nx.MultiDiGraph | None,
@@ -1025,6 +1048,11 @@ def thin_stations(
             else frozenset(str(r) for r in interchange_routes)
         )
 
+    line_ends = (
+        _rapid_line_ends(catalog.stations, allowed)
+        if os.environ.get('LINEENDS') == '1'
+        else frozenset()
+    )
     scored: list[tuple[tuple[object, ...], StationRecord, frozenset[str], bool]] = []
     for st in candidates:
         is_hub = _station_matches_names(st, hub_names)
@@ -1048,7 +1076,7 @@ def thin_stations(
             seq_vals = list(st.stop_sequence_by_route.values())
         seq_key = min(seq_vals) if seq_vals else _UNKNOWN_STOP_SEQUENCE
         rank_key = (
-            0 if is_hub else 1,
+            0 if is_hub or st.name in line_ends else 1,
             -round(interchange_weight, _INTERCHANGE_WEIGHT_DECIMALS),
             0 if st.is_terminus else 1,
             seq_key,
@@ -1059,7 +1087,7 @@ def thin_stations(
 
     scored.sort(key=lambda item: item[0])
     if os.environ.get('SHOWTHIN'):
-        print('THIN', min_spacing_m, [(q[1].name[:20], q[0][0], -q[0][1], q[0][2]) for q in scored])
+        print('THIN', min_spacing_m, sorted(line_ends), [(q[1].name[:20], q[0][0], -q[0][1], q[0][2]) for q in scored])
 
     if min_spacing_m is None or min_spacing_m <= 0.0:
         kept_records = [
@@ -1106,7 +1134,7 @@ def thin_stations(
     kept_entries: list[tuple[StationRecord, frozenset[str], bool, object]] = []
     for _, st, st_routes, is_hub in scored:
         anc = _anchor_station_on_graph(st, edge_geoms, comp_ids)
-        if is_hub:
+        if is_hub or st.name in line_ends:
             kept_entries.append((st, st_routes, is_hub, anc))
             continue
         too_close = False
