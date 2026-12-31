@@ -69,6 +69,14 @@ def check(items, poly, kind, slot, px, spacing):
         H = [e[3] for e in E]
         if len(E) >= 3 and any(all(min(D(math.acos(min(1, abs(h @ k)))), 90) <= 25 for k in H) for h in H):
             F["shape"].append("a pill would do")
+        ways = []
+        for h in H:
+            if all(D(math.acos(max(-1, min(1, h @ k)))) >= 30 for k in ways):
+                ways.append(h)
+        if len(E) >= 4 and len(ways) <= 2 and not F["shape"]:
+            F["shape"].append("a pill would do")
+        if not F["shape"]:
+            del F["shape"]
     for e in E:  # an S just outside the marker
         l, r = _turns(e[4], slot, 4 * slot)
         if min(l, r) > 14:

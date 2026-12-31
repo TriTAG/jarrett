@@ -171,29 +171,29 @@ def classify(bs, arms):
             if all(bend(a, b) > 4 for b in out):
                 out.append(a)
         return out[:3]
-    # rule 6: one route runs across the others, which cross it on both sides
+    # rule 6: one route on its own runs across the others, which cross it on both sides
     count = defaultdict(set)
     for r, s in X:
         if bend(unit(thr_axis(arms, r)), unit(thr_axis(arms, s))) > 30:
             count[r].add(s); count[s].add(r)
+    if os.environ.get('DBG'):
+        print('   count', {k: sorted(v) for k, v in count.items()}, [(q.r, round(D(math.atan2(*q.v[::-1])))) for q in arms])
     for r in sorted(count, key=lambda r: (-len(count[r]), r)):
         a, b = [q for q in arms if q.r == r]
-        if len(count[r]) < 2 or any(count[o] - {r} for o in count if o != r):
+        if len(count[r]) < 2 or any(count[o] - {r} for o in count if o != r) or min(len(a.b), len(b.b)) > 1:
             continue
         ax = [z for z in (unit(a.e - b.e), unit(a.v - b.v), a.v, unit(-b.v)) if bend(z, a.v) <= 35 and bend(z, b.v) <= 35]
-        n = max(1, n_ - 2); ax = [z for z in ax if lost(rot(z), r) <= max(1, 0.34 * n)]
         if ax:
             return [("pill6", rot(z), r) for z in ax]
     # rule 2: several routes across several others
     if sum(len(v) >= 2 for v in count.values()) >= 2 and len(count) >= 4:
         return [("circle", None, None)]
-    dirs = []
-    for h, _ in H:
-        if all(ang(h, k) >= 30 for k in dirs):
-            dirs.append(h)
-    if len(dirs) >= 5:
+    if _ways([h for h, _ in H]) >= 5:
         return [("circle", None, None)]
     ax = axes(None)
+    if not ax and not count and _ways([h for h, _ in H]) == 2:  # parallel routes that turn a corner here
+        far = max(((h, k) for h, _ in H for k, _ in H), key=lambda z: ang(*z))
+        ax = [unit(far[0] - far[1])]
     return [("pill", a, None) for a in ax] or [("circle", None, None)]
 
 
@@ -412,6 +412,14 @@ def clashes(res, mk, need):
     return n
 
 
+def _ways(vs):
+    out = []
+    for v in vs:
+        if all(ang(v, k) >= 30 for k in out):
+            out.append(v)
+    return len(out)
+
+
 REF = 9.0  # the shape is read from the lines this many slots out, so that it does not depend on the drawing
 
 
@@ -454,7 +462,7 @@ def build(st, seed, routes, items, slot, spacing, px, hw, gap_cap, cmax, pairs, 
                     fits = sorted((1.6 * reach(g) / slot + 0.35 * math.dist(g, c0) / slot, k) for k, g in enumerate(G))[:14]
                     top = min(cmax * slot, R - 1.0 * slot)
                     for g, full in ((G[k], reach(G[k])) for _, k in fits):
-                        for rad in sorted({min(top, max(1.6 * slot, full * f)) for f in (0.75, 1.0, 1.25, 1.5)}):
+                        for rad in sorted({min(top, max(1.6 * slot, full * f)) for f in (0.75, 1.0, 1.12, 1.25, 1.4, 1.5)}):
                             z = draw_circle(bs, g, rad, slot, need)
                             if z:
                                 opts.append((z[0] / 12 + 1.6 * rad / slot + 0.35 * math.dist(g, c0) / slot, g, z, rad, None))
@@ -484,7 +492,7 @@ def build(st, seed, routes, items, slot, spacing, px, hw, gap_cap, cmax, pairs, 
                     cost = o[0] + 6 * clashes(o[2][1], o[2][2], need) + rough + 0.45 * R / slot
                     if best is None or cost < best[0]:
                         best = (cost, kind, o[1], o[2], arms, keep, disc, R, x, o[3], o[4])
-        if best and strict and best[1] == "pill" and best[3][0] > 33.5 * len({(q.r, id(q.b)) for q in best[4]}):
+        if best and strict and best[1] == "pill" and len({q.r for q in best[4]}) > 2 and _ways([q.v for q in best[4]]) > 2 and best[3][0] > 33.5 * len({(q.r, id(q.b)) for q in best[4]}):
             print('   turns', st.name[:20], round(best[3][0]), round(best[3][0] / len({(q.r, id(q.b)) for q in best[4]}), 1)); first, best = best, None  # square approaches would need too many turns: see if a circle does without
             continue
         if best:
