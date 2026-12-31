@@ -20,7 +20,10 @@ from .graph import fullEdge
 
 
 def fair_centrelines(graph, slot: float, station_catalog=None) -> int:
+    # where one spacing is a real distance on the ground, smoothing would lose the line's true course
     limit = float(os.environ.get("FAIRLIM", "1.2")) * slot
+    if limit > float(os.environ.get("FAIRMAXM", "1e9")):
+        return 0
     ref = float(os.environ.get("FAIRREF", "150")) * slot  # length whose shift by one slot is worth one unit turn
     step = 2.5 * slot
     idx: dict = {}

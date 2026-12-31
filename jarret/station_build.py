@@ -10,6 +10,7 @@ bundles, and each bundle is one centreline with its lanes offset from it, so lan
 from __future__ import annotations
 
 import itertools
+import json
 import math
 import os
 from collections import defaultdict
@@ -29,18 +30,24 @@ def ang(u, v):
     return abs(D(math.atan2(u[0] * v[1] - u[1] * v[0], u[0] * v[0] + u[1] * v[1])))
 
 
+TOUCH = 0.12  # ends this close are one line; a route that ends where it starts leaves a wider gap
+
+
 class Arm:
-    __slots__ = ("r", "e", "v", "w", "tpl", "b", "off", "side", "t")
+    __slots__ = ("r", "e", "v", "w", "tpl", "b", "off", "side", "t", "part", "twin")
 
     def __init__(s, r, e, v, w, tpl):
         s.r, s.e, s.v, s.w, s.tpl = r, np.array(e), v, w, tpl
-        s.b = s.off = s.side = s.t = None
+        s.b = s.off = s.side = s.t = s.part = s.twin = None
 
 
 def cut(items, c, R, marker, routes, slot, pairs):
     """Arms of the routes at the ring, and the pieces to keep."""
     disc = Point(c).buffer(R, quad_segs=64); ring = disc.exterior
-    arms, keep = [], []
+    arms, keep = [], []; full = defaultdict(float)
+    for i in items:
+        if i.geometry.distance(Point(c)) < 2 * R:
+            full[i.route] = max(full[i.route], i.stroke_width)
     groups = []
     for r in sorted(routes):  # routes that share a vehicle are one line that changes its number
         g = {r} | set(pairs.get(r, ()))
@@ -66,8 +73,8 @@ def cut(items, c, R, marker, routes, slot, pairs):
                 if pcs[a][0].route != pcs[b][0].route:
                     if min(math.dist(x, y) for x in (pcs[a][1].coords[0], pcs[a][1].coords[-1]) for y in (pcs[b][1].coords[0], pcs[b][1].coords[-1])) <= 0.3 * slot:
                         root[find(a)] = find(b)
-                elif pcs[a][1].distance(pcs[b][1]) <= 0.5 * slot and any(
-                    pcs[p][1].distance(Point(pcs[q][1].coords[e])) <= 0.5 * slot for p, q in ((a, b), (b, a)) for e in (0, -1)):
+                elif pcs[a][1].distance(pcs[b][1]) <= TOUCH * slot and any(
+                    pcs[p][1].distance(Point(pcs[q][1].coords[e])) <= TOUCH * slot for p, q in ((a, b), (b, a)) for e in (0, -1)):
                     root[find(a)] = find(b)
         dist = defaultdict(lambda: 1e9)
         for k in range(n):
@@ -89,9 +96,18 @@ def cut(items, c, R, marker, routes, slot, pairs):
                     q = g.interpolate(min(0.4 * slot, g.length) if e == 0 else max(0, g.length - 0.4 * slot))
                     if math.dist(q.coords[0], p.coords[0]) < 1e-6:
                         continue
-                    if any(a.r == r and math.dist(a.e, p.coords[0]) < 0.4 * slot for a in arms):
+                    same = [a for a in arms if a.r == r and math.dist(a.e, p.coords[0]) < 0.4 * slot]
+                    if same:  # its two directions are still one line here
+                        if ang(same[0].v, (p.x - q.x, p.y - q.y)) < 60 and same[0].tpl is not i:
+                            same[0].w = full[r]
                         continue
                     arms.append(Arm(r, p.coords[0], unit((p.x - q.x, p.y - q.y)), i.stroke_width, i))
+                    arms[-1].part = find(k)
+    for r in {a.r for a in arms}:  # a line that starts and ends here leaves the station once, then forks
+        two = [a for a in arms if a.r == r]
+        if len(two) == 2 and two[0].part != two[1].part and not pairs.get(r):
+            near = sorted(two, key=lambda a: (-sum(ang(a.v, b.v) < 25 and math.dist(a.e, b.e) < 2.5 * slot for b in arms if b.r != r), a.e[0]))
+            near[1].twin = near[0]
     return disc, arms, keep
 
 
@@ -144,7 +160,7 @@ SQUARE_OFF = 40.0  # a line may turn this far to meet a pill squarely
 STRAYS = 0.26  # share of the lines that may need more than that
 
 
-def classify(bs, arms):
+def classify(bs, arms, known=None):
     """[(kind, axis, crossing route)] allowed by the rules. Axis is the way lines run through a pill."""
     seen = set(); full = arms
     for b in bs:  # a route drawn twice in one bundle counts once
@@ -153,16 +169,16 @@ def classify(bs, arms):
             if q.r in rs:
                 seen.add(id(q))
             rs.add(q.r)
-    arms = [q for q in arms if id(q) not in seen]
+    arms = [q for q in arms if id(q) not in seen and not q.twin]
     thr, X = crossings(arms); H = [(head(b), len(b)) for b in bs]; n_ = len(arms)
     bend = lambda a, h: min(ang(a, h), 180 - ang(a, h))
     lost = lambda a, x: sum(bend(a, q.v) > SQUARE_OFF for q in arms if q.r != x)
     vote = lambda a, x: sum(min(bend(a, q.v), 45) for q in arms if q.r != x)
-    cand = [h for h, _ in H] + [unit(h - k) for h, _ in H for k, _ in H if ang(h, k) > 120]
+    known_ = None if not known else known.split(':')[0]; cand = [h for h, _ in H] + [unit(h - k) for h, _ in H for k, _ in H if ang(h, k) > 120]
 
     def axes(x):
         n = max(1, sum(q.r != x for q in arms))
-        ok = [a for a in cand if lost(a, x) <= max(STRAYS * n, 1 if n > 2 else 0)]
+        ok = [a for a in cand if known_ == "pill" or lost(a, x) <= max(STRAYS * n, 1 if n > 2 else 0)]
         if not ok:
             return []
         m = min(vote(a, x) for a in ok)
@@ -171,6 +187,14 @@ def classify(bs, arms):
             if all(bend(a, b) > 4 for b in out):
                 out.append(a)
         return out[:3]
+    along = known.split(":")[1] if known and ":" in known else None
+    if known and known != "circle":
+        known = "pill"
+    if along and sum(q.r == along for q in arms) == 2:
+        a, b = [q for q in arms if q.r == along]
+        ax = [z for z in (unit(a.e - b.e), unit(a.v - b.v), a.v, unit(-b.v)) if bend(z, a.v) <= 35 and bend(z, b.v) <= 35]
+        if ax:
+            return [(k, rot(z), x) for z in ax for k, x in (("pill6", along), ("pill", None))]
     # rule 6: one route on its own runs across the others, which cross it on both sides
     count = defaultdict(set)
     for r, s in X:
@@ -185,6 +209,8 @@ def classify(bs, arms):
         ax = [z for z in (unit(a.e - b.e), unit(a.v - b.v), a.v, unit(-b.v)) if bend(z, a.v) <= 35 and bend(z, b.v) <= 35]
         if ax:
             return [("pill6", rot(z), r) for z in ax]
+    if known:  # the street layout already settled it
+        return [("pill", a, None) for a in axes(None)] if known == "pill" else [("circle", None, None)]
     # rule 2: several routes across several others
     if sum(len(v) >= 2 for v in count.values()) >= 2 and len(count) >= 4:
         return [("circle", None, None)]
@@ -290,13 +316,18 @@ def pill_plan(bs, arms, c, axis, x, need, slot, pad, pairs, caps=()):
                 s = 1 if sum(q.side * q.t for q in ks) > 0 else -1
                 for q in ks:
                     q.side = s
+    for q in use:
+        if q.twin and id(q.twin) not in out_:
+            q.side = q.twin.side
     sides = {}
     for s in (1, -1):
         L = [q for q in use if q.side == s]
         L.sort(key=lambda q: math.atan2((q.e - c) @ p, ((q.e - c) @ a) * s))
+        for q in [q for q in L if q.twin in L]:
+            L.remove(q); L.insert(L.index(q.twin) + 1, q)
         t = 0.0
         for k, q in enumerate(L):
-            t = 0.0 if k == 0 else t + need(L[k - 1], q); q.t = t
+            t = 0.0 if k == 0 else t if q.twin is L[k - 1] or (q.r == L[k - 1].r and q.b is L[k - 1].b) else t + need(L[k - 1], q); q.t = t
         sides[s] = L
     pos = {(q.r, s): q.t for s in sides for q in sides[s]}
     nat = {s: np.median([(q.e - c) @ p - q.t for q in L if ang(q.v, s * a) < 20] or [np.mean([(q.e - c) @ p - q.t for q in L])]) if L else None for s, L in sides.items()}
@@ -315,7 +346,7 @@ def pill_plan(bs, arms, c, axis, x, need, slot, pad, pairs, caps=()):
         for q in use:
             q.t += nat[big]
     Pn.sides = sides; Pn.lo, Pn.hi = min(q.t for q in use), max(q.t for q in use)
-    Pn.x = x; Pn.caps = [q for q in arms if id(q) in out_]
+    Pn.pairs = pairs; Pn.x = x; Pn.caps = [q for q in arms if id(q) in out_]
     return Pn
 
 
@@ -323,24 +354,68 @@ def port_groups(P, s):
     """Runs of neighbouring lanes that also travel together at the ring."""
     out = []
     for q in P.sides[s]:
-        if out and out[-1][-1].b is q.b:
+        if out and out[-1][-1].b is q.b and not q.twin:
             out[-1].append(q)
         else:
             out.append([q])
     return out
 
 
+def straight_ports(P, c, slot):
+    """On a pill that follows a crossing route, the other lines keep their course. {arm: place along the pill}"""
+    a, p = P.a, P.p; T = {q: q.t for s in (1, -1) for q in P.sides[s]}; free = set()
+    for s in (1, -1):
+        for g in port_groups(P, s):
+            v = unit(sum(q.v for q in g))
+            if ang(v, s * a) <= STRAIGHT_OFF and not g[0].twin:
+                for q in g:  # where the lane meets the pill's middle, following its own heading
+                    T[q] = float((q.e - c) @ p - ((q.e - c) @ a) / (v @ a) * (v @ p))
+                free.add(id(g[0]))
+    place = {}
+    for s in (1, -1):
+        for q in P.sides[s]:
+            place[q.r, s] = T[q]
+    for s in (1, -1):  # a group that has to turn lines up with the same routes on the far side
+        gs = port_groups(P, s)
+        for g in gs:
+            if id(g[0]) in free or g[0].twin:
+                continue
+            d = [place[o, -s] - T[q] for q in g for o in [q.r, *P.pairs.get(q.r, ())] if (o, -s) in place]
+            if d:
+                m = float(np.median(d))
+                for q in g:
+                    T[q] += m
+        for q in P.sides[s]:
+            if q.twin in T:
+                T[q] = T[q.twin]
+    return T, free
+
+
+STRAIGHT_OFF = 45.0
+FAR_M = 150.0  # a route further off than this is on another street, not at the station
+
+
 def draw_pill(P, c, hw, slot, need):
     """Lines for a pill centred at c. Returns (bend, {arm: line}, marker, notes) or None."""
-    a, p = P.a, P.p; res = {}; tot = 0.0; stub = 0.5 * slot
-    lo, hi = P.lo, P.hi
+    a, p = P.a, P.p; res = {}; tot = 0.0; stub = 0.5 * slot; free = set()
+    T = {q: q.t for s in (1, -1) for q in P.sides[s]}
     if P.x is not None:
-        lo, hi = min(lo, 0), max(hi, 0)
+        T, free = straight_ports(P, c, slot)
+    lo, hi = min(T.values()), max(T.values()); P.lo, P.hi = lo, hi
+    if P.x is not None:
+        far = [q for q in T if q.r in {o.r for o in T if o is not q}]
+        tot += 3 * sum(abs(T[q] - T[o]) / slot for q in far for o in T if o.r == q.r and o.side != q.side and o is not q)
+        if hi - lo > 12 * slot:
+            return None
     spine = LineString([c + p * lo, c + p * hi]) if hi - lo > 1e-6 else Point(c + p * lo)
     mk = spine.buffer(hw, quad_segs=32)
     todo = [(g, s * a) for s in (1, -1) for g in port_groups(P, s)]
     for g, n in todo:
-        s = 1 if n @ a > 0 else -1; m = (g[0].t + g[-1].t) / 2; half = (g[-1].t - g[0].t) / 2
+        if id(g[0]) in free:
+            for q in g:
+                res[q] = LineString([c + p * T[q], q.e])
+            continue
+        m = (T[g[0]] + T[g[-1]]) / 2; half = abs(T[g[-1]] - T[g[0]]) / 2
         E = (g[0].e + g[-1].e) / 2; v = unit(sum(q.v for q in g)); port = c + p * m + n * hw * 0.98
         cost, line = join(port, n, E, v, half + 1.0 * slot, slot, stub)
         if line is None:
@@ -348,11 +423,11 @@ def draw_pill(P, c, hw, slot, need):
         tot += cost * len(g) ** 0.5
         cl = LineString([c + p * m] + list(line))
         for q in g:
-            o = (q.t - m) * (1 if (rot(n) @ p) > 0 else -1)
+            o = (T[q] - m) * (1 if (rot(n) @ p) > 0 else -1)
             l = cl.offset_curve(o, quad_segs=16) if abs(o) > 1e-6 else cl
             if l.geom_type != "LineString" or l.is_empty:
                 return None
-            if math.dist(l.coords[0], c + p * q.t) > math.dist(l.coords[-1], c + p * q.t):
+            if math.dist(l.coords[0], c + p * T[q]) > math.dist(l.coords[-1], c + p * T[q]):
                 l = l.reverse()
             gap = math.dist(l.coords[-1], q.e); tot += 25 * max(0, gap / slot - 0.05)
             res[q] = LineString(list(l.coords)[:-1] + [tuple(q.e)]) if gap < 0.6 * slot else LineString(list(l.coords) + [tuple(q.e)])
@@ -361,13 +436,13 @@ def draw_pill(P, c, hw, slot, need):
 
 def finish_x(P, c, hw, slot, xarms, res, spine):
     a, p = P.a, P.p; tot = 0.0
-    lo, hi = (min(P.lo, 0), max(P.hi, 0)) if P.x is not None else (P.lo, P.hi)
+    lo, hi = (P.lo, P.hi)
     for q in xarms:
         s = 1 if (q.e - c) @ p > 0 else -1; end = c + p * (hi if s > 0 else lo)
         cost, line = join(end + s * p * hw * 0.98, s * p, q.e, q.v, 1.0 * slot, slot, 0.0)
         if line is None:
             return None
-        tot += cost; res[q] = LineString([tuple(c if P.x is not None else end)] + [tuple(z) for z in line])
+        tot += cost; res[q] = LineString([tuple(c + p * (lo + hi) / 2 if P.x is not None else end)] + [tuple(z) for z in line])
     return tot
 
 
@@ -376,7 +451,9 @@ def draw_circle(bs, c, R, slot, need):
     res = {}; tot = 0.0; mk = Point(c).buffer(R, quad_segs=48)
     for b in bs:
         v = head(b); half = float(abs((b[-1].e - b[0].e) @ rot(v))) / 2 + max(q.w for q in b) * 0.5 * slot / need.unit; E = mid(b)
-        lat = float((E - c) @ rot(v)); room = max(0.0, R * 0.95 - half)
+        lat = float((E - c) @ rot(v)); room = R * 0.95 - half
+        if room < 0:
+            return None
         if abs(lat) <= room:
             along = (E - c) @ v
             for q in b:
@@ -407,9 +484,21 @@ def clashes(res, mk, need):
         d = g.distance(h) / need(q, o)
         if d < 0.02:
             n += 3
-        elif d < 0.85:
+        elif d < 0.85 and (q.b is o.b or ang(q.v, o.v) < 25):
             n += 1 + (0.85 - d)
+        elif d < 0.4:
+            n += 0.4 - d
     return n
+
+
+def outside(items, routes, c, R, slot):
+    """How many pairs of the station's routes cross just beyond the ring."""
+    zone = Point(c).buffer(max(R + 2 * slot, 9 * slot)).difference(Point(c).buffer(R)); by = defaultdict(list)
+    for i in items:
+        if i.route in routes and i.geometry.intersects(zone):
+            by[i.route].append(i.geometry.intersection(zone))
+    g = {r: shapely.union_all(v) for r, v in by.items()}
+    return sum(g[a].crosses(g[b]) for a, b in itertools.combinations(sorted(g), 2))
 
 
 def _ways(vs):
@@ -423,7 +512,7 @@ def _ways(vs):
 REF = 9.0  # the shape is read from the lines this many slots out, so that it does not depend on the drawing
 
 
-def build(st, seed, routes, items, slot, spacing, px, hw, gap_cap, cmax, pairs, limit):
+def build(st, seed, routes, items, slot, spacing, px, hw, gap_cap, cmax, pairs, limit, known=None, near_=(), must=frozenset(), watch=frozenset()):
     c0 = np.array(seed.centroid.coords[0]); stop = np.array([st.x, st.y])
 
     class N:
@@ -437,21 +526,24 @@ def build(st, seed, routes, items, slot, spacing, px, hw, gap_cap, cmax, pairs, 
         if R > gap_cap and R > 5 * slot:
             break
         disc, arms, keep = cut(items, c0, R, seed, routes, slot, pairs)
-        if not arms:
+        if not arms or must - {q.r for q in arms}:
             continue
         bs = bundle(arms, c0, need)
         rough = sum(ang(q.v, head(b)) for b in bs for q in b) / 10 + 3 * sum(len(b) - len({q.r for q in b}) for b in bs)
         extra = sum(max(0, sum(q.r == r for q in arms) - 2) for r in {q.r for q in arms}); rough += 4 * extra
-        plans.append((R, disc, arms, keep, bs, rough, classify(bs, arms), extra))
+        rough += 8 * sum(a.r != b.r and math.dist(a.e, b.e) < 0.6 * need(a, b) for a, b in itertools.combinations(arms, 2))
+        rough += 14 * outside(near_, {q.r for q in arms} | watch, c0, R, slot)
+        inside = [(i.route, i.geometry) for i in near_ if i.geometry.intersects(disc) and i.route not in {q.r for q in arms}]
+        plans.append((R, disc, arms, keep, bs, rough, classify(bs, arms, known), extra, inside))
     if not plans:
         return None
     at = min(plans, key=lambda q: abs(q[0] - ref) / slot + 3 * q[7])[6]
     want = (at[0][0], at[0][2])
     first = None
     for strict in (True, False):
-        for R, disc, arms, keep, bs, rough, kinds, _ in plans:
+        for R, disc, arms, keep, bs, rough, kinds, _, inside in plans:
             for kind, axis, x in kinds if strict and want[0] != "circle" else [("circle", None, None)]:
-                if strict and (kind, x) != want:
+                if strict and (kind, x) != want and not (known and ':' in known and kind != 'circle'):
                     continue
                 opts = []
                 G = [c0 + np.array([i, j]) * slot for i in GRID for j in GRID]
@@ -459,19 +551,23 @@ def build(st, seed, routes, items, slot, spacing, px, hw, gap_cap, cmax, pairs, 
                 if kind == "circle":
                     span = lambda b: abs((b[-1].e - b[0].e) @ rot(head(b))) / 2 + max(q.w for q in b) * px / 2
                     reach = lambda g: max(abs((mid(b) - g) @ rot(head(b))) + span(b) for b in bs) / 0.95
-                    fits = sorted((1.6 * reach(g) / slot + 0.35 * math.dist(g, c0) / slot, k) for k, g in enumerate(G))[:14]
-                    top = min(cmax * slot, R - 1.0 * slot)
+                    fits = sorted((2.5 * reach(g) / slot + 0.35 * math.dist(g, c0) / slot, k) for k, g in enumerate(G))[:14]
+                    top = min(cmax * slot, R - 1.0 * slot); fair = max(1.6 * slot, 1.3 * max(span(b) for b in bs))
                     for g, full in ((G[k], reach(G[k])) for _, k in fits):
-                        for rad in sorted({min(top, max(1.6 * slot, full * f)) for f in (0.75, 1.0, 1.12, 1.25, 1.4, 1.5)}):
+                        for rad in sorted({min(top, max(1.6 * slot, full * f)) for f in (0.5, 0.62, 0.75, 1.0, 1.12, 1.25, 1.4, 1.5)}):
                             z = draw_circle(bs, g, rad, slot, need)
                             if z:
-                                opts.append((z[0] / 12 + 1.6 * rad / slot + 0.35 * math.dist(g, c0) / slot, g, z, rad, None))
+                                opts.append((z[0] / 12 + 2.5 * rad / slot + 6 * max(0, rad - fair) / slot + 0.35 * math.dist(g, c0) / slot, g, z, rad, None))
                 else:
                     p = rot(unit(axis)); caps = [()]
                     if x is None:  # a lone line that runs along the pill may meet its end
                         lone = [b[0] for b in bs if len(b) == 1 and sum(q.r == b[0].r or q.r in pairs.get(b[0].r, ()) for q in arms) == 1 and min(ang(b[0].v, axis), 180 - ang(b[0].v, axis)) >= 55 and abs((b[0].e - c0) @ p) > 0.6 * R]
+                        ends = [b[0] for b in bs if len(b) == 1 and sum(q.r == b[0].r for q in arms) == 2 and min(ang(b[0].v, axis), 180 - ang(b[0].v, axis)) >= 55]
+                        both = [(q, o) for q, o in itertools.combinations(ends, 2) if q.r == o.r and ((q.e - c0) @ p) * ((o.e - c0) @ p) < 0]
                         up = [q for q in lone if (q.e - c0) @ p > 0]; dn = [q for q in lone if (q.e - c0) @ p < 0]
-                        caps = [tuple(q for q in z if q) for z in itertools.product([None] + up, [None] + dn)]
+                        caps = [tuple(q for q in z if q) for z in itertools.product([None] + up, [None] + dn)] + both
+                        if known and ":" in known and x is None:  # the crossing route runs along the pill, whatever that costs the others
+                            caps = [z for z in caps if sum(q.r == known.split(":")[1] for q in z) == 2]
                     for cp in caps:
                         P = pill_plan(bs, arms, c0, axis, x, need, slot, hw, pairs, cp)
                         if P is None:
@@ -488,11 +584,14 @@ def build(st, seed, routes, items, slot, spacing, px, hw, gap_cap, cmax, pairs, 
                                 continue
                             opts.append(((z[0] + 2 * t) / 12 + 0.35 * math.dist(g, c0) / slot, g, z, hw, P))
                 opts.sort(key=lambda o: o[0])
+                if os.environ.get('DBG'):
+                    print('   ring', R / slot, kind, x, len(opts), 'rough', round(rough, 1), 'best', [(round(o[0], 1), round(o[3] / slot, 1), round(6 * clashes(o[2][1], o[2][2], need), 1), sorted(r for r, g in inside if g.intersects(o[2][2]))) for o in opts[:2]], [(q.r, q.part, bool(q.twin), q.w) for q in arms])
                 for o in opts[:40]:
-                    cost = o[0] + 6 * clashes(o[2][1], o[2][2], need) + rough + 0.45 * R / slot
+                    under = {r for r, g in inside if g.intersects(o[2][2])}
+                    cost = o[0] + 20 * len(under) + 6 * clashes(o[2][1], o[2][2], need) + rough + 0.45 * R / slot
                     if best is None or cost < best[0]:
                         best = (cost, kind, o[1], o[2], arms, keep, disc, R, x, o[3], o[4])
-        if best and strict and best[1] == "pill" and len({q.r for q in best[4]}) > 2 and _ways([q.v for q in best[4]]) > 2 and best[3][0] > 33.5 * len({(q.r, id(q.b)) for q in best[4]}):
+        if best and strict and not known and best[1] == "pill" and len({q.r for q in best[4]}) > 2 and _ways([q.v for q in best[4]]) > 2 and best[3][0] > 33.5 * len({(q.r, id(q.b)) for q in best[4]}):
             print('   turns', st.name[:20], round(best[3][0]), round(best[3][0] / len({(q.r, id(q.b)) for q in best[4]}), 1)); first, best = best, None  # square approaches would need too many turns: see if a circle does without
             continue
         if best:
@@ -502,32 +601,131 @@ def build(st, seed, routes, items, slot, spacing, px, hw, gap_cap, cmax, pairs, 
     return best
 
 
+def trim_overshoots(seeds, items, slot):
+    """A route that stops just past its last station ends at the station."""
+    from shapely.ops import substring
+    for st, poly, routes, hw, more, dist in seeds:
+        at = Point(st.x, st.y); core = shapely.shortest_line(at, poly).coords[-1]
+        for r in sorted(dist):
+            if dist[r] > 1.5 * slot:
+                continue
+            on = [k for k, i in enumerate(items) if i.route == r]
+            whole = shapely.line_merge(shapely.union_all([shapely.set_precision(items[k].geometry, 0.01) for k in on]))
+            lines = [g for g in getattr(whole, "geoms", [whole]) if g.geom_type == "LineString"]
+            for g in lines:
+                if g.distance(poly) > 0.5 * slot or g.is_ring:
+                    continue
+                m = g.project(poly.centroid)
+                for tip, span in ((0.0, m), (g.length, g.length - m)):
+                    t = g.interpolate(tip)
+                    if not 0.8 * slot < span < max(8 * slot, 120) or g.length - span < span or poly.distance(t) < 0.5 * slot:
+                        continue
+                    if any(h is not g and h.distance(t) < 0.5 * slot for h in lines):
+                        continue
+                    if any(o[0].name != st.name and o[1].distance(t) < 2 * slot for o in seeds):
+                        continue
+                    zone = substring(g, min(tip, m), max(tip, m)).buffer(0.05 * slot, cap_style="flat")
+                    for k in range(len(items) - 1, -1, -1):
+                        i = items[k]
+                        if i.route == r and i.geometry.intersects(zone):
+                            d = i.geometry.difference(zone)
+                            items[k:k + 1] = [replace(i, geometry=x) for x in getattr(d, "geoms", [d]) if x.geom_type == "LineString" and x.length > 1e-3]
+                    print("  trimmed", st.name[:20], r, round(span / slot, 1))
+                    break
+
+
+def pull_handoffs(seeds, items, slot, partner):
+    """Where a vehicle changes route number shortly before a station, change it at the station instead."""
+    from shapely.ops import substring
+    for st, poly, *_ in seeds:
+        at = Point(st.x, st.y); want = set(seeds[[s[0].name for s in seeds].index(st.name)][5]) | set(st.station_routes)
+        for r in sorted(partner):
+            if r not in want or any(i.route == r and i.geometry.distance(poly) < slot for i in items):
+                continue
+            for s in sorted(partner[r]):
+                tips = [(i, Point(i.geometry.coords[e])) for i in items if i.route == r for e in (0, -1)]
+                on = [k for k, i in enumerate(items) if i.route == s]
+                hits = [(t.distance(at), t, i) for i, t in tips if t.distance(at) < 260 and not any(j is not i and j.route == r and j.geometry.length > 0.3 * slot and j.geometry.distance(t) < 0.3 * slot for j in items)]
+                if not hits or not on:
+                    continue
+                _, t, tpl = min(hits, key=lambda h: h[0])
+                whole = shapely.line_merge(shapely.union_all([shapely.set_precision(items[k].geometry, 0.01) for k in on]))
+                run = [g for g in getattr(whole, "geoms", [whole]) if g.geom_type == "LineString" and g.distance(t) < 0.5 * slot and g.distance(poly) < 1.5 * slot]
+                if not run:
+                    continue
+                a, b = run[0].project(t), run[0].project(poly.centroid); lo, hi = min(a, b), max(a, b)
+                if hi - lo < 0.5 * slot:
+                    continue
+                zone = substring(run[0], lo, hi).buffer(0.05 * slot, cap_style="flat")
+                for k in reversed(on):
+                    i = items[k]
+                    if i.geometry.intersects(zone):
+                        parts = [(i.geometry.difference(zone), i), (i.geometry.intersection(zone), tpl)]
+                        items[k:k + 1] = [replace(q, geometry=x) for g, q in parts for x in getattr(g, "geoms", [g]) if x.geom_type == "LineString" and x.length > 1e-3]
+                print("  handoff", st.name[:20], r, s, round(hi - lo))
+                break
+
+
 def rebuild(catalog, seeds, items, slot, spacing, px, partner):
     """seeds: list of (station, polygon, routes, half width). Returns {station name: (polygon, kind, routes, a, b, rad)}."""
-    out = {}; log = []
+    out = {}; log = []; axes_ = {}
     if os.environ.get('DBG'):
-        for st, poly, routes, hw, more in seeds:
-            if os.environ['DBGS'] in st.name: print('   start', sorted(routes), [(i.route, getattr(i, 'interline', None), round(i.geometry.length / slot, 1), round(i.geometry.distance(poly) / slot, 2)) for i in items if i.route in os.environ['DBG'].split(',') and i.geometry.distance(poly) < 9 * slot])
+        for st, poly, routes, hw, more, dist in seeds:
+            if os.environ.get('DBGS', '@') in st.name: print('   start', sorted(routes), [(i.route, getattr(i, 'interline', None), round(i.geometry.length / slot, 1), round(i.geometry.distance(poly) / slot, 2)) for i in items if i.route in os.environ['DBG'].split(',') and i.geometry.distance(poly) < 9 * slot])
+    band = os.environ.get("ST") == "1"; path = os.environ.get("SHAPES", "/tmp/w/shapes.json")
+    shapes = {}
+    if not band and slot < 100 and os.path.exists(path):  # the most detailed zoom shows how routes really meet
+        base = json.load(open(path))
+        for s in seeds:
+            got = {base.get(n) for n in s[0].name.split(" / ")}
+            if len(got) == 1 and got != {None}:
+                shapes[s[0].name] = got.pop()
+    pull_handoffs(seeds, items, slot, partner)
+    trim_overshoots(seeds, items, slot)
     cen = {s[0].name: np.array(s[1].centroid.coords[0]) for s in seeds}
     import time
-    for st, poly, routes, hw, more in seeds:
+    for st, poly, routes, hw, more, dist in seeds:
         t0 = time.time()
         others = [math.dist(cen[st.name], c) for n, c in cen.items() if n != st.name]
-        cap = 0.5 * min(others, default=1e9)
+        cap = max(0.5 * min(others, default=1e9), min(others, default=1e9) - 3.5 * slot)
+        known = shapes.get(st.name)
         near = min((i.geometry.distance(Point(st.x, st.y)) for i in items if i.route in set(st.station_routes)), default=0)
         limit = max(150.0, near + 2.5 * slot, math.dist(cen[st.name], (st.x, st.y)) + 0.5 * slot)
-        def make(rs):
+        def make(rs, must=frozenset()):
             pr = {r: set(partner[r]) for r in rs if partner.get(r)}
-            return build(st, poly, rs, items, slot, spacing, px, hw, cap, float(os.environ.get("CIRCMAX", "5.6")), pr, limit)
+            return build(st, poly, rs, items, slot, spacing, px, hw, cap, float(os.environ.get("CIRCMAX", "5.6")), pr, limit, known, items, must, watch)
+        def ours(r):
+            mine = [i.geometry for i in items if i.route == r]
+            if not mine:
+                return False
+            g = min(mine, key=poly.distance); p = shapely.shortest_line(g, poly).coords[0]
+            return not any(o[0].name != st.name and o[1].distance(Point(p)) < poly.distance(Point(p)) for o in seeds)
+        watch = frozenset(r for r, d in dist.items() if d <= min(9 * slot, FAR_M) and ours(r))  # their crossings count, drawn in or not
         b = make(routes)
-        if more - routes:  # a line just out of reach joins only where it can do so cleanly
-            z = make(more)
-            if z and (b is None or z[0] <= b[0] + 8 * len(more - routes)):
-                b, routes = z, more
+        # a connection a little out of reach is drawn in, unless another station's marker is nearer to it
+        far = {r for r, d in dist.items() if d <= min(9 * slot, FAR_M) and ours(r)}
+        more = routes | {r for r in more if ours(r)}
+        for extra, price in ((more - routes, 25), (far - routes - more, 45)):
+            if extra:
+                z = make(routes | extra, extra)
+                if os.environ.get('SHOW'):
+                    print('   reach', st.name[:20], sorted(extra), round(b[0]) if b else None, round(z[0]) if z else None, {r: round(dist.get(r, 0) / slot, 1) for r in extra})
+                if z and (b is None or (z[1] == "circle") == (b[1] == "circle") and z[0] <= b[0] + price * len(extra)):
+                    b, routes = z, routes | extra
         pr = {r: set(partner[r]) for r in routes if partner.get(r)}
         if b is None:
             log.append((st.name[:20], "kept")); continue
         cost, kind, c, (bend, res, mk, spine), arms, keep, disc, R, x, rad, P = b
+        own = {q.r: shapely.union_all([i.geometry for i in items if i.route == q.r]) for q in arms}
+        dot = shapely.shortest_line(shapely.union_all(list(own.values())), poly.centroid).coords[0]
+        if len(own) == 2:
+            dot = shapely.shortest_line(*own.values()).centroid.coords[0]
+        if len(arms) <= 2 and (len(arms) < 2 or ang(arms[0].v, arms[1].v) > 60) and not (more & set(dist)) - routes and max(l.distance(Point(dot)) for l in own.values()) < 0.8 * hw:
+            # nothing to arrange: the line keeps its own course under a dot
+            c = np.array(dot)
+            mk = Point(c).buffer(hw * 1.15, quad_segs=48)
+            out[st.name] = (mk, "circle", sorted({q.r for q in res} | {o for q in res for o in pr.get(q.r, ())}), Point(c), hw * 1.15)
+            log.append((st.name[:20], "line as is")); continue
         rts = {q.r for q in res} | {o for q in res for o in pr.get(q.r, ())}
         if os.environ.get('DBG'): print('   dbg', st.name[:20], R / slot, [(q.r, round(q.side or 0), round(math.dist(q.e, c) / slot, 1)) for q in res if q.r in os.environ['DBG'].split(',')], [(i.route, round(g.length / slot, 1)) for i, g in keep if i.route in os.environ['DBG'].split(',')], [round(i.geometry.length/slot,1) for i in items if i.route in os.environ['DBG'].split(',') and i.geometry.distance(Point(c)) < 15 * slot])
         if kind != "circle" and spine.length < 0.3 * slot:
@@ -543,12 +741,25 @@ def rebuild(catalog, seeds, items, slot, spacing, px, partner):
                 items.append(replace(i, geometry=g))
         by = defaultdict(list)
         for q, l in res.items():
-            items.append(replace(q.tpl, geometry=l, **({"interline": None} if hasattr(q.tpl, "interline") else {}))); by[q.r].append((q, l))
+            items.append(replace(q.tpl, geometry=l, stroke_width=q.w, **({"interline": None} if hasattr(q.tpl, "interline") else {}))); by[q.r].append((q, l))
+        for r, L in by.items():  # where two ends of a route run as one line, draw it at full width
+            for (q, l), (o, m) in itertools.combinations(L, 2):
+                same = l.intersection(m.buffer(0.12 * slot))
+                if q.twin or o.twin or q.b is o.b:
+                    w = min(q.w + o.w, max([i.stroke_width for i in items if i.route == r] + [q.w]))
+                    for g in getattr(same, "geoms", [same]):
+                        if g.geom_type == "LineString" and g.length > 0.2 * slot:
+                            items.append(replace(q.tpl, geometry=g, stroke_width=w, **({"interline": None} if hasattr(q.tpl, "interline") else {})))
         for r, L in by.items():  # joins between the two sides, all under the marker
             for (q, l), (o, m) in zip(L, L[1:]):
+                if q.twin or o.twin:
+                    continue
                 a, b_ = l.coords[0], m.coords[0]
                 if math.dist(a, b_) > 1e-6:
                     items.append(replace(q.tpl, geometry=LineString([a, b_]), **({"interline": None} if hasattr(q.tpl, "interline") else {})))
+        axes_[st.name] = x
         out[st.name] = (mk, "circle" if kind in ("circle", "dot") else "pill", sorted(rts), spine, rad)
         print('  built', st.name[:20], kind, flush=True); log.append((st.name[:20], kind, str(x) if x else "", "ring %.0f" % (R / slot), "bend %.0f" % bend, "cost %.1f" % cost, "t %.1f" % (time.time() - t0)))
+    if band:
+        json.dump({k: "circle" if v[1] == "circle" and v[3].length < 1e-6 and v[4] > 1.4 * slot else "pill:" + axes_[k] if axes_.get(k) else "pill" for k, v in out.items()}, open(path, "w"))
     return out, log

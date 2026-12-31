@@ -50,19 +50,25 @@ def check(items, poly, kind, slot, px, spacing):
     if pill:
         p = long_ / np.hypot(*long_); a = np.array([-p[1], p[0]]); half = (np.hypot(*long_) - np.hypot(*short)) / 2; hw = np.hypot(*short) / 2
         side = {1: [], -1: []}
+        tips = defaultdict(set)  # a route through both rounded ends: the pill follows it, and the others keep their course
+        for e in E:
+            x = (e[2] - c) @ p
+            if abs(x) > half + 0.3 * hw and abs(e[3] @ p) > 0.7:
+                tips[e[0]].add(x > 0)
+        along = any(len(v) == 2 for v in tips.values()); lim = 45 if along else 12
         for e in E:
             x = (e[2] - c) @ p; off = D(math.acos(min(1, abs(e[3] @ a))))
             if abs(x) > half + 0.6 * hw and off > 45:  # meets the rounded end, along the pill
                 if off < 75:
                     F["square"].append(f"{e[0]} meets the end {90-off:.0f}° off")
                 continue
-            if off > 12:
+            if off > lim:
                 F["square"].append(f"{e[0]} {off:.0f}° off")
             side[1 if (e[2] - c) @ a > 0 else -1].append((x, e))
         for L in side.values():
             L.sort(key=lambda z: z[0])
             for (x, e), (y, f) in zip(L, L[1:]):
-                q = (y - x) / need(e, f)
+                q = (y - x) * (abs(e[3] @ a) if along else 1) / need(e, f)
                 if q < 0.85 or (q > 1.25 and q < 1.95):
                     F["spacing"].append(f"{e[0]}/{f[0]} {q:.2f}")
     else:
@@ -87,6 +93,6 @@ def check(items, poly, kind, slot, px, spacing):
         g, h = (shapely.ops.substring(z[4], 0, 5 * slot) for z in (e, f)); d = g.distance(h) / need(e, f)
         if g.crosses(h):
             F["crossing"].append(f"{e[0]}/{f[0]}")
-        elif d < 0.8 and math.dist(e[2], f[2]) < 2.2 * need(e, f):
+        elif d < 0.8 and math.dist(e[2], f[2]) < 2.2 * need(e, f) and e[3] @ f[3] > math.cos(math.radians(25)):
             F["nesting"].append(f"{e[0]}/{f[0]} {d:.2f}")
     return F, E

@@ -403,15 +403,15 @@ def place(graph, config, catalog, items, item_edges, drawn, gtfs_conn, make, cap
                     e_=(m_.x,m_.y) if m_ is not None and m_.geom_type=='Point' and not m_.is_empty else q.interpolate(0.5,normalized=True).coords[0]
                     items[k].geometry=LineString(([e_]+cs) if x==0 else (cs+[e_]))
         rts={items[k].route for k in ids if items[k].route in want and items[k].geometry.intersects(poly)}|own
-        seeds_.append((st,poly,{items[k].route for k in ids if items[k].route in want and items[k].geometry.distance(poly)<=1.5*slot},cap,(st,poly,sorted(rts),kind,ang,half,cost),{items[k].route for k in ids if items[k].route in want and items[k].geometry.distance(poly)<=2.6*slot}))
+        seeds_.append((st,poly,{items[k].route for k in ids if items[k].route in want and items[k].geometry.distance(poly)<=1.5*slot},cap,(st,poly,sorted(rts),kind,ang,half,cost),{items[k].route for k in ids if items[k].route in want and items[k].geometry.distance(poly)<=2.6*slot},{r:min(items[k].geometry.distance(poly) for k in ids if items[k].route==r) for r in {items[k].route for k in ids if items[k].route in want}}))
         shown_.append((st.name,poly,LineString([a,b]) if ln>=1e-3 else Point(a),rts))
         out.append(make(st,poly,sorted(rts),kind,ang,half,cost))
     if os.environ.get('BUILD')=='1':
         from .station_build import rebuild
-        done,log=rebuild(catalog,[(q[0],q[1],q[2],q[3],q[5]) for q in seeds_],items,slot,config.spacing,px,handoff)
+        done,log=rebuild(catalog,[(q[0],q[1],q[2],q[3],q[5],q[6]) for q in seeds_],items,slot,config.spacing,px,handoff)
         for l in log: print('   build',*l)
         out=[]
-        for st_,poly_,rts_,hw_,args,_ in seeds_:
+        for st_,poly_,rts_,hw_,args,_,_ in seeds_:
             if st_.name not in done: out.append(make(*args)); continue
             mk,kind,rt,sp,rad=done[st_.name]
             if sp.length>1e-6: u=np.array(sp.coords[-1])-np.array(sp.coords[0]); ag=(-u[1],u[0]); hf=sp.length/2+rad
