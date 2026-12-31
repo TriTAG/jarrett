@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import sys
 from collections.abc import Collection, Mapping
@@ -1009,7 +1010,8 @@ def thin_stations(
 
     hub_names = frozenset(
         str(n).strip().lower()
-        for n in (*priority_names, *circular_names)
+        # PROTOTYPE: SHAPEHUB=0 stops a shape setting from also protecting the station
+        for n in (*priority_names, *(circular_names if os.environ.get('SHAPEHUB') != '0' else ()))
         if str(n).strip()
     )
     weights = route_weights if route_weights is not None else {}
@@ -1056,6 +1058,8 @@ def thin_stations(
         scored.append((rank_key, st, drawn_station_routes, is_hub))
 
     scored.sort(key=lambda item: item[0])
+    if os.environ.get('SHOWTHIN'):
+        print('THIN', min_spacing_m, [(q[1].name[:20], q[0][0], -q[0][1], q[0][2]) for q in scored])
 
     if min_spacing_m is None or min_spacing_m <= 0.0:
         kept_records = [

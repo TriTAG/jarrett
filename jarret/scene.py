@@ -3670,7 +3670,9 @@ def build_scene(
             )
             gtfs_connecting_by_station[station.name] = gtfs_connecting
             is_circular_station = _station_matches_name_set(station, circular_stations)
-            is_hub_station = station.is_hub or is_circular_station
+            is_hub_station = station.is_hub or (
+                is_circular_station and os.environ.get('SHAPEHUB') != '0'
+            )
 
             best = None
             for fe, cgeom in edge_centres.items():
